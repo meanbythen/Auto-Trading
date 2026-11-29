@@ -106,3 +106,31 @@ def test_diff_config_keys_skips_runtime_and_dynamic_sections() -> None:
     unknown, missing = diff_config_keys(cfg, example)
     assert unknown == ["strategy.typo"]
     assert missing == ["strategy.unknown"]
+
+
+def test_multi_factor_grid_covers_entry_filters() -> None:
+    """多因子优化网格要覆盖真正影响开仓的旋钮，尤其是日线方向均线。"""
+    from src.backtest.param_meta import default_grid_for_engine
+
+    standard = default_grid_for_engine("multi_factor", "标准")
+    assert {"bias_ma", "timeframe", "use_sar", "disagree_max"} <= set(standard)
+    full = default_grid_for_engine("multi_factor", "完整")
+    assert {"boll_dev", "atr_period", "cta_filter.enabled"} <= set(full)
+
+
+def test_apply_params_writes_multi_factor_nested_and_timeframe() -> None:
+    """bias_ma/use_sar 写进多因子小节，cta_filter.* 写进子字典，周期写回公共项。"""
+    from src.backtest.optimizer import _apply_params
+
+    out = _apply_params(
+        _cfg(engine="multi_factor", timeframe="5"),
+        {"bias_ma": 60, "use_sar": False, "cta_filter.enabled": False, "timeframe": "15"},
+        "multi_factor",
+    )
+    box = out["strategy"]["multi_factor"]
+    assert box["bias_ma"] == 60
+    assert box["use_sar"] is False
+    assert box["cta_filter"] == {"enabled": False}
+    assert out["strategy"]["timeframe"] == "15"
+    assert out["strategy"]["trail_timeframe"] == "15"
+

@@ -28,6 +28,10 @@ from src.trader.sim_counter import (
 from src.ui import theme as T
 from src.utils.paths import project_root
 
+# 跟随天勤：柜台进程自己不登录天勤（同账号会顶掉挂机/实盘的行情连接），
+# 由打开这个窗口的程序进程拉 TQ 实时盘口再推给柜台。和挂机在同一进程时共用一条天勤连接。
+FOLLOW_INTERVAL_SEC = 2.0
+
 
 class SimCounterController:
     """管理一个回环地址柜台；process 非空表示进程由本控制器启动。"""
@@ -215,6 +219,17 @@ class SimCounterWindow(ctk.CTkToplevel):
         self.last_var = ctk.StringVar(value="2500")
         self.bid_var = ctk.StringVar(value="2499")
         self.ask_var = ctk.StringVar(value="2501")
+        self.follow_var = ctk.BooleanVar(value=False)
+        self.follow_status_var = ctk.StringVar(value="关闭")
+        # 程序化 set 也会触发 CTkSwitch 的 command，用这个标记挡住。
+        self._follow_guard = False
+        self._follow_pending = False
+        # 跟随天勤的拉价线程：只用布尔标记与线程通信，不在这里碰界面变量。
+        self._follow_desired = False
+        self._follower_stop: threading.Event | None = None
+        self._follower_thread: threading.Thread | None = None
+        self._follow_provider: Any = None
+        self._instrument_symbols: set[str] = set()
         self._scenario_keys = {label: key for key, label in SCENARIO_LABELS.items()}
         self._build()
         self.protocol("WM_DELETE_WINDOW", self._close)
@@ -323,6 +338,29 @@ class SimCounterWindow(ctk.CTkToplevel):
             fg_color=T.ACCENT,
             hover_color=T.ACCENT_HOVER,
         ).grid(row=1, column=8, padx=10, pady=(0, 10), sticky="w")
+        # 跟随天勤：柜台不自己登录天勤（同账号会顶掉实盘行情），
+        # 开关只存柜台，由挂机主进程把已拉到的天勤价推过来。
+        self.follow_switch = ctk.CTkSwitch(
+            settings,
+            text="跟随天勤价格",
+            variable=self.follow_var,
+            command=self._toggle_follow,
+            onvalue=True,
+            offvalue=False,
+            progress_color=T.ACCENT,
+            button_color=T.TEXT,
+            text_color=T.TEXT,
+            font=T.FONT_BODY,
+        )
+        self.follow_switch.grid(
+            row=2, column=0, columnspan=2, padx=(12, 8), pady=(0, 10), sticky="w"
+        )
+        ctk.CTkLabel(
+            settings,
+            textvariable=self.follow_status_var,
+            font=T.FONT_SMALL,
+            text_color=T.TEXT_DIM,
+        ).grid(row=2, column=2, columnspan=7, padx=4, pady=(0, 10), sticky="w")
 
         self.tabs = ctk.CTkTabview(
             self,
@@ -377,6 +415,10 @@ class SimCounterWindow(ctk.CTkToplevel):
             if self._closed:
                 return
             if error is not None:
+                # 柜台不在时先停拉价，别每 5 秒空拉一次天勤；柜台起来后 _paint 会重新打开。
+                if self._follow_desired:
+                    self.follow_status_var.set("柜台未运行")
+                self._follow_desired = False
                 self.status_var.set(f"未运行 · {self.controller.host}:{self.controller.port}")
                 self.account_var.set("交易台连接时会自动启动柜台；也可以点“启动 / 检测”。")
                 # 自动刷新只写提示，不覆盖“启动 / 检测”留下的真实错误。
@@ -463,6 +505,44 @@ class SimCounterWindow(ctk.CTkToplevel):
 
         self._async(work, done)
 
+    def _toggle_follow(self) -> None:
+        if self._follow_guard or self._action_busy:
+            return
+        enabled = bool(self.follow_var.get())
+        self._follow_pending = True
+        self.follow_status_var.set("正在开启…" if enabled else "正在关闭…")
+
+        def work() -> Any:
+            return request_once(
+                "set_follow_tq",
+                {"enabled": enabled},
+                host=self.controller.host,
+                port=self.controller.port,
+                timeout=1.0,
+            )
+
+        def done(data: Any, error: Exception | None) -> None:
+            self._follow_pending = False
+            actual = (not enabled) if error is not None else bool((data or {}).get("follow_tq"))
+            self._follow_guard = True
+            self.follow_var.set(actual)
+            self._follow_guard = False
+            self._sync_follow_switch(actual)
+            self._drive_follower(actual)
+            if error is not None:
+                self.follow_status_var.set("关闭")
+                self.message_var.set(f"切换跟随天勤失败：{error}")
+                return
+            self.follow_status_var.set("已开启 · 正在拉天勤价格…" if actual else "关闭")
+            self.message_var.set(
+                "已开启跟随天勤：本程序每 2 秒拉一次天勤实时盘口（最新/买一/卖一/买卖量），推给柜台刷新。"
+                if actual
+                else "已关闭跟随天勤。"
+            )
+            self._refresh()
+
+        self._async(work, done)
+
     def _paint(self, data: dict[str, Any]) -> None:
         self.hint_var.set("")
         account = data.get("account") or {}
@@ -477,6 +557,7 @@ class SimCounterWindow(ctk.CTkToplevel):
         label = str(data.get("scenario_label") or "")
         if label in self._scenario_keys:
             self.scenario_var.set(label)
+        self._paint_follow(data)
         orders = data.get("orders") or []
         self._set_box(
             "委托",
@@ -503,6 +584,7 @@ class SimCounterWindow(ctk.CTkToplevel):
         )
         positions = data.get("positions") or []
         instruments = data.get("instruments") or []
+        self._instrument_symbols = {str(row.get("symbol") or "") for row in instruments}
         position_text = "\n".join(
             f"{row.get('symbol'):<12} 方向 {row.get('direction')}  今 {int(row.get('today') or 0):>4}  "
             f"昨 {int(row.get('yesterday') or 0):>4}  保证金 {float(row.get('use_margin') or 0):,.2f}"
@@ -524,6 +606,143 @@ class SimCounterWindow(ctk.CTkToplevel):
             ) or "暂无事件",
         )
 
+    def _paint_follow(self, data: dict[str, Any]) -> None:
+        """把柜台里的跟随开关同步到界面；刚点开关、请求还没回来时不覆盖。"""
+        if self._follow_pending:
+            return
+        enabled = bool(data.get("follow_tq"))
+        self.follow_var.set(enabled)
+        self._sync_follow_switch(enabled)
+        self._drive_follower(enabled)
+        if not enabled:
+            self.follow_status_var.set("关闭")
+            return
+        updated = str(data.get("follow_updated") or "")
+        self.follow_status_var.set(
+            f"已开启 · 最近跟随 {updated}" if updated else "已开启 · 正在拉天勤价格…"
+        )
+
+    def _sync_follow_switch(self, enabled: bool) -> None:
+        """程序化改变量不一定重绘开关颜色，这里显式选中/取消。"""
+        self._follow_guard = True
+        if enabled:
+            self.follow_switch.select()
+        else:
+            self.follow_switch.deselect()
+        self._follow_guard = False
+
+    def _drive_follower(self, enabled: bool) -> None:
+        self._follow_desired = enabled
+        if enabled:
+            self._ensure_follower()
+        else:
+            self._stop_follower()
+
+    def _ensure_follower(self) -> None:
+        thread = self._follower_thread
+        if thread is not None and thread.is_alive():
+            return
+        stop = threading.Event()
+        self._follower_stop = stop
+        self._follower_thread = threading.Thread(
+            target=self._follow_loop,
+            args=(stop,),
+            daemon=True,
+            name="sim-counter-follow",
+        )
+        self._follower_thread.start()
+
+    def _stop_follower(self) -> None:
+        stop = self._follower_stop
+        if stop is not None:
+            stop.set()
+        self._follower_stop = None
+        self._follower_thread = None
+
+    def _follow_loop(self, stop: threading.Event) -> None:
+        """每 2 秒把关注列表里、柜台已有的合约盘口推过去。"""
+        while not stop.wait(FOLLOW_INTERVAL_SEC):
+            if not self._follow_desired or self._closed:
+                continue
+            try:
+                self._push_follow_quotes()
+            except Exception:  # noqa: BLE001 - 行情拉不到不能把窗口带崩
+                continue
+
+    def _push_follow_quotes(self) -> None:
+        """推天勤实时一档：最新、买一、卖一和买卖一量。"""
+        targets = self._follow_targets()
+        if not targets:
+            return
+        from src.data.tq_source import fetch_quotes
+
+        user, password = self._follow_tq_credentials()
+        quotes = fetch_quotes(targets, user=user, password=password)
+        for symbol, quote in quotes.items():
+            last = float(quote.get("last") or 0)
+            if last <= 0:
+                continue
+            tick = self._follow_price_tick(symbol)
+            # 天勤没给买一/卖一（比如刚开盘）时，退回最新价加减一跳。
+            bid = float(quote.get("bid") or 0) or max(tick, last - tick)
+            ask = float(quote.get("ask") or 0) or last + tick
+            request_once(
+                "set_quote",
+                {
+                    "symbol": symbol,
+                    "last": last,
+                    "bid": bid,
+                    "ask": ask,
+                    "bid_volume": float(quote.get("bid_volume") or 0),
+                    "ask_volume": float(quote.get("ask_volume") or 0),
+                    "quiet": True,
+                },
+                host=self.controller.host,
+                port=self.controller.port,
+                timeout=0.5,
+            )
+
+    def _follow_targets(self) -> list[str]:
+        """关注列表里、柜台已经有的合约。柜台没有的不自动建，免得凭空多出合约。"""
+        known = {name.lower() for name in self._instrument_symbols}
+        return [name for name in self._watch_symbols() if name.strip().lower() in known]
+
+    def _watch_symbols(self) -> list[str]:
+        box = (self._follow_cfg().get("strategy") or {})
+        symbols = box.get("symbols") if isinstance(box, dict) else None
+        return [str(item).strip() for item in (symbols or []) if str(item).strip()]
+
+    def _follow_cfg(self) -> dict[str, Any]:
+        cfg = getattr(self.master, "cfg", None)
+        if isinstance(cfg, dict):
+            return cfg
+        try:
+            from src.utils import load_config
+
+            return load_config()
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _follow_tq_credentials(self) -> tuple[str, str]:
+        """复用 KlineProvider 那套账号解析（配置 → 环境变量 → 本地密钥），不重复写一份。"""
+        provider = self._follow_provider
+        if provider is None:
+            from src.data import KlineProvider
+
+            provider = KlineProvider(self._follow_cfg())
+            self._follow_provider = provider
+        return str(getattr(provider, "tq_user", "")), str(getattr(provider, "tq_password", ""))
+
+    def _follow_price_tick(self, symbol: str) -> float:
+        from src.domain.contracts import build_contracts
+
+        row = build_contracts(self._follow_cfg()).get(str(symbol or "").strip().lower()) or {}
+        try:
+            tick = float(row.get("price_tick") or 0)
+        except (TypeError, ValueError):
+            tick = 0.0
+        return tick if tick > 0 else 0.01
+
     def _set_box(self, name: str, text: str) -> None:
         box = self.boxes[name]
         box.configure(state="normal")
@@ -533,4 +752,5 @@ class SimCounterWindow(ctk.CTkToplevel):
 
     def _close(self) -> None:
         self._closed = True
+        self._stop_follower()
         self.destroy()

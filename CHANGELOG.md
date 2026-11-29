@@ -4,6 +4,433 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 57.14.5 — 2026-11-29
+
+仿真启动核对过程中发现启动会自动切回真实账，先把程序放到只读状态：
+
+- `dry_run: true`：在账号切换逻辑修好之前，任何启动都不会发真单。
+- 当前账号切回 `acc_huatai_sim_01`（华泰仿真-28077，CTP 用户 10001）；账号注册表把该账号的资金号从
+  `SELFTEST` 更正为 `10001`，与本地仿真账本一致；`trade.ctp.ctp_profiles.huatai_sim.user_id` 同步改为 `10001`。
+- `account.skip_auto_login` 改为 `true`，避免在 CTP 模式下还去拉起同花顺并填真实资金账号。
+- 已知问题（待修）：启动时 `src/account/ctp_sync.align_active_book_to_ctp` 会把操作账改成真实账
+  `acc_huatai_live_01`，和本次显式选择的仿真账号冲突；修好前不要打开 GUI 常驻。
+- 新增 [docs/当前策略配置说明.md](docs/当前策略配置说明.md)：把当前品种、周期、策略参数、仓位风控、
+  账号柜台、数据口径和界面操作位置一次写清，README 文档索引已加链接。
+- 核实隔夜口径：调度器清仓走 `strategy.is_flatten_time()`，`SwingTrendStrategy` 按本节
+  `flatten_at_close: false` 返回不清仓，`_next_flatten_at()` 为 None，不会预约清仓；
+  `strategy.flatten_times` 只对 `flatten_at_close = true` 的引擎生效，与回测口径一致。
+
+## 57.14.4 — 2026-11-29
+
+fu 策略切到仿真账户验收：
+
+- `trade.go_live.stage` 由 `auto_live` 改为 `auto_sim`，`trade.ctp.account_kind` 改为 `sim`、`ctp_profile` 改为 `huatai_sim`。
+  启动后只向华泰仿真柜台报单，不再触及真实账户。
+- 仿真启动参数核对：`trade.symbol=fu2701`、`volume=1`、`executor=ctp`、`max_order_volume=1`、
+  `risk.sizing_mode=fixed`、`swing_trend.max_adds=2`（1 单位 + 2 次加仓 = 最多 3 手）。
+- 仿真账户凭据 `secret://ctp/sim/password`、`secret://ctp/auth_code` 已确认可从 DPAPI 仓库取到。
+- 仿真验收期收紧风控：`risk.max_orders_per_day` 5 → 10（一个仓位开仓+2 次加仓+平仓共 4 单，原值会被拦）、
+  `risk.max_daily_loss` 3500 → 850（约权益 2%，对齐验收计划）、`strategy.symbols` 与 `legs` 只保留 fu2701，
+  关掉 lh2703/ema_swing，保证盈亏可归因。
+
+## 57.14.3 — 2026-11-29
+
+fu 主力腿切到已验证的 `swing_trend`（15 分钟），并按小仓验收收紧下单口径：
+
+- `strategy.legs` 的 fu2701：引擎 `multi_factor`(5m) → `swing_trend`(15m)，`trail_timeframe` 同为 15。
+- `risk.sizing_mode` 由 `risk_pct` 改为 `fixed`，配合 `trade.volume: 1`。
+- `trade.ctp.max_order_volume` 由 3 降到 1，限制单笔报单量。
+- 研究结论：该策略的收益依赖加仓，`max_adds` 由默认 2 降到 1 或 0 后全区间转负（-8,443 / -7,428），
+  因此实际仓位为 1 单位 + 最多 2 次加仓 = 最多 3 手，`max_adds` 一并冻结。
+- 冻结样本外与小仓验收计划见 `docs/几个新策略研究/fu-swing_trend-冻结样本外与小仓验收.md`。
+
+## 57.14.2 — 2026-11-29
+
+修复 30 分钟线「读一次少一半」的根因（小更新）：天勤原始 30 分钟被当成新浪左标签旧戳清洗，清洗结果还会写回库。
+
+- `aligned_bars` 增加 `source` 参数：天勤（tq）是交易所右标签口径，30/60 分钟保留 10:30、11:00、14:00 这类正常收线，
+  不再按「连续交易分钟累计」的格子筛掉，也不再删「恰好等于开盘时刻」的 10:30。
+- `_prepare_local` 读取库存和 CSV 时把 `source` 传进去。此前读一次就会用清洗后的短表
+  `store.replace` 整段覆盖库，TA2409/SH2409 的 2,876 根被删到 1,666 根，之后每次带区间取数都只能拿到残缺版。
+- `_replace_rebuilt_bars` 只删「这次 fresh 里确实存在」的时间戳，避免属性里残留的旧时间把 K 线删掉却补不回来。
+- 复现口径：SH2409 的 30 分钟线连续带区间取 4 次，修复前 2,876 → 1,666 → 1,666，修复后稳定 2,876 且库存不减少。
+- 新增 2 条单测（天勤 30 分钟保留整点收线；`_prepare_local` 不删库存），
+  `pytest tests/test_bar_store.py tests/test_periods.py tests/test_kline_rebuild.py` 57 项通过。
+
+## 57.14.1 — 2026-11-29
+
+修复 30 分钟及以上周期「越取越少」的数据缺陷（小更新）：同一合约重复取数时，1 分钟重拼会删掉覆盖区内没有分钟数据的原生 K，且删除结果会写回本地库。
+
+- `overlay_minute_bars` 的冲突判定从「当天首末标签之间一律删」改为「两根 K 的覆盖窗口相交才删」，
+  两根都按右标签覆盖「标签-周期 ~ 标签」。本地 1 分钟只覆盖半天时，下午的原生 30/60 分钟 K 保留，不再丢行情。
+- 复现与验证：TA2409 的 30 分钟线带日期区间重复取数，修复前 2,880 → 1,670 根（每天少 5 根），
+  修复后新取数的合约保持稳定（TA2609 连续三次 5,117 根）；SH 2.5 年 30 分钟时间线由 4,461 根恢复到 7,436 根。
+- 已被旧版本删掉的库存不会自动回填，需要换一个 `data.cache_dir` 或重新下载该段才会补齐。
+- 新增 1 条单测（1 分钟只覆盖上午时，下午原生 K 一根不少），并更新 60 分钟重拼用例的期望值；
+  `pytest tests/test_periods.py tests/test_kline_rebuild.py` 通过。
+- 平台复核：修正数据后 SH 的 27 格结果与修正前完全一致（最优 A25/D40/T3.0 净 +73,782、PF 2.13、48 笔），
+  说明之前的平台不是缺数据造成的；但样本外每段仍只有 2~7 笔，达不到上线标准。
+
+## 57.14.0 — 2026-11-28
+
+解决参数逐段漂移与样本量不足（功能更新）：滚动前进不再把「最后一段的偶然最优」直接写入，改为跨段锚定选参；同时允许研究时临时指定更长历史的主力合约表。
+
+- 滚动前进改为「锚定选参」：同一组参数必须在每个训练窗口都可用，排序先看有几段赚钱、再看最差一段、最后看平均分；
+  分数接近时仍留更靠近出厂参数的一组。各段检验用这同一组重跑，避免拿最后一段的偶然最优点当结论。
+  每段独立最优仍保留在结果里，用来显示「参数漂不漂」。
+- 新增 `backtest.main_table`：回测/优化可临时指定另一张主力合约表，不覆盖 `config/主力合约表.xlsx`。
+  不设或文件不存在时行为不变（仍按默认表找）。
+- 长历史复核（fu，2024-05~2026-11，15 分钟、主力连续 14 段、14,247 根）：
+  现用参数 329 笔、胜率 41.6%、净 -8,839、PF 0.91、回撤 15,493；
+  只把止损换成 2.5×ATR 后 319 笔、胜率 43.9%、净 +3,862、PF 1.04、回撤 14,069，
+  三段样本外分别为 +9,311 / +1,295 / +362，全部为正但优势很薄。
+  说明 2026 年单段的盈利有明显行情成分，2.5×ATR 更抗噪但仍不足以称为稳定优势。
+- 新增 3 条单测（跨段选参、锚定后各段用同一组、主力表路径覆盖），
+  `pytest tests/test_optimizer_holdout.py tests/test_backtest_rollover.py` 与 `ruff` 通过。
+- 本次只改验证流程与可选配置，未改 `config.yaml`，实盘行为不变。
+
+## 57.13.0 — 2026-11-28
+
+多因子闸门与入场逻辑增加可选项（功能更新）：把「弱趋势 20~25 亏钱、1 根 ADX 抬升无效、追单离均线太远」这三个问题变成可配置开关。默认全部保持旧行为，`config.yaml` 未改。
+
+- 闸门新增 `cta_filter.weak_mode`：`scale`（默认，弱趋势降仓并抬分）或 `block`（弱趋势档直接不开新仓）。
+  要复现「20~25 不开」，配置 `adx_flat=20`、`adx_trend=25`、`weak_mode=block` 即可，不用改代码。
+- 闸门新增 `cta_filter.adx_rise_bars`（默认 1 = 旧行为）：大于 1 时，要求 ADX 高于这么多根之前的值，
+  不再只看上一根。回测与实时两条路径都按这个根数比较。
+- 闸门新增 `cta_filter.require_di_align`（默认关）：开仓要求 +DI/-DI 与方向一致；
+  实时路径顺带补上 +DI/-DI 的计算，只用于开仓判断，不拦已有持仓。
+- 入场新增追单保护：`chase_ma`（默认 20）、`chase_atr_mult`（默认 3.0）、`chase_size`（默认 1.0 = 不启用）。
+  开仓价离 `chase_ma` 均线超过 `chase_atr_mult` 倍 ATR 时，把 `size_scale` 打到 `chase_size`。
+  注意：`trade.volume=1` 且固定仓位时，`size_scale=0.5` 会被 `max(1, int(1×0.5))` 抬回 1 手，
+  **1 手时减半不生效**；仓位 ≥2 手或改用动态仓位后才真正减半。
+- 参数表补上这 6 项的中文名与 `weak_mode` 取值说明；优化网格未加入这些开关，避免组合爆炸。
+- 新增 5 条单测（5 根抬升、弱趋势 block、DI 同向拦截、追单减半、旧默认不变），
+  `pytest tests/test_cta_bundle.py / test_optimizer_holdout.py / test_backtest_smoke.py / test_market_state.py`
+  与 `ruff` 通过。
+- 同一组参数（15 分钟、2.5×ATR、fu 主力连续）对比：
+  - 基线（20~25 放行）：样本外 12 笔，胜率 42%，净 +1,130，PF 1.28；全区间 41 笔，PF 1.69，回撤 2,918。
+  - 弱趋势档不开：样本外 3 笔，净 +454，PF 2.45；全区间 23 笔，PF 2.51，回撤 1,054（回撤明显更小，但交易数骤降）。
+  - 5 根抬升 + DI 同向 + 追单减半：样本外 8 笔，净 -52，PF 0.99；全区间 PF 1.25（这段样本里反而更差）。
+  - 三项全开：样本外 2 笔，净 -314；全区间 20 笔，PF 2.42。
+  以上样本都太小（样本外 2~12 笔），只作方向参考，暂不写入实盘配置。
+
+## 57.12.0 — 2026-11-28
+
+策略优化接入主力连续换月（功能更新）：不再拿单个远月合约当整段历史。
+
+- 打开「主力换月」（`backtest.rollover_main`，默认开）且品种在 `config/主力合约表.xlsx` 里时，
+  优化的训练段、检验段、冠军全区间评估和最终验收都改用 `run_backtest_rollover`：按主力表分段，
+  换月日仍用旧合约、段末平掉旧仓，新主力空仓按策略重新开仓。表里没有该品种、关掉换月或读不到表时，
+  自动退回原来的单合约方式，行为不变。
+- 训练/检验的日期切分改用「各期主力合约K线拼成的一条时间线」；检验段从训练段最后一天的次日开始，
+  同一天不会既打分又验收。关掉换月时仍按原来的K线切片切分。
+- 结果与界面标注「主力换月 开（N 段）」；运行清单记录 `rollover` 与各段合约/日期。
+- 15 分钟多因子对比（fu，完整档，120 组，一次切断，检验 30%）：
+  - 换月主力连续 2026-01-05~11-28，6 段，4966 根；训练 3476 根（到 08-20），检验 1490 根（08-21 起）。
+  - 挑出的一组：训练 110 笔 / 胜率 52.7% / 净 +13,893 / PF 2.12 / 回撤 4,188；检验 46 笔 /
+    胜率 45.7% / 净 +109 / PF 1.01；全区间评估 156 笔 / PF 1.54 / 盈利覆盖 +9,692 / 回撤 4,199 / 卡尔玛 2.56。
+  - 上一轮单合约 15 分钟是「训练好、检验差」；换月后检验段回到不亏，但优势仍接近零。
+  - 仍不写入：联合扰动最差 PF 1.18 触红线；检验成交打乱 500 次后为正的只有 51%（不到 70%）；执行噪声均值净 -949。
+- 新增 4 条单测（分段、关闭/缺品种回退、按日期打分、检验独立起跑）；`pytest` 相关用例与 `ruff` 通过。
+
+## 57.11.2 — 2026-11-28
+
+修复优化器在「结束日期留空」时的崩溃。
+
+- 现象：把结束日期清空（用全部可用数据）跑优化，止损周期与信号周期不同时直接报
+  `TypeError: Invalid comparison between dtype=datetime64[ns] and NoneType`（15 分钟优化必现）。
+- 原因：`_slice_trail` 拿 `None` 去和 K 线时间索引比较。改为 `end_ts` 为空时保留整段止损 K 线。
+- 新增回归单测，`pytest tests/test_optimizer_holdout.py`、`ruff` 通过。
+
+## 57.11.1 — 2026-11-27
+
+多因子优化网格收回到策略自身的开仓与止损。
+
+- 代码内置网格不再给 `multi_factor` 追加 `generic_stop.*`：通用止损是加在所有策略上的公共第二层
+  （实盘 `strategy.generic_stop.kind` 本来就是 `off`），先不掺进多因子的参数搜索。
+- 多因子现在只搜：`threshold`、`timeframe`、`ma_short`、`ma_long`、`channel`、`bias_ma`、
+  `use_sar`、`disagree_max`、`atr_stop_mult`；完整档再加 `boll_window`、`boll_dev`、`atr_period`、
+  `cta_filter.*`。策略自身的止损就是「开仓 2×ATR + 只收紧的移动止损 + 反向穿阈值离场」。
+- `config/优化参数.xlsx` 的「参数网格」多因子段已按新口径重写（34 行 → 27 行，删掉
+  `generic_stop.*` 共 5 行；精简 3 个旋钮、标准 9 个、完整 15 个），UI 不再显示通用止损旋钮。
+  原表备份为 `config/优化参数.xlsx.bak-20261127`。
+- `pytest tests/test_optimizer_holdout.py tests/test_strategy_params.py`、`ruff` 通过。
+
+## 57.11.0 — 2026-11-27
+
+ADX 闸门增加两种进阶用法（功能更新），并跑完两组对照实验。
+
+- `cta_filter.adx_rising`（默认 false）：只有 ADX 比上一根高才开新仓；配置页「本策略行情过滤」
+  新增「ADX需抬升」开关。
+- `cta_filter.adx_threshold_mode`（fixed / percentile）+ `adx_quantile_window`（默认 500）：
+  percentile 时把 `adx_flat/adx_trend` 当分位用（如 20/50 = P20/P50），逐根取滚动分位门槛；
+  当前仅配置文件可设。配置页保存时改为与已有 `cta_filter` 合并，不会丢掉这些键。
+- 对照实验（fu2701 5m，2026-07-06~11-27，凯利关闭）：
+
+  | 方案 | 笔数 | 胜率 | 净盈亏 | PF | Sharpe |
+  |---|---|---|---|---|---|
+  | 基线 Wilder 20/25 | 98 | 49.0% | +5526 | 1.18 | 0.65 |
+  | ADX≥25 且抬升 | 86 | 47.7% | +6829 | 1.25 | 0.82 |
+  | 分位 P20/P50 | 87 | 44.8% | +2989 | 1.10 | 0.37 |
+  | 分位 + 抬升 | 78 | 44.9% | +4986 | 1.19 | 0.64 |
+
+  前瞻 1 小时走势效率：抬升条件 0.324、≥滚动 P50 为 0.341，都低于全样本 0.377——ADX 仍是滞后
+  指标，「抬升」的收益来自避免趋势末端入场，不是预测更准。样本仅约 5 个月，差异可能含噪声。
+- 新增 1 条单测；pytest、ruff 通过。
+
+## 57.10.0 — 2026-11-27
+
+ADX 增加口径开关（功能更新）：同花顺/通达信和 Wilder 各算各的，不再互相误会。
+
+- `market_state.adx_series(..., mode=)` 新增 `tdx` 口径：TR/+DM/-DM 用 N 根滚动求和、ADX 用
+  `MA(DX, N)`，与同花顺「ADX趋势指标」一致；默认仍是 `wilder`（TA-Lib 递推平滑）。
+- 多因子行情闸门 `cta_filter` 新增 `adx_mode`（wilder / tdx）；配置页「本策略行情过滤」加
+  「ADX口径」下拉，默认 Wilder，`config.example.yaml` 同步。
+- 实测 fu2701 5 分钟 11-27 夜盘：21:05 Wilder 21.1 / 同花顺 45.8，21:50 Wilder 14.5 /
+  同花顺 35.9，与同花顺截图（DI 45.01 / 7.20、ADX 30 以上）对得上。
+- 注意：换口径等同改开仓门槛，`adx_flat=20 / adx_trend=25` 要按新尺度重新校准并回测；
+  其它策略的 ADX 过滤暂仍用 Wilder。
+- 新增 2 条单测；`pytest tests/test_market_state.py tests/test_cta_bundle.py
+  tests/test_strategy_params.py tests/test_optimizer_holdout.py`、`ruff` 通过。
+
+## 57.9.0 — 2026-11-27
+
+多因子优化补齐开仓关键旋钮（功能更新）：日线方向均线等真正影响开仓的参数现在可以搜。
+
+- 优化网格加入：`bias_ma`（日线方向均线，精简 60/120，标准 60/120，完整 30/60/90/120）、
+  `use_sar`、`disagree_max`、`timeframe`（信号周期 5/15）；完整再加 `boll_window`、`boll_dev`、
+  `atr_period`、`cta_filter.enabled`、`cta_filter.adx_flat`、`cta_filter.atr_low_pct`。
+- `_apply_params` 支持 `cta_filter.*` 这类带点的键写进小节子字典；`timeframe` 对多因子写回
+  `strategy.timeframe / trail_timeframe`（以前写进多因子小节，策略读不到，等于没生效）。
+- `config/优化参数.xlsx` 的「参数网格」多因子段按新网格重写，「参数名称」补上新键中文名；
+  原表备份为 `config/优化参数.xlsx.bak-20261127`。
+- 权重本身仍不搜（容易过拟合）。`bias_ma` 需要同样多的日线历史，训练段日线不够时仍会是 0 笔，
+  要先把「冻结最后 N 天」调小或补更长的 5 分钟历史。
+- 新增 2 条单测；`pytest tests/test_strategy_params.py tests/test_optimizer_holdout.py
+  tests/test_optimizer_trial_trail.py tests/test_param_history.py tests/test_param_snapshot.py`、`ruff` 通过。
+
+## 57.8.7 — 2026-11-26
+
+因子补齐 manifest 读入容忍 NaN/Infinity（小更新）：坏值不会再让保存一直失败。
+
+- `data/factor_backfill.py` 的 `load_manifest` 加 `parse_constant`，把 `NaN` / `Infinity` / `-Infinity`
+  读成 `None`（后续 `float(x or 0.0)` 自然按 0 处理）。
+- 原因：写盘走 `atomic_write_json`（`allow_nan=False`）会拒绝非有限值，而读入用 Python 默认
+  `json.loads` 会接受它们；一旦 manifest 里被手改或外部工具留下这类值，每轮保存都抛 `ValueError`，
+  补齐会卡在同一处。正常补齐自己写入的数值都是有限值，这条只是兜底。
+- 新增 1 条单测（含 NaN/Infinity 的 manifest 读成 `None`、再保存不报错）；
+  `pytest tests/test_factor_backfill.py`、`ruff` 通过。
+
+## 57.8.6 — 2026-11-26
+
+配置、密钥、manifest 与运行状态也切到共享原子替换（小更新）：`src` 里不再有直接 `os.replace`。
+
+- `data/factor_backfill.py` 的 manifest 改用 `atomic_write_json()`（落盘格式与原 `json.dumps(indent=2)` 一致），
+  顺手去掉只为替换引入的 `import os`。
+- `utils/config_loader.py` 保存 `config.yaml`、`utils/secret_store.py` 保存 DPAPI 密钥库改为
+  `replace_with_retry()`；YAML 与密钥文件的写出内容、缩进、排序都没变。
+- `utils/state_store.py` 的 bot_state 写入也一并切到共享替换——这是全仓最后一个直接 `os.replace`。
+- 三处只多了瞬时占用重试，写入内容不变；非「文件忙」错误仍立即抛出。
+- `pytest tests/test_state_store.py tests/test_config_save.py tests/test_secret_store.py
+  tests/test_factor_backfill.py tests/test_config_registry_dualread.py`、`ruff` 通过。
+
+## 57.8.5 — 2026-11-26
+
+账本与滑点记录也切到共享原子替换（小更新）：全仓不再各写一套重试循环。
+
+- `src/account/signal_book.py` 的账本落盘删掉手写的 8 次重试循环和对 `domain/ledger._file_busy` 的借用，
+  改用 `jsonio.replace_with_retry(attempts=8, backoff_sec=0.05)`；重试窗口与原来一致（最多约 1.4 秒）。
+- `src/account/slippage_log.py` 的老表头迁移（补 `account` 列）改用共享替换，撞上瞬时占用也会重试。
+- `jsonio.replace_with_retry` 增加可选 `attempts` / `backoff_sec`（默认仍是 5 次 / 20ms），
+  并把「文件忙」的判定放宽到共享冲突和锁定（WinError 5/32/33、errno 11/13/16）；非忙错误仍立即抛出。
+- 账本、滑点 CSV 的写入内容与格式一个没改。
+- `pytest tests/test_domain_ledger.py tests/test_slippage_market_state.py tests/test_ctp_fill_accounting.py
+  tests/test_risk.py tests/test_backtest_smoke.py`、`ruff` 通过。
+
+## 57.8.4 — 2026-11-26
+
+风控状态保存切到共享原子写（小更新）：去掉最后一处重复的重试实现。
+
+- `src/risk/state_store.py` 删除私有的 `_replace_with_retry()` 和两个重试常量，改用 `src/utils/jsonio.py`
+  的 `replace_with_retry()`；重试次数与退避（5 次、20/40/60/80ms）不变。
+- 至此实验归档、研究治理、研究数据集、风控 JSON 状态四处原子替换只剩 `jsonio.py` 一份实现。
+- 风控保存行为不变：临时文件 fsync 后替换，失败保留旧快照、清理临时文件；
+  非 `PermissionError` 仍立即抛出。
+- 两条风控重试单测改打共享模块；`pytest tests/test_risk.py`、`ruff` 通过。
+
+## 57.8.3 — 2026-11-26
+
+收口三份重复的 JSON 原子写（小更新）：研究治理和研究数据集也跟上回测报告的重试。
+
+- 新增 `src/utils/jsonio.py`：`atomic_write_json()` + `replace_with_retry()`，
+  实验归档（`backtest/experiment.py`）、研究治理（`research/governance.py`）、
+  研究数据集（`data/research_dataset.py`）共用一份，不再各写一遍。
+- 治理的假设/上线清单、数据集的 manifest/索引写入原来替换时没有重试，
+  现在与回测报告一致：`os.replace` 遇 `PermissionError`（WinError 5）按 20/40/60/80ms 退避重试 5 次。
+- 写入方式不变：同目录临时文件写完后原子替换；临时文件清理失败统一吞掉，不盖掉原始异常。
+- 报告、清单、索引的内容和字段一个没改，只改落盘实现。
+- 单测里的重试用例改打共享模块；`pytest tests/test_backtest_smoke.py tests/test_governance.py
+  tests/test_governance_experiment_link.py tests/test_research_dataset.py tests/test_governance_ui.py
+  tests/test_release_sheet_governance.py`、`ruff` 通过。
+
+## 57.8.2 — 2026-11-26
+
+修历史回测最后一步偶发「WinError 5 拒绝访问」（小更新）：报告写盘被瞬时占用，整次回测被当成失败。
+
+- 现象：历史回测跑完弹「历史回测失败 `[WinError 5] 拒绝访问`：`data\.backtest_last.json.xxxx` → `data\backtest_last.json`」。
+  回测本身已算完，卡在最后把报告替换成 `data/backtest_last.json` 这一步。
+- 原因：Windows 上 `os.replace` 替换目标文件时，只要目标此刻被别处打开读取（运行台定期刷新会读它、杀软/索引器扫描）
+  就会报拒绝访问；原来没有重试，一次瞬时就丢掉整次结果。
+- 修法：`src/backtest/experiment.py` 的原子写入 `os.replace` 加 5 次重试（20/40/60/80ms 退避），
+  与 `src/risk/state_store.py` 已有的写法一致；仍失败才抛错，临时文件照旧清理。
+  只改报告落盘，回测算法、评估口径和报告内容都没改。
+- 新增 1 条单测（前两次拒绝访问仍写成功、重试耗尽才报错且不留临时文件）；
+  `pytest tests/test_backtest_smoke.py`、`ruff` 通过。
+
+## 57.8.1 — 2026-11-26
+
+修配置页保存账号后 SQLite 账号投影不刷新（小更新）：启动时曾误报「账号表过期」。
+
+- 现象：`accounts_projection_stale` 告警说 `acc_huatai_sim_01` 的 `investor_id`、两个账号的 `max_order_volume`
+  与 `config/accounts.yaml` 不一致。原因是 11-26 19:09 从配置页把资金号改成了 `SELFTEST`，
+  这条保存路径只写 YAML 注册表，没重投影 SQLite `accounts` 表（此前只有凭据页改账号才重投影）。
+- 影响：只影响投影的可读性，不影响交易。运行时账号、通道和账本都从 YAML 注册表物化，
+  `accounts` 表是可删除重建的副本，只有启动漂移比对会读它。
+- 修法：`sqlite_migrate.sync_projection()` 统一「YAML 落盘后重投影一次」，配置页保存与凭据页改账号都走它；
+  库不存在时不动，投影失败只记日志，不拦配置保存和交易。当前库已重投影，差异清零。
+- 漂移信息里 `max_order_volume=0` 不再显示成空串 `''`（`_norm` 不再把 0 当空值），排查时不会误以为列缺失。
+- 新增 1 条单测（改 YAML 后报漂移、重投影后一致、库不存在不建库）；`pytest tests/test_batch2_p1_consistency.py`、`ruff` 通过。
+
+## 57.8.0 — 2026-11-26
+
+日线方向均线可在配置页改（功能更新）。
+
+- 「交易配置 → 策略参数 → 多因子CTA」新增「日线方向均线」输入框，写回 `strategy.multi_factor.bias_ma`；
+  默认 60，允许 2–250，非法输入回落到 60。提示里写明：收盘在均线上方只做多、下方只做空，调小更灵敏但逆势单更多。
+- 配置页加载时从 YAML 读入该值，切策略/撤销后跟着刷新，不用再手改配置文件。
+- 开仓规则、默认值、回测与实盘判定逻辑均未改动；`config.yaml` 里仍是 60。
+- 新增 1 条 UI 单测（改 20 能写入、非法值回落 60、低于下限夹到 2），`pytest tests/test_ui_regression.py`、`ruff` 通过。
+
+## 57.7.2 — 2026-11-26
+
+补扫描解说（小更新）：多因子CTA 的观望不再只报 ADX，会把日线一票否决的真实原因写出来。
+
+- `FactorSnapshot` 增加三个只读字段：`raw_total`（日线过滤前的加权总分）、`bias_close`（比较用的日线收盘）、
+  `bias_ma_value`（比较用的 EMA 值）；回测预计算 `bind_history` 与实盘逐根计算都会填。
+- 空仓且持有反向原始分时，解说改成
+  `日线方向向下（收 3640 < EMA60 4152），多头分 +0.85 被清零，只允许做空`；
+  闸门同时关着会在后面补一句 ADX/ATR 原因。原始分没到开仓门槛时不写这句，避免每根都刷。
+- 新增 `daily_bias_detail()` 返回方向和比较用的两个数值，`daily_bias()` 行为不变。
+- 开仓、平仓、仓位、日线过滤规则一行没改，只影响日志说明。
+- 新增 3 条单测（日线清零解说、原始分弱时不写、回测预计算与逐根计算三个新字段一致）；
+  `pytest tests/test_cta_bundle.py`、`ruff`、`mypy` 通过。
+
+## 57.7.1 — 2026-11-26
+
+修凯利样本口径和回退上限（小更新）：验证实盘账本时发现同一波行情被重复计权、打平单拉低胜率、
+样本不足时的固定风险不受「每笔最多%」约束。
+
+- 同一平仓时刻吃掉的多笔开仓（分批建仓一次平掉）合并成一笔样本，不再按开平段各算一次。
+  实测某实盘账本 9 笔平仓原本被算成 12 个样本，修复后 fu2701 由 6 笔还原为 3 笔。
+- 净盈亏恰好为 0 的打平单不再计入胜率分母，单独返回 `flat_count` 并在说明里写出
+  「另有 N 笔打平未计」；全部为打平单时按零有效样本处理，退回固定风险，不会算出凯利仓位。
+- 样本不足回退固定风险时取 `min(risk_per_trade_pct, max_f_pct)`，并在说明里指出被哪一项封顶；
+  实测配置 20% 固定风险 + 每笔最多 10% 时，实际生效 10% 而不是原来的 20%。
+- 配置页状态行的回退文案补上真正生效的百分比。
+- 新增 5 条单测（合并同一次平仓、打平单单列、全部打平回退、回退封顶、状态行百分比）；
+  `pytest tests/test_kelly.py tests/test_signal_stats.py`、`ruff`、`mypy` 通过。
+
+## 57.7.0 — 2026-11-26
+
+新功能：配置页可以直接切换凯利参数的来源，不再需要改 YAML 才知道实盘到底用哪套。
+
+- 「风控与资金管理」里新增「参数来源」下拉：`自动（每条腿最近净平仓）` / `手填`，默认自动。
+  选自动写 `risk.kelly.auto_from_ledger: true`，选手填才写 `false`；手填的胜率、盈亏比一直保留，切回来不用重填。
+- 自动模式下「凯利胜率%」「凯利盈亏比」两个输入框置灰，避免以为填了就生效；切到手填才可编辑。
+- 状态行在自动模式下追加当前这条腿的实况，例如
+  `当前 fu2611：最近 30 笔，胜率 47%、盈亏比 0.75（负期望，停开）`；
+  样本不足时显示 `净样本 12/30 笔，暂按固定风险`。账本读取失败或 5 秒内重复刷新时沿用上一次结果。
+- 只新增界面开关和展示，凯利公式、样本筛选、固定风险封顶和拦截逻辑都没改。
+- 新增 3 条单测（来源写回 `auto_from_ledger`、状态行实况文案、手填值保留）；
+  `pytest tests/test_kelly.py`、`test_ui_regression.py`、`ruff`、`mypy` 通过。
+
+## 57.6.1 — 2026-11-26
+
+修文案（小更新）：凯利负期望的拦截说明不再把动态统计写成「填的」。
+
+- 分腿动态模式下，说明由「填的胜率47%、盈亏比0.75」改为「fu2611最近30笔净平仓；胜率47%、
+  盈亏比0.75没有正期望」，并去掉与动态模式不符的「不要填盈利因子」提示；手工模式的措辞不变。
+- 配置页说明写明当前模式：动态时提示「胜率和盈亏比按每条腿最近净平仓自动算，下面手填的两项不参与」，
+  并给出切换路径 `risk.kelly.auto_from_ledger: false`；两项输入框的提示改成「只在关闭分腿动态时生效」。
+- 只改文案，不动凯利公式、样本筛选和风控拦截逻辑。新增 3 条文案单测，`pytest tests/test_kelly.py`、
+  `ruff`、`mypy` 通过。
+
+## 57.6.0 — 2026-11-26
+
+新功能：跟随天勤从「只推最新价」升级为「推天勤实时一档」，刷新间隔 5 秒缩到 2 秒。
+
+- 新增 `tq_source.fetch_quotes`：和 K 线共用同一条天勤连接与 `_LOCK`，一次 `wait_update`
+  取回一组合约的最新价、买一、卖一、买一量、卖一量，不创建K线序列、不拉历史。
+- 「跟随天勤」改用它：有真实一档就照传，天勤暂时没给买一/卖一时退回最新价加减该合约
+  最小变动价位；买卖一量按真实值传（0 也传，不再固定显示 100）。
+- 柜台 `set_quote` 增加 `bid_volume` / `ask_volume`（允许 0，只拒绝负数），
+  交易台行情表的「买一量/卖一量」和柜台面板同步变成真实挂单量。
+- 跟随线程间隔改为 2 秒；仍只推「关注品种 ∩ 柜台已有合约」，价格没变不写事件。
+- 去掉 57.5.0 里挂机每轮扫描用收盘价推柜台的旧路径：它只推「最新价 ∓ 一跳」，会把真实一档覆盖掉；
+  跟随现在只由打开仿真柜台窗口的程序负责，数据来源单一。
+- 补测试：柜台接收买卖量、跟随推送真实一档与缺一档时的回退、「关注品种 ∩ 柜台已有合约」筛选。
+  `pytest tests/test_sim_counter.py tests/test_tq_source.py`、`ruff`、`mypy` 通过。
+
+## 57.5.2 — 2026-11-26
+
+修问题（小更新）：打开「跟随天勤」后，不用启动挂机常驻也会自动刷新柜台盘口。
+
+- 57.5.0 只让挂机主进程推行情，没开常驻时柜台一直停在旧价（手动设成 2500 后不会自己回来）。
+  现在打开仿真柜台窗口的这个程序会起一个后台线程，每 5 秒拉一次天勤最新价，
+  按「关注品种 ∩ 柜台已有合约」推给柜台；常驻在跑时两边推同一份行情，不冲突。
+- 拉行情固定走天勤（不看当前 `data.source`），并按合约表的最小变动价位生成买一/卖一。
+- 开关选中状态改为显式 `select/deselect` 同步，避免变量程序化修改后开关颜色不重绘。
+- 状态文字改为「已开启 · 正在拉天勤价格…」，收到第一笔后显示「最近跟随 时刻」。
+- 新增 2 条测试：跟随目标只取关注列表里柜台已有合约、期权 tick 取合约表；推送时按 quiet 发最新价与买卖一档。
+  `pytest tests/test_sim_counter.py`、`ruff check`、`mypy` 通过。
+
+## 57.5.1 — 2026-11-26
+
+修问题（小更新）：期权合约能正常报单，不再被本机「合约代码不正确」拦住。
+
+- 本机报单预检的合约格式只认「字母+数字」的期货写法，`rb2703C3000` 这类期权代码会被误判为
+  「合约代码不正确」并拦在柜台之外。现在期货写法不变，期权交给 `src/domain/options.py` 统一解析，
+  四种写法（`rb2703C3000`、`m2601-C-3000`、`SR605C6000`、`IO2512-C-4000`）都放行。
+- 期权价位检查改用「品种与合约表」里这个合约自己的 `price_tick`（rb 期权 0.5），不再套用
+  CTP 连接档案的期货 tick（1.0），否则 65.5 这种合法报价会被判成「不是最小变动价位的整数倍」。
+  合约表里没配的期权跳过本机价位检查，交给柜台校验；期货仍用连接档案的设置。
+- 补测试：期权四种写法通过预检、合法报价不再被拦、期权 tick 取合约表、期货 tick 不变。
+  `pytest tests/test_ctp_channel.py`、`ruff check`、`mypy` 通过。
+
+## 57.5.0 — 2026-11-26
+
+加功能（功能更新）：自测仿真柜台可以一键跟随天勤价格，不用再手动改盘口。
+
+- 仿真柜台新增「跟随天勤价格」开关（`set_follow_tq`），开关状态写进柜台状态文件，重启柜台后保留。
+- 柜台本身不登录天勤：同一账号再登一次会顶掉挂机的实盘行情连接。开关只存在柜台，
+  由挂机主进程用它已经拉到的 K 线收盘价，通过 `set_quote` 单向推给柜台（每轮扫描推一次；
+  非自测柜台、柜台没开开关时都不推）。开关状态 5 秒缓存一次，不会每轮扫描都问柜台。
+- `set_quote` 新增 `quiet`：跟随推送时价格没变就不记事件、不落盘，避免每几秒刷满柜台事件表；
+  价格变了才保存，并刷新「最近跟随」时间。
+- 柜台面板第 2 行显示开关和状态（关闭 / 等待挂机行情 / 最近跟随时间）；挂机没启动时只显示等待。
+- 新增 `tests/test_runner_helpers.py` 4 条（自测柜台识别、最小变动价位、只在开关打开时推送）、
+  `tests/test_sim_counter.py` 1 条（开关持久化 + quiet 不刷事件）。`pytest`、`ruff check`、`mypy` 通过。
+
+## 57.4.1 — 2026-11-26
+
+修问题（小更新）：期权合约可以正常加入「关注品种」。
+
+- 配置页「关注品种」的添加校验原先只认「字母+数字」的期货代码，`rb2703C3000` 会被误判为「格式不对」。
+  现在先走 `parse_option_symbol`，接受 `rb2703C3000 / m2701-C-3000 / SR605C6000 / IO2512-C-4000`，
+  并统一成交易所规范写法；期货校验保持不变。
+- 新增 `tests/test_watch_symbol_input.py` 9 条：五种期权/期货写法通过，空值、只写品种、中文被拒。
+- `pytest`、`ruff check`、`mypy` 通过。
+
 ## 57.4.0 — 2026-11-26
 
 加功能（功能更新）：期权实盘隔离开关，账户未开通期权权限前只在仿真里跑。

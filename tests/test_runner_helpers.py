@@ -96,3 +96,5 @@ def test_in_trading_session_forwards_grace(monkeypatch, grace: float) -> None:
     monkeypatch.setattr("src.utils.session_clock.in_trading_sessions", fake)
     assert runner.in_trading_session([["09:00", "15:00"]], grace_sec=grace) is False
     assert calls == [grace]
+
+

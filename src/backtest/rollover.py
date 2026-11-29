@@ -82,6 +82,13 @@ def resolve_main_table(
         if not candidate.is_absolute():
             candidate = root / candidate
         return candidate if candidate.exists() else None
+    # 研究/长历史复核可以临时指定另一张表，不动 config 里那张。
+    configured = str(((cfg or {}).get("backtest") or {}).get("main_table") or "").strip()
+    if configured:
+        candidate = Path(configured)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        return candidate if candidate.exists() else None
     bases = (root, resource_root())
     for base in bases:
         configured = base / TABLE_NAME

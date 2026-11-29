@@ -6,8 +6,6 @@ import argparse
 import gzip
 import hashlib
 import json
-import os
-import tempfile
 import uuid
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -27,24 +25,10 @@ from src.data.coverage import coverage_report, expected_bar_times
 from src.data.periods import canonical_period
 from src.data.quote_check import normalize_source, product_code, storage_symbol
 from src.risk.delivery import apply_delivery_cutoff
+from src.utils.jsonio import atomic_write_json
 
 SCHEMA_VERSION = 1
 CLEAN_VERSION = "legacy_unversioned_current_store"
-
-
-def _atomic_json(path: Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp_name = ""
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
-        ) as handle:
-            temp_name = handle.name
-            json.dump(payload, handle, ensure_ascii=False, indent=2, allow_nan=False)
-        os.replace(temp_name, path)
-    finally:
-        if temp_name and os.path.exists(temp_name):
-            os.unlink(temp_name)
 
 
 def _clip(frame: pd.DataFrame | None, start: date, end: date) -> pd.DataFrame | None:
@@ -375,9 +359,9 @@ def build_research_dataset(
     ).hexdigest()
     coverage_payload = {"dataset_id": dataset_id, **manifest["coverage"], "segments": rows}
     rollover_payload = {"dataset_id": dataset_id, **manifest["rollover_audit"]}
-    _atomic_json(folder / "coverage.json", coverage_payload)
-    _atomic_json(folder / "rollover_audit.json", rollover_payload)
-    _atomic_json(folder / "manifest.json", manifest)
+    atomic_write_json(folder / "coverage.json", coverage_payload)
+    atomic_write_json(folder / "rollover_audit.json", rollover_payload)
+    atomic_write_json(folder / "manifest.json", manifest)
     index_path = destination / "index.json"
     index = json.loads(index_path.read_text(encoding="utf-8")) if index_path.exists() else {"datasets": []}
     index["schema_version"] = SCHEMA_VERSION
@@ -396,7 +380,7 @@ def build_research_dataset(
             "manifest": f"{dataset_id}/manifest.json",
         }
     )
-    _atomic_json(index_path, index)
+    atomic_write_json(index_path, index)
     return manifest
 
 

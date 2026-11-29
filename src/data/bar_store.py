@@ -178,6 +178,7 @@ def aligned_bars(
     *,
     session_opens: tuple[int, ...] | None = None,
     symbol: str | None = None,
+    source: str | None = None,
 ) -> pd.DataFrame | None:
     """
     只留下能当成真实行情的K线，并按时间留在调用方的库里。
@@ -212,9 +213,11 @@ def aligned_bars(
             & (index.nanosecond == 0)
         )
         hm = index.hour * 60 + index.minute
-        if step >= 30:
+        if step >= 30 and source != "tq":
             # 30/60 按连续交易分钟累计，收线不一定落在整点上（10:45、11:15、14:15…）。
             # 用交易时段算出这套周期允许的收线时刻，旧的整点/半点时钟 K 一并清掉。
+            # 天勤本来就是交易所口径的右标签，日盘 10:30、11:00 这类时间是正常收线，
+            # 不能按「连续累计」那套筛掉，否则库里只剩一半，后面越取越少。
             from datetime import date as _date
 
             from src.data.periods import session_close_times
@@ -229,7 +232,9 @@ def aligned_bars(
             mask &= np.isin(hm, allowed)
         else:
             mask &= (hm % step) == 0
-        if session_opens:
+        if session_opens and source != "tq":
+            # 天勤是右标签：10:30 这种「恰好等于开盘时刻」的收线是正常的休息前最后一根，
+            # 不能按新浪左标签残留那套删掉。
             opens = np.asarray(index.hour * 60 + index.minute)
             mask &= ~np.isin(opens, np.asarray(session_opens))
         if symbol:

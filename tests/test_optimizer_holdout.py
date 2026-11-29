@@ -21,7 +21,9 @@ from src.backtest.optimizer import (
     _factory_values,
     _finest_grid_timeframe,
     _holdout_perf_for_params,
+    _rollover_plan,
     _sample_combos,
+    _score_grid_on_slice,
     _trades_on_or_after,
     clamp_holdout_pct,
     describe_params,
@@ -421,6 +423,12 @@ def test_every_optimized_param_is_a_config_page_item() -> None:
         "ma_short",
         "ma_long",
         "channel",
+        "bias_ma",
+        "use_sar",
+        "disagree_max",
+        "cta_filter.enabled",
+        "cta_filter.adx_flat",
+        "cta_filter.atr_low_pct",
         # 长线趋势加减仓
         "daily_ma",
         "add_min_atr",
@@ -1151,3 +1159,241 @@ def test_once_cut_search_without_usable_trials(monkeypatch) -> None:
     assert outcome.best_result is None
     assert "成交太少" in outcome.reason
 
+
+
+def test_slice_trail_handles_open_ended_range():
+    from src.backtest.optimizer import _slice_trail
+
+    idx = pd.date_range("2026-01-01", periods=3, freq="15min")
+    bars = pd.DataFrame({"close": [1.0, 2.0, 3.0]}, index=idx)
+    assert _slice_trail(bars, None) is bars
+    assert len(_slice_trail(bars, idx[1])) == 2
+    assert _slice_trail(None, idx[1]) is None
+
+
+def _write_main_table(path, rows) -> None:
+    """和真实表一样：前两行标题，第三行才是表头。"""
+    frame = pd.DataFrame(
+        rows,
+        columns=[
+            "品种",
+            "中文名",
+            "交易所",
+            "主力合约",
+            "交割月份",
+            "开始日期",
+            "结束日期",
+            "交易日数",
+            "平均持仓量（手）",
+        ],
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_excel(path, sheet_name="主力时段", index=False, startrow=2)
+
+
+def _main_rows() -> list[list[object]]:
+    return [
+        ["rb", "螺纹", "SHFE", "rb2605", "2026-03", "2026-01-05", "2026-04-01", 59, 500000],
+        ["rb", "螺纹", "SHFE", "rb2610", "2026-10", "2026-04-02", "2026-08-27", 100, 480000],
+        ["rb", "螺纹", "SHFE", "rb2701", "2027-01", "2026-08-28", "2026-10-30", 44, 520000],
+    ]
+
+
+def test_rollover_plan_splits_by_main_contract(tmp_path) -> None:
+    """换月开：按主力合约表把优化区间拆成若干段，换月日仍算旧合约。"""
+    _write_main_table(tmp_path / "config" / "主力合约表.xlsx", _main_rows())
+    cfg = {"_project_root": str(tmp_path), "backtest": {"rollover_main": True}}
+
+    plan = _rollover_plan(cfg, "rb2701", "2026-03-01", "2026-09-30")
+
+    assert plan == [
+        ("rb2605", "2026-03-01", "2026-04-02"),
+        ("rb2610", "2026-04-03", "2026-08-28"),
+        ("rb2701", "2026-08-29", "2026-09-30"),
+    ]
+
+
+def test_rollover_plan_falls_back_when_off_or_missing(tmp_path) -> None:
+    """关掉换月、或表里没有这个品种时，优化仍走单合约。"""
+    _write_main_table(tmp_path / "config" / "主力合约表.xlsx", _main_rows())
+    off = {"_project_root": str(tmp_path), "backtest": {"rollover_main": False}}
+    assert _rollover_plan(off, "rb2701", "2026-03-01", "2026-09-30") is None
+
+    on = {"_project_root": str(tmp_path), "backtest": {"rollover_main": True}}
+    assert _rollover_plan(on, "au2701", "2026-03-01", "2026-09-30") is None
+
+
+def test_rollover_plan_uses_configured_main_table(tmp_path) -> None:
+    """研究长历史时可以临时指定另一张主力表，不动 config 里的默认表。"""
+    side = tmp_path / "data" / "fu_main_long.xlsx"
+    _write_main_table(side, _main_rows())
+    cfg = {
+        "_project_root": str(tmp_path),
+        "backtest": {"rollover_main": True, "main_table": "data/fu_main_long.xlsx"},
+    }
+
+    plan = _rollover_plan(cfg, "rb2701", "2026-03-01", "2026-09-30")
+
+    assert plan and plan[0][0] == "rb2605"
+    assert _rollover_plan(
+        {"_project_root": str(tmp_path),
+         "backtest": {"rollover_main": True, "main_table": "data/missing.xlsx"}},
+        "rb2701", "2026-03-01", "2026-09-30",
+    ) is None
+
+
+def test_score_grid_on_slice_uses_runner_dates() -> None:
+    """换月模式打分走 runner：按训练段首尾日期跑，不再传单合约K线切片。"""
+    seen: dict[str, object] = {}
+
+    def runner(_cfg, **kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(trades=[], equity=[100_000.0])
+
+    bars = pd.DataFrame(
+        {"close": [1.0, 1.0, 1.0]},
+        index=pd.to_datetime(["2026-03-02 09:00", "2026-03-02 15:00", "2026-03-03 09:00"]),
+    )
+    trials = _score_grid_on_slice(
+        {"strategy": {"engine": "multi_factor"}, "trade": {}, "risk": {}},
+        symbol="rb2701",
+        engine_name="multi_factor",
+        combos=[(20,)],
+        keys=["ma_short"],
+        train_signal=bars,
+        train_trail=None,
+        min_trades=1,
+        runner=runner,
+    )
+
+    assert seen["start_date"] == "2026-03-02"
+    assert seen["end_date"] == "2026-03-03"
+    assert "bars_signal" not in seen
+    assert trials[0]["params"] == {"ma_short": 20}
+
+
+def test_holdout_with_runner_starts_on_requested_day() -> None:
+    """换月模式检验段：按日期独立起跑，从检验起点开始空仓。"""
+    seen: dict[str, object] = {}
+
+    def runner(_cfg, **kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(trades=[], equity=[100_000.0])
+
+    bars = pd.DataFrame({"close": [1.0]}, index=[pd.Timestamp("2026-03-02 09:00")])
+    _holdout_perf_for_params(
+        {"strategy": {"engine": "multi_factor"}, "trade": {}, "risk": {}},
+        symbol="rb2701",
+        engine_name="multi_factor",
+        params={"ma_short": 20},
+        bars_signal=bars,
+        bars_trail=None,
+        holdout_start_ts=pd.Timestamp("2026-04-03"),
+        holdout_end_ts=pd.Timestamp("2026-05-20"),
+        runner=runner,
+    )
+
+    assert seen["start_date"] == "2026-04-03"
+    assert seen["end_date"] == "2026-05-20"
+    assert "bars_signal" not in seen
+
+
+def test_pick_stable_winner_prefers_params_good_in_every_fold() -> None:
+    """各段独立最优不同时，选两段都拿得出手的那一组，而不是某一段的尖峰。"""
+    from src.backtest.optimizer import pick_stable_winner
+
+    fold1 = [
+        {"params": {"entry_bars": 12}, "score": 2.0, "performance": {"trades": 20}},
+        {"params": {"entry_bars": 24}, "score": 1.0, "performance": {"trades": 25}},
+    ]
+    fold2 = [
+        {"params": {"entry_bars": 36}, "score": 2.0, "performance": {"trades": 18}},
+        {"params": {"entry_bars": 24}, "score": 0.8, "performance": {"trades": 24}},
+    ]
+
+    picked = pick_stable_winner([fold1, fold2], "trend_follow")
+
+    assert picked is not None
+    assert picked["params"] == {"entry_bars": 24}
+    assert picked["positive_folds"] == 2
+    assert picked["score"] == pytest.approx(0.8)
+
+
+def test_walk_mode_uses_one_anchored_params_set_for_all_folds(monkeypatch) -> None:
+    """滚动前进写入的是跨段一致的那组，各段检验都用它重跑。"""
+    from src.backtest.optimizer import MODE_WALK, optimize_strategy
+
+    bars = pd.DataFrame(
+        {
+            "open": [100.0] * 240,
+            "high": [101.0] * 240,
+            "low": [99.0] * 240,
+            "close": [100.0] * 240,
+            "volume": [1] * 240,
+        },
+        index=pd.date_range("2026-01-01", periods=240, freq="min"),
+    )
+
+    class Provider:
+        def __init__(self, _cfg):
+            pass
+
+        def fetch(self, *_args, **_kwargs):
+            return bars
+
+    def fake_score(*_args, **kwargs):
+        tag = kwargs.get("fold_tag")
+        if tag == "第1段":
+            best = 12
+        else:
+            best = 36
+        return [
+            {"params": {"entry_bars": best}, "score": 2.0,
+             "performance": {"net_pnl": 1000.0, "profit_factor": 1.8, "trades": 20}},
+            {"params": {"entry_bars": 24}, "score": 1.0,
+             "performance": {"net_pnl": 800.0, "profit_factor": 1.6, "trades": 22}},
+        ]
+
+    seen_params: list[dict] = []
+
+    def fake_holdout(*_args, **kwargs):
+        seen_params.append(dict(kwargs.get("params") or {}))
+        return {"net_pnl": 100.0, "trades": 3}, []
+
+    monkeypatch.setattr("src.backtest.optimizer.KlineProvider", Provider)
+    monkeypatch.setattr(
+        "src.backtest.optimizer._score_grid_on_slice", fake_score
+    )
+    monkeypatch.setattr(
+        "src.backtest.optimizer._holdout_perf_for_params", fake_holdout
+    )
+    monkeypatch.setattr(
+        "src.backtest.optimizer.run_backtest",
+        lambda *_a, **_k: _champion_eval_result(3),
+    )
+
+    result = optimize_strategy(
+        {
+            "strategy": {
+                "engine": "trend_follow",
+                "timeframe": "5",
+                "trail_timeframe": "5",
+                "symbols": ["fu2701"],
+                "trend_follow": {"entry_bars": 36},
+            },
+            "risk": {"capital": 100_000},
+            "backtest": {"freeze_final_oos": False},
+        },
+        symbol="fu2701",
+        grid={"entry_bars": [12, 24, 36]},
+        start_date="2026-01-01",
+        end_date="2026-01-02",
+        mode=MODE_WALK,
+        walk_steps=3,
+    )
+
+    assert result.best_params == {"entry_bars": 24}
+    # 前几段先按各段自己的冠军验一次（留作漂移诊断），最后统一用锚定参数重跑。
+    assert len(seen_params) >= 3
+    assert all(p == {"entry_bars": 24} for p in seen_params[-3:])
+    assert all(row.get("anchored_performance") for row in result.walk_folds)

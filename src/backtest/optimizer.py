@@ -18,8 +18,8 @@ import copy
 import itertools
 import json
 import random
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -239,6 +239,205 @@ def _finest_grid_timeframe(grid: dict[str, list[Any]] | None, fallback: str) -> 
     return period if period.isdigit() else str(fallback or "5")
 
 
+def _day_text(value: Any) -> str:
+    """回测按交易日截取，这里只留日期，避免把时刻当成另一天。"""
+    try:
+        return _naive_ts(value).strftime("%Y-%m-%d")
+    except Exception:
+        return str(value)
+
+
+def _day_after(value: Any) -> pd.Timestamp:
+    """训练段最后一天的下一天，给检验段当起点，避免同一天同时算进两段。"""
+    return _naive_ts(value).normalize() + pd.Timedelta(days=1)
+
+
+def _rollover_plan(
+    cfg: dict[str, Any],
+    symbol: str,
+    start_date: str | None,
+    end_date: str | None,
+) -> list[tuple[str, str, str]] | None:
+    """
+    换月模式下按主力合约表把所选区间拆成若干段：[(合约, 段开始, 段结束), ...]。
+
+    关掉 `backtest.rollover_main`、没找到主力合约表、或表里没有这个品种时返回 None，
+    由调用方退回单合约。与 run_backtest_rollover 的取段规则保持一致。
+    """
+    bt = cfg.get("backtest") if isinstance(cfg.get("backtest"), dict) else {}
+    if not bool(bt.get("rollover_main", True)):
+        return None
+    from src.backtest.rollover import (
+        clip_periods,
+        keep_old_contract_on_rollover_day,
+        load_main_periods,
+        resolve_main_table,
+    )
+    from src.risk.delivery import apply_delivery_cutoff, extend_last_before_delivery
+    from src.risk.universe_table import product_key
+
+    table = resolve_main_table(cfg)
+    if table is None:
+        logger.warning("没找到主力合约表，优化按单合约跑")
+        return None
+    try:
+        periods = load_main_periods(table)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("主力合约表读不出来，优化按单合约跑: {}", exc)
+        return None
+    product = product_key(symbol)
+    rows = periods.get(product) or []
+    if not rows:
+        logger.warning("主力合约表里没有 {} 的时段，优化按单合约跑", product)
+        return None
+    rows = keep_old_contract_on_rollover_day(rows)
+    rows = apply_delivery_cutoff(rows)
+    segments = clip_periods(rows, start_date, end_date)
+    if not segments:
+        return None
+    # 表通常只更新到上一个交易日：最后一段顺延到所选结束日，但不得进交割月。
+    req_end = pd.Timestamp(end_date).date() if end_date else date.today()
+    last_period, seg_start, seg_end = segments[-1]
+    if pd.Timestamp(seg_end).date() < req_end:
+        last_row = replace(
+            last_period,
+            start=pd.Timestamp(seg_start).date(),
+            end=pd.Timestamp(seg_end).date(),
+        )
+        stretched, _note = extend_last_before_delivery([last_row], req_end)
+        segments = segments[:-1] + [
+            (row, row.start.isoformat(), row.end.isoformat()) for row in stretched
+        ]
+    return [(period.symbol, seg_start, seg_end) for period, seg_start, seg_end in segments]
+
+
+def _rollover_timeline(
+    cfg: dict[str, Any],
+    *,
+    symbol: str,
+    engine_name: str,
+    grid: dict[str, list[Any]],
+    start_date: str | None,
+    end_date: str | None,
+) -> tuple[pd.DataFrame, pd.DataFrame | None, dict[str, Any]] | None:
+    """
+    换月模式：把各期主力合约的K线接成一条时间线。
+
+    这条线只用来切训练段/检验段、算冻结段；真正打分仍由 run_backtest_rollover
+    按日期逐段跑（每段换月平仓、新主力空仓重开）。
+    换月关闭或拿不到主力表时返回 None。
+    """
+    plan = _rollover_plan(cfg, symbol, start_date, end_date)
+    if not plan:
+        return None
+    st = cfg.get("strategy") or {}
+    provider = KlineProvider(cfg)
+    tf = _finest_grid_timeframe(grid, str(st.get("timeframe", "15")))
+    trail_tf = str(st.get("trail_timeframe", tf))
+    if engine_name == "daily_body":
+        trail_tf = tf
+    max_bars = int((cfg.get("backtest") or {}).get("max_bars", 1200))
+    signal_frames: list[pd.DataFrame] = []
+    trail_frames: list[pd.DataFrame] = []
+    used: list[dict[str, Any]] = []
+    for code, seg_start, seg_end in plan:
+        try:
+            bars = provider.fetch(
+                code,
+                period=tf,
+                max_bars=max_bars,
+                keep_history=True,
+                start=seg_start,
+                end=seg_end,
+            )
+            bars = filter_bars_by_range(bars, seg_start, seg_end)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("换月优化拉不到 {} {}~{}: {}", code, seg_start, seg_end, exc)
+            continue
+        if bars is None or len(bars) == 0:
+            logger.warning("换月优化 {} {}~{} 没有K线，跳过", code, seg_start, seg_end)
+            continue
+        signal_frames.append(bars)
+        used.append({"symbol": code, "start": seg_start, "end": seg_end, "bars": len(bars)})
+        if trail_tf != tf:
+            try:
+                trail = provider.fetch(
+                    code,
+                    period=trail_tf,
+                    max_bars=max_bars,
+                    keep_history=True,
+                    start=seg_start,
+                    end=seg_end,
+                )
+                trail = filter_bars_by_range(trail, seg_start, seg_end)
+                if trail is not None and len(trail):
+                    trail_frames.append(trail)
+            except Exception:  # noqa: BLE001
+                pass
+    if not signal_frames:
+        return None
+    signal = pd.concat(signal_frames).sort_index()
+    signal = signal[~signal.index.duplicated(keep="last")]
+    trail = None
+    if trail_frames:
+        trail = pd.concat(trail_frames).sort_index()
+        trail = trail[~trail.index.duplicated(keep="last")]
+    logger.info(
+        "换月优化时间线 {} 段 {} 根（{} ~ {}）",
+        len(used),
+        len(signal),
+        signal.index[0],
+        signal.index[-1],
+    )
+    return signal, trail, {"enabled": True, "segments": used}
+
+
+def _rollover_runner(cfg: dict[str, Any]) -> Callable[..., BacktestResult]:
+    """按主力换月回测的 runner，参数和 run_backtest 对齐，供打分/检验/验收复用。"""
+    from src.backtest.rollover import run_backtest_rollover
+
+    chain_capital = bool((cfg.get("backtest") or {}).get("chain_capital", False))
+
+    def _run(local_cfg: dict[str, Any], **call: Any) -> BacktestResult:
+        if call.get("chain_capital") is None:
+            call["chain_capital"] = chain_capital
+        return run_backtest_rollover(local_cfg, **call)
+
+    return _run
+
+
+def _run_train_slice(
+    cfg: dict[str, Any],
+    *,
+    symbol: str,
+    engine_name: str,
+    params: dict[str, Any],
+    train_signal: pd.DataFrame,
+    train_trail: pd.DataFrame | None,
+    runner: Callable[..., BacktestResult] | None = None,
+    source: str = "backtest",
+) -> BacktestResult:
+    """在训练段上跑一组参数。换月模式按日期跑，其余沿用现成的K线切片。"""
+    applied = _apply_params(cfg, params, engine_name)
+    if runner is not None:
+        return runner(
+            applied,
+            symbol=symbol,
+            start_date=_day_text(train_signal.index[0]),
+            end_date=_day_text(train_signal.index[-1]),
+            engine=engine_name,
+            source=source,
+        )
+    return run_backtest(
+        applied,
+        symbol=symbol,
+        bars_signal=train_signal,
+        bars_trail=train_trail,
+        engine=engine_name,
+        source=source,
+    )
+
+
 def _positions_at(index: int, values: list[list[Any]]) -> tuple[int, ...]:
     """把 0～总组合数 的下标还原成「每个旋钮取第几档」。"""
     picked: list[int] = []
@@ -434,7 +633,8 @@ def walk_forward_metrics(
     scored = [row for row in folds if row.get("holdout_performance") and not row.get("error")]
     profitable = 0
     for row in scored:
-        if float((row.get("holdout_performance") or {}).get("net_pnl") or 0) > 0:
+        perf = row.get("anchored_performance") or row.get("holdout_performance") or {}
+        if float(perf.get("net_pnl") or 0) > 0:
             profitable += 1
     oos_win_rate = (profitable / len(scored)) if scored else 0.0
     if train_net > 1e-9:
@@ -658,6 +858,62 @@ def pick_train_winner(trials: list[dict[str, Any]], engine: str) -> dict[str, An
     return near[0]
 
 
+def pick_stable_winner(
+    fold_trials: list[list[dict[str, Any]]],
+    engine: str,
+) -> dict[str, Any] | None:
+    """
+    跨段选一组：每个训练窗口里都拿得出手，而不是只看最后一段。
+
+    排序先看「有几段是赚的」，再看「最差一段的分数」，最后看平均分。
+    分数接近时留更靠近出厂参数的一组。这样各段独立最优换着变时，
+    最终写入的仍是同一组，避免每段追着最近行情调参。
+    """
+    if not fold_trials:
+        return None
+    n_folds = len(fold_trials)
+    table: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for trials in fold_trials:
+        for row in trials:
+            params = row.get("params") or {}
+            if not params or float(row.get("score", -999)) <= -100:
+                continue
+            key = tuple(sorted((str(k), str(v)) for k, v in params.items()))
+            item = table.setdefault(
+                key, {"params": dict(params), "scores": [], "performance": None}
+            )
+            item["scores"].append(float(row.get("score", -999)))
+            item["performance"] = row.get("performance") or item["performance"]
+    usable = [item for item in table.values() if len(item["scores"]) >= n_folds]
+    if not usable:
+        return None
+
+    factory = _factory_values(engine)
+
+    def _rank(item: dict[str, Any]) -> tuple[Any, ...]:
+        scores = list(item["scores"])
+        return (
+            -sum(1 for s in scores if s > 0),
+            -min(scores),
+            -(sum(scores) / len(scores)),
+            param_distance(item["params"], factory),
+        )
+
+    ranked = sorted(usable, key=_rank)
+    best = ranked[0]
+    scores = list(best["scores"])
+    second_floor = float(min(ranked[1]["scores"])) if len(ranked) > 1 else -999.0
+    return {
+        "params": best["params"],
+        "score": float(min(scores)),
+        "mean_score": float(sum(scores) / len(scores)),
+        "positive_folds": sum(1 for s in scores if s > 0),
+        "second_floor": second_floor,
+        "performance": best.get("performance") or {},
+    }
+
+
+
 def judge_holdout(train_net: float, hold_net: float, hold_trades: int) -> tuple[bool, str]:
     """
     后一段只看一次，不再改参数。
@@ -748,6 +1004,7 @@ def _gate_freeze_and_monte_carlo(
     oos_trades: list[Any],
     gate: bool,
     report: Callable[[str], None] | None = None,
+    runner: Callable[..., BacktestResult] | None = None,
 ) -> tuple[bool, str, dict[str, Any], dict[str, Any]]:
     """
     最终半年只验收一次，再把检验段成交打乱。
@@ -806,6 +1063,7 @@ def _gate_freeze_and_monte_carlo(
                     bars_signal=bars_signal,
                     bars_trail=bars_trail,
                     holdout_start_ts=freeze_start_ts,
+                    runner=runner,
                 )
                 freeze_box["performance"] = freeze_perf
                 freeze_ok, freeze_reason = judge_holdout(
@@ -965,6 +1223,8 @@ class OptimizationResult:
     experiment: dict[str, Any] = field(default_factory=dict)
     freeze: dict[str, Any] = field(default_factory=dict)
     monte_carlo: dict[str, Any] = field(default_factory=dict)
+    # 主力换月：enabled + 各段合约/日期，方便在结果里核对是不是主力连续。
+    rollover: dict[str, Any] = field(default_factory=dict)
     _experiment_data: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1008,6 +1268,7 @@ class OptimizationResult:
             "experiment": self.experiment,
             "freeze": self.freeze,
             "monte_carlo": self.monte_carlo,
+            "rollover": self.rollover,
         }
 
 
@@ -1107,6 +1368,23 @@ def _apply_params(cfg: dict[str, Any], params: dict[str, Any], engine: str | Non
     elif engine in _SIMPLE_PARAM_ENGINES:
         box = st.setdefault(param_section(engine), {})
         for k, v in params.items():
+            # 带点的键写进小节里的子字典，如 cta_filter.enabled / generic_stop.*（后者已在上面摘掉）。
+            if "." in k:
+                sub, leaf = k.split(".", 1)
+                section = box.setdefault(sub, {})
+                if isinstance(section, dict):
+                    section[leaf] = (
+                        _opt_bool(v, True)
+                        if leaf in ("enabled", "use_adx", "use_atr", "use_disagree")
+                        else v
+                    )
+                continue
+            # 多因子自己的参数写在自己的小节，但信号周期是公共项，和回测页同一处。
+            if engine == "multi_factor" and k == "timeframe":
+                tf = str(v).strip() or "5"
+                st["timeframe"] = tf
+                st["trail_timeframe"] = tf
+                continue
             # 长线箱体的周期写在公共项，不写进自己那一节，否则回测页改了也读不到。
             if engine in ("swing_box", "swing_trend", "dual_donchian", "dual_fractal") and k == "timeframe":
                 fallback = "D" if engine in ("swing_box", "dual_donchian", "dual_fractal") else "60"
@@ -1248,6 +1526,8 @@ def _slice_trail(bars_trail: pd.DataFrame | None, end_ts: Any) -> pd.DataFrame |
     """止损周期 K 线截到训练段结束时刻。没有止损线就返回 None。"""
     if bars_trail is None or not len(bars_trail):
         return None
+    if end_ts is None:  # 不设结束日期（用完全部可用数据）时保留整段
+        return bars_trail
     return bars_trail.loc[bars_trail.index <= end_ts]
 
 
@@ -1263,6 +1543,7 @@ def _score_grid_on_slice(
     min_trades: int,
     fold_tag: str = "",
     on_step: Callable[[int, int], None] | None = None,
+    runner: Callable[..., BacktestResult] | None = None,
 ) -> list[dict[str, Any]]:
     """只在给定训练段上给每一组参数打分。检验段绝不走进这里。"""
     from src.backtest.metrics import calc_performance
@@ -1272,12 +1553,14 @@ def _score_grid_on_slice(
     for i, combo in enumerate(combos, 1):
         params = dict(zip(keys, combo))
         try:
-            result = run_backtest(
-                _apply_params(cfg, params, engine_name),
+            result = _run_train_slice(
+                cfg,
                 symbol=symbol,
-                bars_signal=train_signal,
-                bars_trail=train_trail,
-                engine=engine_name,
+                engine_name=engine_name,
+                params=params,
+                train_signal=train_signal,
+                train_trail=train_trail,
+                runner=runner,
             )
             perf = calc_performance(result.trades, result.equity, min_trades=min_trades)
             trials.append({"params": params, "score": perf.score, "performance": perf.to_dict()})
@@ -1314,6 +1597,7 @@ def _holdout_perf_for_params(
     bars_trail: pd.DataFrame | None,
     holdout_start_ts: Any,
     holdout_end_ts: Any | None = None,
+    runner: Callable[..., BacktestResult] | None = None,
 ) -> tuple[dict[str, Any], list[Any]]:
     """
     只用检验段独立跑一遍，训练段的仓位和资金不带进来。
@@ -1326,29 +1610,41 @@ def _holdout_perf_for_params(
 
     start = _naive_ts(holdout_start_ts)
     end = _naive_ts(holdout_end_ts) if holdout_end_ts is not None else None
-    trail = _slice_trail(bars_trail, holdout_end_ts)
-    full = run_backtest(
-        _apply_params(cfg, params, engine_name),
-        symbol=symbol,
-        bars_signal=bars_signal,
-        bars_trail=trail,
-        engine=engine_name,
-        start_date=str(start),
-        end_date=str(end) if end is not None else None,
-    )
-    hold_trades = _trades_on_or_after(full.trades, holdout_start_ts)
-    if holdout_end_ts is not None:
-        end_ts = _naive_ts(holdout_end_ts)
-        kept = []
-        for trade in hold_trades:
-            raw = getattr(trade, "entry_time", "") or ""
-            try:
-                when = _naive_ts(raw)
-            except Exception:
-                continue
-            if when <= end_ts:
-                kept.append(trade)
-        hold_trades = kept
+    if runner is not None:
+        # 换月模式按日期跑：跨换月日时由 run_backtest_rollover 分段，检验段各段都空仓起跑。
+        full = runner(
+            _apply_params(cfg, params, engine_name),
+            symbol=symbol,
+            start_date=_day_text(start),
+            end_date=_day_text(end) if end is not None else None,
+            engine=engine_name,
+            source="optimizer",
+        )
+        hold_trades = list(full.trades)
+    else:
+        trail = _slice_trail(bars_trail, holdout_end_ts)
+        full = run_backtest(
+            _apply_params(cfg, params, engine_name),
+            symbol=symbol,
+            bars_signal=bars_signal,
+            bars_trail=trail,
+            engine=engine_name,
+            start_date=str(start),
+            end_date=str(end) if end is not None else None,
+        )
+        hold_trades = _trades_on_or_after(full.trades, holdout_start_ts)
+        if holdout_end_ts is not None:
+            end_ts = _naive_ts(holdout_end_ts)
+            kept = []
+            for trade in hold_trades:
+                raw = getattr(trade, "entry_time", "") or ""
+                try:
+                    when = _naive_ts(raw)
+                except Exception:
+                    continue
+                if when <= end_ts:
+                    kept.append(trade)
+            hold_trades = kept
     capital = float((cfg.get("risk") or {}).get("capital") or 1_000_000)
     hold = calc_performance(
         hold_trades,
@@ -1509,30 +1805,43 @@ def check_params_on_holdout(
         trail_tf = tf
     max_bars = int((cfg.get("backtest") or {}).get("max_bars", 1200))
     provider = KlineProvider(cfg)
-    bars_signal = filter_bars_by_range(
-        provider.fetch(
-            symbol, period=tf, max_bars=max_bars, keep_history=True, start=start_date, end=end_date
-        ),
-        start_date,
-        end_date,
+    timeline = _rollover_timeline(
+        cfg,
+        symbol=symbol,
+        engine_name=engine_name,
+        grid=grid,
+        start_date=start_date,
+        end_date=end_date,
     )
-    bars_trail = None
-    if trail_tf != tf:
-        try:
-            bars_trail = filter_bars_by_range(
-                provider.fetch(
-                    symbol,
-                    period=trail_tf,
-                    max_bars=max_bars,
-                    keep_history=True,
-                    start=start_date,
-                    end=end_date,
-                ),
-                start_date,
-                end_date,
-            )
-        except Exception:  # noqa: BLE001
-            bars_trail = None
+    runner: Callable[..., BacktestResult] | None = None
+    if timeline is not None:
+        bars_signal, bars_trail, _roll_meta = timeline
+        runner = _rollover_runner(cfg)
+    else:
+        bars_signal = filter_bars_by_range(
+            provider.fetch(
+                symbol, period=tf, max_bars=max_bars, keep_history=True, start=start_date, end=end_date
+            ),
+            start_date,
+            end_date,
+        )
+        bars_trail = None
+        if trail_tf != tf:
+            try:
+                bars_trail = filter_bars_by_range(
+                    provider.fetch(
+                        symbol,
+                        period=trail_tf,
+                        max_bars=max_bars,
+                        keep_history=True,
+                        start=start_date,
+                        end=end_date,
+                    ),
+                    start_date,
+                    end_date,
+                )
+            except Exception:  # noqa: BLE001
+                bars_trail = None
     if bars_signal is None or len(bars_signal) < 80:
         got = 0 if bars_signal is None else len(bars_signal)
         raise RuntimeError(f"复核用K线只有 {got} 根，分不出训练段和检验段。请改用「全部可用」时间段。")
@@ -1555,14 +1864,19 @@ def check_params_on_holdout(
     cut = split_train_holdout(len(bars_signal), train_ratio_from_holdout_pct(holdout_pct))
     train_end_ts = bars_signal.index[cut - 1]
     holdout_start_ts = bars_signal.index[cut]
+    if runner is not None:
+        # 换月回测按交易日截取：检验段从训练段最后一天的次日开始，避免同一天算两遍。
+        holdout_start_ts = _day_after(train_end_ts)
     train_signal = bars_signal.iloc[:cut]
     train_trail = _slice_trail(bars_trail, train_end_ts)
-    train_result = run_backtest(
-        _apply_params(cfg, dict(params), engine_name),
+    train_result = _run_train_slice(
+        cfg,
         symbol=symbol,
-        bars_signal=train_signal,
-        bars_trail=train_trail,
-        engine=engine_name,
+        engine_name=engine_name,
+        params=dict(params),
+        train_signal=train_signal,
+        train_trail=train_trail,
+        runner=runner,
     )
     train_perf = calc_performance(train_result.trades, train_result.equity, min_trades=min_trades).to_dict()
 
@@ -1575,6 +1889,7 @@ def check_params_on_holdout(
         bars_signal=bars_signal,
         bars_trail=bars_trail,
         holdout_start_ts=holdout_start_ts,
+        runner=runner,
     )
     train_net = float(train_perf.get("net_pnl") or 0)
     hold_net = float(hold_perf.get("net_pnl") or 0)
@@ -1611,6 +1926,7 @@ def check_params_on_holdout(
         oos_trades=list(hold_trades or []),
         gate=True,
         report=lambda phase: _report(total_steps, phase),
+        runner=runner,
     )
     _report(total_steps, "复核完成")
     return {
@@ -1726,8 +2042,9 @@ def _walk_forward_search(
     walk_steps: int,
     cross_n: int,
     report: Callable[[int, int, str], None],
+    runner: Callable[..., BacktestResult] | None = None,
 ) -> _SearchOutcome:
-    """滚动前进：把检验段拆成多段，走一步验一步；最后一段挑出的参数才拿去写入。"""
+    """滚动前进：把检验段拆成多段；最后写入「每段训练窗口都不差」的那一组参数。"""
     from src.backtest.metrics import calc_performance
 
     folds = walk_forward_folds(len(bars_signal), holdout_pct, walk_steps)
@@ -1748,6 +2065,9 @@ def _walk_forward_search(
     )
     trials: list[dict[str, Any]] = []
     walk_folds: list[dict[str, Any]] = []
+    fold_trial_sets: list[list[dict[str, Any]]] = []
+    last_train_signal: pd.DataFrame | None = None
+    last_train_trail: pd.DataFrame | None = None
     best_params: dict[str, Any] = {}
     best_score = -999.0
     train_perf: dict[str, Any] = {}
@@ -1764,6 +2084,9 @@ def _walk_forward_search(
     for fold_i, (train_end_i, oos_end_i) in enumerate(folds, 1):
         train_end_ts = bars_signal.index[train_end_i - 1]
         oos_start_ts = bars_signal.index[train_end_i]
+        if runner is not None:
+            # 换月回测按交易日截取：检验段从训练段最后一天的次日开始，避免同一天算两遍。
+            oos_start_ts = _day_after(train_end_ts)
         oos_end_ts = bars_signal.index[oos_end_i - 1]
         train_signal = bars_signal.iloc[:train_end_i]
         train_trail = _slice_trail(bars_trail, train_end_ts)
@@ -1785,7 +2108,10 @@ def _walk_forward_search(
             min_trades=min_trades,
             fold_tag=f"第{fold_i}段",
             on_step=_on_step,
+            runner=runner,
         )
+        fold_trial_sets.append(fold_trials)
+        last_train_signal, last_train_trail = train_signal, train_trail
         winner = pick_train_winner(fold_trials, engine_name)
         fold_row: dict[str, Any] = {
             "fold": fold_i,
@@ -1810,6 +2136,7 @@ def _walk_forward_search(
             bars_trail=bars_trail,
             holdout_start_ts=oos_start_ts,
             holdout_end_ts=oos_end_ts,
+            runner=runner,
         )
         # 各段检验成交拼在一起，最后算总检验成绩。不再为同一段重跑一遍。
         all_oos_trades.extend(segment_trades)
@@ -1840,15 +2167,41 @@ def _walk_forward_search(
         holdout_start = _stamp(oos_start_ts)
         top_score = max(float(row.get("score", -999)) for row in fold_trials)
         used_tie = best_score + 1e-9 < top_score
-        best_result = run_backtest(
-            _apply_params(cfg, best_params, engine_name),
+        best_result = _run_train_slice(
+            cfg,
             symbol=symbol,
-            bars_signal=train_signal,
-            bars_trail=train_trail,
-            engine=engine_name,
+            engine_name=engine_name,
+            params=best_params,
+            train_signal=train_signal,
+            train_trail=train_trail,
+            runner=runner,
             source="optimizer",
         )
         report(base + len(combos) + 1, total_steps, f"第{fold_i}段 冠军复跑")
+
+    # 各段独立最优常常换一套参数。最终写入改成「每段训练窗口都不差」的那一组，
+    # 各段的检验成绩再用这同一组重跑，避免拿最后一段的偶然最优点当结论。
+    stable = pick_stable_winner(fold_trial_sets, engine_name)
+    if stable is not None:
+        best_params = dict(stable["params"])
+        best_score = float(stable["score"])
+        train_perf = dict(stable.get("performance") or train_perf)
+        if last_train_signal is not None:
+            try:
+                best_result = _run_train_slice(
+                    cfg,
+                    symbol=symbol,
+                    engine_name=engine_name,
+                    params=best_params,
+                    train_signal=last_train_signal,
+                    train_trail=last_train_trail,
+                    runner=runner,
+                    source="optimizer",
+                )
+                report(max(total_steps - cross_n - 1, 0), total_steps, "锚定参数复跑")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("锚定参数在最后一段训练区间复跑失败: {}", exc)
+        used_tie = float(stable["score"]) - float(stable.get("second_floor", -999)) <= SCORE_TIE
 
     capital = float((cfg.get("risk") or {}).get("capital") or 1_000_000)
     # 总检验成绩必须用最后写入的那组参数重跑，不能把各段冠军的不同参数混在一起。
@@ -1856,7 +2209,7 @@ def _walk_forward_search(
     final_oos_trades: list[Any] = []
     if best_params and not fold_errors:
         for solved in walk_folds:
-            _seg_perf, seg_trades = _holdout_perf_for_params(
+            seg_perf, seg_trades = _holdout_perf_for_params(
                 cfg,
                 symbol=symbol,
                 engine_name=engine_name,
@@ -1865,7 +2218,9 @@ def _walk_forward_search(
                 bars_trail=bars_trail,
                 holdout_start_ts=solved.get("holdout_start"),
                 holdout_end_ts=solved.get("holdout_end"),
+                runner=runner,
             )
+            solved["anchored_performance"] = seg_perf
             final_oos_trades.extend(seg_trades)
         use_trades = final_oos_trades
     else:
@@ -1882,12 +2237,14 @@ def _walk_forward_search(
     walk_train_net = float(train_perf.get("net_pnl") or 0)
     if best_params and not fold_errors and train_end_ts is not None:
         try:
-            train_full = run_backtest(
-                _apply_params(cfg, best_params, engine_name),
+            train_full = _run_train_slice(
+                cfg,
                 symbol=symbol,
-                bars_signal=bars_signal.loc[bars_signal.index <= train_end_ts],
-                bars_trail=_slice_trail(bars_trail, train_end_ts),
-                engine=engine_name,
+                engine_name=engine_name,
+                params=best_params,
+                train_signal=bars_signal.loc[bars_signal.index <= train_end_ts],
+                train_trail=_slice_trail(bars_trail, train_end_ts),
+                runner=runner,
                 source="optimizer",
             )
             walk_train_net = float(train_full.performance.net_pnl)
@@ -1917,8 +2274,18 @@ def _walk_forward_search(
         elif walk_reason and not fold_errors:
             reason = reason + walk_reason
         if used_tie:
-            reason = "最后一段训练分数接近，留了更靠近出厂参数的一组。" + reason
-        reason = f"滚动前进共 {actual_steps} 段。" + reason
+            reason = "各段分数接近，留了更靠近出厂参数的一组。" + reason
+        stability = _param_stability_text([f for f in walk_folds if f.get("params")])
+        if stable is not None:
+            reason = (
+                f"锚定滚动共 {actual_steps} 段，写入参数取各段训练窗口都不差的一组；"
+                f"{stability}"
+            ) + reason
+        else:
+            reason = (
+                f"滚动前进共 {actual_steps} 段；没有一组参数在每段训练窗口都可用，"
+                f"退回最后一段；{stability}"
+            ) + reason
     else:
         reason = "滚动前进每一段都没有挑出能用的参数，这次不写入。"
         walk_metrics = walk_forward_metrics(walk_folds, train_net=0.0, hold_net=0.0)
@@ -1959,6 +2326,7 @@ def _once_cut_search(
     cross_n: int,
     total_steps: int,
     report: Callable[[int, int, str], None],
+    runner: Callable[..., BacktestResult] | None = None,
 ) -> _SearchOutcome:
     """一次切断：前一段打分，后一段只验收。"""
     walk_metrics: dict[str, Any] = {
@@ -1986,6 +2354,9 @@ def _once_cut_search(
     cut = split_train_holdout(len(bars_signal), train_ratio)
     train_end_ts = bars_signal.index[cut - 1]
     holdout_start_ts = bars_signal.index[cut]
+    if runner is not None:
+        # 换月回测按交易日截取：检验段从训练段最后一天的次日开始，避免同一天算两遍。
+        holdout_start_ts = _day_after(train_end_ts)
     train_signal = bars_signal.iloc[:cut]
     train_trail = _slice_trail(bars_trail, train_end_ts)
     train_bars = len(train_signal)
@@ -2017,6 +2388,7 @@ def _once_cut_search(
         train_trail=train_trail,
         min_trades=min_trades,
         on_step=_on_step,
+        runner=runner,
     )
     report(len(combos), total_steps, "检验冠军参数")
     winner = pick_train_winner(trials, engine_name)
@@ -2026,12 +2398,14 @@ def _once_cut_search(
         train_perf = dict(winner.get("performance") or {})
         top_score = max(float(row.get("score", -999)) for row in trials)
         used_tie = best_score + 1e-9 < top_score
-        best_result = run_backtest(
-            _apply_params(cfg, best_params, engine_name),
+        best_result = _run_train_slice(
+            cfg,
             symbol=symbol,
-            bars_signal=train_signal,
-            bars_trail=train_trail,
-            engine=engine_name,
+            engine_name=engine_name,
+            params=best_params,
+            train_signal=train_signal,
+            train_trail=train_trail,
+            runner=runner,
             source="optimizer",
         )
         hold_perf, hold_trades_list = _holdout_perf_for_params(
@@ -2042,6 +2416,7 @@ def _once_cut_search(
             bars_signal=bars_signal,
             bars_trail=bars_trail,
             holdout_start_ts=holdout_start_ts,
+            runner=runner,
         )
         report(len(combos) + 2, total_steps, "多品种验收" if cross_n else "整理结果")
         accepted, reason = judge_holdout(
@@ -2098,7 +2473,8 @@ def optimize_strategy(
     网格搜索最优参数。
 
     一次切断：按检验比例切开，前一段打分，后一段只验收。
-    滚动前进：把检验段拆成多段，每段先在更早行情上挑参数，再验下一段；写入用最后一段挑出的参数。
+    滚动前进：把检验段拆成多段，每段先在更早行情上挑参数；写入改成「每个训练窗口
+    都不差」的那一组，再用它把各段检验重跑一遍，避免参数每段追着行情漂移。
     多品种：参数在优化合约上过关后，再拿到其它关注品种上原样验收。
 
     progress(done, total, phase)：给界面报进度用的回调，只报数，不影响挑选逻辑。
@@ -2118,7 +2494,7 @@ def optimize_strategy(
     grid = grid or grid_for_engine(engine_name, depth, cfg)
     symbol = symbol or (st.get("symbols") or [cfg.get("trade", {}).get("symbol", "bu2612")])[0]
 
-    bars_signal, bars_trail = _load_optimization_bars(
+    timeline = _rollover_timeline(
         cfg,
         symbol=symbol,
         engine_name=engine_name,
@@ -2126,6 +2502,21 @@ def optimize_strategy(
         start_date=start_date,
         end_date=end_date,
     )
+    runner: Callable[..., BacktestResult] | None = None
+    if timeline is not None:
+        # 换月开：训练/检验/冠军复跑都按主力连续分段跑，避免远月流动性失真。
+        bars_signal, bars_trail, rollover_meta = timeline
+        runner = _rollover_runner(cfg)
+    else:
+        bars_signal, bars_trail = _load_optimization_bars(
+            cfg,
+            symbol=symbol,
+            engine_name=engine_name,
+            grid=grid,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        rollover_meta = {"enabled": False}
     full_signal, full_trail = bars_signal, bars_trail
     bars_signal, bars_trail, freeze_meta = _prepare_searchable_bars(cfg, bars_signal, bars_trail)
     search_end_date = str(freeze_meta.get("search_end") or end_date or "") or end_date
@@ -2173,6 +2564,7 @@ def optimize_strategy(
             walk_steps=walk_steps,
             cross_n=cross_n,
             report=_report,
+            runner=runner,
         )
     else:
         outcome = _once_cut_search(
@@ -2189,6 +2581,7 @@ def optimize_strategy(
             cross_n=cross_n,
             total_steps=total_steps,
             report=_report,
+            runner=runner,
         )
 
     trials = outcome.trials
@@ -2254,6 +2647,7 @@ def optimize_strategy(
             start_date=start_date,
             end_date=search_end_date,
             thresholds=eval_th,
+            runner=runner,
         )
         if ev_report.skipped:
             eval_reason = f"评估未完成：{ev_report.skipped}"
@@ -2286,6 +2680,7 @@ def optimize_strategy(
             oos_trades=list(outcome.hold_trades or []),
             gate=True,
             report=_anti_phase,
+            runner=runner,
         )
 
     experiment_details = {
@@ -2301,6 +2696,8 @@ def optimize_strategy(
         "min_trades": int(min_trades),
         "grid": grid,
         "cross_symbols": list(cross_symbols or []),
+        "rollover": bool(rollover_meta.get("enabled")),
+        "rollover_segments": list(rollover_meta.get("segments") or []),
         "freeze_final_oos": bool(freeze_meta.get("enabled")),
         "freeze_final_days": int(freeze_meta.get("days") or 0),
         "costs": {
@@ -2355,6 +2752,7 @@ def optimize_strategy(
         experiment=new_experiment("optimization", cfg, details=experiment_details),
         freeze=freeze_box,
         monte_carlo=mc_box,
+        rollover=rollover_meta,
         _experiment_data=snapshot_bars(signal=full_signal, trail=full_trail),
     )
     _report(total_steps, total_steps, "整理结果")

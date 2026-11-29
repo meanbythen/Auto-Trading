@@ -23,7 +23,13 @@ from .cta_factors import (
     compute_factors,
     score_to_vote,
 )
-from .cta_filter import CtaFilterParams, CtaGate, evaluate_cta_filter, gate_from_values
+from .cta_filter import (
+    CtaFilterParams,
+    CtaGate,
+    evaluate_cta_filter,
+    gate_from_values,
+    rolling_adx_thresholds,
+)
 from .indicators import average_true_range, ema_series, parabolic_sar
 from .market_state import MarketFilter, MarketFilterParams, adx_series
 from .trend_base import TrendStrategyBase
@@ -54,6 +60,12 @@ class CtaFactorStrategy(TrendStrategyBase):
         if self.atr_stop_mult <= 0:
             self.atr_stop_mult = 2.0
         self.disagree_max = float(self.box.get("disagree_max", 0.7) or 0.7)
+        # 追单保护：开仓价离 chase_ma 均线超过 chase_atr_mult 倍 ATR 时，仓位打到 chase_size。
+        # chase_size=1.0 表示不启用，保持旧行为。
+        self.chase_atr_mult = float(self.box.get("chase_atr_mult", 3.0) or 0.0)
+        self.chase_size = min(
+            1.0, max(0.05, float(self.box.get("chase_size", 1.0) or 1.0))
+        )
         # 本策略自己的行情闸门；不再套页面底下那张公共趋势过滤器，避免拦两次。
         self.cta_filter = CtaFilterParams.from_box(self.box, kind=self.section)
         self.market_filter = MarketFilter(MarketFilterParams(enabled=False, mode="trend"))
@@ -168,6 +180,7 @@ class CtaFactorStrategy(TrendStrategyBase):
         params = self.params
         ma_s = ema_series(close, params.ma_short)
         ma_l = ema_series(close, params.ma_long)
+        chase_ma_s = ema_series(close, params.chase_ma)
         prior_high = high.rolling(params.channel).max().shift(1)
         prior_low = low.rolling(params.channel).min().shift(1)
         mid = ema_series(close, params.boll_window)
@@ -189,7 +202,14 @@ class CtaFactorStrategy(TrendStrategyBase):
         if sar is not None:
             bull = close > sar
             flips = (bull != bull.shift(1)).fillna(False).rolling(params.sar_flip_lookback).sum()
-        adx_s, _p, _m = adx_series(high, low, close, period=self.cta_filter.adx_period)
+        adx_s, pdi_s, mdi_s = adx_series(
+            high,
+            low,
+            close,
+            period=self.cta_filter.adx_period,
+            mode=self.cta_filter.adx_mode,
+        )
+        adx_thr = rolling_adx_thresholds(adx_s, self.cta_filter)
         atr_gate = average_true_range(high, low, close, period=self.cta_filter.adx_period)
         atr_v = atr_gate.to_numpy(dtype=float) if atr_gate is not None else None
         look = max(2, int(self.cta_filter.atr_lookback))
@@ -257,6 +277,8 @@ class CtaFactorStrategy(TrendStrategyBase):
                 if flip_now > params.sar_flip_max:
                     score_sar = 0.0
             bias: int | None = None
+            bias_close = 0.0
+            bias_ma_value = 0.0
             if daily_index is not None and daily_close is not None and daily_ma is not None:
                 stamp = pd.Timestamp(bars.index[i]).to_pydatetime()
                 if getattr(stamp, "tzinfo", None) is not None:
@@ -271,6 +293,8 @@ class CtaFactorStrategy(TrendStrategyBase):
                 ):
                     last_c = float(daily_close.iloc[pos])
                     last_m = float(daily_ma.iloc[pos])
+                    bias_close = last_c
+                    bias_ma_value = last_m
                     if last_c > last_m:
                         bias = 1
                     elif last_c < last_m:
@@ -301,6 +325,13 @@ class CtaFactorStrategy(TrendStrategyBase):
                 + params.w_turtle * filtered_turtle
                 + params.w_boll * filtered_boll
                 + params.w_sar * filtered_sar
+            )
+            # 日线过滤前的同一套加权分，只用于解释「哪个方向被日线清零」。
+            raw_total = (
+                params.w_ma * score_ma
+                + params.w_turtle * score_turtle
+                + params.w_boll * score_boll
+                + params.w_sar * score_sar
             )
             used = [filtered_ma, filtered_turtle, filtered_boll]
             if params.use_sar:
@@ -337,6 +368,14 @@ class CtaFactorStrategy(TrendStrategyBase):
                     "boll": params.w_boll,
                     "sar": params.w_sar,
                 },
+                raw_total=float(raw_total),
+                bias_close=float(bias_close),
+                bias_ma_value=float(bias_ma_value),
+                chase_ma_value=(
+                    float(chase_ma_s.iloc[i])
+                    if chase_ma_s is not None and not pd.isna(chase_ma_s.iloc[i])
+                    else 0.0
+                ),
             )
             if not self.cta_filter.enabled:
                 gate = CtaGate(True, "本策略行情过滤已关闭")
@@ -355,7 +394,34 @@ class CtaFactorStrategy(TrendStrategyBase):
                     window = window[np.isfinite(window)]
                     if len(window):
                         rank = float((window <= window[-1]).mean())
-                gate = gate_from_values(adx_now, rank, self.cta_filter)
+                flat_v = trend_v = None
+                if adx_thr is not None:
+                    f_v, t_v = adx_thr[0].iloc[i], adx_thr[1].iloc[i]
+                    flat_v = float(f_v) if pd.notna(f_v) else None
+                    trend_v = float(t_v) if pd.notna(t_v) else None
+                prev_v = None
+                if i > 0 and adx_s is not None and not pd.isna(adx_s.iloc[i - 1]):
+                    prev_v = float(adx_s.iloc[i - 1])
+                rise_bars = max(1, int(self.cta_filter.adx_rise_bars or 1))
+                ref_v = None
+                if rise_bars > 1 and i - rise_bars >= 0 and adx_s is not None:
+                    raw_ref = adx_s.iloc[i - rise_bars]
+                    ref_v = float(raw_ref) if not pd.isna(raw_ref) else None
+                di_diff = None
+                if pdi_s is not None and mdi_s is not None:
+                    p_now, m_now = pdi_s.iloc[i], mdi_s.iloc[i]
+                    if not pd.isna(p_now) and not pd.isna(m_now):
+                        di_diff = float(p_now - m_now)
+                gate = gate_from_values(
+                    adx_now,
+                    rank,
+                    self.cta_filter,
+                    flat=flat_v,
+                    trend=trend_v,
+                    adx_prev=prev_v,
+                    adx_ref=ref_v,
+                    di_diff=di_diff,
+                )
             prep[i] = {"snap": snap, "gate": gate}
         self._hist_index = pd.DatetimeIndex(bars.index)
         self._hist_prep = prep
@@ -400,6 +466,31 @@ class CtaFactorStrategy(TrendStrategyBase):
 
     def _gate_blocks(self, gate: CtaGate | None) -> bool:
         return gate is not None and not gate.ok
+
+    def _daily_bias_note(self, snap: FactorSnapshot) -> str:
+        """
+        日线一票否决把本该成立的方向分清零时，把真实原因写出来。
+
+        只在反向原始分够到开仓门槛时才说，避免每根都刷一句。
+        """
+        bias = snap.daily_bias
+        if bias not in (1, -1):
+            return ""
+        raw = float(snap.raw_total or 0.0)
+        if bias < 0 and raw < self.threshold:
+            return ""
+        if bias > 0 and raw > -self.threshold:
+            return ""
+        side = "多头" if raw > 0 else "空头"
+        allowed = "只允许做空" if bias < 0 else "只允许做多"
+        direction = "向下" if bias < 0 else "向上"
+        arrow = "<" if bias < 0 else ">"
+        close = float(snap.bias_close or 0.0)
+        ma = float(snap.bias_ma_value or 0.0)
+        return (
+            f"日线方向{direction}（收 {close:.0f} {arrow} EMA{self.params.bias_ma} {ma:.0f}），"
+            f"{side}分 {raw:+.2f} 被清零，{allowed}"
+        )
 
     def _gray_need_score(self, gate: CtaGate | None) -> float:
         """弱趋势时要把总分抬到资料里的 0.75。"""
@@ -524,6 +615,12 @@ class CtaFactorStrategy(TrendStrategyBase):
             decision.reason = f"{self.label}空仓等待  {snap.block_reason}"
             return decision
         gate = ind.get("gate")
+        # 日线清零是根因，先报它；闸门同时关着就顺带补一句。
+        note = self._daily_bias_note(snap)
+        if note:
+            extra = f"；{gate.reason}" if self._gate_blocks(gate) else ""
+            decision.reason = f"{self.label}空仓等待  {note}{extra}"
+            return decision
         if self._gate_blocks(gate):
             decision.reason = f"{self.label}空仓等待  {gate.reason}"
             return decision
@@ -587,11 +684,41 @@ class MultiFactorStrategy(CtaFactorStrategy):
     label = "多因子CTA"
     mode = "score"
 
+    def _chase_size(self, close: float, snap: FactorSnapshot) -> float:
+        """追单保护：离参考均线太远时把仓位打到 chase_size；未启用或数据不全返回 1。"""
+        if self.chase_size >= 0.999 or self.chase_atr_mult <= 0:
+            return 1.0
+        ma = float(getattr(snap, "chase_ma_value", 0.0) or 0.0)
+        atr = float(snap.atr or 0.0)
+        if ma <= 0 or atr <= 0:
+            return 1.0
+        if abs(close - ma) > self.chase_atr_mult * atr:
+            return self.chase_size
+        return 1.0
+
+    def _di_allows(self, gate: CtaGate | None, side: str) -> bool:
+        """要求 +DI/-DI 与方向一致；没开这个开关或没算出来时不拦。"""
+        if not self.cta_filter.require_di_align:
+            return True
+        di = None if gate is None else gate.di_diff
+        if di is None:
+            return True
+        return di > 0 if side == "long" else di < 0
+
     def _entry_from_snap(self, close: float, snap: FactorSnapshot, gate: CtaGate | None = None):
         need = max(self.threshold, self._gray_need_score(gate))
         extra = self._merge_size(gate, None)
-        tag = f" {gate.describe()}" if gate and gate.ok else ""
-        if snap.total >= need:
+        chase = self._chase_size(close, snap)
+        if chase < 1.0:
+            prev = float(extra.get("size_scale") or 1.0)
+            extra["size_scale"] = round(min(prev, chase), 4)
+        notes = []
+        if gate and gate.ok:
+            notes.append(gate.describe())
+        if chase < 1.0:
+            notes.append(f"距均线超过{self.chase_atr_mult:g}ATR 仓位{chase:.0%}")
+        tag = f" {'；'.join(notes)}" if notes else ""
+        if snap.total >= need and self._di_allows(gate, "long"):
             return self._open_pack(
                 "long",
                 close,
@@ -600,7 +727,7 @@ class MultiFactorStrategy(CtaFactorStrategy):
                 f"止损{close - self.atr_stop_mult * snap.atr:.2f}",
                 extra=extra or None,
             )
-        if snap.total <= -need:
+        if snap.total <= -need and self._di_allows(gate, "short"):
             return self._open_pack(
                 "short",
                 close,

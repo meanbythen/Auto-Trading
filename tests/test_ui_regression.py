@@ -566,6 +566,21 @@ def test_config_page_edits_multi_symbol_legs(real_app) -> None:
     assert "legs" not in cfg["strategy"]
 
 
+def test_multi_factor_bias_ma_is_editable_and_clamped(real_app) -> None:
+    """日线方向均线可在配置页改，保存时落到 strategy.multi_factor.bias_ma。"""
+    real_app.multi_bias_ma_var.set("20")
+    cfg = real_app._apply_ui_to_cfg()
+    assert cfg["strategy"]["multi_factor"]["bias_ma"] == 20
+
+    real_app.multi_bias_ma_var.set("abc")
+    cfg = real_app._apply_ui_to_cfg()
+    assert cfg["strategy"]["multi_factor"]["bias_ma"] == 60
+
+    real_app.multi_bias_ma_var.set("1")
+    cfg = real_app._apply_ui_to_cfg()
+    assert cfg["strategy"]["multi_factor"]["bias_ma"] == 2
+
+
 def test_legs_editor_blocks_duplicate_and_unwatched_symbols(real_app) -> None:
     """腿里的合约不在关注名单，或同一合约重复时，保存前给出提示。"""
     from src.ui.config_tab_sections import add_leg_row

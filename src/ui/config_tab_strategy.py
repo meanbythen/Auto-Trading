@@ -557,6 +557,13 @@ def build_strategy_section(
         cta_param(app, parent, "总分阈值", app.multi_threshold_var, hint="默认 0.6；加权打分过这条才开")
         cta_param(app, parent, "短均线根数", app.multi_ma_short_var, hint="默认 20 根 EMA；跟左边信号周期走，不是写死 5 分钟")
         cta_param(app, parent, "长均线根数", app.multi_ma_long_var, hint="默认 60 根 EMA，须大于短均线")
+        cta_param(
+            app,
+            parent,
+            "日线方向均线",
+            app.multi_bias_ma_var,
+            hint="默认 60 根日线 EMA；收盘在上方只做多、下方只做空。调小更灵敏，但逆势单也会变多",
+        )
         cta_param(app, parent, "唐奇安通道根数", app.multi_channel_var, hint="默认 20；比前 20 根高低点")
         cta_param(app, parent, "止损倍数", app.multi_atr_mult_var, hint="开仓价外几倍 ATR，默认 2；只往有利方向收")
         cta_param(app, parent, "因子分歧上限", app.multi_disagree_var, hint="四个因子分数差太大（默认 0.7）就不开；受下面「过滤因子分歧」开关管")
@@ -594,10 +601,32 @@ def build_strategy_section(
             hint="开=按下面几条拦新开仓；关=这一套自己不再看行情",
         )
         cta_switch(app, parent, "过滤ADX", vars_["use_adx"], hint="开=没趋势就停手；弱趋势还要加严")
+        cta_switch(
+            app,
+            parent,
+            "ADX需抬升",
+            vars_["adx_rising"],
+            hint="开=ADX 没比上一根高就不开新仓，避免趋势末端追单",
+        )
         cta_switch(app, parent, "过滤ATR", vars_["use_atr"], hint="开=波动缩在最低分位就不开")
         cta_switch(app, parent, "过滤因子分歧", vars_["use_disagree"], hint="开=四个因子打架就不开")
         cta_param(app, parent, "ADX没趋势门槛", vars_["adx_flat"], hint="默认 20，低于它不开")
         cta_param(app, parent, "ADX明确趋势", vars_["adx_trend"], hint="默认 25，夹在中间算弱趋势")
+        from src.strategy.cta_filter import ADX_MODE_LABELS
+
+        app._option_row(
+            parent,
+            "ADX口径",
+            vars_["adx_mode"],
+            list(ADX_MODE_LABELS.values()),
+            width=200,
+        )
+        note_block(
+            parent,
+            "同花顺看盘的 ADX 是「滚动求和 + 简单平均」，数值普遍比 Wilder 高；"
+            "两边阈值不能直接对照。默认用 Wilder（TA-Lib 口径）。",
+            pady=(0, 4),
+        )
         cta_param(app, parent, "ATR回看根数", vars_["atr_lookback"], hint="默认 60，按当前信号周期的根数算")
         cta_param(app, parent, "ATR低分位(%)", vars_["atr_low_pct"], hint="默认 20，填百分数")
         if show_score:

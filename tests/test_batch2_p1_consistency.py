@@ -24,7 +24,7 @@ from src.account.signal_book import (
     save_named_book,
 )
 from src.account.sqlite_ledger import _book_id
-from src.account.sqlite_migrate import SCHEMA_VERSION, migrate
+from src.account.sqlite_migrate import SCHEMA_VERSION, migrate, sync_projection
 from src.account.trading_db import (
     check_account_projection,
     connect,
@@ -155,6 +155,32 @@ def test_diff_accounts_detects_missing_mismatched_and_absent_db(tmp_path: Path) 
         conn.execute("DELETE FROM accounts WHERE account_id = ?", ("acc_huatai_sim_01",))
     diffs = diff_accounts(tmp_path)
     assert any("缺失" in d and "acc_huatai_sim_01" in d for d in diffs)
+
+
+def test_sync_projection_refreshes_stale_accounts_table(tmp_path: Path) -> None:
+    """改 YAML 后没重投影才报漂移；sync_projection 重投影一次即恢复一致。
+
+    复现 57.8.0 的问题：配置页保存走 sync_registry_from_cfg 只写 YAML，
+    SQLite 投影停在旧值（资金号、单笔上限），下次启动误报「账号表过期」。
+    """
+    AccountRegistry(accounts=[_account()], profiles=[_profile()]).save(tmp_path)
+    db = tmp_path / "data" / "trading.db"
+    migrate(tmp_path, db)
+
+    registry = AccountRegistry.load(tmp_path)
+    assert registry is not None
+    registry.accounts[0].investor_id = "SELFTEST"
+    registry.accounts[0].max_order_volume = 20
+    registry.save(tmp_path)
+    assert any("investor_id" in d for d in diff_accounts(tmp_path))
+
+    assert sync_projection(tmp_path, db) is None
+    assert diff_accounts(tmp_path) == []
+
+    # 库不存在时不动：不偷偷建库，交给首次写连接。
+    ghost = tmp_path / "ghost.db"
+    assert sync_projection(tmp_path, ghost) is None
+    assert not ghost.exists()
 
 
 def test_check_account_projection_alerts_only_on_real_drift(tmp_path: Path) -> None:

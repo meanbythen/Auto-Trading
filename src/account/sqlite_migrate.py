@@ -302,3 +302,19 @@ def migrate(
             )
     result["written"] = written
     return result
+
+
+def sync_projection(root: str | Path, db_path: str | Path | None = None) -> str | None:
+    """YAML 权威、投影只读副本：注册表落盘后把投影重投影一份。
+
+    库不存在时不动（首次落库由写连接建），返回 None；失败只回传错误文本，
+    由调用方记日志，不能影响账号配置保存和交易。
+    """
+    target = Path(db_path) if db_path is not None else Path(root) / DEFAULT_DB_REL
+    if not target.exists():
+        return None
+    try:
+        migrate(root, target)
+    except Exception as exc:  # noqa: BLE001 - 投影失败不影响权威 YAML
+        return str(exc)
+    return None

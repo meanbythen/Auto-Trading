@@ -41,6 +41,8 @@ class FactorParams:
     w_sar: float = 0.20
     sar_flip_lookback: int = 20
     sar_flip_max: int = 3
+    # 追单保护参考的均线根数：开仓价离这条均线超过 N 倍 ATR 时降仓。
+    chase_ma: int = 20
 
     @classmethod
     def from_box(cls, box: dict[str, Any] | None) -> FactorParams:
@@ -61,6 +63,7 @@ class FactorParams:
             atr_period=max(2, int(raw.get("atr_period", 14) or 14)),
             bias_ma=max(2, int(raw.get("bias_ma", 60) or 60)),
             use_sar=config_flag(raw.get("use_sar", True), default=True),
+            chase_ma=max(2, int(raw.get("chase_ma", 20) or 20)),
             w_ma=float(weights.get("ma", 0.30) or 0.0),
             w_turtle=float(weights.get("turtle", 0.25) or 0.0),
             w_boll=float(weights.get("boll", 0.25) or 0.0),
@@ -101,6 +104,7 @@ class FactorParams:
                 self.channel + 1,
                 self.boll_window,
                 self.atr_period,
+                self.chase_ma,
                 self.sar_flip_lookback if self.use_sar else 0,
             )
             + 5
@@ -129,6 +133,13 @@ class FactorSnapshot:
     block_reason: str
     use_sar: bool
     weights: dict[str, float] = field(default_factory=dict)
+    # 日线过滤前四个因子的加权总分，以及这次比较用的收盘价和 EMA 值。
+    # 只用于日志说明「哪个方向的分被清零」，不参与任何开仓计算。
+    raw_total: float = 0.0
+    bias_close: float = 0.0
+    bias_ma_value: float = 0.0
+    # 追单保护用的均线值（chase_ma 根）；没算出来时为 0。
+    chase_ma_value: float = 0.0
 
     def to_meta(self) -> dict[str, Any]:
         """写进下单决策，方便以后对账、导出。"""
@@ -253,6 +264,30 @@ def score_to_vote(score: float) -> int:
     return 0
 
 
+def daily_bias_detail(
+    daily_bars: pd.DataFrame | None, bias_ma: int
+) -> tuple[int | None, float, float]:
+    """
+    日线方向，外加这次比较用的收盘价和 EMA，供日志说明。
+
+    返回 (bias, 收盘价, EMA)；日线不足或算不出来时 bias 为 None，后两项为 0。
+    """
+    n = int(bias_ma)
+    if daily_bars is None or len(daily_bars) < n:
+        return None, 0.0, 0.0
+    close = pd.to_numeric(daily_bars["close"], errors="coerce")
+    ma = ema_series(close, n)
+    last_close = float(close.iloc[-1])
+    last_ma = float(ma.iloc[-1])
+    if pd.isna(last_close) or pd.isna(last_ma):
+        return None, 0.0, 0.0
+    if last_close > last_ma:
+        return 1, last_close, last_ma
+    if last_close < last_ma:
+        return -1, last_close, last_ma
+    return 0, last_close, last_ma
+
+
 def daily_bias(daily_bars: pd.DataFrame | None, bias_ma: int) -> int | None:
     """
     日线收盘相对 EMA：上方 +1、下方 -1、贴着 0。
@@ -262,20 +297,8 @@ def daily_bias(daily_bars: pd.DataFrame | None, bias_ma: int) -> int | None:
     只看已经走完的日线，当天还没收盘的那根不算。
     返回 None 表示日线根本没拿到，不能拿分钟线假装成日线。
     """
-    n = int(bias_ma)
-    if daily_bars is None or len(daily_bars) < n:
-        return None
-    close = pd.to_numeric(daily_bars["close"], errors="coerce")
-    ma = ema_series(close, n)
-    last_close = float(close.iloc[-1])
-    last_ma = float(ma.iloc[-1])
-    if pd.isna(last_close) or pd.isna(last_ma):
-        return None
-    if last_close > last_ma:
-        return 1
-    if last_close < last_ma:
-        return -1
-    return 0
+    bias, _close, _ma = daily_bias_detail(daily_bars, bias_ma)
+    return bias
 
 
 def apply_daily_bias(score: float, bias: int | None) -> float:
@@ -383,6 +406,7 @@ def compute_factors(
     low = pd.to_numeric(bars["low"], errors="coerce")
     ma_s = ema_series(close, params.ma_short)
     ma_l = ema_series(close, params.ma_long)
+    chase_ma_s = ema_series(close, params.chase_ma)
     # 唐奇安用「已经走完的前 N 根」，不能把当前这根算进去。
     prior_high = high.rolling(params.channel).max().shift(1)
     prior_low = low.rolling(params.channel).min().shift(1)
@@ -442,7 +466,7 @@ def compute_factors(
         if _sar_flip_count(close, sar, params.sar_flip_lookback) > params.sar_flip_max:
             score_sar = 0.0
 
-    bias = daily_bias(daily_bars, params.bias_ma)
+    bias, bias_close, bias_ma_value = daily_bias_detail(daily_bars, params.bias_ma)
     block_entry = False
     block_reason = ""
     if daily_required and bias is None:
@@ -470,6 +494,13 @@ def compute_factors(
         + params.w_turtle * filtered_turtle
         + params.w_boll * filtered_boll
         + params.w_sar * filtered_sar
+    )
+    # 日线过滤前的同一套加权分，只用于解释「哪个方向被日线清零」。
+    raw_total = (
+        params.w_ma * score_ma
+        + params.w_turtle * score_turtle
+        + params.w_boll * score_boll
+        + params.w_sar * score_sar
     )
     used = [filtered_ma, filtered_turtle, filtered_boll]
     if params.use_sar:
@@ -508,4 +539,10 @@ def compute_factors(
             "boll": params.w_boll,
             "sar": params.w_sar,
         },
+        raw_total=float(raw_total),
+        bias_close=float(bias_close),
+        bias_ma_value=float(bias_ma_value),
+        chase_ma_value=(
+            float(chase_ma_s.iloc[-1]) if not pd.isna(chase_ma_s.iloc[-1]) else 0.0
+        ),
     )

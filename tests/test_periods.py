@@ -210,15 +210,46 @@ def test_sixty_minute_bars_use_continuous_trading_minutes() -> None:
         ),
     )
     merged, _complete = overlay_minute_bars(native, built, 60)
-    # 覆盖区间 [10:00, 15:00] 内的旧原生时间清掉；区间外的 09:00、15:30 保留。
+    # 窗口相交的旧原生时间清掉；13:00 落在午休、没有 1 分钟可重拼，保留。
     assert list(merged.index.strftime("%H:%M")) == [
         "09:00",
         "10:00",
         "11:15",
+        "13:00",
         "14:15",
         "15:00",
-        "15:30",
     ]
+
+
+def test_overlay_keeps_native_bars_when_minutes_cover_only_part_of_day() -> None:
+    """1 分钟只到上午 10:00 时，下午的原生 30 分钟 K 必须保留，不能越取越少。"""
+    morning = pd.date_range("2026-10-28 09:01", "2026-10-28 10:00", freq="1min")
+    minutes = pd.DataFrame(
+        {"open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0},
+        index=morning,
+    )
+    built = bars_from_minutes(minutes, "30")
+    native_index = pd.to_datetime(
+        [
+            "2026-10-28 09:30",
+            "2026-10-28 10:00",
+            "2026-10-28 10:30",
+            "2026-10-28 11:00",
+            "2026-10-28 11:30",
+            "2026-10-28 14:00",
+            "2026-10-28 14:30",
+            "2026-10-28 15:00",
+        ]
+    )
+    native = pd.DataFrame(
+        {"open": 2.0, "high": 2.0, "low": 2.0, "close": 2.0, "volume": 2.0},
+        index=native_index,
+    )
+    merged, _complete = overlay_minute_bars(native, built, 30)
+    # 上午被重拼替换，下午没有 1 分钟可拼，原生 K 一根都不能少。
+    for stamp in ("10:30", "11:00", "11:30", "14:00", "14:30", "15:00"):
+        assert pd.Timestamp(f"2026-10-28 {stamp}") in merged.index
+    assert len(merged) >= len(native)
 
 
 def test_thirty_minute_bars_use_continuous_trading_minutes() -> None:

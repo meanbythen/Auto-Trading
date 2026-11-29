@@ -261,6 +261,42 @@ def test_backtest_archive_is_reproducible_and_does_not_change_live_config(tmp_pa
     assert len(index["experiments"]) == 2
 
 
+def test_atomic_json_retries_transient_replace_lock(tmp_path, monkeypatch) -> None:
+    """Windows 上 os.replace 撞瞬时文件锁（WinError 5）要重试，回测报告不能因此丢掉。"""
+    import json
+
+    import pytest
+
+    from src.utils import jsonio
+
+    calls = {"n": 0}
+    real_replace = jsonio.os.replace
+
+    def flaky_replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise PermissionError(13, "拒绝访问")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(jsonio.os, "replace", flaky_replace)
+    monkeypatch.setattr(jsonio.time, "sleep", lambda _seconds: None)
+
+    target = tmp_path / "data" / "backtest_last.json"
+    jsonio.atomic_write_json(target, {"ok": True})
+
+    assert calls["n"] == 3
+    assert json.loads(target.read_text(encoding="utf-8")) == {"ok": True}
+
+    # 重试耗尽才报错，且临时文件不留在 data 目录里。
+    def always_locked(src, dst):
+        raise PermissionError(13, "拒绝访问")
+
+    monkeypatch.setattr(jsonio.os, "replace", always_locked)
+    with pytest.raises(PermissionError):
+        jsonio.atomic_write_json(target, {"ok": False})
+    assert list((tmp_path / "data").glob(".backtest_last.json.*")) == []
+
+
 def test_bars_cache_keeps_sources_apart(tmp_path) -> None:
     """换行情来源必须重新读K线，不能把天勤那份表当成新浪。"""
     import pandas as pd

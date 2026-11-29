@@ -294,6 +294,64 @@ def test_aligned_bars_keep_continuous_thirty_labels() -> None:
     ]
 
 
+def test_aligned_bars_keep_tq_thirty_clock_labels() -> None:
+    """天勤 30 分钟就是交易所右标签口径，10:30、11:00、14:00 是正常收线，不能被连续累计那套筛掉。"""
+    frame = _frame(
+        [
+            ("2026-01-05 10:00:00", 12990),
+            ("2026-01-05 10:30:00", 13000),
+            ("2026-01-05 11:00:00", 13010),
+            ("2026-01-05 11:30:00", 13015),
+            ("2026-01-05 14:00:00", 13020),
+            ("2026-01-05 14:30:00", 13030),
+            ("2026-01-05 15:00:00", 13040),
+        ]
+    )
+    kept = aligned_bars(
+        frame, "30", session_opens=session_open_minutes("lh2701"),
+        symbol="lh2701", source="tq",
+    )
+    assert kept is not None
+    assert list(kept.index.strftime("%H:%M")) == [
+        "10:00",
+        "10:30",
+        "11:00",
+        "11:30",
+        "14:00",
+        "14:30",
+        "15:00",
+    ]
+
+
+def test_prepare_local_does_not_delete_tq_thirty_minute_rows(tmp_path) -> None:
+    """天勤 30 分钟入库后再读，不能按连续累计那套把 10:30、11:00 这类正常收线删掉。"""
+    cfg = {
+        "_project_root": str(tmp_path),
+        "data": {"source": "tq", "cache_dir": "data/klines", "min_bars": 1, "live_max_bars": 3},
+        "strategy": {"timeframe": "30"},
+    }
+    provider = KlineProvider(cfg)
+    frame = _frame(
+        [
+            ("2026-01-05 10:00:00", 12990),
+            ("2026-01-05 10:30:00", 13000),
+            ("2026-01-05 11:00:00", 13010),
+            ("2026-01-05 11:30:00", 13015),
+            ("2026-01-05 14:00:00", 13020),
+            ("2026-01-05 14:30:00", 13030),
+            ("2026-01-05 15:00:00", 13040),
+        ]
+    )
+    stored_name = provider._stored_symbol("lh2701")
+    provider.store.upsert(stored_name, "30", frame)
+    local = provider._prepare_local("lh2701", "30")
+    assert local is not None
+    assert provider.store.count(stored_name, "30") == len(frame)
+    assert list(local.index.strftime("%H:%M")) == [
+        "10:00", "10:30", "11:00", "11:30", "14:00", "14:30", "15:00",
+    ]
+
+
 def test_aligned_bars_keep_cffex_afternoon_bar_at_1330() -> None:
     """中金所下午 13:00 开盘，13:30 是正常的右标签K线，不能按商品那套丢掉。"""
     frame = _frame([("2026-10-20 13:15:00", 6000), ("2026-10-20 13:30:00", 6001)])

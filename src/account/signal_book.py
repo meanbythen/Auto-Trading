@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import os
 import threading
-import time
 from copy import deepcopy
 from datetime import date, datetime
 from pathlib import Path
@@ -892,7 +891,7 @@ def book_lock() -> threading.RLock:
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     """先写临时文件并落盘，再换上，避免存档只写了一半；同一进程内串行写。"""
-    from src.domain.ledger import _file_busy
+    from src.utils.jsonio import replace_with_retry
 
     with _LOCK:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -902,20 +901,8 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
                 json.dump(payload, fh, ensure_ascii=False, indent=2)
                 fh.flush()
                 os.fsync(fh.fileno())
-            last_exc: OSError | None = None
-            for attempt in range(8):
-                try:
-                    os.replace(temp, path)
-                    last_exc = None
-                    break
-                except OSError as exc:
-                    last_exc = exc
-                    if _file_busy(exc) and attempt < 7:
-                        time.sleep(0.05 * (attempt + 1))
-                        continue
-                    raise
-            if last_exc is not None:
-                raise last_exc
+            # 账本写入频繁，占用窗口比报告类文件长：8 次、50ms 递增退避。
+            replace_with_retry(temp, path, attempts=8, backoff_sec=0.05)
         finally:
             if temp.exists():
                 try:

@@ -150,6 +150,8 @@ class ConfigVarsMixin:
         from src.risk.kelly import (
             DEFAULT_FRACTION,
             DEFAULT_MAX_F_PCT,
+            SOURCE_AUTO,
+            SOURCE_MANUAL,
             kelly_box,
             label_from_fraction,
             read_manual_factors,
@@ -168,6 +170,9 @@ class ConfigVarsMixin:
         _kr, _kp = read_manual_factors(_kelly)
         self.kelly_win_var = ctk.StringVar(value=win_rate_pct_display(_kr))
         self.kelly_payoff_var = ctk.StringVar(value="" if _kp is None else f"{_kp:g}")
+        self.kelly_source_var = ctk.StringVar(
+            value=SOURCE_AUTO if _kelly.get("auto_from_ledger", True) else SOURCE_MANUAL
+        )
         self.kelly_status_var = ctk.StringVar(value=status_text(self.cfg))
         # 关注合约+保证金比例只认总表。
         from src.risk.universe_table import DEFAULT_REL_PATH
@@ -326,6 +331,7 @@ class ConfigVarsMixin:
         self.multi_threshold_var = ctk.StringVar(value=str(multi_box.get("threshold", 0.6)))
         self.multi_ma_short_var = ctk.StringVar(value=str(multi_box.get("ma_short", 20)))
         self.multi_ma_long_var = ctk.StringVar(value=str(multi_box.get("ma_long", 60)))
+        self.multi_bias_ma_var = ctk.StringVar(value=str(multi_box.get("bias_ma", 60)))
         self.multi_channel_var = ctk.StringVar(value=str(multi_box.get("channel", 20)))
         self.multi_atr_mult_var = ctk.StringVar(value=str(multi_box.get("atr_stop_mult", 2.0)))
         self.multi_disagree_var = ctk.StringVar(value=str(multi_box.get("disagree_max", 0.7)))
@@ -630,7 +636,7 @@ class ConfigVarsMixin:
         self, multi_box: dict
     ) -> None:
         """多因子加权打分自己一份行情闸门控件。"""
-        from src.strategy.cta_filter import CtaFilterParams
+        from src.strategy.cta_filter import ADX_MODE_LABELS, CtaFilterParams
 
         self._cta_filter_vars = {}
         for kind, box in (
@@ -644,6 +650,10 @@ class ConfigVarsMixin:
                 "use_disagree": ctk.BooleanVar(value=p.use_disagree),
                 "adx_flat": ctk.StringVar(value=f"{p.adx_flat:g}"),
                 "adx_trend": ctk.StringVar(value=f"{p.adx_trend:g}"),
+                "adx_mode": ctk.StringVar(
+                    value=ADX_MODE_LABELS.get(p.adx_mode, ADX_MODE_LABELS["wilder"])
+                ),
+                "adx_rising": ctk.BooleanVar(value=bool(p.adx_rising)),
                 "atr_lookback": ctk.StringVar(value=str(p.atr_lookback)),
                 "atr_low_pct": ctk.StringVar(value=f"{p.atr_low_pct * 100:g}"),
                 "weak_score": ctk.StringVar(value=f"{p.weak_score:g}"),
@@ -655,7 +665,7 @@ class ConfigVarsMixin:
         self, multi_box: dict
     ) -> None:
         """从配置重新灌进加权打分闸门控件。"""
-        from src.strategy.cta_filter import CtaFilterParams
+        from src.strategy.cta_filter import ADX_MODE_LABELS, CtaFilterParams
 
         boxes = {
             "multi_factor": multi_box,
@@ -669,6 +679,8 @@ class ConfigVarsMixin:
             vars_["use_disagree"].set(p.use_disagree)
             vars_["adx_flat"].set(f"{p.adx_flat:g}")
             vars_["adx_trend"].set(f"{p.adx_trend:g}")
+            vars_["adx_mode"].set(ADX_MODE_LABELS.get(p.adx_mode, ADX_MODE_LABELS["wilder"]))
+            vars_["adx_rising"].set(bool(p.adx_rising))
             vars_["atr_lookback"].set(str(p.atr_lookback))
             vars_["atr_low_pct"].set(f"{p.atr_low_pct * 100:g}")
             vars_["weak_score"].set(f"{p.weak_score:g}")
@@ -677,7 +689,7 @@ class ConfigVarsMixin:
 
     def _write_cta_filter_vars(self, box: dict, kind: str) -> None:
         """把界面上的闸门写回这一套策略小节。"""
-        from src.strategy.cta_filter import default_cta_filter
+        from src.strategy.cta_filter import ADX_MODE_LABELS, default_cta_filter
 
         vars_ = self._cta_filter_vars[kind]
         seed = default_cta_filter(kind)
@@ -709,7 +721,9 @@ class ConfigVarsMixin:
             weak_votes = max(0, int(vars_["weak_votes"].get()))
         except ValueError:
             weak_votes = int(seed["weak_votes"])
-        box["cta_filter"] = {
+        current = box.get("cta_filter")
+        merged = dict(current) if isinstance(current, dict) else {}
+        merged.update({
             "enabled": bool(vars_["enabled"].get()),
             "use_adx": bool(vars_["use_adx"].get()),
             "use_atr": bool(vars_["use_atr"].get()),
@@ -717,12 +731,18 @@ class ConfigVarsMixin:
             "adx_period": 14,
             "adx_flat": adx_flat,
             "adx_trend": adx_trend,
+            "adx_mode": {
+                label: code for code, label in ADX_MODE_LABELS.items()
+            }.get(vars_["adx_mode"].get(), "wilder"),
             "atr_lookback": lookback,
+            "adx_rising": bool(vars_["adx_rising"].get()),
             "atr_low_pct": atr_low,
             "weak_score": weak_score,
             "weak_size": weak_size,
             "weak_votes": weak_votes,
-        }
+            }
+        )
+        box["cta_filter"] = merged
 
     def _init_trend_filter_vars(self) -> None:
         """海龟、SuperTrend、双均线、布林、SAR、长线各自一份趋势过滤控件。"""
@@ -1081,6 +1101,7 @@ class ConfigVarsMixin:
         self.multi_threshold_var.set(str(multi_box.get("threshold", 0.6)))
         self.multi_ma_short_var.set(str(multi_box.get("ma_short", 20)))
         self.multi_ma_long_var.set(str(multi_box.get("ma_long", 60)))
+        self.multi_bias_ma_var.set(str(multi_box.get("bias_ma", 60)))
         self.multi_channel_var.set(str(multi_box.get("channel", 20)))
         self.multi_atr_mult_var.set(str(multi_box.get("atr_stop_mult", 2.0)))
         self.multi_disagree_var.set(str(multi_box.get("disagree_max", 0.7)))

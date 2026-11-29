@@ -14,6 +14,7 @@ from typing import Any
 import yaml
 from loguru import logger
 
+from src.utils.jsonio import replace_with_retry
 from src.utils.paths import project_root, resource_root
 
 
@@ -568,7 +569,7 @@ def save_config(cfg: dict[str, Any], config_path: str | Path | None = None) -> P
     tmp = path.with_name(path.name + ".tmp")
     try:
         tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
+        replace_with_retry(tmp, path)
     except Exception:
         try:
             tmp.unlink(missing_ok=True)

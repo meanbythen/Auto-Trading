@@ -7,11 +7,11 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
+
+from src.utils.jsonio import atomic_write_json
 
 MISSING = "未记录"
 _SCHEMA_VERSION = 1
@@ -43,25 +43,6 @@ def governance_root(root: Path | str) -> Path:
     path = Path(root) / "data" / "governance"
     path.mkdir(parents=True, exist_ok=True)
     return path
-
-
-def _atomic_json(path: Path, payload: Any) -> None:
-    """原子写：temp + os.replace，避免半写损坏。复刻 ``experiment._atomic_json``。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp_name = ""
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
-        ) as handle:
-            temp_name = handle.name
-            json.dump(payload, handle, ensure_ascii=False, indent=2, allow_nan=False)
-        os.replace(temp_name, path)
-    finally:
-        if temp_name and os.path.exists(temp_name):
-            try:
-                os.unlink(temp_name)
-            except OSError:
-                pass
 
 
 def _load_json(path: Path) -> Any:
@@ -170,7 +151,7 @@ def ensure_policy(root: Path | str) -> dict[str, Any]:
     default = dict(_DEFAULT_POLICY)
     if data is None:
         try:
-            _atomic_json(path, default)
+            atomic_write_json(path, default)
         except OSError:
             pass
     return default
@@ -191,7 +172,7 @@ def _load_hypotheses(root: Path | str) -> list[dict[str, Any]]:
 
 def _save_hypotheses(root: Path | str, hypotheses: list[dict[str, Any]]) -> None:
     try:
-        _atomic_json(_hypotheses_path(root), {"schema_version": _SCHEMA_VERSION, "hypotheses": hypotheses})
+        atomic_write_json(_hypotheses_path(root), {"schema_version": _SCHEMA_VERSION, "hypotheses": hypotheses})
     except OSError:
         pass
 
@@ -300,7 +281,7 @@ def link_experiment_to_hypothesis(root: Path | str, experiment_id: str, hyp_id: 
             manifest["details"] = details
         details["hypothesis_id"] = str(hyp_id or "")
         try:
-            _atomic_json(_manifest_path(root, experiment_id), manifest)
+            atomic_write_json(_manifest_path(root, experiment_id), manifest)
         except OSError:
             pass
         _refresh_experiment_index(root, manifest)
@@ -332,7 +313,7 @@ def mark_experiment_failure(root: Path | str, experiment_id: str, reason: str) -
         manifest["details"] = details
     details["failure_reason"] = str(reason or "")
     try:
-        _atomic_json(_manifest_path(root, experiment_id), manifest)
+        atomic_write_json(_manifest_path(root, experiment_id), manifest)
     except OSError:
         pass
     _refresh_experiment_index(root, manifest)
@@ -443,7 +424,7 @@ def _load_live(root: Path | str) -> list[dict[str, Any]]:
 
 def _save_live(root: Path | str, items: list[dict[str, Any]]) -> None:
     try:
-        _atomic_json(_live_path(root), {"schema_version": _SCHEMA_VERSION, "live": items})
+        atomic_write_json(_live_path(root), {"schema_version": _SCHEMA_VERSION, "live": items})
     except OSError:
         pass
 

@@ -12,6 +12,7 @@ from src.utils import load_config
 from src.utils import save_secrets
 import copy
 import os
+import time
 
 
 class ConfigCollectMixin:
@@ -70,6 +71,8 @@ class ConfigCollectMixin:
         old["enabled"] = bool(self.kelly_enabled_var.get())
         old["fraction"] = fraction_from_label(self.kelly_frac_var.get())
         old["max_f_pct"] = max(0.05, min(10.0, max_f))
+        # 参数来源：自动=按每条腿最近净平仓算；手填=才用下面两个框。
+        old["auto_from_ledger"] = self._kelly_auto_selected()
         win_text = str(self.kelly_win_var.get() or "").strip()
         pay_text = str(self.kelly_payoff_var.get() or "").strip()
         if win_text:
@@ -92,9 +95,108 @@ class ConfigCollectMixin:
         old.setdefault("fraction", DEFAULT_FRACTION)
         return old
 
+    def _kelly_auto_selected(self) -> bool:
+        """参数来源选的是「自动」还是「手填」。只有明确选「手填」才用手填值。"""
+        from src.risk.kelly import SOURCE_MANUAL, kelly_box
+
+        var = getattr(self, "kelly_source_var", None)
+        if var is None:
+            return bool(kelly_box(getattr(self, "cfg", None)).get("auto_from_ledger", True))
+        return str(var.get() or "").strip() != SOURCE_MANUAL
+
+    def _sync_kelly_source_ui(self) -> None:
+        """自动模式：胜率/盈亏比由账本算，两个输入框置灰，避免以为填了有效。"""
+        from src.ui import theme as T
+
+        auto = self._kelly_auto_selected()
+        for name in ("kelly_win_entry", "kelly_payoff_entry"):
+            entry = getattr(self, name, None)
+            if entry is None:
+                continue
+            try:
+                entry.configure(
+                    state="disabled" if auto else "normal",
+                    fg_color=T.BG_PANEL if auto else T.BG_ELEVATED,
+                    text_color=T.TEXT_DIM if auto else T.TEXT,
+                )
+            except Exception:  # noqa: BLE001 - 控件已销毁时忽略
+                continue
+
+    def _kelly_status_symbol(self) -> str:
+        """状态行默认看第一条策略腿；没有腿就看关注列表第一个。"""
+        strategy = self.cfg.get("strategy") if isinstance(self.cfg, dict) else None
+        box = strategy if isinstance(strategy, dict) else {}
+        for leg in box.get("legs") or []:
+            if isinstance(leg, dict):
+                symbol = str(leg.get("symbol") or "").strip()
+                if symbol:
+                    return symbol
+        for item in box.get("symbols") or []:
+            text = str(item or "").strip()
+            if text:
+                return text
+        trade = self.cfg.get("trade") if isinstance(self.cfg, dict) else None
+        return str((trade or {}).get("symbol") or "").strip()
+
+    def _kelly_live_text(self) -> str:
+        """自动模式下把当前这条腿的实况补在状态行后面；账本读不出来就不显示。"""
+        now = time.monotonic()
+        cached = getattr(self, "_kelly_live_cache", None)
+        if cached and now - cached[0] < 5.0:
+            return cached[1]
+        try:
+            text = self._kelly_live_text_now()
+        except Exception:  # noqa: BLE001 - 账本异常不能拖垮配置页
+            text = ""
+        self._kelly_live_cache = (now, text)
+        return text
+
+    def _kelly_live_text_now(self) -> str:
+        from src.account.signal_book import load_book, matched_closes
+        from src.risk.kelly import (
+            DEFAULT_MIN_SAMPLES,
+            DEFAULT_WINDOW,
+            full_kelly_f,
+            kelly_box,
+            summarize_closed_rows,
+        )
+
+        box = kelly_box(self.cfg)
+        try:
+            window = int(box.get("window", DEFAULT_WINDOW) or DEFAULT_WINDOW)
+            min_samples = int(box.get("min_samples", DEFAULT_MIN_SAMPLES) or DEFAULT_MIN_SAMPLES)
+        except (TypeError, ValueError):
+            window, min_samples = DEFAULT_WINDOW, DEFAULT_MIN_SAMPLES
+        symbol = self._kelly_status_symbol()
+        book = load_book(self.root_dir)
+        rows = matched_closes(book) if book is not None else []
+        stats = summarize_closed_rows(rows, symbol, window=window)
+        count = int(stats["sample_count"])
+        flat = int(stats.get("flat_count", 0) or 0)
+        shown = symbol or "本腿"
+        note = f"，另有 {flat} 笔打平未计" if flat else ""
+        if count < min_samples:
+            try:
+                fixed = float((self.cfg.get("risk") or {}).get("risk_per_trade_pct", 1.0) or 0.0)
+                max_f = float(box.get("max_f_pct", 10.0) or 10.0)
+            except (TypeError, ValueError):
+                fixed, max_f = 1.0, 10.0
+            capped = min(fixed, max_f)
+            return (
+                f" ｜ 当前 {shown}：净样本 {count}/{min_samples} 笔{note}，"
+                f"暂按固定风险 {capped:g}%。"
+            )
+        rate = float(stats["win_rate"])
+        payoff = float(stats["payoff"])
+        tail = "负期望，停开" if full_kelly_f(rate, payoff) <= 1e-12 else "正期望"
+        return (
+            f" ｜ 当前 {shown}：最近 {count} 笔{note}，"
+            f"胜率 {rate:.0%}、盈亏比 {payoff:.2f}（{tail}）。"
+        )
+
     def _refresh_kelly_status(self, *_args: object) -> None:
-        """开关或占用比例一改，立刻把说明那一行算新。"""
-        from src.risk.kelly import status_text
+        """开关、占用或参数来源一改，立刻把说明那一行算新。"""
+        from src.risk.kelly import kelly_enabled, status_text
 
         box = (self.cfg.setdefault("risk", {})).setdefault("kelly", {})
         if not isinstance(box, dict):
@@ -102,8 +204,12 @@ class ConfigCollectMixin:
             self.cfg["risk"]["kelly"] = box
         merged = self._kelly_cfg_from_ui()
         self.cfg["risk"]["kelly"] = merged
+        self._sync_kelly_source_ui()
         if hasattr(self, "kelly_status_var"):
-            self.kelly_status_var.set(status_text(self.cfg))
+            text = status_text(self.cfg)
+            if kelly_enabled(self.cfg) and self._kelly_auto_selected():
+                text += self._kelly_live_text()
+            self.kelly_status_var.set(text)
 
     def _apply_ui_to_cfg(self) -> dict[str, Any]:
         """把表单写回内存 cfg，并处理密码。"""
@@ -428,6 +534,10 @@ class ConfigCollectMixin:
             multi_box["ma_long"] = 60
         if multi_box["ma_long"] <= multi_box["ma_short"]:
             multi_box["ma_long"] = multi_box["ma_short"] * 2
+        try:
+            multi_box["bias_ma"] = min(250, max(2, int(self.multi_bias_ma_var.get())))
+        except ValueError:
+            multi_box["bias_ma"] = 60
         try:
             multi_box["channel"] = max(5, int(self.multi_channel_var.get()))
         except ValueError:

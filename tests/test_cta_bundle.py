@@ -118,6 +118,38 @@ def test_weighted_blocks_open_without_daily_bars() -> None:
     assert "日线" in decision.reason
 
 
+def test_daily_bias_block_says_which_side_was_zeroed() -> None:
+    """日线把多头分清零时，解说要写明原因，不能只报 ADX 没趋势。"""
+    strategy = MultiFactorStrategy(_cfg("multi_factor"))
+    decision = strategy.evaluate(
+        "bu",
+        _up_signal(),
+        now=datetime(2026, 1, 1, 10, 0),
+        trend_bars=_daily_down(),
+    )
+    assert decision.action == StrategyAction.HOLD
+    assert "日线方向向下" in decision.reason
+    assert "多头分" in decision.reason
+    assert "只允许做空" in decision.reason
+    prep = strategy._last_prepare
+    assert prep is not None
+    snap = prep["snap"]
+    assert abs(float(snap.total)) < 1e-9
+    assert float(snap.raw_total) >= 0.59
+
+
+def test_daily_bias_note_stays_quiet_when_raw_score_is_weak() -> None:
+    """反向原始分没到门槛就不必占用说明，仍然报闸门或普通等待。"""
+    strategy = MultiFactorStrategy(_cfg("multi_factor"))
+    decision = strategy.evaluate(
+        "bu",
+        _frame([100.0] * 81, 0.2),
+        now=datetime(2026, 1, 1, 10, 0),
+        trend_bars=_daily_down(),
+    )
+    assert "日线方向向下" not in decision.reason
+
+
 def test_adopted_short_without_stop_does_not_close_on_the_first_bar() -> None:
     """柜台认领的仓没有止损价时，先按开仓价外放 2×ATR，不能第一根就自触发平仓。"""
     strategy = MultiFactorStrategy(_cfg("multi_factor"))
@@ -331,6 +363,9 @@ def test_bind_history_matches_逐根最后一根() -> None:
         assert abs(float(snap.total) - float(live.total)) < 1e-9
         assert snap.block_entry is live.block_entry
         assert snap.daily_bias == live.daily_bias
+        assert abs(float(snap.raw_total) - float(live.raw_total)) < 1e-9
+        assert abs(float(snap.bias_close) - float(live.bias_close)) < 1e-9
+        assert abs(float(snap.bias_ma_value) - float(live.bias_ma_value)) < 1e-9
 
 
 def test_multi_factor_follows_public_flatten_switch() -> None:
@@ -349,3 +384,99 @@ def test_allocate_all_zero_scores_is_zero() -> None:
     parts = allocate_factor_pnl({"ma": 0, "turtle": 0, "boll": 0, "sar": 0}, 80.0)
     assert parts == {"ma": 0.0, "turtle": 0.0, "boll": 0.0, "sar": 0.0}
     assert dominant_factor_label({"ma": 0, "turtle": 0, "boll": 0, "sar": 0}) == ""
+
+
+def _snap(total: float = 1.0, atr: float = 10.0, chase_ma: float = 100.0):
+    from src.strategy.cta_factors import FactorSnapshot
+
+    return FactorSnapshot(
+        score_ma=1.0,
+        score_turtle=1.0,
+        score_boll=1.0,
+        score_sar=1.0,
+        vote_ma=1,
+        vote_turtle=1,
+        vote_boll=1,
+        vote_sar=1,
+        total=total,
+        disagreement=0.0,
+        long_votes=4,
+        short_votes=0,
+        atr=atr,
+        daily_bias=1,
+        block_entry=False,
+        block_reason="",
+        use_sar=True,
+        chase_ma_value=chase_ma,
+    )
+
+
+def test_gate_rise_bars_compares_against_older_adx() -> None:
+    """抬升判定改成 5 根后，只有高于 5 根前才放行。"""
+    from src.strategy.cta_filter import CtaFilterParams, gate_from_values
+
+    params = CtaFilterParams(
+        enabled=True, adx_flat=20.0, adx_trend=25.0, adx_rising=True, adx_rise_bars=5,
+        atr_low_pct=0.0,
+    )
+    blocked = gate_from_values(26.0, 1.0, params, adx_ref=27.0)
+    assert not blocked.ok
+    assert "5根前" in blocked.reason
+    assert gate_from_values(26.0, 1.0, params, adx_ref=24.0).ok
+
+
+def test_gate_weak_mode_block_rejects_middle_adx() -> None:
+    """弱趋势档选 block 时，20~25 不开新仓；旧行为仍是降仓放行。"""
+    from src.strategy.cta_filter import CtaFilterParams, gate_from_values
+
+    blocked = gate_from_values(
+        22.0, 1.0,
+        CtaFilterParams(enabled=True, adx_flat=20.0, adx_trend=25.0,
+                        atr_low_pct=0.0, weak_mode="block"),
+    )
+    assert not blocked.ok and blocked.gray
+
+    scaled = gate_from_values(
+        22.0, 1.0,
+        CtaFilterParams(enabled=True, adx_flat=20.0, adx_trend=25.0, atr_low_pct=0.0),
+    )
+    assert scaled.ok and scaled.gray and abs(scaled.size_scale - 0.5) < 1e-9
+
+
+def test_di_align_blocks_counter_trend_entry() -> None:
+    """要求 DI 同向时，-DI 占优不允许做多，+DI 占优才放行。"""
+    from src.strategy.cta_filter import CtaGate
+
+    cfg = _cfg(
+        "multi_factor",
+        cta_filter={"enabled": True, "require_di_align": True},
+    )
+    strategy = MultiFactorStrategy(cfg)
+    snap = _snap()
+    blocked = strategy._entry_from_snap(
+        100.0, snap, CtaGate(True, "", di_diff=-1.0)
+    )
+    assert blocked is None
+    opened = strategy._entry_from_snap(
+        100.0, snap, CtaGate(True, "", di_diff=1.0)
+    )
+    assert opened is not None and opened[0] == "long"
+
+
+def test_chase_guard_halves_size_when_far_from_ma() -> None:
+    """离参考均线超过 3 倍 ATR 时仓位减半；靠近时保持原仓位。"""
+    cfg = _cfg(
+        "multi_factor",
+        chase_size=0.5,
+        chase_atr_mult=3.0,
+    )
+    strategy = MultiFactorStrategy(cfg)
+    snap = _snap(atr=10.0, chase_ma=100.0)
+
+    far = strategy._entry_from_snap(140.0, snap)
+    assert far is not None
+    assert abs(float(far[3].get("size_scale") or 1.0) - 0.5) < 1e-9
+
+    near = strategy._entry_from_snap(120.0, snap)
+    assert near is not None
+    assert "size_scale" not in near[3]

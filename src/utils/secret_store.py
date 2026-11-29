@@ -19,6 +19,7 @@ from typing import Any, Iterable, Protocol
 
 from loguru import logger
 
+from src.utils.jsonio import replace_with_retry
 from src.utils.paths import project_root
 
 SECRET_SCHEME = "secret://"
@@ -271,7 +272,7 @@ class SecretStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(self.path.name + ".tmp")
         tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, self.path)
+        replace_with_retry(tmp, self.path)
         return self.path
 
     # —— 对外 ——

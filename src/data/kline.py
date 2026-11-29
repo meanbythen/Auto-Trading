@@ -785,6 +785,7 @@ class KlineProvider:
             period,
             session_opens=opens,
             symbol=symbol,
+            source=self.source,
         )
         raw_count = self.store.count(stored_name, period)
         # 只有把整库都读进来时才做对齐修复；只读尾部时不能拿尾部根数去和全库比，否则会误删历史。
@@ -805,6 +806,7 @@ class KlineProvider:
                 period,
                 session_opens=opens,
                 symbol=symbol,
+                source=self.source,
             )
             if limit is not None and csv_bars is not None and len(csv_bars) > limit:
                 csv_bars = csv_bars.tail(limit)
@@ -855,7 +857,11 @@ class KlineProvider:
         if local is None:
             local = self._prepare_local(symbol, period)
         pieces = aligned_bars(
-            fresh, period, session_opens=session_open_minutes(symbol), symbol=symbol
+            fresh,
+            period,
+            session_opens=session_open_minutes(symbol),
+            symbol=symbol,
+            source=self.source,
         )
         before = 0 if local is None else len(local)
         merged = merge_local_and_download(local, pieces, refresh_last=True)
@@ -1142,6 +1148,11 @@ class KlineProvider:
         """
         raw_span = getattr(fresh, "attrs", {}).get("rebuilt_from_minutes")
         stamps = rebuilt_stamp_list(raw_span)
+        if stamps and fresh is not None and len(fresh) > 0:
+            # 只认这次 fresh 里真的存在的戳。属性里可能有更早一轮留下的时间，
+            # 照着删会删掉补不回来的 K 线，越取越少。
+            available = pd.DatetimeIndex(fresh.index)
+            stamps = [stamp for stamp in stamps if stamp in available]
         if not stamps or full is None or len(full) == 0:
             # 若 fresh 已是完整纠偏表且比 full 多出夜盘首根，仍优先返回 fresh
             if fresh is not None and len(fresh) >= len(full):
@@ -1159,13 +1170,12 @@ class KlineProvider:
         updated = bars_without_attrs(full.copy())
         before = len(updated)
         # 按时间戳逐根替换，不整段删除：缺 1 分钟数据的那天原生 K 线保留
-        updated = updated.loc[~updated.index.isin(stamps)]
         piece = bars_without_attrs(fresh.loc[fresh.index.isin(stamps), cols])
+        updated = updated.loc[~updated.index.isin(piece.index)]
         updated = pd.concat([updated, piece]).sort_index()
         updated = updated[~updated.index.duplicated(keep="last")].sort_index()
         replaced = max(0, len(piece))
-        # 也统计是否有新增时间戳
-        added = int(len(updated) - before + (before - len(full.loc[~full.index.isin(stamps)])))
+        added = int(len(updated) - before)
         if replaced <= 0 and len(updated) == len(full):
             return updated
         logger.info(

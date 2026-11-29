@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from loguru import logger
 from src.ui import theme as T
@@ -18,6 +19,28 @@ import os
 import subprocess
 import sys
 import threading
+
+
+def parse_watch_symbol_input(raw: Any) -> tuple[str, str]:
+    """
+    校验「关注品种」输入框。
+
+    返回 (规范合约, 错误提示)；错误提示为空表示可以加入关注列表。
+    期货仍按「字母+数字」校验；期权交给 parse_option_symbol，允许
+    rb2703C3000 / m2701-C-3000 这类带 C/P 和行权价的写法。
+    """
+    text = str(raw or "").strip().replace(" ", "")
+    if not text:
+        return "", "请填写品种加合约，例如 bu2612 或 rb2703C3000。"
+    from src.domain.options import is_option, normalize_option_code
+
+    if is_option(text):
+        return normalize_option_code(text), ""
+    letters = "".join(ch for ch in text if ch.isalpha())
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if not letters or not digits or letters + digits != text:
+        return "", "请填写品种加合约，例如 bu2612 或 rb2703C3000。不要只写品种，也不要写中文。"
+    return text, ""
 
 
 class ConfigSupportMixin:
@@ -324,6 +347,12 @@ class ConfigSupportMixin:
             return
         for note in sync_registry_from_cfg(self.root_dir, cfg):
             self._append_log(f"账号注册表：{note}")
+        # 注册表已落盘：顺手把 SQLite 账号投影重投影一次，避免下次启动误报「账号表过期」。
+        from src.account.sqlite_migrate import sync_projection
+
+        projection_error = sync_projection(self.root_dir)
+        if projection_error:
+            self._append_log(f"账号 SQLite 投影同步失败（不影响账号与交易）：{projection_error}")
         path = save_config(cfg)
         # 首次保存时把 secrets.local.yaml 的明文搬进 Windows 凭据库；原文件保留做只读备份。
         try:
@@ -1443,14 +1472,10 @@ class ConfigSupportMixin:
         """把文本框里的品种加合约放进关注列表，并选中它。"""
         from tkinter import messagebox
 
-        raw = self.watch_add_var.get().strip().replace(" ", "")
-        if not raw:
-            messagebox.showwarning("还没填写", "请填写品种加合约，例如 bu2612。")
-            return
-        letters = "".join(ch for ch in raw if ch.isalpha())
-        digits = "".join(ch for ch in raw if ch.isdigit())
-        if not letters or not digits or letters + digits != raw:
-            messagebox.showwarning("格式不对", "请填写品种加合约，例如 bu2612。不要只写品种，也不要写中文。")
+        typed = self.watch_add_var.get()
+        raw, error = parse_watch_symbol_input(typed)
+        if error:
+            messagebox.showwarning("还没填写" if not typed.strip() else "格式不对", error)
             return
         if any(item.lower() == raw.lower() for item in self._watch_symbols):
             self._set_watch_codes(self._watch_symbols, select=raw)

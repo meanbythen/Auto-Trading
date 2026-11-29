@@ -15,13 +15,14 @@ from __future__ import annotations
 import csv
 import json
 import math
-import os
 import statistics
 from bisect import bisect_right
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from src.utils.jsonio import replace_with_retry
 
 FILE_NAME = "slippage_log.csv"
 CALIBRATION_FILE = "slippage_calibration.json"
@@ -73,7 +74,7 @@ def _migrate_header(path: Path) -> None:
             for row in rows:
                 data = dict(zip(header, row))
                 writer.writerow([data.get(name, "") for name in _FIELDS])
-        os.replace(temp, path)
+        replace_with_retry(temp, path)
     except OSError:
         try:
             if temp.exists():

@@ -32,6 +32,48 @@ def _bars(closes: list[float], spread: float = 2.0) -> pd.DataFrame:
     )
 
 
+def test_adx_tdx_mode_is_more_reactive_than_wilder() -> None:
+    """横盘后急涨：同花顺口径（滚动求和）的 ADX 应该明显高于 Wilder。"""
+    from src.strategy.market_state import adx_series
+
+    closes = [100.0] * 30 + [101.0, 103.0, 106.0, 109.0, 112.0]
+    bars = _bars(closes, 0.2)
+    wilder, _, _ = adx_series(bars.high, bars.low, bars.close, 14, mode="wilder")
+    tdx, pdi, mdi = adx_series(bars.high, bars.low, bars.close, 14, mode="tdx")
+    assert np.isfinite(tdx.iloc[-1])
+    assert pdi.iloc[-1] > mdi.iloc[-1] and pdi.iloc[-1] > 0
+    assert tdx.iloc[-1] > wilder.iloc[-1]
+
+
+def test_cta_filter_adx_rising_and_percentile_gates() -> None:
+    """ADX 需抬升时才放行；分位模式下门槛跟着分布走。"""
+    import pandas as pd
+
+    from src.strategy.cta_filter import (
+        CtaFilterParams,
+        gate_from_values,
+        rolling_adx_thresholds,
+    )
+
+    params = CtaFilterParams(use_atr=False, adx_rising=True)
+    assert not gate_from_values(30.0, 1.0, params, adx_prev=32.0).ok
+    assert gate_from_values(30.0, 1.0, params, adx_prev=28.0).ok
+
+    series = pd.Series(np.linspace(10.0, 50.0, 600))
+    pct = CtaFilterParams(adx_threshold_mode="percentile", adx_flat=20, adx_trend=50)
+    flat, trend = rolling_adx_thresholds(series, pct)
+    assert flat.iloc[-1] < trend.iloc[-1] < series.iloc[-1]
+
+
+def test_cta_filter_adx_mode_follows_config() -> None:
+    """ADX 口径默认 Wilder；写成中文/简称也能认成同花顺。"""
+    from src.strategy.cta_filter import CtaFilterParams
+
+    assert CtaFilterParams.from_box({}).adx_mode == "wilder"
+    assert CtaFilterParams.from_box({"cta_filter": {"adx_mode": "同花顺"}}).adx_mode == "tdx"
+    assert CtaFilterParams.from_box({"cta_filter": {"adx_mode": "tdx"}}).to_dict()["adx_mode"] == "tdx"
+
+
 def test_flat_market_is_blocked_by_adx() -> None:
     """横盘没有方向，ADX 低，应该拦住开仓。"""
     rng = np.random.default_rng(11)

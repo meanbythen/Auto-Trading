@@ -443,17 +443,26 @@ def build_tail_sections(app: AutoTradingApp, scroll: ctk.CTkFrame) -> None:
         app.kelly_max_var,
         hint="默认1。与「每笔风险%」一起取更小值，不能突破固定风险",
     )
-    app._entry_row(
+    from src.risk.kelly import SOURCE_AUTO, SOURCE_MANUAL
+
+    app._option_row(
+        box4,
+        "参数来源",
+        app.kelly_source_var,
+        [SOURCE_AUTO, SOURCE_MANUAL],
+        width=240,
+    )
+    app.kelly_win_entry = app._entry_row(
         box4,
         "凯利胜率%",
         app.kelly_win_var,
-        hint="从历史回测摘要抄，例如 46 表示 46%",
+        hint="只在选「手填」时生效；自动模式按每条腿最近净平仓算",
     )
-    app._entry_row(
+    app.kelly_payoff_entry = app._entry_row(
         box4,
         "凯利盈亏比",
         app.kelly_payoff_var,
-        hint="抄历史回测摘要里单独一行「盈亏比」；不要填盈利因子",
+        hint="同上；填「平均盈利÷平均亏损」，不是盈利因子",
     )
     ctk.CTkLabel(
         box4,
@@ -468,8 +477,12 @@ def build_tail_sections(app: AutoTradingApp, scroll: ctk.CTkFrame) -> None:
         app.kelly_max_var.trace_add("write", app._refresh_kelly_status)
         app.kelly_win_var.trace_add("write", app._refresh_kelly_status)
         app.kelly_payoff_var.trace_add("write", app._refresh_kelly_status)
+        app.kelly_source_var.trace_add("write", app._refresh_kelly_status)
     except Exception:  # noqa: BLE001
         pass
+    # 自动模式下把两个手填框置灰，并把当前这条腿的实况写进状态行。
+    app._sync_kelly_source_ui()
+    app._refresh_kelly_status()
     app._entry_row(
         box4,
         "每笔风险%",

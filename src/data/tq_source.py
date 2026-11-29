@@ -683,6 +683,74 @@ def fetch_frames(
     return frames
 
 
+def _quote_number(quote: Any, field: str, *, allow_zero: bool = False) -> float:
+    """天勤 quote 取一个数。缺字段、NaN、非正价格都当作没有，返回 0。"""
+    try:
+        value = float(quote[field])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return 0.0
+    if value != value:  # NaN
+        return 0.0
+    if allow_zero:
+        return value if value >= 0 else 0.0
+    return value if value > 0 else 0.0
+
+
+def _quote_row(quote: Any) -> dict[str, float]:
+    """天勤 quote → 程序里的盘口字段。只要没有最新价，就当成没行情。"""
+    if quote is None:
+        return {}
+    last = _quote_number(quote, "last_price")
+    if last <= 0:
+        return {}
+    return {
+        "last": last,
+        "bid": _quote_number(quote, "bid_price1"),
+        "ask": _quote_number(quote, "ask_price1"),
+        "bid_volume": _quote_number(quote, "bid_volume1", allow_zero=True),
+        "ask_volume": _quote_number(quote, "ask_volume1", allow_zero=True),
+    }
+
+
+def fetch_quotes(
+    symbols: Any,
+    *,
+    user: str = "",
+    password: str = "",
+    api: Any | None = None,
+) -> dict[str, dict[str, float]]:
+    """
+    向天勤要一组合约的实时盘口：最新、买一、卖一和买卖一量。
+
+    和 K 线共用同一条连接和 _LOCK，只推进一次事件循环，不拉历史、不创建K线序列。
+    返回里缺的合约表示天勤暂时没有有效行情，调用方跳过即可。
+    """
+    wanted: list[str] = []
+    for item in symbols:
+        text = str(item or "").strip()
+        if text and text not in wanted:
+            wanted.append(text)
+    if not wanted:
+        return {}
+    codes = {symbol: tq_symbol(symbol) for symbol in wanted}
+    client = api if api is not None else _get_api(user, password)
+    quotes: dict[str, dict[str, float]] = {}
+    with _LOCK:
+        try:
+            rows = {symbol: client.get_quote(code) for symbol, code in codes.items()}
+            # quote 也要等一次事件循环推进才是最新的，和 K 线同一个道理。
+            _pump_once(client)
+            for symbol, quote in rows.items():
+                row = _quote_row(quote)
+                if row:
+                    quotes[symbol] = row
+        except Exception:
+            if api is None:
+                reset_api()
+            raise
+    return quotes
+
+
 def fetch_frame(
     symbol: str,
     period: str,

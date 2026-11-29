@@ -127,7 +127,8 @@ _UNAVAILABLE_PREFIXES = ("SQLite 账号投影库尚未创建", "SQLite 账号投
 
 
 def _norm(value: Any) -> str:
-    return str(value or "")
+    # 0 是合法值（如 max_order_volume=0），不能被 `or ""` 吃成空串误导比对信息。
+    return "" if value is None else str(value)
 
 
 def diff_accounts(

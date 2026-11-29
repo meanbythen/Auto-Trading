@@ -19,6 +19,7 @@ from loguru import logger
 
 from src.domain.contracts import DEFAULT_MULTIPLIER
 from src.domain.position import PositionState
+from src.utils.jsonio import replace_with_retry
 from src.utils.trading_day import futures_trading_day
 
 # 状态文件的格式版本。旧文件没有这个字段，读出来按当前版本补上。
@@ -156,7 +157,7 @@ def save_state(path: Path | str, state: dict[str, Any]) -> None:
                 json.dump(payload, fh, ensure_ascii=False, indent=2)
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp, path)
+            replace_with_retry(tmp, path)
         finally:
             if tmp.exists():
                 try:

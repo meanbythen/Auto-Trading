@@ -7,9 +7,7 @@ import gzip
 import hashlib
 import json
 import math
-import os
 import subprocess
-import tempfile
 import uuid
 from datetime import date, datetime
 from functools import lru_cache
@@ -19,6 +17,7 @@ from typing import Any
 import pandas as pd
 from loguru import logger
 
+from src.utils.jsonio import atomic_write_json
 from src.utils.paths import project_root
 from src.version import read_version
 
@@ -230,21 +229,6 @@ def fingerprint_file(path: Path | str) -> dict[str, Any]:
     }
 
 
-def _atomic_json(path: Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp_name = ""
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
-        ) as handle:
-            temp_name = handle.name
-            json.dump(payload, handle, ensure_ascii=False, indent=2, allow_nan=False)
-        os.replace(temp_name, path)
-    finally:
-        if temp_name and os.path.exists(temp_name):
-            os.unlink(temp_name)
-
-
 def _write_bars(path: Path, frame: pd.DataFrame) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     # mtime=0 让同一 K 线快照重复归档时文件本身也可复现。
@@ -311,7 +295,7 @@ def _update_index(root: Path, manifest: dict[str, Any]) -> None:
     rows.append(_index_row(manifest, root.parent))
     rows.sort(key=lambda row: str(row.get("created_at") or ""))
     index["experiments"] = rows
-    _atomic_json(index_path, index)
+    atomic_write_json(index_path, index)
 
 
 def rebuild_index(root: Path | str) -> int:
@@ -338,7 +322,7 @@ def rebuild_index(root: Path | str) -> int:
     if not rows:
         return 0
     rows.sort(key=lambda row: str(row.get("created_at") or ""))
-    _atomic_json(exp_dir / "index.json", {"schema_version": SCHEMA_VERSION, "experiments": rows})
+    atomic_write_json(exp_dir / "index.json", {"schema_version": SCHEMA_VERSION, "experiments": rows})
     if skipped:
         # 损坏的 manifest 不阻塞重建，但要在日志里留个数字方便排查。
         logger.warning("实验索引重建跳过 {} 个无法解析的 manifest.json", skipped)
@@ -386,8 +370,8 @@ def archive_report(
     }
     result.experiment = manifest
     payload["experiment"] = manifest
-    _atomic_json(folder / "manifest.json", manifest)
-    _atomic_json(folder / "report.json", payload)
-    _atomic_json(path, payload)
+    atomic_write_json(folder / "manifest.json", manifest)
+    atomic_write_json(folder / "report.json", payload)
+    atomic_write_json(path, payload)
     _update_index(path.parent / "experiments", manifest)
     return folder

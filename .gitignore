@@ -4,6 +4,9 @@ config/secrets.local.yaml
 # 账号注册表与 DPAPI 密文凭据库：都是本机运行态数据
 config/accounts.yaml
 config/secrets.dpapi.json
+# 本机配置备份与 Excel 打开时的锁文件
+config/*.bak-*
+config/~$*
 .env
 
 # 虚拟环境与缓存

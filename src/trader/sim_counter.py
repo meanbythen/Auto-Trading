@@ -131,6 +131,10 @@ class CounterState:
         self.positions: dict[str, dict[str, Any]] = {}
         self.events: list[dict[str, Any]] = []
         self.scenario = "immediate"
+        # 跟随天勤：柜台本身不登录天勤（同账号会顶掉实盘连接），
+        # 开关打开后由挂机主进程把它已经拉到的行情推过来。
+        self.follow_tq = False
+        self.follow_updated = ""
         self.pre_balance = 1_000_000.0
         self.close_profit = 0.0
         self.commission = 0.0
@@ -154,6 +158,7 @@ class CounterState:
             "positions",
             "events",
             "scenario",
+            "follow_tq",
             "pre_balance",
             "close_profit",
             "commission",
@@ -164,6 +169,7 @@ class CounterState:
                 setattr(self, key, data[key])
         if self.scenario not in SCENARIOS:
             self.scenario = "immediate"
+        self.follow_tq = bool(self.follow_tq)
 
     def save_locked(self) -> None:
         data = {
@@ -174,6 +180,7 @@ class CounterState:
             "positions": self.positions,
             "events": self.events[-300:],
             "scenario": self.scenario,
+            "follow_tq": self.follow_tq,
             "pre_balance": self.pre_balance,
             "close_profit": self.close_profit,
             "commission": self.commission,
@@ -299,6 +306,8 @@ class CounterState:
                 "connections": sessions,
                 "scenario": self.scenario,
                 "scenario_label": SCENARIO_LABELS[self.scenario],
+                "follow_tq": self.follow_tq,
+                "follow_updated": self.follow_updated,
                 "account": self.account_locked(),
                 "orders": [copy.deepcopy(row) for row in self.orders.values()],
                 "trades": copy.deepcopy(self.trades),
@@ -321,13 +330,27 @@ class CounterState:
         symbol = _symbol(payload.get("symbol"))
         if not symbol:
             raise ValueError("合约代码不能为空")
+        # quiet：挂机进程定时跟随天勤行情时用。价格没变就不记事件、不落盘，
+        # 否则每几秒一条 quote 事件会把柜台事件表刷满。
+        quiet = bool(payload.get("quiet"))
         with self.lock:
-            current = self.instruments.get(symbol) or _instrument(symbol, _number(payload.get("last")))
+            before = self.instruments.get(symbol)
+            current = copy.deepcopy(before) if before else _instrument(symbol, _number(payload.get("last")))
+            previous = (
+                None if before is None else (before.get("last"), before.get("bid"), before.get("ask"))
+            )
             for key in ("last", "bid", "ask", "upper", "lower", "price_tick", "margin_rate"):
                 if key in payload and str(payload.get(key) or "").strip():
                     value = _number(payload.get(key), -1.0)
                     if value <= 0:
                         raise ValueError(f"{key} 必须大于 0")
+                    current[key] = value
+            # 买一/卖一量允许是 0（涨跌停时对手盘没有挂单），只拒绝负数。
+            for key in ("bid_volume", "ask_volume"):
+                if key in payload:
+                    value = _number(payload.get(key), -1.0)
+                    if value < 0:
+                        raise ValueError(f"{key} 不能小于 0")
                     current[key] = value
             if "volume_multiple" in payload and str(payload.get("volume_multiple") or "").strip():
                 current["volume_multiple"] = max(1, _integer(payload.get("volume_multiple"), 10))
@@ -336,10 +359,25 @@ class CounterState:
             if current["ask"] <= 0:
                 current["ask"] = current["last"] + current["price_tick"]
             current["time"] = _clock()
+            changed = previous != (current["last"], current["bid"], current["ask"])
             self.instruments[symbol] = current
+            if quiet:
+                self.follow_updated = _clock()
+                if changed:
+                    self.save_locked()
+                return copy.deepcopy(current)
             self.record_locked("quote", f"{symbol} 最新价 {current['last']}", symbol=symbol)
             self.save_locked()
             return copy.deepcopy(current)
+
+    def set_follow_tq(self, enabled: Any) -> dict[str, Any]:
+        """开关「跟随天勤」。柜台本身不登录天勤，由打开仿真柜台窗口的程序拉行情推进来。"""
+        with self.lock:
+            self.follow_tq = bool(enabled)
+            self.follow_updated = ""
+            self.record_locked("follow", "跟随天勤价格：开" if self.follow_tq else "跟随天勤价格：关")
+            self.save_locked()
+            return {"follow_tq": self.follow_tq}
 
     def _order_row(self, payload: dict[str, Any], session_id: int) -> dict[str, Any]:
         ref = str(payload.get("order_ref") or "").strip()
@@ -601,6 +639,9 @@ class CounterHandler(socketserver.StreamRequestHandler):
             return False
         if action == "set_quote":
             self.response(request_id, state.set_quote(payload))
+            return False
+        if action == "set_follow_tq":
+            self.response(request_id, state.set_follow_tq(payload.get("enabled")))
             return False
         if action == "stop":
             self.response(request_id, {"stopping": True})

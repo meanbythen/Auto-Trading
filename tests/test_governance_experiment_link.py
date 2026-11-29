@@ -12,6 +12,7 @@ from pathlib import Path
 
 from src.backtest import experiment as exp_mod
 from src.research import governance as gov
+from src.utils.jsonio import atomic_write_json
 
 
 def _data_root(tmp_path: Path) -> Path:
@@ -27,7 +28,7 @@ def _make_manifest(tmp_path: Path, *, details: dict | None = None) -> tuple[str,
     manifest = exp_mod.new_experiment("backtest", {"symbol": "rb"}, details=details)
     exp_id = manifest["experiment_id"]
     exp_dir = _experiments_dir(tmp_path) / exp_id
-    exp_mod._atomic_json(exp_dir / "manifest.json", manifest)
+    atomic_write_json(exp_dir / "manifest.json", manifest)
     return exp_id, manifest
 
 

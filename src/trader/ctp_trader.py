@@ -408,6 +408,26 @@ class CtpTrader(TraderBase):
         with (gate if gate is not None else nullcontext()):
             return self._place_order_locked(req, max_volume=max_volume)
 
+    def _instruction_tick(self, symbol: str) -> float:
+        """
+        本机检查价格是否踩最小变动价位时用哪个 tick。
+
+        期货沿用连接档案里的设置；期权按「品种与合约表」里这个合约自己的
+        `price_tick`（例如 rb 期权 0.5、rb 期货 1.0，不能混用）。
+        表里没配就返回 0，跳过这一项，让柜台自己校验。
+        """
+        from src.domain.contracts import build_contracts
+        from src.domain.options import is_option
+
+        if not is_option(symbol):
+            return float(self.settings.price_tick or 0)
+        row = build_contracts(self.cfg).get(str(symbol or "").strip().lower())
+        try:
+            tick = float((row or {}).get("price_tick") or 0)
+        except (TypeError, ValueError):
+            tick = 0.0
+        return tick
+
     def _place_order_locked(self, req: OrderRequest, *, max_volume: int | None = None) -> OrderResult:
         started_at = now_iso()
         if self.cfg.get("dry_run", True):
@@ -436,7 +456,7 @@ class CtpTrader(TraderBase):
             req.symbol,
             float(req.price),
             int(req.volume),
-            price_tick=self.settings.price_tick,
+            price_tick=self._instruction_tick(req.symbol),
             max_volume=limit,
         )
         if blocked:

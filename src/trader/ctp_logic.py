@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
+from src.domain.options import is_option
 from src.trader.ctp_symbols import (
     ctp_exchange_id,
     ctp_instrument_id as ctp_instrument_id,
@@ -158,7 +159,13 @@ def ctp_depth_row(data: Any) -> dict[str, Any] | None:
 
 
 # 合约写成字母加数字，例如 bu2612。写错就在本机拦住，不发给柜台。
+# 期权还多一段 C/P 和行权价（rb2703C3000、m2601-C-3000、IO2512-C-4000），交给期权解析器认。
 _SYMBOL_OK = re.compile(r"^[A-Za-z]{1,4}\d{3,4}$")
+
+
+def _symbol_ok(text: str) -> bool:
+    """期货代码或期权代码都算合法。"""
+    return bool(_SYMBOL_OK.match(text)) or is_option(text)
 
 
 def check_order_instruction(
@@ -172,11 +179,11 @@ def check_order_instruction(
     """
     报单送出之前先在本机检查。
 
-    合约代码不像期货合约、价格不是最小变动价位的整数倍、手数超过单笔上限，
+    合约代码不像期货/期权合约、价格不是最小变动价位的整数倍、手数超过单笔上限，
     都返回一段说明。返回空字符串才允许继续发给柜台。
     """
     text = str(symbol or "").strip()
-    if not _SYMBOL_OK.match(text):
+    if not _symbol_ok(text):
         shown = text or "空"
         return f"合约代码不正确：{shown}。已在本机拦住，没有报给柜台"
     lots = int(volume)

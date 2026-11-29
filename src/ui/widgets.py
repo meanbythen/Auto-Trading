@@ -166,10 +166,11 @@ class WidgetsMixin:
         width: int = 280,
         readonly: bool = False,
         hint_wrap: int | None = None,
-    ) -> None:
+    ) -> ctk.CTkEntry | None:
         """一行：标签 + 输入框 + 可选灰色提示；三者同属一行 Frame，宽度固定不被挤扁。
 
         hint_wrap：说明文字的换行宽度。策略参数框较窄时传入，避免一行把右侧撑出大片空白。
+        返回输入框本身（只读行返回 None），调用方需要置灰或改色时可直接用。
         """
         row = ctk.CTkFrame(parent, fg_color="transparent")
         row.pack(fill="x", pady=5)
@@ -181,6 +182,7 @@ class WidgetsMixin:
             ctk.CTkLabel(
                 row, textvariable=var, font=T.FONT_BODY, text_color=T.TEXT, anchor="w", width=width
             ).pack(side="left")
+            ent = None
         else:
             # 可编辑时才放输入框。只读行上面已经用标签显示，不能再排一个能打字的框。
             ent = ctk.CTkEntry(
@@ -204,6 +206,7 @@ class WidgetsMixin:
             if hint_wrap and hint_wrap > 0:
                 hint_lbl.configure(wraplength=int(hint_wrap))
             hint_lbl.pack(side="left", padx=8)
+        return ent
 
 
     def _date_row(

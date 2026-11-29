@@ -85,16 +85,37 @@ GRID_SAR: dict[str, list[Any]] = {
     "af_step": [0.01, 0.02],
 }
 
-# 多因子 CTA：只搜阈值和权重结构相关的几个核心参数，不搜权重本身（容易过拟合）。
+# 多因子 CTA：搜真正决定开仓的参数——阈值、信号周期、三类因子结构、日线方向均线、
+# SAR 开关/翻转、分歧上限、行情闸门；不搜权重本身（容易过拟合）。
 GRID_MULTI_LIGHT: dict[str, list[Any]] = {
     "threshold": [0.5, 0.6],
+    "bias_ma": [60, 120],
+    "use_sar": [True, False],
 }
 GRID_MULTI: dict[str, list[Any]] = {
     "threshold": [0.5, 0.6, 0.7],
+    "timeframe": ["5", "15"],
     "ma_short": [10, 20],
     "ma_long": [40, 60],
     "channel": [20, 30],
+    "bias_ma": [60, 120],
+    "use_sar": [True, False],
+    "disagree_max": [0.6, 0.7, 0.9],
     "atr_stop_mult": [1.5, 2.0, 2.5],
+}
+GRID_MULTI_FULL: dict[str, list[Any]] = {
+    **GRID_MULTI,
+    "ma_short": [5, 10, 20],
+    "ma_long": [30, 40, 60],
+    "channel": [20, 30, 55],
+    "boll_window": [20, 26, 30],
+    "boll_dev": [1.8, 2.0, 2.5],
+    "atr_period": [10, 14, 20],
+    "bias_ma": [30, 60, 90, 120],
+    # 行情闸门：ADX 太平、ATR 分位太低时否决开仓；关掉后完全不拦。
+    "cta_filter.enabled": [True, False],
+    "cta_filter.adx_flat": [15, 20, 25],
+    "cta_filter.atr_low_pct": [0.1, 0.2, 0.3],
 }
 
 # 日内实体：只搜少数结构旋钮，避免又变成影线细则过拟合。
@@ -253,6 +274,16 @@ PARAM_LABELS_CN: dict[str, str] = {
     "channel": "多因子唐奇安通道根数",
     "use_sar": "多因子是否启用SAR",
     "disagree_max": "多因子分歧上限",
+    "bias_ma": "日线方向均线根数",
+    "cta_filter.enabled": "行情过滤开关",
+    "cta_filter.adx_flat": "ADX 无趋势线",
+    "cta_filter.atr_low_pct": "ATR 低波动分位",
+    "cta_filter.adx_rise_bars": "ADX 抬升判定根数",
+    "cta_filter.require_di_align": "开仓要求 DI 同向",
+    "cta_filter.weak_mode": "弱趋势档处理",
+    "chase_atr_mult": "追单距均线几倍ATR",
+    "chase_size": "追单仓位比例",
+    "chase_ma": "追单参考均线根数",
     "timeframe": "信号周期（分钟）",
     "day_cutoff": "日盘开仓截止时间",
     "night_cutoff": "夜盘开仓截止时间",
@@ -329,7 +360,9 @@ def default_grid_for_engine(engine: str, depth: str = "标准") -> dict[str, lis
     if e in ("sar_trend", "parabolic_sar"):
         return _depth_grid(GRID_SAR_LIGHT, GRID_SAR, None, d)
     if e in ("multi_factor", "cta"):
-        return _depth_grid(GRID_MULTI_LIGHT, GRID_MULTI, None, d)
+        # 多因子先用自身开仓 + ATR 止损做组合；通用止损是可选的第二层，不掺进来。
+        grid = _depth_grid(GRID_MULTI_LIGHT, GRID_MULTI, GRID_MULTI_FULL, d)
+        return {k: v for k, v in grid.items() if not k.startswith("generic_stop")}
     if e == "daily_body":
         return _depth_grid(GRID_BODY_LIGHT, GRID_BODY, GRID_BODY_FULL, d)
     if e == "swing_trend":
@@ -346,6 +379,7 @@ def default_grid_for_engine(engine: str, depth: str = "标准") -> dict[str, lis
 
 PARAM_VALUE_LABELS_CN: dict[str, dict[str, str]] = {
     "stop_mode": {"touch": "触及即止损", "close": "收盘价确认"},
+    "cta_filter.weak_mode": {"scale": "降仓并抬分", "block": "不开新仓"},
     "session_scope": {
         "all": "全时段",
         "day": "只做日盘",

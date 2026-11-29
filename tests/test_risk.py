@@ -304,9 +304,10 @@ def test_risk_sqlite_failure_preserves_json_and_trade_result(tmp_path, monkeypat
 def test_risk_json_save_retries_transient_replace_lock(tmp_path, monkeypatch) -> None:
     """os.replace 撞瞬时 WinError 5 时重试后成功，最终落盘。"""
     from src.risk import state_store
+    from src.utils import jsonio
 
     store = state_store.JsonRiskStateStore(tmp_path)
-    real_replace = state_store.os.replace
+    real_replace = jsonio.os.replace
     calls = {"n": 0}
 
     def _flaky(src, dst):
@@ -315,8 +316,8 @@ def test_risk_json_save_retries_transient_replace_lock(tmp_path, monkeypatch) ->
             raise PermissionError(5, "拒绝访问。", str(dst))
         return real_replace(src, dst)
 
-    monkeypatch.setattr(state_store.os, "replace", _flaky)
-    monkeypatch.setattr(state_store.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(jsonio.os, "replace", _flaky)
+    monkeypatch.setattr(jsonio.time, "sleep", lambda _s: None)
     store.save("acc_retry", {"open_orders_today": 1})
 
     assert calls["n"] == 3
@@ -327,6 +328,7 @@ def test_risk_json_save_retries_transient_replace_lock(tmp_path, monkeypatch) ->
 def test_risk_json_save_raises_after_persistent_lock_keeps_old_file(tmp_path, monkeypatch) -> None:
     """锁一直不放时重试耗尽后抛出，旧快照与临时文件都不被破坏。"""
     from src.risk import state_store
+    from src.utils import jsonio
 
     store = state_store.JsonRiskStateStore(tmp_path)
     store.save("acc_locked", {"open_orders_today": 1})
@@ -337,12 +339,12 @@ def test_risk_json_save_raises_after_persistent_lock_keeps_old_file(tmp_path, mo
         attempts["n"] += 1
         raise PermissionError(5, "拒绝访问。", str(dst))
 
-    monkeypatch.setattr(state_store.os, "replace", _locked)
-    monkeypatch.setattr(state_store.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(jsonio.os, "replace", _locked)
+    monkeypatch.setattr(jsonio.time, "sleep", lambda _s: None)
     with pytest.raises(PermissionError):
         store.save("acc_locked", {"open_orders_today": 2})
 
-    assert attempts["n"] == state_store._REPLACE_ATTEMPTS
+    assert attempts["n"] == jsonio._REPLACE_ATTEMPTS
     assert store.load("acc_locked") == {"open_orders_today": 1}
 
 

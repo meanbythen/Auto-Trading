@@ -340,12 +340,14 @@ def adx_series(
     low: pd.Series,
     close: pd.Series,
     period: int = 14,
+    mode: str = "wilder",
 ) -> tuple[pd.Series, pd.Series, pd.Series]:
     """
-    Wilder ADX，返回 (ADX, +DI, -DI)。
+    ADX，返回 (ADX, +DI, -DI)。
 
-    和 TA-Lib / 通达信口径一致：先对 TR、+DM、-DM 做 Wilder 平滑，
-    再算 DX，最后对 DX 再做一次 Wilder 平滑得到 ADX。
+    mode="wilder"（默认）：TA-Lib 口径，TR/+DM/-DM 和 DX 都做 Wilder 递推平滑。
+    mode="tdx"：通达信/同花顺口径，TR/+DM/-DM 用 N 根滚动求和，ADX 用 MA(DX, N)。
+    两种都是常见写法，数值差别很大：同花顺看盘用的是后者，别拿它的数对前者的阈值。
     """
     high_f = price_1d(high)
     low_f = price_1d(low)
@@ -367,6 +369,21 @@ def adx_series(
     ).max(axis=1)
 
     n = max(2, int(period))
+    if str(mode or "").strip().lower() in ("tdx", "ths", "tonghuashun", "同花顺", "通达信"):
+        plus_s = pd.Series(plus_dm, index=high_f.index).rolling(n).sum()
+        minus_s = pd.Series(minus_dm, index=high_f.index).rolling(n).sum()
+        tr_s = tr.rolling(n).sum()
+        plus_di = (
+            (100.0 * plus_s / tr_s).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        )
+        minus_di = (
+            (100.0 * minus_s / tr_s).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        )
+        total = plus_di + minus_di
+        dx = (100.0 * (plus_di - minus_di).abs() / total).where(total > 0, 0.0)
+        adx = dx.rolling(n).mean()
+        return adx, plus_di, minus_di
+
     alpha = 1.0 / n
     tr_smooth = tr.ewm(alpha=alpha, adjust=False, min_periods=n).mean()
     plus_smooth = pd.Series(plus_dm, index=high_f.index).ewm(

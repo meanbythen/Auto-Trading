@@ -14,6 +14,7 @@ from src.data.tq_source import (
     config_symbol_from_tq,
     fetch_frame,
     fetch_frames,
+    fetch_quotes,
     frame_from_klines,
     main_contract,
     period_seconds,
@@ -368,6 +369,45 @@ class _FakeApi:
 
     def wait_update(self, deadline: float | None = None) -> None:
         return None
+
+
+def test_fetch_quotes_returns_real_l1_and_skips_empty() -> None:
+    """实时盘口只收有最新价的合约，缺一档留 0，由调用方退回最新价加减一跳。"""
+    import math
+
+    class _QuoteApi:
+        def __init__(self) -> None:
+            self.codes: list[str] = []
+            self.waits = 0
+
+        def get_quote(self, code: str) -> dict:
+            self.codes.append(code)
+            if code.endswith("rb2703C3000"):
+                return {
+                    "last_price": 65.5,
+                    "bid_price1": 65.0,
+                    "ask_price1": 66.0,
+                    "bid_volume1": 12,
+                    "ask_volume1": 8,
+                }
+            return {"last_price": math.nan, "bid_price1": math.nan}
+
+        def wait_update(self, deadline: float | None = None) -> None:
+            self.waits += 1
+
+    api = _QuoteApi()
+    rows = fetch_quotes(["rb2703C3000", "fu2701"], api=api)
+    assert rows == {
+        "rb2703C3000": {
+            "last": 65.5,
+            "bid": 65.0,
+            "ask": 66.0,
+            "bid_volume": 12.0,
+            "ask_volume": 8.0,
+        }
+    }
+    assert api.codes == ["SHFE.rb2703C3000", "SHFE.fu2701"]
+    assert api.waits == 1
 
 
 def test_filled_close_count_reads_plain_and_nested() -> None:

@@ -14,6 +14,7 @@ from src.data.factor_backfill import (
     manifest_path,
     plan_kline_backfill,
     run_kline_backfill,
+    save_manifest,
 )
 from src.data.quote_check import storage_symbol
 
@@ -151,6 +152,22 @@ def test_cap_reached_is_not_retried(tmp_path: Path):
     )
     assert len(provider.calls) == 1
     assert second["capped"] == 1
+
+
+def test_load_manifest_turns_non_finite_numbers_into_none(tmp_path: Path) -> None:
+    """手改/外部工具留下的 NaN/Infinity 不能把补齐卡死：读成 None，保存不再因 allow_nan 失败。"""
+    manifest_file = manifest_path(tmp_path)
+    manifest_file.parent.mkdir(parents=True, exist_ok=True)
+    manifest_file.write_text(
+        '{"version": 1, "tasks": {"x@tq|15": {"oi_ratio": NaN, "required_oi_ratio": Infinity}}}',
+        encoding="utf-8",
+    )
+
+    manifest = load_manifest(manifest_file)
+    assert manifest["tasks"]["x@tq|15"] == {"oi_ratio": None, "required_oi_ratio": None}
+
+    save_manifest(manifest_file, manifest)
+    assert load_manifest(manifest_file)["tasks"]["x@tq|15"]["oi_ratio"] is None
 
 
 def test_source_without_oi_is_unsupported(tmp_path: Path):

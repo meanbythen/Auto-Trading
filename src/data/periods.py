@@ -926,31 +926,27 @@ def _drop_conflicting_native(
     step: int,
 ) -> pd.DataFrame:
     """
-    重拼覆盖到的每一天，删掉区间内时间对不上的原生 K。
+    重拼覆盖到的时段，删掉时间对不上的原生 K。
 
     30 分钟连续累计后，原生 11:00、11:30、14:00、14:30 这些时间已不再成立，
-    留着会和 11:15、14:15 等新 K 重复。每天只处理
-    [拼图当日首标签, 当日末标签] 区间，区间外原生 K 保留，
-    避免某天 1 分钟不全时把未覆盖的原生 K 误删。
+    留着会和 11:15、14:15 等新 K 重复。判定口径是「两根 K 的覆盖窗口相交」，
+    两根都按右标签覆盖「标签-周期 ~ 标签」：
+    本地 1 分钟只覆盖半天时，没覆盖到的时段没有重拼结果，
+    对应原生 K 必须留着，否则同一合约重复取数会越取越少。
     """
     if int(step) < 30 or native is None or persist is None:
         return native
     if len(native) == 0 or len(persist) == 0:
         return native
     native_index = pd.DatetimeIndex(native.index)
-    native_days = native_index.normalize()
-    persist_index = pd.DatetimeIndex(persist.index)
-    persist_days = persist_index.normalize()
-    native_hm = (native_index.hour * 60 + native_index.minute).to_numpy(dtype=np.int64)
-    drop = np.zeros(len(native), dtype=bool)
-    for day in persist_days.unique():
-        built_pos = np.flatnonzero(persist_days == day)
-        if len(built_pos) == 0:
-            continue
-        built = persist_index[built_pos]
-        built_hm = (built.hour * 60 + built.minute).to_numpy(dtype=np.int64)
-        span = (native_days == day) & (native_index >= built.min()) & (native_index <= built.max())
-        drop |= np.asarray(span) & ~np.isin(native_hm, built_hm)
+    built = pd.DatetimeIndex(persist.index).sort_values()
+    step_delta = pd.Timedelta(int(step), unit="m")
+    # 两根 K 都按右标签覆盖 [标签-周期, 标签)，窗口相交才算冲突。
+    native_start = native_index - step_delta
+    built_start = built - step_delta
+    left = built_start.searchsorted(native_index, side="left")
+    right = built.searchsorted(native_start, side="right")
+    drop = np.asarray(left > right)
     if not drop.any():
         return native
     return native.loc[~drop]

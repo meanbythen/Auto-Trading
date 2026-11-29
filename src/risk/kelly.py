@@ -28,6 +28,10 @@ FRACTION_LABELS: dict[str, float] = {
     "全凯利": 1.0,
 }
 
+# 配置页「参数来源」两项。默认自动：按每条腿最近净平仓算，手填值不参与。
+SOURCE_AUTO = "自动（每条腿最近净平仓）"
+SOURCE_MANUAL = "手填"
+
 
 def fraction_from_label(label: object) -> float:
     """界面中文名换成小数。不认识的按四分之一。"""
@@ -174,19 +178,23 @@ def plan_from_stats(
     payoff: float,
     fraction: float = DEFAULT_FRACTION,
     max_f_pct: float = DEFAULT_MAX_F_PCT,
+    basis: str = "填的",
 ) -> KellyPlan:
-    """用胜率、盈亏比算出实际拿去冒险的百分比。"""
+    """
+    用胜率、盈亏比算出实际拿去冒险的百分比。
+
+    basis 是说明里的来源词：手工模式是「填的」；分腿动态传空串，
+    因为调用方已经在前面写明「最近N笔净平仓」。
+    """
     p = max(0.0, min(1.0, float(win_rate or 0)))
     b = max(0.0, float(payoff or 0))
     f_full = full_kelly_f(p, b)
     shown_b = min(MAX_PAYOFF, b) if b > 0 else 0.0
     if f_full <= 1e-12:
+        hint = "请用历史回测里「平均盈利÷平均亏损」，不要填盈利因子。" if basis else ""
         return KellyPlan(
             False,
-            (
-                f"填的胜率{p:.0%}、盈亏比{shown_b:.2f}没有正期望，"
-                "凯利不开新仓。请用历史回测里「平均盈利÷平均亏损」，不要填盈利因子。"
-            ),
+            f"{basis}胜率{p:.0%}、盈亏比{shown_b:.2f}没有正期望，凯利不开新仓。{hint}",
             win_rate=p,
             payoff=shown_b,
             f_full=0.0,
@@ -218,7 +226,14 @@ def summarize_closed_rows(
     *,
     window: int = DEFAULT_WINDOW,
 ) -> dict[str, float | int]:
-    """把一条腿的净平仓盈亏汇成凯利统计；同一笔开平的部分成交先合并。"""
+    """
+    把一条腿的净平仓盈亏汇成凯利统计。
+
+    同一次平仓吃掉多笔开仓时（分批建仓一次平掉），按平仓时刻合成一笔，避免
+    同一波行情被重复计权；回测每行本身就是一笔完整平仓，没有时间字段，按行计。
+    盈亏恰好为 0 的打平单不计入样本，单独返回笔数——它既不赚也不亏，
+    算进胜率会把胜负两端同时扭曲。
+    """
     target = str(symbol or "").strip().lower()
     grouped: dict[tuple[Any, ...], float] = {}
     for index, row in enumerate(rows or []):
@@ -230,14 +245,20 @@ def summarize_closed_rows(
             continue
         entry = str(row.get("entry_time") or "")
         exit_ = str(row.get("exit_time") or "")
-        # 回测只传 pnl 时没有开平时间，每一行本身就是一笔完整平仓，不能互相合并。
-        key = (entry, exit_, str(row.get("direction") or row.get("side") or "")) if entry or exit_ else (index,)
+        direction = str(row.get("direction") or row.get("side") or "")
+        # 平仓时刻是同一笔退出的唯一标识；没有时间字段的行（回测样本）各自独立。
+        if exit_:
+            key: tuple[Any, ...] = (exit_, direction)
+        elif entry:
+            key = (entry, direction)
+        else:
+            key = (index,)
         grouped[key] = grouped.get(key, 0.0) + value
     values = list(grouped.values())[-max(1, int(window or DEFAULT_WINDOW)):]
-    count = len(values)
-    wins = [value for value in values if value > 0]
-    losses = [value for value in values if value < 0]
-    # 零盈亏按未获胜计入败率，凯利不会因为大量打平单而虚增仓位。
+    wins = [value for value in values if value > 1e-9]
+    losses = [value for value in values if value < -1e-9]
+    flat = len(values) - len(wins) - len(losses)
+    count = len(wins) + len(losses)
     rate = len(wins) / count if count else 0.0
     avg_win = sum(wins) / len(wins) if wins else 0.0
     avg_loss = abs(sum(losses) / len(losses)) if losses else 0.0
@@ -247,7 +268,7 @@ def summarize_closed_rows(
         payoff = MAX_PAYOFF
     else:
         payoff = 0.0
-    return {"sample_count": count, "win_rate": rate, "payoff": payoff}
+    return {"sample_count": count, "win_rate": rate, "payoff": payoff, "flat_count": flat}
 
 
 def _fixed_risk_pct(cfg: dict[str, Any] | None) -> float:
@@ -302,13 +323,23 @@ def plan_from_config(
             window, min_samples = DEFAULT_WINDOW, DEFAULT_MIN_SAMPLES
         stats = summarize_closed_rows(closed_rows, str(symbol or ""), window=window)
         count = int(stats["sample_count"])
+        flat = int(stats.get("flat_count", 0) or 0)
+        flat_note = f"，另有{flat}笔打平未计" if flat else ""
         if count < min_samples:
+            # 样本不足走固定风险，但它同样受「每笔最多%」约束，不能高于凯利自己的上限。
+            capped = min(fixed_pct, max_f_pct)
+            reason = (
+                f"{symbol or '本腿'}凯利净样本{count}/{min_samples}笔{flat_note}，"
+                f"暂用固定风险{capped:g}%"
+            )
+            if capped < fixed_pct:
+                reason += f"（固定风险{fixed_pct:g}%被每笔最多{max_f_pct:g}%封顶）"
             plan = KellyPlan(
-                fixed_pct > 1e-12,
-                f"{symbol or '本腿'}凯利净样本{count}/{min_samples}笔，暂用固定风险{fixed_pct:g}%",
+                capped > 1e-12,
+                reason,
                 sample_count=count,
                 source="fixed_fallback",
-                risk_pct=fixed_pct,
+                risk_pct=capped,
             )
             return _with_fixed_cap(plan, fixed_pct)
         plan = plan_from_stats(
@@ -316,10 +347,11 @@ def plan_from_config(
             payoff=float(stats["payoff"]),
             fraction=fraction,
             max_f_pct=max_f_pct,
+            basis="",
         )
         plan.sample_count = count
         plan.source = "leg"
-        plan.reason = f"{symbol or '本腿'}最近{count}笔净平仓；" + plan.reason
+        plan.reason = f"{symbol or '本腿'}最近{count}笔净平仓{flat_note}；" + plan.reason
         return _with_fixed_cap(plan, fixed_pct)
     rate, payoff = read_manual_factors(box)
     if rate is None or payoff is None:
@@ -335,5 +367,9 @@ def status_text(cfg: dict[str, Any] | None) -> str:
     if not box.get("enabled"):
         return "凯利关着。手数按固定风险百分比或固定手数模式计算。"
     if box.get("auto_from_ledger", True):
-        return "分腿动态凯利已启用：实盘和回测按最近净平仓更新；样本不足用固定风险，负期望停开。"
+        return (
+            "分腿动态凯利已启用：胜率和盈亏比按每条腿最近净平仓自动算，"
+            "下面手填的两项不参与（要改用手填值：配置 risk.kelly.auto_from_ledger: false）；"
+            "样本不足用固定风险，负期望停开。"
+        )
     return plan_from_config(cfg).reason

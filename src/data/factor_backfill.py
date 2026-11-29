@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -30,6 +29,7 @@ from src.research.data_requirements import (
     mode_key,
     requirement_for,
 )
+from src.utils.jsonio import atomic_write_json
 from src.utils.session_clock import in_trading_sessions, sessions_for_symbol
 from src.utils.trading_day import is_trading_day, parse_closed_days
 
@@ -80,7 +80,11 @@ def manifest_path(root_dir: str | Path, settings: dict[str, Any] | None = None) 
 
 def load_manifest(path: str | Path) -> dict[str, Any]:
     try:
-        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        # NaN/Infinity 读成 None：写盘侧 allow_nan=False 拒绝非有限值，手改或外部工具
+        # 留下的这类值不清掉，下一轮保存会一直失败，把补齐卡死。
+        payload = json.loads(
+            Path(path).read_text(encoding="utf-8"), parse_constant=lambda _value: None
+        )
     except (OSError, json.JSONDecodeError):
         return {"version": 1, "tasks": {}}
     if not isinstance(payload, dict):
@@ -94,12 +98,8 @@ def load_manifest(path: str | Path) -> dict[str, Any]:
 
 def save_manifest(path: str | Path, payload: dict[str, Any]) -> None:
     """原子写：中途被杀不会留下半个 JSON。"""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
     payload["updated_at"] = datetime.now().isoformat(timespec="seconds")
-    temp = target.with_suffix(target.suffix + ".tmp")
-    temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temp, target)
+    atomic_write_json(path, payload)
 
 
 def task_key(stored_symbol: str, period: str) -> str:

@@ -399,15 +399,11 @@ def _update_password(app: AutoTradingApp, registry, account) -> None:
 
 def _sync_projection(app: AutoTradingApp) -> None:
     """YAML 仍是权威；已有 SQLite 账本时顺手投影一份，失败不影响账号与交易。"""
-    db = app.root_dir / "data" / "trading.db"
-    if not db.exists():
-        return
-    try:
-        from src.account.sqlite_migrate import migrate
+    from src.account.sqlite_migrate import sync_projection
 
-        migrate(app.root_dir, db)
-    except Exception as exc:  # noqa: BLE001
-        app._append_log(f"账号 SQLite 投影失败（不影响交易）：{exc}")
+    error = sync_projection(app.root_dir, app.root_dir / "data" / "trading.db")
+    if error:
+        app._append_log(f"账号 SQLite 投影失败（不影响交易）：{error}")
 
 
 def _persist_accounts(

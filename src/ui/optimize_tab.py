@@ -923,6 +923,12 @@ class OptimizeTabMixin:
                 mode_line = f"检验方式  {result.mode}，检验比例 {result.holdout_pct:.0f}%"
                 if result.mode == "滚动前进":
                     mode_line += f"，实际 {result.walk_steps} 段"
+                roll = getattr(result, "rollover", None) or {}
+                if roll.get("enabled"):
+                    segs = list(roll.get("segments") or [])
+                    mode_line += f"，主力换月 开（{len(segs)} 段，换月平旧仓）"
+                else:
+                    mode_line += "，主力换月 关（单合约）"
                 lines = [
                     f"策略优化完成  {result.symbol}",
                     f"策略      {result.engine}（搜索深度 {result.depth}）",

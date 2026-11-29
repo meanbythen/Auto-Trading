@@ -351,6 +351,14 @@ strategy:
       adx_period: 14
       adx_flat: 20
       adx_trend: 25
+      # ADX 口径：wilder=TA-Lib 递推平滑（默认）；tdx=通达信/同花顺滚动求和。
+      # 同花顺看盘的数普遍更高，两边阈值别直接对照。
+      adx_mode: wilder
+      # 只有 ADX 比上一根高才开新仓（资料里的「ADX>25 且 ADX 抬升」）。
+      adx_rising: false
+      # fixed=直接用上面两个门槛；percentile=把 adx_flat/adx_trend 当分位（20/50=P20/P50）。
+      adx_threshold_mode: fixed
+      adx_quantile_window: 500
       atr_lookback: 60
       atr_low_pct: 0.2
       weak_score: 0.75

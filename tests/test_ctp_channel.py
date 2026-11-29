@@ -929,6 +929,13 @@ def test_bad_orders_are_stopped_before_the_counter() -> None:
     assert "最小变动价位" in check_order_instruction("bu2612", 0.5, 1, price_tick=1, max_volume=2)
     assert "单笔最大" in check_order_instruction("bu2612", 4600, 3, price_tick=1, max_volume=2)
     assert check_order_instruction("bu2612", 4600, 1, price_tick=1, max_volume=2) == ""
+    # 期权代码不能按「字母+数字」的期货规则误拦。
+    assert check_order_instruction("rb2703C3000", 65.5, 1, price_tick=0.5, max_volume=2) == ""
+    assert check_order_instruction("m2601-C-3000", 120.5, 1, price_tick=0.5, max_volume=2) == ""
+    assert check_order_instruction("IO2512-C-4000", 88.2, 1, price_tick=0.2, max_volume=2) == ""
+    assert "最小变动价位" in check_order_instruction(
+        "rb2703C3000", 65.3, 1, price_tick=0.5, max_volume=2
+    )
 
     client = FakeClient()
     gateway = CtpGateway(_settings(), client)
@@ -937,6 +944,19 @@ def test_bad_orders_are_stopped_before_the_counter() -> None:
     result = trader.place_order(OrderRequest("ABC", "buy_open", 1, 4600))
     assert result.ok is False
     assert client.inserts == []
+
+
+def test_option_price_tick_comes_from_contract_table() -> None:
+    """期权按合约表自己的最小变动价位；期货仍用连接档案的设置。"""
+    cfg = {
+        "dry_run": False,
+        "risk": {"contracts": {"rb2703C3000": {"multiplier": 10, "price_tick": 0.5}}},
+    }
+    trader = CtpTrader(cfg, CtpGateway(_settings(), FakeClient()))
+    assert trader._instruction_tick("rb2703C3000") == 0.5
+    assert trader._instruction_tick("rb2703") == 1.0
+    # 合约表里没配的期权不套用期货 tick，跳过本机价位检查，交给柜台。
+    assert trader._instruction_tick("rb2703P2500") == 0.0
 
 
 def test_order_and_cancel_counts_warn_at_the_threshold() -> None:
