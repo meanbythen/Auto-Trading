@@ -8,7 +8,6 @@
 
 | 参数 | 值 | 说明 |
 |---|---|---|
-| signal_timeframe | 5 | 信号周期 |
 | trend_timeframe | D | 趋势过滤周期 |
 | daily_ma | 20 | 日线均线 |
 | signal_ma | 20 | 信号均线 |
@@ -24,6 +23,9 @@
 | flatten_at_close | false | 允许隔夜 |
 | scale | D_60 | 趋势尺度 |
 | filter_enabled | false | 状态过滤关闭 |
+
+信号周期为 **15 分钟**，取自 `strategy.legs[0].timeframe`（`trail_timeframe` 同为 15）；策略小节里的
+`signal_timeframe` 只是镜像字段，不独立生效。大周期为日线，`daily_ma = 20` 只用来定方向。
 
 ## 二、基线成绩（作为对照，不参与判定）
 
