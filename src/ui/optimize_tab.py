@@ -204,6 +204,14 @@ class OptimizeTabMixin:
             command=self._on_apply_opt_params,
         )
         self.opt_write_btn.pack(fill="x")
+        ctk.CTkLabel(
+            write,
+            text="写入只更新全局默认模板：已有策略腿保留各自参数，新加的腿才继承这次结果。要改某条腿，请到「交易配置」页选中该腿再调参数。",
+            font=T.FONT_SMALL,
+            text_color=T.TEXT_DIM,
+            wraplength=320,
+            justify="left",
+        ).pack(anchor="w", pady=(6, 0))
 
         # —— 参数版本回溯：只还原这一套策略的旋钮，不是整页配置存档 ——
         hist = self._card(left)
@@ -1529,6 +1537,7 @@ class OptimizeTabMixin:
                 "已切实盘" if live_switch else "已写入",
                 f"已保存{name}的参数，以及这次打分用到的开关。\n"
                 "正在用的策略、品种和周期没有改。开仓限制也没有改。\n"
+                "已有策略腿保留自己的参数；这次结果作为全局默认模板，新加的腿会继承。\n"
                 f"{preset_msg}"
                 "这一套旋钮的备份在下方「参数版本历史」。\n"
                 "若效果不好：选旧版本 →「回溯到选中版本」。"

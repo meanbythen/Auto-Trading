@@ -1,14 +1,15 @@
-"""均线波段：60/120 定方向，5/10/20 排好就开，止损跟 EMA120。"""
+"""均线波段：60/120 定方向，5/10/30 排好 + SAR 红绿点 + 乖离率过滤就开，止损跟止损均线。"""
 
 from datetime import datetime
+from unittest.mock import patch
 
 import pandas as pd
 
+import src.strategy.ema_swing as ema_mod
 from src.strategy.ema_swing import (
     EmaSwingStrategy,
     _broke_ema120,
     _fast_stacked,
-    _stop_ma_too_flat,
     parse_dir_pair,
     parse_ema_len,
     parse_sig_triple,
@@ -19,8 +20,11 @@ from src.strategy.types import PositionState, StrategyAction
 def _cfg(**box) -> dict:
     inner = {
         "flatten_at_close": False,
-        "slope_min_deg": 0.0,
-        "slope_lookback": 20,
+        # 基线关掉 SAR 和乖离率，保持既有开仓用例稳定；新条件另写用例。
+        "use_sar": False,
+        "max_entry_bias_atr": 0,
+        # 基线用 SAR 固定止损，保持既有用例不变；ATR/EMA 口径另写用例。
+        "price_stop": "sar",
         **box,
     }
     return {
@@ -67,6 +71,17 @@ def test_trail_timeframe_follows_public_stop_period() -> None:
     assert s.trail_timeframe == "5"
 
 
+def test_daily_timeframe_skips_intraday_session_checks() -> None:
+    """回测传 1d 时也要按日线处理，不能因为 00:00 被当成非交易时段。"""
+    for timeframe in ("1d", "D", "1D"):
+        cfg = _cfg()
+        cfg["strategy"]["timeframe"] = timeframe
+        s = EmaSwingStrategy(cfg)
+        now = datetime(2026, 10, 20, 0, 0)
+        assert s.in_entry_session(now, "bu2612") is True
+        assert s._too_close_to_session_close(now, "bu2612") is False
+
+
 def test_parse_sig_triple() -> None:
     assert parse_sig_triple("EMA5 / 10 / 30") == (5, 10, 30)
     assert parse_sig_triple("5/10/20") == (5, 10, 20)
@@ -86,6 +101,27 @@ def test_parse_free_ema_numbers() -> None:
     s = EmaSwingStrategy(_cfg(dir_ema_fast=21, dir_ema_slow=122, dir_ema_pair="", sig_ema_a=8, sig_ema_b=21, sig_ema_c=55))
     assert (s.fast_ma, s.slow_ma) == (21, 122)
     assert (s.sig_a, s.sig_b, s.sig_c) == (8, 21, 55)
+
+
+def test_sar_and_bias_defaults() -> None:
+    """出厂默认：SAR 开、加速 0.02/0.02/0.2，乖离率 2.5 倍 ATR、ATR 用 20 根。"""
+    cfg = _cfg()
+    box = cfg["strategy"]["ema_swing"]
+    box.pop("use_sar")
+    box.pop("max_entry_bias_atr")
+    box.pop("price_stop")
+    s = EmaSwingStrategy(cfg)
+    assert s.use_sar is True
+    assert s.max_entry_bias_atr == 2.5
+    assert s.bias_atr_period == 20
+    assert s.bias_mode == "fixed"
+    assert abs(s.bias_quantile - 0.90) < 1e-12
+    assert s.bias_quantile_window == 500
+    assert s.price_stop == "atr"
+    assert abs(s.stop_atr_mult - 2.5) < 1e-12
+    assert abs(s.sar_af_start - 0.02) < 1e-12
+    assert abs(s.sar_af_step - 0.02) < 1e-12
+    assert abs(s.sar_af_max - 0.2) < 1e-12
 
 
 def test_fast_stack_and_break() -> None:
@@ -120,7 +156,7 @@ def test_opens_long_when_fast_lines_stacked_after_golden_cross() -> None:
 def test_opens_after_gap_even_if_cross_bar_skipped() -> None:
     """
     跳空把交叉那根吃掉：前一根还没排好，下一根直接空头排列。
-    不要求抓住交叉发生的那一根，只要现在已经 5<10<20 且在 120 下面就能开空。
+    不要求抓住交叉发生的那一根，只要现在已经 5<10<20 且在分界线下面就能开空。
     """
     # 先跌出死叉和空头排列，再反弹打乱快线，再一根大阴跳空排好。
     down = [200 - i * 0.8 for i in range(150)]
@@ -141,7 +177,7 @@ def test_opens_after_gap_even_if_cross_bar_skipped() -> None:
     assert "空" in opened.reason
 
 
-def test_stop_is_ema120_and_then_follows() -> None:
+def test_stop_is_stop_ma_and_then_follows() -> None:
     closes = _steady_up()
     s = EmaSwingStrategy(_cfg())
     opened = None
@@ -163,8 +199,8 @@ def test_stop_is_ema120_and_then_follows() -> None:
     assert abs(held.stop_price - s.positions["bu2612"].trail_stop) < 1e-9
 
 
-def test_keeps_short_bias_when_price_pokes_above_ema120() -> None:
-    """死叉后大方向仍是空：价格冲上 120 也不做多。"""
+def test_keeps_short_bias_when_price_pokes_above_side_ma() -> None:
+    """死叉后大方向仍是空：价格冲上分界线也不做多。"""
     down = [200 - i * 0.7 for i in range(160)]
     bounce = [down[-1] + i * 0.4 for i in range(20)]
     closes = down + bounce
@@ -174,6 +210,294 @@ def test_keeps_short_bias_when_price_pokes_above_ema120() -> None:
         now = bars.index[-1].to_pydatetime()
         decision = s.evaluate("bu2612", bars, now=now)
         assert decision.action != StrategyAction.BUY_OPEN, decision.reason
+
+
+def test_sar_green_blocks_long() -> None:
+    """大方向多、快线排好，但 SAR 是绿点（价在线下方）时不开多。"""
+    closes = _steady_up()
+    s = EmaSwingStrategy(_cfg(use_sar=True))
+    bars = _frame(closes)
+    now = bars.index[-1].to_pydatetime()
+    green = (closes[-1] + 10.0, False)
+    with patch.object(ema_mod, "parabolic_sar_last", return_value=green):
+        decision = s.evaluate("bu2612", bars, now=now)
+    assert decision.action == StrategyAction.HOLD
+    assert "SAR" in decision.reason
+
+
+def test_sar_red_allows_long() -> None:
+    """SAR 红点（价在线下方）时，方向多 + 快线排好就按基线条件开多。"""
+    closes = _steady_up()
+    s = EmaSwingStrategy(_cfg(use_sar=True))
+    bars = _frame(closes)
+    now = bars.index[-1].to_pydatetime()
+    red = (closes[-1] - 10.0, True)
+    with patch.object(ema_mod, "parabolic_sar_last", return_value=red):
+        decision = s.evaluate("bu2612", bars, now=now)
+    assert decision.action == StrategyAction.BUY_OPEN
+    # 初始止损直接用 SAR，而不是止损均线。
+    assert abs((decision.stop_price or 0.0) - (closes[-1] - 10.0)) < 1e-9
+
+
+def test_sar_is_fixed_stop() -> None:
+    """SAR 只在开仓时定一次止损，之后不再跟着 SAR 移动。"""
+    closes = _steady_up()
+    s = EmaSwingStrategy(_cfg(use_sar=True))
+    bars = _frame(closes)
+    now = bars.index[-1].to_pydatetime()
+    red = (closes[-1] - 10.0, True)
+    with patch.object(ema_mod, "parabolic_sar_last", return_value=red):
+        opened = s.evaluate("bu2612", bars, now=now)
+    assert opened.action == StrategyAction.BUY_OPEN
+    s.on_filled("bu2612", opened.action, float(closes[-1]), 1, opened.stop_price)
+    fixed = closes[-1] - 10.0
+    assert abs(s.positions["bu2612"].initial_stop - fixed) < 1e-9
+    assert abs(s.positions["bu2612"].trail_stop - fixed) < 1e-9
+
+    later = _frame(closes + [closes[-1] + 0.6])
+    red2 = (closes[-1] - 5.0, True)
+    with patch.object(ema_mod, "parabolic_sar_last", return_value=red2):
+        held = s.evaluate("bu2612", later, now=later.index[-1].to_pydatetime())
+    assert held.action == StrategyAction.HOLD
+    assert abs(s.positions["bu2612"].trail_stop - fixed) < 1e-9
+    assert abs((held.stop_price or 0.0) - fixed) < 1e-9
+
+
+def test_price_stop_atr_sets_fixed_stop() -> None:
+    """固定止损取 ATR 时，开仓价下方 stop_atr_mult 倍 ATR 定死。"""
+    closes = _steady_up()
+    s = EmaSwingStrategy(_cfg(price_stop="atr", stop_atr_mult=2.0))
+    bars = _frame(closes)
+    decision = s.evaluate("bu2612", bars, now=bars.index[-1].to_pydatetime())
+    assert decision.action == StrategyAction.BUY_OPEN
+    atr = float(ema_mod.average_true_range(bars["high"], bars["low"], bars["close"], 20).iloc[-1])
+    assert abs((decision.stop_price or 0.0) - (closes[-1] - 2.0 * atr)) < 1e-9
+
+
+def test_fixed_stop_triggers_without_sar_flip() -> None:
+    """价格碰到开仓固定止损就平，不要求 SAR 同时翻向。"""
+    s = EmaSwingStrategy(_cfg())
+    pos = PositionState(
+        symbol="bu2612", side="long", volume=1, entry_price=150.0, initial_stop=140.0,
+        trail_stop=140.0,
+    )
+    s.positions["bu2612"] = pos
+    decision = s._manage(
+        "bu2612", pos, datetime(2026, 10, 21, 10, 0), "bar",
+        139.0, high=139.5, low=139.0, stop_line=145.0, side_ma=130.0,
+        cross_up=False, cross_down=False,
+    )
+    assert decision.action == StrategyAction.CLOSE
+    assert "固定" in decision.reason
+    assert abs((decision.stop_price or 0.0) - 140.0) < 1e-9
+
+
+def test_sar_flip_is_logical_exit() -> None:
+    """SAR 翻到持仓反方向，开仓三条件之一失效，直接平；不等固定止损。"""
+    s = EmaSwingStrategy(_cfg(use_sar=True))
+    pos = PositionState(
+        symbol="bu2612", side="long", volume=1, entry_price=150.0, initial_stop=100.0,
+        trail_stop=100.0,
+    )
+    s.positions["bu2612"] = pos
+    decision = s._manage(
+        "bu2612", pos, datetime(2026, 10, 21, 10, 0), "bar",
+        120.0, high=125.0, low=119.0, stop_line=130.0, side_ma=100.0,
+        cross_up=False, cross_down=False, stacked=True,
+        sar_now=125.0, sar_bull=False,
+    )
+    assert decision.action == StrategyAction.CLOSE
+    assert "SAR 翻绿" in decision.reason
+
+
+def test_sar_flip_ignored_when_sar_off() -> None:
+    """SAR 没启用时，SAR 翻向不参与逻辑止损。"""
+    s = EmaSwingStrategy(_cfg(use_sar=False))
+    pos = PositionState(
+        symbol="bu2612", side="long", volume=1, entry_price=150.0, initial_stop=100.0,
+        trail_stop=100.0,
+    )
+    s.positions["bu2612"] = pos
+    decision = s._manage(
+        "bu2612", pos, datetime(2026, 10, 21, 10, 0), "bar",
+        120.0, high=125.0, low=119.0, stop_line=130.0, side_ma=100.0,
+        cross_up=False, cross_down=False, stacked=True,
+        sar_now=125.0, sar_bull=False,
+    )
+    assert decision.action == StrategyAction.HOLD
+
+
+def test_logical_stop_on_signal_stack_break() -> None:
+    """短期三线排列破坏，开仓逻辑不成立，平仓。"""
+    s = EmaSwingStrategy(_cfg())
+    pos = PositionState(
+        symbol="bu2612", side="long", volume=1, entry_price=150.0, initial_stop=80.0,
+        trail_stop=80.0,
+    )
+    s.positions["bu2612"] = pos
+    decision = s._manage(
+        "bu2612", pos, datetime(2026, 10, 21, 10, 0), "bar",
+        120.0, high=121.0, low=119.0, stop_line=80.0, side_ma=80.0,
+        cross_up=False, cross_down=False, stacked=False,
+    )
+    assert decision.action == StrategyAction.CLOSE
+    assert "排列破坏" in decision.reason
+
+
+def test_logical_stop_holds_when_three_conditions_intact() -> None:
+    """交叉没反、三线仍排好、SAR 仍是红点，就继续持有。"""
+    s = EmaSwingStrategy(_cfg(use_sar=True))
+    pos = PositionState(
+        symbol="bu2612", side="long", volume=1, entry_price=150.0, initial_stop=100.0,
+        trail_stop=100.0,
+    )
+    s.positions["bu2612"] = pos
+    decision = s._manage(
+        "bu2612", pos, datetime(2026, 10, 21, 10, 0), "bar",
+        120.0, high=125.0, low=119.0, stop_line=130.0, side_ma=100.0,
+        cross_up=False, cross_down=False, stacked=True,
+        sar_now=110.0, sar_bull=True,
+    )
+    assert decision.action == StrategyAction.HOLD
+    assert abs((decision.stop_price or 0.0) - 100.0) < 1e-9
+
+
+def test_logical_stop_on_boundary_break() -> None:
+    """打开可选分界线止损后，收盘跌破多空分界线就先走；不等固定止损。"""
+    s = EmaSwingStrategy(_cfg(logical_exit_boundary=True))
+    pos = PositionState(
+        symbol="bu2612", side="long", volume=1, entry_price=150.0, initial_stop=80.0,
+        trail_stop=80.0,
+    )
+    s.positions["bu2612"] = pos
+    decision = s._manage(
+        "bu2612", pos, datetime(2026, 10, 21, 10, 0), "bar",
+        95.0, high=96.0, low=94.0, stop_line=80.0, side_ma=100.0,
+        cross_up=False, cross_down=False,
+    )
+    assert decision.action == StrategyAction.CLOSE
+    assert "分界线" in decision.reason
+
+
+def test_logical_stop_boundary_can_be_disabled() -> None:
+    """默认只认开仓三条件，收盘破分界线不单独平仓。"""
+    s = EmaSwingStrategy(_cfg(logical_exit_boundary=False))
+    pos = PositionState(
+        symbol="bu2612", side="long", volume=1, entry_price=150.0, initial_stop=80.0,
+        trail_stop=80.0,
+    )
+    s.positions["bu2612"] = pos
+    decision = s._manage(
+        "bu2612", pos, datetime(2026, 10, 21, 10, 0), "bar",
+        95.0, high=96.0, low=94.0, stop_line=80.0, side_ma=100.0,
+        cross_up=False, cross_down=False,
+    )
+    assert decision.action == StrategyAction.HOLD
+
+
+def test_logical_stop_on_direction_cross() -> None:
+    """方向均线死叉，大方向反了，平多。"""
+    s = EmaSwingStrategy(_cfg())
+    pos = PositionState(
+        symbol="bu2612", side="long", volume=1, entry_price=150.0, initial_stop=80.0,
+        trail_stop=80.0,
+    )
+    s.positions["bu2612"] = pos
+    decision = s._manage(
+        "bu2612", pos, datetime(2026, 10, 21, 10, 0), "bar",
+        120.0, high=121.0, low=119.0, stop_line=80.0, side_ma=80.0,
+        cross_up=False, cross_down=True,
+    )
+    assert decision.action == StrategyAction.CLOSE
+    assert "死叉" in decision.reason
+
+
+def test_bias_blocks_when_far_from_stop_ma() -> None:
+    """价格离止损均线超过阈值时，不追，等回调。"""
+    closes = _steady_up()
+    s = EmaSwingStrategy(_cfg(max_entry_bias_atr=2.5))
+    bars = _frame(closes)
+    decision = s.evaluate("bu2612", bars, now=bars.index[-1].to_pydatetime())
+    assert decision.action == StrategyAction.HOLD
+    assert "乖离率" in decision.reason
+
+
+def test_bias_off_does_not_block() -> None:
+    """乖离率填 0 等于关掉，同样的图可以开多。"""
+    closes = _steady_up()
+    s = EmaSwingStrategy(_cfg(max_entry_bias_atr=0))
+    bars = _frame(closes)
+    decision = s.evaluate("bu2612", bars, now=bars.index[-1].to_pydatetime())
+    assert decision.action == StrategyAction.BUY_OPEN
+
+
+def test_bias_quantile_can_be_stricter_than_fixed() -> None:
+    """历史乖离率大多在 1 倍附近时，90 分位阈值会比固定 2.5 更早拦。"""
+    closes = [100.0] * 80
+    bars = _frame(closes)
+    close_s = bars["close"]
+    ema_stop = pd.Series([99.0] * 79 + [98.0], index=bars.index)
+    s = EmaSwingStrategy(
+        _cfg(
+            max_entry_bias_atr=2.5,
+            bias_mode="quantile",
+            bias_quantile=0.90,
+            bias_quantile_window=60,
+        )
+    )
+    blocked, reason = s._bias_blocks(100.0, 98.0, bars, close_s, ema_stop)
+    assert blocked is True
+    assert "分位" in reason
+
+
+def test_bias_quantile_falls_back_with_too_few_samples() -> None:
+    """分位样本不足 50 根时，退回固定倍数，不拦 2.0 倍 ATR。"""
+    closes = [100.0] * 10
+    bars = _frame(closes)
+    close_s = bars["close"]
+    ema_stop = pd.Series([99.0] * 9 + [98.0], index=bars.index)
+    s = EmaSwingStrategy(
+        _cfg(
+            max_entry_bias_atr=2.5,
+            bias_mode="quantile",
+            bias_quantile=0.90,
+            bias_quantile_window=60,
+        )
+    )
+    blocked, _ = s._bias_blocks(100.0, 98.0, bars, close_s, ema_stop)
+    assert blocked is False
+
+
+def test_bias_quantile_clamps_to_base_range() -> None:
+    """历史乖离率很极端时，分位阈值最多放大到基准的 1.3 倍。"""
+    closes = [100.0] * 80
+    bars = _frame(closes)
+    close_s = bars["close"]
+    ema_stop = pd.Series([95.0] * 79 + [96.8], index=bars.index)
+    s = EmaSwingStrategy(
+        _cfg(
+            max_entry_bias_atr=2.5,
+            bias_mode="quantile",
+            bias_quantile=0.90,
+            bias_quantile_window=60,
+        )
+    )
+    # 历史 bias=5，90 分位也是 5；夹到 2.5*1.3=3.25，当前 3.2 不应拦。
+    blocked, _ = s._bias_blocks(100.0, 96.8, bars, close_s, ema_stop)
+    assert blocked is False
+
+
+def test_bias_skips_when_atr_is_zero() -> None:
+    """一字板 ATR=0 时算不出乖离率，不能因此拦住开仓。"""
+    closes = [100.0] * 60
+    bars = _frame(closes)
+    bars["high"] = 100.0
+    bars["low"] = 100.0
+    close_s = bars["close"]
+    ema_stop = pd.Series([90.0] * 60, index=bars.index)
+    s = EmaSwingStrategy(_cfg(max_entry_bias_atr=2.5))
+    blocked, _ = s._bias_blocks(100.0, 90.0, bars, close_s, ema_stop)
+    assert blocked is False
 
 
 def _commodity_sessions() -> list[list[str]]:
@@ -279,28 +603,32 @@ def test_lunch_break_is_not_session_close() -> None:
     assert opened is not None
 
 
-def test_side_stop_slope_can_be_different_lines() -> None:
-    """多空分界线、止损、倾角可以不是同一根均线。"""
-    s = EmaSwingStrategy(_cfg(side_ema=60, stop_ema=120, slope_ema=60))
+def test_side_and_stop_can_be_different_lines() -> None:
+    """多空分界线、止损可以不是同一根均线。"""
+    s = EmaSwingStrategy(_cfg(side_ema=60, stop_ema=120))
     assert s.side_ema == 60
     assert s.stop_ema == 120
-    assert s.slope_ema == 60
 
 
-def test_old_stop_ema_only_config_keeps_three_in_sync() -> None:
-    """旧配置只写了止损均线时，多空分界线和倾角先跟它，行为跟拆开前一样。"""
+def test_old_stop_ema_only_config_keeps_side_synced() -> None:
+    """旧配置只写了止损均线时，多空分界线先跟它，行为跟拆开前一样。"""
     from src.strategy.factory import create_strategy, sanitize_strategy_config
 
     cfg = _cfg()
-    cfg["strategy"]["ema_swing"] = {"stop_ema": 60, "flatten_at_close": False, "slope_min_deg": 0}
+    cfg["strategy"]["ema_swing"] = {
+        "stop_ema": 60,
+        "flatten_at_close": False,
+        "use_sar": False,
+        "max_entry_bias_atr": 0,
+    }
     sanitize_strategy_config(cfg)
     box = cfg["strategy"]["ema_swing"]
     assert box["side_ema"] == 60
-    assert box["slope_ema"] == 60
+    # 旧斜率键必须被清掉，避免以为还在生效。
+    assert "slope_ema" not in box
     s = create_strategy(cfg)
     assert s.side_ema == 60
     assert s.stop_ema == 60
-    assert s.slope_ema == 60
 
 
 def test_ignores_root_flatten_switch() -> None:
@@ -315,52 +643,14 @@ def test_create_via_factory() -> None:
     s = create_strategy(_cfg())
     assert isinstance(s, EmaSwingStrategy)
     assert not hasattr(s, "cluster_width")
-    assert s.slope_min_deg == 0.0
 
 
-def test_slope_exit_off_keeps_position_when_flat() -> None:
-    """开关关掉时，倾角不够只拦新开仓，已有多单继续拿。"""
+def test_rollover_carry_opens_when_conditions_hold() -> None:
+    """换月移仓仍要三线排列和方向、分界线一致；满足就开。"""
     closes = _steady_up()
-    s = EmaSwingStrategy(_cfg(slope_min_deg=80.0, slope_exit=False))
-    s.positions["bu2612"] = PositionState(
-        symbol="bu2612",
-        side="long",
-        volume=1,
-        entry_price=150,
-        initial_stop=140,
-        trail_stop=140,
-    )
-    bars = _frame(closes)
-    held = s.evaluate("bu2612", bars, now=bars.index[-1].to_pydatetime())
-    assert held.action != StrategyAction.CLOSE or "倾角" not in held.reason
-
-
-def test_slope_exit_on_closes_when_flat() -> None:
-    """开关打开且倾角门槛很高时，已有仓因为倾角不够而平，不反手。"""
-    closes = _steady_up()
-    s = EmaSwingStrategy(_cfg(slope_min_deg=80.0, slope_exit=True))
-    s.positions["bu2612"] = PositionState(
-        symbol="bu2612",
-        side="long",
-        volume=1,
-        entry_price=150,
-        initial_stop=140,
-        trail_stop=140,
-    )
-    bars = _frame(closes)
-    decision = s.evaluate("bu2612", bars, now=bars.index[-1].to_pydatetime())
-    assert decision.action == StrategyAction.CLOSE
-    assert "倾角" in decision.reason
-
-
-def test_rollover_carry_opens_even_when_slope_blocks() -> None:
-    """换月移仓不再等倾角和三线。倾角门槛很高时，普通开仓不开，移仓仍开。"""
-    closes = _steady_up()
-    s = EmaSwingStrategy(_cfg(slope_min_deg=80.0, slope_lookback=20))
+    s = EmaSwingStrategy(_cfg())
     bars = _frame(closes)
     now = bars.index[-1].to_pydatetime()
-    blocked = s.evaluate("bu2612", bars, now=now)
-    assert blocked.action == StrategyAction.HOLD
     s.set_rollover_carry("long", 1)
     opened = s.evaluate("bu2612", bars, now=now)
     assert opened.action == StrategyAction.BUY_OPEN
@@ -368,123 +658,16 @@ def test_rollover_carry_opens_even_when_slope_blocks() -> None:
     assert opened.meta.get("rollover_carry") is True
 
 
-def test_blocks_open_when_ema120_flat() -> None:
-    """门槛填很大时，黄线再怎么斜也不够，不开仓。"""
-    closes = _steady_up()
-    s = EmaSwingStrategy(_cfg(slope_min_deg=80.0, slope_lookback=20))
-    for i in range(122, len(closes)):
-        bars = _frame(closes[: i + 1])
-        now = bars.index[-1].to_pydatetime()
-        decision = s.evaluate("bu2612", bars, now=now)
-        assert decision.action != StrategyAction.BUY_OPEN, decision.reason
-        assert decision.action != StrategyAction.SELL_OPEN, decision.reason
-
-
-def test_slope_method_switch() -> None:
-    """默认用回归；填 diff 回旧口径；填错也退回回归。"""
-    assert EmaSwingStrategy(_cfg()).slope_method == "reg"
-    assert EmaSwingStrategy(_cfg(slope_method="diff")).slope_method == "diff"
-    assert EmaSwingStrategy(_cfg(slope_method="DIFF")).slope_method == "diff"
-    assert EmaSwingStrategy(_cfg(slope_method="other")).slope_method == "reg"
-
-
-def test_slope_reg_ignores_last_bar_spike() -> None:
-    """EMA 前 40 根走平、最后一根突然抬高：首尾差会误判成陡峭，回归不会。"""
-    frame = _frame([100.0] * 41)
-    ema = pd.Series([100.0] * 40 + [120.0], index=frame.index)
-    blocked_diff, _ = _stop_ma_too_flat(
-        "long", ema, frame, frame["close"], lookback=20, min_deg=15.0, period=120, method="diff"
-    )
-    blocked_reg, _ = _stop_ma_too_flat(
-        "long", ema, frame, frame["close"], lookback=20, min_deg=15.0, period=120, method="reg"
-    )
-    assert blocked_diff is False
-    assert blocked_reg is True
-
-
-def test_slope_reg_passes_steady_rise() -> None:
-    """均线稳定上行时，回归口径也要放行。"""
-    frame = _frame([100.0] * 41)
-    ema = pd.Series([100.0 + i for i in range(41)], index=frame.index)
-    for method in ("reg", "diff"):
-        blocked, msg = _stop_ma_too_flat(
-            "long", ema, frame, frame["close"], lookback=20, min_deg=3.0, period=120, method=method
-        )
-        assert blocked is False, msg
-
-
-def test_slope_t_gate_parsing() -> None:
-    """t 值下限只从配置读，负数按绝对值，填错退回 0（关）。"""
-    assert EmaSwingStrategy(_cfg()).slope_min_t == 0.0
-    assert EmaSwingStrategy(_cfg(slope_min_t="2.1")).slope_min_t == 2.1
-    assert EmaSwingStrategy(_cfg(slope_min_t=-2.0)).slope_min_t == 2.0
-    assert EmaSwingStrategy(_cfg(slope_min_t="abc")).slope_min_t == 0.0
-
-
-def test_slope_t_gate_blocks_noisy_angle() -> None:
-    """角度够陡但均线锯齿太多、t 值很低时，按震荡拦下。"""
-    frame = _frame([100.0] * 41)
-    ema = pd.Series([100 + i * 0.05 + (3.0 if i % 2 == 0 else -3.0) for i in range(41)], index=frame.index)
-    angle_only, _ = _stop_ma_too_flat(
-        "long", ema, frame, frame["close"], lookback=20, min_deg=1.0, period=120
-    )
-    assert angle_only is False
-    blocked, msg = _stop_ma_too_flat(
-        "long", ema, frame, frame["close"], lookback=20, min_deg=1.0, period=120, min_t=2.0
-    )
-    assert blocked is True
-    assert "t 值" in msg
-
-
-def test_slope_t_gate_passes_clean_rise() -> None:
-    """干净直线上涨时 t 值很大，角度和 t 值两道门都放行。"""
-    frame = _frame([100.0] * 41)
-    ema = pd.Series([100.0 + i for i in range(41)], index=frame.index)
-    blocked, msg = _stop_ma_too_flat(
-        "long", ema, frame, frame["close"], lookback=20, min_deg=3.0, period=120, min_t=2.1
-    )
-    assert blocked is False, msg
-    assert "t 值" in msg
-
-
-def test_slope_t_gate_blocks_diff_method() -> None:
-    """diff 口径没有 t 值；开了 t 值下限就不放行，提示算不出。"""
-    frame = _frame([100.0] * 41)
-    ema = pd.Series([100.0 + i for i in range(41)], index=frame.index)
-    blocked, msg = _stop_ma_too_flat(
-        "long", ema, frame, frame["close"], lookback=20, min_deg=3.0, period=120,
-        method="diff", min_t=2.1,
-    )
-    assert blocked is True
-    assert "算不出" in msg
-
-
-def test_slope_t_gate_alone_blocks_entry() -> None:
-    """角度门槛关掉、只开 t 值门槛，也能拦住开仓（说明真接进了开仓判定）。"""
-    closes = _steady_up()
-    s = EmaSwingStrategy(_cfg(slope_min_deg=0.0, slope_min_t=1e6))
-    saw_t_reason = False
-    for i in range(122, len(closes)):
-        bars = _frame(closes[: i + 1])
-        decision = s.evaluate("bu2612", bars, now=bars.index[-1].to_pydatetime())
-        assert decision.action not in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN), decision.reason
-        if "t 值" in decision.reason:
-            saw_t_reason = True
-    assert saw_t_reason
-
-
-def test_slope_t_gate_default_off_keeps_old_entry() -> None:
-    """出厂 t 值门槛为 0，和原来一样能开多。"""
-    closes = _steady_up()
-    s = EmaSwingStrategy(_cfg(slope_min_t=0.0))
-    opened = None
-    for i in range(122, len(closes)):
-        bars = _frame(closes[: i + 1])
-        decision = s.evaluate("bu2612", bars, now=bars.index[-1].to_pydatetime())
-        if decision.action == StrategyAction.BUY_OPEN:
-            opened = decision
-            break
-    assert opened is not None
+def test_rollover_carry_cancels_when_stack_breaks() -> None:
+    """三线排列已经破坏时，不再按移仓硬开，改回普通开仓流程。"""
+    closes = _steady_up() + [185.0 - 2.0 * i for i in range(1, 11)]
+    s = EmaSwingStrategy(_cfg())
+    bars = _frame(closes)
+    now = bars.index[-1].to_pydatetime()
+    s.set_rollover_carry("long", 1)
+    decision = s.evaluate("bu2612", bars, now=now)
+    assert s._carry_side is None
+    assert decision.action == StrategyAction.HOLD
 
 
 def test_old_macd_engine_still_falls_back() -> None:
@@ -512,7 +695,6 @@ def test_death_cross_flattens_long() -> None:
     now = bars.index[-1].to_pydatetime()
     decision = s.evaluate("bu2612", bars, now=now)
     assert decision.action == StrategyAction.CLOSE
-    assert "EMA120" in decision.reason or "死叉" in decision.reason or "反了" in decision.reason
 
 
 def test_optimizer_accepts_free_ema_numbers() -> None:
@@ -527,7 +709,9 @@ def test_optimizer_accepts_free_ema_numbers() -> None:
             "sig_ema_triple": "8/21/55",
             "side_ema": "EMA(60)",
             "stop_ema": 90,
-            "slope_ema": "45",
+            "use_sar": False,
+            "max_entry_bias_atr": 3.5,
+            "bias_atr_period": 20,
         },
         "ema_swing",
     )
@@ -539,8 +723,10 @@ def test_optimizer_accepts_free_ema_numbers() -> None:
     assert box["sig_ema_c"] == 55
     assert box["side_ema"] == 60
     assert box["stop_ema"] == 90
-    assert box["slope_ema"] == 45
+    assert box["use_sar"] is False
+    assert box["max_entry_bias_atr"] == 3.5
     s = EmaSwingStrategy(out)
     assert (s.fast_ma, s.slow_ma) == (21, 122)
     assert (s.sig_a, s.sig_b, s.sig_c) == (8, 21, 55)
     assert s.side_ema == 60
+    assert s.use_sar is False

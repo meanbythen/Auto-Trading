@@ -583,6 +583,52 @@ class CtaFactorStrategy(TrendStrategyBase):
         pos.trail_stop = stop
         return stop
 
+    def adopt_position(
+        self,
+        symbol: str,
+        side: str,
+        volume: int,
+        entry_price: float,
+        *,
+        bars: pd.DataFrame | None = None,
+        trail_bars: pd.DataFrame | None = None,
+        trend_bars: pd.DataFrame | None = None,
+        current_price: float = 0.0,
+    ) -> float:
+        """接管柜台仓：按 2×ATR 放止损，取开仓价/现价更差的一侧。"""
+        super().adopt_position(
+            symbol,
+            side,
+            volume,
+            entry_price,
+            bars=bars,
+            trail_bars=trail_bars,
+            trend_bars=trend_bars,
+            current_price=current_price,
+        )
+        pos = self.positions.get(symbol)
+        if pos is None or pos.side == "flat" or bars is None or len(bars) < 2:
+            return 0.0
+        high = pd.to_numeric(bars["high"], errors="coerce")
+        low = pd.to_numeric(bars["low"], errors="coerce")
+        close = pd.to_numeric(bars["close"], errors="coerce")
+        atr_s = average_true_range(high, low, close, self.atr_period).dropna()
+        atr = float(atr_s.iloc[-1]) if len(atr_s) else 0.0
+        if atr <= 0:
+            return 0.0
+        pad = self.atr_stop_mult * atr
+        entry = float(entry_price)
+        current = float(current_price or entry)
+        if side == "long":
+            raw = min(entry, current) - pad
+        else:
+            raw = max(entry, current) + pad
+        stop = self._safe_adopt_stop(side, raw, current_price, atr)
+        pos.initial_stop = stop
+        pos.trail_stop = stop
+        pos.trail_armed = True
+        return stop
+
     def evaluate(
         self,
         symbol: str,

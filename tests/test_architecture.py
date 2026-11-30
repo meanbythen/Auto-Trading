@@ -26,6 +26,7 @@ ALLOWED_CYCLES = {
             "src.export.cta_decay",
             "src.strategy.engine_labels",
             "src.strategy.factory",
+            "src.strategy.leg_config",
             "src.strategy.multi_factor",
             "src.strategy.rule_dsl",
             "src.trader.ctp_fronts",
@@ -184,7 +185,7 @@ def _runtime_write_hits(path: Path) -> list[str]:
 
 def test_ui_has_no_direct_runtime_writes() -> None:
     problems: list[str] = []
-    for path in (SRC / "ui").rglob("*.py"):
+    for path in [*(SRC / "ui").rglob("*.py"), *(SRC / "qt_ui").rglob("*.py")]:
         problems.extend(_runtime_write_hits(path))
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):

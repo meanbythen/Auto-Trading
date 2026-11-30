@@ -40,7 +40,12 @@ class BacktestLimits:
     这样和实盘一致，夜盘跨过零点也不会把当日计数清掉。
     """
 
-    def __init__(self, cfg: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        cfg: dict[str, Any],
+        *,
+        kelly_seed: list[dict[str, Any]] | None = None,
+    ) -> None:
         from src.risk.guardian import RiskGuardian
         from src.risk.sizing import PositionSizer
 
@@ -76,7 +81,8 @@ class BacktestLimits:
         self.closed_pnls: list[float] = []
         self.closed_ats: list[datetime] = []
         # 和实盘 matched_closes 同构的净平仓样本；空列表也代表本回测真实零样本。
-        self.kelly_rows: list[dict[str, Any]] = []
+        # 换月分段时由上一段传入，凯利不会每段从零开始。
+        self.kelly_rows: list[dict[str, Any]] = list(kelly_seed or [])
         # 账户权益最高点，给回撤减仓用。开跑时用初始资金垫上。
         self.start_capital: float = float(self.sizer.capital)
         self.equity: float = 0.0

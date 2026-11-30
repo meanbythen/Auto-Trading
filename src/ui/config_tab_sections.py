@@ -17,12 +17,11 @@ if TYPE_CHECKING:
 
 def build_entry_stop_sections(app: AutoTradingApp, scroll: ctk.CTkFrame) -> None:
     """所有策略共用的开仓与止损设置。"""
-    # —— 开仓设置（所有策略共用）：信号周期定开仓用哪根K线；触发方式定收不收线就进 ——
+    # —— 开仓设置（所有策略共用）：触发方式定收不收线就进；周期在策略腿里各自设 ——
     app._section(scroll, "开仓设置（所有策略共用）")
     box_entry = app._card(scroll)
     from src.strategy.types import ENTRY_MODE_LABELS
 
-    app._timeframe_row(box_entry, "信号周期", app.tf_var, app.tf_custom_var, width=160)
     choice_row(
         app,
         box_entry,
@@ -156,7 +155,6 @@ def build_entry_stop_sections(app: AutoTradingApp, scroll: ctk.CTkFrame) -> None
     from src.strategy.types import STOP_MODE_LABELS
     from src.strategy.generic_stop import GENERIC_STOP_LABELS
 
-    app._timeframe_row(stop_left, "止损周期", app.trail_var, app.trail_custom_var, width=160)
     choice_row(
         app,
         stop_left,
@@ -204,11 +202,13 @@ def clear_leg_rows(app: AutoTradingApp) -> None:
             except Exception:  # noqa: BLE001
                 pass
     app._leg_rows = []
+    app._active_leg_record = None
 
 
 def remove_leg_row(app: AutoTradingApp, record: dict) -> None:
-    """点「移出」时只删这一行，不影响其他腿。"""
+    """点「移出」时只删这一行；删的是正在编辑的那条就改选下一条。"""
     rows = getattr(app, "_leg_rows", [])
+    was_active = record is getattr(app, "_active_leg_record", None)
     if record in rows:
         rows.remove(record)
     frame = record.get("frame")
@@ -217,6 +217,11 @@ def remove_leg_row(app: AutoTradingApp, record: dict) -> None:
             frame.destroy()
         except Exception:  # noqa: BLE001
             pass
+    if was_active:
+        app._active_leg_record = None
+        if rows:
+            app._select_leg_row(rows[0])
+    app._sync_watch_from_legs()
 
 
 def add_leg_row(
@@ -225,8 +230,10 @@ def add_leg_row(
     engine: str = "",
     timeframe: str = "",
     trail_timeframe: str = "",
+    params: dict | None = None,
+    modules: dict | None = None,
 ) -> None:
-    """加一行策略腿：合约 + 策略 + 信号周期 + 止损周期。"""
+    """加一行策略腿：合约 + 策略 + 信号周期 + 止损周期；点「参数」编辑这条腿的策略。"""
     host = getattr(app, "_leg_rows_host", None)
     if host is None:
         return
@@ -254,7 +261,11 @@ def add_leg_row(
 
     row = ctk.CTkFrame(host, fg_color="transparent")
     row.pack(fill="x", pady=2, padx=4)
-    record: dict[str, object] = {"frame": row}
+    record: dict[str, object] = {
+        "frame": row,
+        "params": dict(params or {}),
+        "modules": dict(modules or {}),
+    }
 
     symbol_var = ctk.StringVar(value=symbol)
     ctk.CTkEntry(
@@ -271,6 +282,7 @@ def add_leg_row(
     engine_var = ctk.StringVar(value=engine or choices[0])
     app._option(row, engine_var, choices, width=160).pack(side="left", padx=(0, 6))
     record["engine_var"] = engine_var
+    engine_var.trace_add("write", lambda *_a: app._on_leg_engine_changed(record))
 
     tf_var = ctk.StringVar(value=tf_label)
     tf_custom_var = ctk.StringVar(value=tf_custom)
@@ -304,6 +316,15 @@ def add_leg_row(
 
     ctk.CTkButton(
         row,
+        text="参数",
+        width=56,
+        fg_color=T.ACCENT,
+        hover_color=T.ACCENT_HOVER,
+        text_color=T.ACCENT_ON,
+        command=lambda: app._select_leg_row(record),
+    ).pack(side="left", padx=(0, 6))
+    ctk.CTkButton(
+        row,
         text="移出",
         width=56,
         fg_color=T.BG_PANEL,
@@ -316,27 +337,40 @@ def add_leg_row(
     app._leg_rows.append(record)
 
 
+def add_leg_and_select(app: AutoTradingApp) -> None:
+    """新增一条腿并立刻选中：参数取全局模板，策略/周期沿用当前选中的腿。"""
+    from src.strategy.leg_config import snapshot_leg_params
+
+    rows = getattr(app, "_leg_rows", [])
+    before = len(rows)
+    engine = ""
+    if isinstance(getattr(app, "_active_leg_record", None), dict):
+        engine = str(app._active_leg_record["engine_var"].get())
+    add_leg_row(
+        app,
+        engine=engine or app.engine_var.get(),
+        params=snapshot_leg_params(app.cfg.get("strategy") or {}),
+        modules={},
+    )
+    if len(rows) > before:
+        app._sync_watch_from_legs()
+        app._select_leg_row(rows[-1])
+
+
 def build_multi_symbol_section(
     app: AutoTradingApp,
     scroll: ctk.CTkFrame,
     engine_choices: list[str],
 ) -> None:
-    """多品种实盘开关、白名单与逐腿策略/周期。"""
-    app._section(scroll, "多品种策略腿（实盘 + 组合回测）")
+    """多品种运行：腿数自动判定单/多品种，这里只留真实账户放行和扫描间隔。"""
+    app._section(scroll, "多品种运行（按策略腿自动判定）")
     card = app._card(scroll)
-    switch_row(
-        app,
-        card,
-        "启用多品种实盘",
-        app.ms_enabled_var,
-        hint="开=按下面的腿扫描下单；关=只做当前选中品种。CTP 只支持单品种时必须关",
-    )
     switch_row(
         app,
         card,
         "真实账户放行",
         app.ms_allow_live_var,
-        hint="真实账户要多品种，再开这一道；仿真账户不用。关掉时真实账户自动退回单品种",
+        hint="2 条及以上策略腿就是多品种；真实账户再开这一道，仿真账户不用",
     )
     param_entry(
         app,
@@ -345,61 +379,11 @@ def build_multi_symbol_section(
         app.ms_interval_var,
         hint="多品种轮询间隔，5~600 秒，默认 15",
     )
-    switch_row(
-        app,
-        card,
-        "按策略腿分策略/周期",
-        app.legs_enabled_var,
-        hint="开=每条腿各用自己的策略和周期；关=所有品种共用上面的全局策略/周期",
-    )
-
-    head = ctk.CTkFrame(card, fg_color="transparent")
-    head.pack(fill="x", padx=4, pady=(8, 2))
-    for text, width in (
-        ("合约", 110),
-        ("策略", 160),
-        ("信号周期", 90),
-        ("自定义", 52),
-        ("止损周期", 90),
-        ("自定义", 52),
-        ("", 56),
-    ):
-        ctk.CTkLabel(
-            head,
-            text=text,
-            font=T.FONT_SMALL,
-            text_color=T.TEXT_DIM,
-            width=width,
-            anchor="w",
-        ).pack(side="left", padx=(0, 6))
-
-    host = ctk.CTkFrame(card, fg_color="transparent")
-    host.pack(fill="x")
-    app._leg_rows_host = host
-    app._leg_engine_choices = list(engine_choices)
-    app._leg_rows = []
-    from src.backtest.portfolio import parse_legs
-
-    for leg in parse_legs(app.cfg):
-        add_leg_row(app, leg["symbol"], leg["engine"], leg["timeframe"], leg["trail_timeframe"])
-
-    ctk.CTkButton(
-        card,
-        text="＋ 添加一条腿",
-        width=130,
-        fg_color=T.BG_PANEL,
-        hover_color=T.ACCENT_HOVER,
-        border_width=1,
-        border_color=T.BORDER,
-        text_color=T.TEXT,
-        command=lambda: add_leg_row(app, engine=app.engine_var.get()),
-    ).pack(anchor="w", padx=4, pady=(8, 2))
     ctk.CTkLabel(
         card,
         text=(
-            "腿里的合约必须先在「关注品种」里；同一合约只能出现一次。\n"
-            "白名单按腿里的合约自动生成，保存时写回 live.multi_symbol.symbols。\n"
-            "关掉「按策略腿分策略/周期」后不写 strategy.legs，所有品种回到全局策略与周期。"
+            "1 条腿=单品种，2 条及以上=多品种；不再单独开关。\n"
+            "真实账户未放行时自动退回单品种，跑 trade.symbol 命中的那条腿。"
         ),
         font=T.FONT_SMALL,
         text_color=T.TEXT_DIM,

@@ -482,7 +482,22 @@ def _parabolic_sar_state(
     af_step: float = 0.02,
     af_max: float = 0.2,
 ) -> tuple[np.ndarray, bool, float, float]:
-    """算完整段 SAR，并带回最后一根之后的状态（供推算下一根的止损位）。"""
+    """算完整段 SAR，并带回最后一根之后的状态（供推算下一根的止损位）。
+
+    口径按同花顺内置 SAR（2026-11-30 夜盘燃油 15 分钟逐根核对）：
+    1) SAR = 上一根 SAR + AF × (上一根极值 − 上一根 SAR)；
+       多头极值取上一根最高价，空头取上一根最低价；
+    2) AF 每根递增一个步长（不是只在创新高/新低时递增），上限 af_max；
+    3) 修正：多头不高于本根和前一根的最低价、且不低于上一根 SAR；
+       空头不低于本根和前一根的最高价、且不高于上一根 SAR；
+    4) 本根最低价跌破 SAR（空头为本根最高价涨过 SAR）就翻向：
+       多头翻空时 SAR 停在上一段的高点 EP；这个高点就是前一根创的，直接取 EP，
+       否则从 EP 往下再走一个起始步长。空头翻多时取本根与前一根最低价的低者。
+
+    与通达信内置 SAR 的差异：通达信用「本段最低/最高点」做极值、且只在创新极值时
+    加速；同花顺用「上一根最低/最高价」并把 AF 每根递增。连续同向时两者会逐根
+    拉开（燃油 15 分钟 21:45 起每根差 1～20 点），必须按同花顺口径才能对上。
+    """
     n = len(high)
     if n == 0:
         return np.zeros(0, dtype=float), True, af_start, 0.0
@@ -490,39 +505,48 @@ def _parabolic_sar_state(
     sar = np.zeros(n, dtype=float)
     bull = True
     af = af_start
-    ep = float(high.iloc[0])  # 极值点
+    trend_extreme = float(high.iloc[0])  # 本段最高/最低点，翻向时用来定 SAR
     sar[0] = float(low.iloc[0])
 
     for i in range(1, n):
-        prev_sar = sar[i - 1]
+        hi = float(high.iloc[i])
+        lo = float(low.iloc[i])
+        prev_hi = float(high.iloc[i - 1])
+        prev_lo = float(low.iloc[i - 1])
         if bull:
-            sar[i] = prev_sar + af * (ep - prev_sar)
-            # SAR 不能高于前两根最低价
-            sar[i] = min(sar[i], float(low.iloc[i - 1]), float(low.iloc[max(0, i - 2)]))
-            if float(low.iloc[i]) < sar[i]:
-                # 翻空
-                bull = False
-                sar[i] = ep
-                ep = float(low.iloc[i])
-                af = af_start
-            else:
-                if float(high.iloc[i]) > ep:
-                    ep = float(high.iloc[i])
-                    af = min(af + af_step, af_max)
+            trend_extreme = max(trend_extreme, hi)
         else:
-            sar[i] = prev_sar + af * (ep - prev_sar)
-            sar[i] = max(sar[i], float(high.iloc[i - 1]), float(high.iloc[max(0, i - 2)]))
-            if float(high.iloc[i]) > sar[i]:
-                bull = True
-                sar[i] = ep
-                ep = float(high.iloc[i])
-                af = af_start
-            else:
-                if float(low.iloc[i]) < ep:
-                    ep = float(low.iloc[i])
-                    af = min(af + af_step, af_max)
+            trend_extreme = min(trend_extreme, lo)
 
-    return sar, bull, af, ep
+        prev_sar = sar[i - 1]
+        reference = prev_hi if bull else prev_lo
+        value = prev_sar + af * (reference - prev_sar)
+        if bull:
+            value = max(prev_sar, min(value, lo, prev_lo))
+        else:
+            value = min(prev_sar, max(value, hi, prev_hi))
+
+        flipped = False
+        if bull and lo < value:
+            # 翻空：SAR 停在上一段的高点；高点不是前一根创的，再往下走一个起始步长。
+            bull = False
+            peak = trend_extreme
+            value = peak if prev_hi == peak else peak + af_start * (lo - peak)
+            trend_extreme = lo
+            af = af_start
+            flipped = True
+        elif not bull and hi > value:
+            # 翻多：SAR 取本根与前一根最低价的低者。
+            bull = True
+            value = min(lo, prev_lo)
+            trend_extreme = hi
+            af = af_start
+            flipped = True
+        sar[i] = value
+        if not flipped:
+            af = min(af + af_step, af_max)
+
+    return sar, bull, af, trend_extreme
 
 
 def parabolic_sar(
@@ -547,6 +571,30 @@ def parabolic_sar(
     return pd.Series(sar, index=high.index, name="sar")
 
 
+def parabolic_sar_last(
+    high: pd.Series,
+    low: pd.Series,
+    *,
+    af_start: float = 0.02,
+    af_step: float = 0.02,
+    af_max: float = 0.2,
+) -> tuple[float, bool] | None:
+    """最后一根的 SAR 值和方向（True=多头/红点，False=空头/绿点）。
+
+    方向取 SAR 自己的多空状态，不是「收盘价在 SAR 上下」：翻向那根收盘价可能
+    还在翻转后的 SAR 另一侧，用收盘价比会把红绿点判反。
+    """
+    if len(high) == 0:
+        return None
+    sar, bull, _, _ = _parabolic_sar_state(
+        high, low, af_start=af_start, af_step=af_step, af_max=af_max
+    )
+    value = float(sar[-1])
+    if not np.isfinite(value):
+        return None
+    return value, bull
+
+
 def parabolic_sar_next_state(
     high: pd.Series,
     low: pd.Series,
@@ -556,25 +604,19 @@ def parabolic_sar_next_state(
     af_max: float = 0.2,
 ) -> tuple[float, bool] | None:
     """
-    下一根K线的 SAR 价位和方向（True=多头 SAR 在价格下方，False=空头 SAR 在价格上方）。
+    下一根K线的 SAR 翻向价位和方向（True=多头 SAR 在价格下方，False=空头 SAR 在价格上方）。
 
-    只用已经收盘的这些K线推。SAR 是逐根判的：下一根的高（空头）或低（多头）
-    越过这条线就翻向。这条线比「最后一根的 SAR 值」更贴近实际——最后一根的
-    SAR 只管它自己，下一根还要沿趋势再走一步，并且不能越过前两根的极值。
-    通用止损用这条线判，才不会差一跳把翻向漏掉。
+    按通达信/同花顺的口径，本根 SAR 已经用本根的高低点修正过：
+    多头 SAR 不高于本根最低价，空头 SAR 不低于本根最高价。所以下一根只有
+    「最低价跌破最后一根 SAR」（空头为「最高价涨过最后一根 SAR」）才会翻向，
+    翻向价位就是最后一根 SAR 本身，不用再沿趋势外推一步。
     """
     if len(high) == 0:
         return None
-    sar, bull, af, ep = _parabolic_sar_state(
+    sar, bull, _, _ = _parabolic_sar_state(
         high, low, af_start=af_start, af_step=af_step, af_max=af_max
     )
-    prev_sar = float(sar[-1])
-    raw = prev_sar + af * (ep - prev_sar)
-    if bull:
-        level = min(raw, float(low.iloc[-1]), float(low.iloc[max(0, len(high) - 2)]))
-    else:
-        level = max(raw, float(high.iloc[-1]), float(high.iloc[max(0, len(high) - 2)]))
-    return float(level), bull
+    return float(sar[-1]), bull
 
 
 def parabolic_sar_next_level(

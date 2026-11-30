@@ -121,16 +121,25 @@ ENGINE_SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "sig_ema_triple": "5/10/30",
         "stop_ema": 120,
         "side_ema": 120,
-        "slope_ema": 120,
-        "slope_min_deg": 3.0,
-        "slope_min_t": 0.0,
-        "slope_adaptive": False,
-        "slope_adaptive_quantile": 0.8,
-        "slope_adaptive_window": 500,
-        "slope_adaptive_daily": True,
-        "slope_lookback": 20,
-        "slope_method": "reg",
-        "slope_exit": False,
+        # SAR 红绿点确认：做多要红点（价在 SAR 上方），做空要绿点。
+        "use_sar": True,
+        "sar_af_start": 0.02,
+        "sar_af_step": 0.02,
+        "sar_af_max": 0.2,
+        # 乖离率过滤：价格离止损均线超过这么多倍 ATR 就不追，等回调。0=关。
+        "max_entry_bias_atr": 2.5,
+        "bias_atr_period": 20,
+        # fixed=开仓固定止损；trail=旧移动止损（仅对照，不进界面）。
+        "stop_style": "fixed",
+        # 固定价格止损取哪条线：atr=开仓价±倍数ATR；sar=开仓 SAR。
+        "price_stop": "atr",
+        "stop_atr_mult": 2.5,
+        # 逻辑止损=开仓三条件任一失效；分界线只做开仓把关，打开后额外按收盘破线离场。
+        "logical_exit_boundary": False,
+        # fixed=固定倍数；quantile=最近窗口 |bias| 的历史分位。
+        "bias_mode": "fixed",
+        "bias_quantile": 0.90,
+        "bias_quantile_window": 500,
         "no_open_before_close_min": 30,
         "flatten_at_close": False,
     },

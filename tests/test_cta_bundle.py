@@ -292,6 +292,38 @@ def test_cta_gate_gray_tightens_size() -> None:
     assert off.ok and not off.gray
 
 
+def test_cta_gate_strong_adx_exempts_low_atr() -> None:
+    from src.strategy.cta_filter import CtaFilterParams, gate_from_values
+
+    p = CtaFilterParams(adx_exempt=30.0)
+    exempt = gate_from_values(37.0, 0.02, p)
+    assert exempt.ok
+    assert "豁免" in exempt.reason
+    assert not gate_from_values(28.0, 0.02, p).ok
+    assert not gate_from_values(37.0, 0.02, CtaFilterParams()).ok
+
+
+def test_cta_gate_exempt_floor_still_blocks() -> None:
+    from src.strategy.cta_filter import CtaFilterParams, gate_from_values
+
+    p = CtaFilterParams(adx_exempt=30.0, adx_exempt_atr_floor=0.03)
+    blocked = gate_from_values(37.0, 0.02, p)
+    assert not blocked.ok
+    assert "ATR处于" in blocked.reason
+    assert gate_from_values(37.0, 0.05, p).ok
+
+
+def test_cta_filter_from_box_reads_exemption() -> None:
+    from src.strategy.cta_filter import CtaFilterParams
+
+    p = CtaFilterParams.from_box(
+        {"cta_filter": {"adx_exempt": 30, "adx_exempt_atr_floor": 0.03}}
+    )
+    assert p.adx_exempt == 30.0
+    assert p.adx_exempt_atr_floor == 0.03
+    assert p.to_dict()["adx_exempt"] == 30.0
+
+
 def test_weighted_gray_needs_higher_score(monkeypatch) -> None:
     from src.strategy.cta_filter import CtaGate
 

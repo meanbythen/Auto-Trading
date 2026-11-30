@@ -145,6 +145,30 @@ def test_adx_groups_split_trend_and_range() -> None:
     assert report.metrics["range_share"] > 0
 
 
+def test_range_group_profit_is_watch_not_reject() -> None:
+    """震荡组占比高且赚钱：只提醒复核（ADX 可能误判），不再直接淘汰。"""
+    trades = [_trade(10, i, adx=10) for i in range(1, 31)]
+    trades += [_trade(-5, i, adx=10) for i in range(31, 33)]
+    trades += [_trade(10, i, adx=30) for i in range(33, 51)]
+    report = evaluate_backtest(_Result(trades))
+    check = next(c for c in report.checks if c.key == "range_group")
+    assert check.status == "watch"
+    assert "不直接淘汰" in check.note
+    assert report.conclusion != "reject"
+
+
+def test_range_group_small_sample_not_red_line() -> None:
+    """震荡组笔数不足门槛时，即使赚钱也只观察，不判红线。"""
+    trades = [_trade(10, i, adx=10) for i in range(1, 3)]
+    trades += [_trade(-5, i, adx=10) for i in range(3, 5)]
+    trades += [_trade(10, i, adx=30) for i in range(5, 40)]
+    report = evaluate_backtest(_Result(trades))
+    check = next(c for c in report.checks if c.key == "range_group")
+    assert check.status == "watch"
+    assert "样本偏少" in check.note
+    assert report.conclusion != "reject"
+
+
 def test_day_profile_skips_sample_and_capital_gates() -> None:
     trades = [_trade(30, i) for i in range(1, 4)] + [_trade(-10, 4)]
     report = evaluate_day(trades)

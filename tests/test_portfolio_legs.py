@@ -90,6 +90,48 @@ def test_run_portfolio_backtest_passes_engine_and_timeframe_per_leg():
     assert "多因子" in text and "15分钟" in text
 
 
+def test_run_portfolio_backtest_passes_params_per_leg():
+    days = ["2024-01-02", "2024-01-03"]
+    seen: dict[str, dict] = {}
+
+    def runner(cfg, *, symbol, initial_capital, **kwargs):
+        seen[symbol] = cfg["strategy"]
+        return _result(days, [initial_capital, initial_capital])
+
+    cfg = {
+        "strategy": {
+            "engine": "daily_body",
+            "timeframe": "5",
+            "ema_swing": {"stop_atr_mult": 2.5, "bias_atr_period": 20},
+        },
+        "risk": {"capital": 100_000.0},
+    }
+    legs = [
+        {
+            "symbol": "lh2701",
+            "engine": "ema_swing",
+            "timeframe": "15",
+            "trail_timeframe": "15",
+            "params": {"ema_swing": {"stop_atr_mult": 3.0}},
+        },
+        {
+            "symbol": "fu2701",
+            "engine": "ema_swing",
+            "timeframe": "30",
+            "trail_timeframe": "30",
+            "params": {"ema_swing": {"stop_atr_mult": 1.5}},
+        },
+    ]
+    out = run_portfolio_backtest(cfg, legs=legs, runner=runner)
+
+    assert seen["lh2701"]["ema_swing"] == {"stop_atr_mult": 3.0, "bias_atr_period": 20}
+    assert seen["fu2701"]["ema_swing"] == {"stop_atr_mult": 1.5, "bias_atr_period": 20}
+    assert seen["lh2701"]["engine"] == "ema_swing"
+    assert seen["lh2701"]["symbols"] == ["lh2701"]
+    assert "legs" not in seen["lh2701"]
+    assert [item["engine"] for item in out["legs"]] == ["ema_swing", "ema_swing"]
+
+
 def test_run_portfolio_backtest_skips_duplicate_contract():
     days = ["2024-01-02"]
 

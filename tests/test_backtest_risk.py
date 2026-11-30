@@ -177,8 +177,8 @@ def test_daily_loss_halt_clears_on_next_day() -> None:
     assert limits.guard.write_alerts is False
 
 
-def test_backtest_kelly_consumes_net_closed_samples_and_blocks_negative_edge() -> None:
-    """回测先用固定风险度过样本不足，净样本足够且负期望后停开。"""
+def test_backtest_kelly_consumes_net_closed_samples_and_falls_back_on_negative_edge() -> None:
+    """回测先用固定风险度过样本不足；净样本足够但负期望时回退固定风险，继续开。"""
     limits = BacktestLimits(
         _cfg(
             capital=100_000,
@@ -192,9 +192,9 @@ def test_backtest_kelly_consumes_net_closed_samples_and_blocks_negative_edge() -
     limits.on_close(-100, 1, "bu")
     limits.on_close(-120, 1, "bu")
     assert [row["pnl"] for row in limits.kelly_rows] == [-100, -120]
-    blocked, reason = limits.size_open("bu", 100, 99)
-    assert blocked == 0
-    assert "正期望" in reason
+    fallback, reason = limits.size_open("bu", 100, 99)
+    assert fallback > 0
+    assert "回退固定风险1%" in reason
 
 
 def test_night_session_does_not_reset_counters_at_midnight() -> None:

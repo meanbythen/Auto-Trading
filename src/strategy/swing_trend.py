@@ -496,7 +496,7 @@ class SwingTrendStrategy(StrategyBase):
             )
 
         # 3) 伸展减仓：离均线太远，先减一单元，留下核心仓。
-        if ma is not None and not self._reduced_on_extend.get(symbol, False):
+        if ma is not None and not pos.managed_only and not self._reduced_on_extend.get(symbol, False):
             extend = (close - ma) / sig_atr if pos.side == "long" else (ma - close) / sig_atr
             core = self.min_core_units * self.unit_volume
             if extend >= self.reduce_extend_atr and int(pos.volume) > core:
@@ -519,7 +519,7 @@ class SwingTrendStrategy(StrategyBase):
                 self._reduced_on_extend[symbol] = False
 
         # 4) 浮盈回调加仓：大周期方向仍同向，且又出现回调确认。
-        if bias == pos.side and ma is not None and self.in_entry_session(now, symbol):
+        if not pos.managed_only and bias == pos.side and ma is not None and self.in_entry_session(now, symbol):
             add_decision = self._try_add(symbol, bars, pos, bias, ma, sig_atr, now, bar_id, close)
             if add_decision is not None:
                 return add_decision
@@ -576,6 +576,47 @@ class SwingTrendStrategy(StrategyBase):
         return self._open_decision(
             symbol, now, bar_id, action, close, stop, text, scale="add", volume=unit
         )
+
+    def adopt_position(
+        self,
+        symbol: str,
+        side: str,
+        volume: int,
+        entry_price: float,
+        *,
+        bars: pd.DataFrame | None = None,
+        trail_bars: pd.DataFrame | None = None,
+        trend_bars: pd.DataFrame | None = None,
+        current_price: float = 0.0,
+    ) -> float:
+        """接管柜台仓：按 stop_atr 算初始止损，并锁住加仓/减仓。"""
+        super().adopt_position(
+            symbol,
+            side,
+            volume,
+            entry_price,
+            bars=bars,
+            trail_bars=trail_bars,
+            trend_bars=trend_bars,
+            current_price=current_price,
+        )
+        pos = self.positions.get(symbol)
+        if pos is None or pos.side == "flat":
+            return 0.0
+        src = trail_bars if trail_bars is not None and len(trail_bars) >= self.atr_period + 1 else bars
+        atr = _atr(src, self.atr_period) if src is not None else None
+        if atr is None or atr <= 0:
+            return 0.0
+        stop = self._current_stop(pos, float(entry_price), float(atr))
+        stop = self._safe_adopt_stop(side, stop, current_price, atr)
+        pos.initial_stop = stop
+        pos.trail_stop = stop
+        pos.trail_armed = True
+        self._best_price[symbol] = float(entry_price)
+        self._adds_done[symbol] = self.max_adds
+        self._units_held[symbol] = 1
+        self._reduced_on_extend[symbol] = True
+        return stop
 
     def _current_stop(self, pos: PositionState, best: float, atr: float) -> float:
         """初始止损与浮盈回撤止损取更紧的一侧（多单取更高止损价）。"""

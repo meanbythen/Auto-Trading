@@ -194,9 +194,9 @@ def format_param_value(key: str, value: Any) -> str:
     if key == "flatten_at_close":
         on = value if isinstance(value, bool) else _opt_bool(value, True)
         return "当天清仓" if on else "可拿到隔夜"
-    if key == "slope_exit":
-        on = value if isinstance(value, bool) else _opt_bool(value, False)
-        return "倾角不够就平仓" if on else "只拦新开仓"
+    if key == "use_sar":
+        on = value if isinstance(value, bool) else _opt_bool(value, True)
+        return "SAR红绿点确认" if on else "不用SAR"
     if isinstance(value, bool):
         return "是" if value else "否"
     table = _table_value_labels(key) or PARAM_VALUE_LABELS_CN.get(key) or {}
@@ -808,8 +808,16 @@ def _factory_values(engine: str) -> dict[str, Any]:
         )
         values.setdefault("stop_ema", box.get("stop_ema", 120))
         values.setdefault("side_ema", box.get("side_ema", box.get("stop_ema", 120)))
-        values.setdefault("slope_ema", box.get("slope_ema", box.get("stop_ema", 120)))
-        values.setdefault("slope_exit", bool(box.get("slope_exit", False)))
+        values.setdefault("use_sar", bool(box.get("use_sar", True)))
+        values.setdefault("max_entry_bias_atr", box.get("max_entry_bias_atr", 2.5))
+        values.setdefault("bias_atr_period", box.get("bias_atr_period", 20))
+        values.setdefault("price_stop", box.get("price_stop", "atr"))
+        values.setdefault("stop_atr_mult", box.get("stop_atr_mult", 2.5))
+        values.setdefault("bias_quantile", box.get("bias_quantile", 0.90))
+        values.setdefault(
+            "bias_quantile_window", box.get("bias_quantile_window", 500)
+        )
+        values.setdefault("sar_af_step", box.get("sar_af_step", 0.02))
         values.setdefault(
             "no_open_before_close_min",
             box.get("no_open_before_close_min", 30),
@@ -1456,18 +1464,49 @@ def _apply_params(cfg: dict[str, Any], params: dict[str, Any], engine: str | Non
                 box["sig_ema_c"] = c
                 box["sig_ema_triple"] = format_sig_triple(a, b, c)
                 continue
-            if engine in ("ema_swing", "macd_swing") and k == "slope_exit":
-                box["slope_exit"] = _opt_bool(v, False)
-                continue
             if engine in ("ema_swing", "macd_swing") and k == "no_open_before_close_min":
                 from src.strategy.ema_swing import parse_close_guard_min
 
                 box["no_open_before_close_min"] = parse_close_guard_min(v, 30)
                 continue
-            if engine in ("ema_swing", "macd_swing") and k in ("stop_ema", "side_ema", "slope_ema"):
+            if engine in ("ema_swing", "macd_swing") and k in ("stop_ema", "side_ema"):
                 from src.strategy.ema_swing import parse_ema_len
 
                 box[k] = parse_ema_len(v, 120)
+                continue
+            if engine in ("ema_swing", "macd_swing") and k == "use_sar":
+                box["use_sar"] = _opt_bool(v, True)
+                continue
+            if engine in ("ema_swing", "macd_swing") and k == "max_entry_bias_atr":
+                from src.strategy.ema_swing import parse_bias_atr
+
+                box["max_entry_bias_atr"] = parse_bias_atr(v, 2.5)
+                continue
+            if engine in ("ema_swing", "macd_swing") and k == "bias_atr_period":
+                try:
+                    box["bias_atr_period"] = max(2, min(200, int(float(v))))
+                except (TypeError, ValueError):
+                    box["bias_atr_period"] = 20
+                continue
+            if engine in ("ema_swing", "macd_swing") and k == "bias_quantile":
+                from src.strategy.ema_swing import parse_bias_quantile
+
+                box["bias_quantile"] = parse_bias_quantile(v, 0.90)
+                continue
+            if engine in ("ema_swing", "macd_swing") and k == "bias_quantile_window":
+                try:
+                    box["bias_quantile_window"] = max(50, min(5000, int(float(v))))
+                except (TypeError, ValueError):
+                    box["bias_quantile_window"] = 500
+                continue
+            if engine in ("ema_swing", "macd_swing") and k in (
+                "sar_af_start",
+                "sar_af_step",
+                "sar_af_max",
+            ):
+                from src.strategy.ema_swing import parse_positive_float
+
+                box[k] = parse_positive_float(v, {"sar_af_start": 0.02, "sar_af_step": 0.02, "sar_af_max": 0.2}[k])
                 continue
             box[k] = v
     else:
@@ -2829,8 +2868,9 @@ def describe_run_switches(
     if name in ("ema_swing", "macd_swing"):
         return (
             "开关      均线波段默认可隔夜，不听收盘清仓总开关。\n"
-            "入场：方向均线定大方向；信号三均线排好；价格在多空分界线正确一侧。"
-            "倾角均线走平不开。空仓时收盘前若干分钟不开（出厂 30，可改）。周期和仓位用公共项。"
+            "入场：方向均线定大方向；信号三均线排好；价格在多空分界线正确一侧；"
+            "SAR 红点做多 / 绿点做空；价格离止损均线不超过乖离率上限。"
+            "空仓时收盘前若干分钟不开（出厂 30，可改）。周期和仓位用公共项。"
         )
     if name in ("bollinger", "boll", "bollinger_break"):
         flat = "开" if flatten_at_close else "关"

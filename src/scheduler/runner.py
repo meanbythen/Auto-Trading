@@ -294,17 +294,54 @@ class TradingBot(
         self.sizer = PositionSizer(cfg)
         self.trader = create_trader(cfg)
         self.kline = KlineProvider(cfg)
-        self.strategy = create_strategy(cfg)
-        # 通用止损：独立于策略自身止损，谁先触发就按谁平。
-        self.generic_stop = GenericStopOverlay(cfg)
+        from src.strategy.leg_config import cfg_for_leg, parse_legs
 
-        trade = cfg.get("trade", {})
+        legs = parse_legs(cfg)
+        trade = cfg.get("trade", {}) or {}
+        primary_symbol = str(trade.get("symbol", "") or "").strip().lower()
+        primary = next(
+            (leg for leg in legs if str(leg.get("symbol") or "").lower() == primary_symbol),
+            legs[0] if legs else None,
+        )
+        # 单腿也按这条腿的策略/周期/参数建实例；没有腿才退回全局模板。
+        strategy_cfg = cfg_for_leg(cfg, primary) if primary else cfg
+        self.strategy = create_strategy(strategy_cfg)
+        # 每条腿各自一套 cfg / 手数 / 通用止损；组合级资本、日亏、合约表仍共用。
+        self._leg_cfgs: dict[str, dict[str, Any]] = {}
+        self._sizers: dict[str, PositionSizer] = {}
+        self._sizers_lower: dict[str, PositionSizer] = {}
+        self._generic_stops: dict[str, GenericStopOverlay] = {}
+        self._generic_stops_lower: dict[str, GenericStopOverlay] = {}
+        for leg in legs:
+            name = str(leg.get("symbol") or "").strip()
+            if not name:
+                continue
+            leg_cfg = cfg_for_leg(cfg, leg, symbol=name)
+            self._leg_cfgs[name] = leg_cfg
+            sizer = PositionSizer(leg_cfg)
+            self._sizers[name] = sizer
+            self._sizers_lower[name.lower()] = sizer
+            overlay = GenericStopOverlay(leg_cfg)
+            self._generic_stops[name] = overlay
+            self._generic_stops_lower[name.lower()] = overlay
+        primary_name = str(primary.get("symbol") or "") if primary else ""
+        # 主腿别名：旧代码只认 self.sizer / self.generic_stop。
+        self.sizer = self._sizer_for(primary_name) or PositionSizer(cfg)
+        self.generic_stop = self._generic_stop_for(primary_name) or GenericStopOverlay(cfg)
+
         self.default_symbol = str(trade.get("symbol", "bu2505"))
         self.volume = int(trade.get("volume", 1))  # 固定手数模式 / 缺止损价时的后备
-        self.symbols = list(self.strategy.symbols)
-        # 多品种实盘开关：默认关。GUI 通道只开当前选中品种，开了也强制忽略。
+        self.symbols = [str(leg["symbol"]) for leg in legs] or list(self.strategy.symbols)
+        # 真实账户退回单品种时，其余腿不进扫描，但接管旧仓仍要能按合约取到持仓对象。
+        positions = getattr(self.strategy, "positions", None)
+        if isinstance(positions, dict):
+            from src.strategy.types import PositionState
+
+            for sym in self.symbols:
+                positions.setdefault(sym, PositionState(symbol=sym))
+        # 多品种按腿数自动判定：1 条腿=单品种，≥2 条腿=多品种。
         self._multi_cfg = self._read_multi_cfg()
-        enabled = bool(self._multi_cfg.get("enabled", False))
+        enabled = len(legs) >= 2
         if enabled and self.trader_capabilities.window_driven:
             logger.warning("GUI 通道不支持多品种开仓，live.multi_symbol.enabled 已忽略")
             enabled = False
@@ -315,11 +352,7 @@ class TradingBot(
             )
             enabled = False
         self._multi_enabled = enabled
-        self._multi_symbols = [
-            str(item).strip()
-            for item in (self._multi_cfg.get("symbols") or [])
-            if str(item).strip()
-        ]
+        self._multi_symbols = [str(leg["symbol"]) for leg in legs] if legs else []
         if self._multi_enabled:
             self._validate_multi_symbol_config()
             from src.strategy.leg_router import create_leg_router
@@ -439,6 +472,10 @@ class TradingBot(
         self._frozen_symbols: set[str] = set()
         self._frozen_noted: set[str] = set()
         self._reconcile_state: dict[str, Any] = {}
+        # 最近一轮各品种已收盘K线，接管仓位时用来给策略算止损。
+        self._last_bars: dict[str, tuple[Any, Any, Any]] = {}
+        # 不接管的手工/柜台仓：只记账，不进策略，不挂止损。
+        self._manual_holdings: dict[str, dict[str, Any]] = {}
         # 是否因为对账异常写过告警；恢复正常时补一条恢复记录，别让旧告警一直挂着。
         self._reconcile_alerted = False
         self._phantom_rounds: dict[str, int] = {}
@@ -775,13 +812,15 @@ class TradingBot(
         symbol_flats: dict[str, list[str]] = {}
         for name in symbols:
             symbol_sessions[name] = sessions_for_symbol(self.cfg, name)
-            symbol_flats[name] = flatten_times_for_symbol(self.cfg, name)
+            leg_cfg = self._leg_cfg_for(name) or self.cfg
+            symbol_flats[name] = flatten_times_for_symbol(leg_cfg, name)
         self._symbol_sessions = symbol_sessions
         self._symbol_flatten_times = symbol_flats
 
         symbol = self._primary_symbol() or (symbols[0] if symbols else "")
         self.sessions = symbol_sessions.get(symbol) or sessions_for_symbol(self.cfg, symbol)
-        flats = symbol_flats.get(symbol) or flatten_times_for_symbol(self.cfg, symbol)
+        primary_cfg = self._leg_cfg_for(symbol) or self.cfg
+        flats = symbol_flats.get(symbol) or flatten_times_for_symbol(primary_cfg, symbol)
         if hasattr(self.strategy, "entry_sessions"):
             self.strategy.entry_sessions = [
                 (parse_hhmm(a), parse_hhmm(b)) for a, b in self.sessions
@@ -830,17 +869,17 @@ class TradingBot(
                 return list(cached[symbol])
         from src.utils.session_clock import flatten_times_for_symbol
 
-        return list(flatten_times_for_symbol(self.cfg, symbol))
+        return list(flatten_times_for_symbol(self._leg_cfg_for(symbol) or self.cfg, symbol))
 
     def _symbol_flatten_due(self, symbol: str, now: datetime | None = None) -> bool:
         """这个品种现在是不是到自己的收盘清仓钟点了。"""
         from src.utils.session_clock import flatten_times_for_symbol, in_flatten_window
 
-        if not bool(getattr(self.strategy, "flatten_at_close", False)):
+        if not self._leg_flatten_at_close(symbol):
             return False
         clocks = self._symbol_flatten_clocks(symbol)
         if not clocks:
-            clocks = list(flatten_times_for_symbol(self.cfg, symbol))
+            clocks = list(flatten_times_for_symbol(self._leg_cfg_for(symbol) or self.cfg, symbol))
         # 夜日连续策略只在日盘收盘清仓；这里跟 daily_body.is_flatten_time 保持同一口径。
         linked = getattr(self.strategy, "_linked", None)
         if callable(linked) and linked():
@@ -995,6 +1034,12 @@ class TradingBot(
         st = load_state(self.state_path)
         self.trading_day = str(st.get("trading_day") or futures_trading_day())
         restore_positions(self.strategy, st.get("positions") or {})
+        manual = st.get("manual_holdings") or {}
+        self._manual_holdings = {
+            str(key).lower(): dict(value)
+            for key, value in manual.items()
+            if isinstance(value, dict)
+        }
         restore_risk = getattr(self.risk, "restore", None)
         if callable(restore_risk):
             self.trading_day = str(restore_risk(st) or self.trading_day)
@@ -1289,6 +1334,7 @@ class TradingBot(
         trail = 0.0
         opened_at = ""
         booked_symbol = key
+        managed_only = False
         if current is not None:
             opened_at = str(getattr(current, "opened_at", "") or "")
             booked_symbol = str(getattr(current, "symbol", "") or key)
@@ -1296,6 +1342,7 @@ class TradingBot(
             if same_side:
                 initial = float(getattr(current, "initial_stop", 0) or 0)
                 trail = float(getattr(current, "trail_stop", 0) or 0)
+                managed_only = bool(getattr(current, "managed_only", False))
             # 手数、方向、价格没变就不要再写一遍「对账校准」，也不换对象。
             if (
                 same_side
@@ -1321,6 +1368,7 @@ class TradingBot(
             symbol=booked_symbol,
             opened_at=opened_at,
             origin=origin,
+            managed_only=managed_only,
         )
         logger.warning(
             "对账校准 {} 为 {} {} 手 @{}（来源 {}）", key, side, lots, entry_price, origin
@@ -1424,14 +1472,19 @@ class TradingBot(
             self._safe_event("reconcile_unavailable", phase=phase, diffs=list(report.diffs))
             return
 
+        manual = getattr(self, "_manual_holdings", None) or {}
         real_unclaimed: list[str] = []
         for name in report.unclaimed:
+            if str(name).strip().lower() in manual:
+                continue
             fresh, kind = _fill_ctx(name)
             if fresh:
                 continue
             real_unclaimed.append(name)
         real_phantom: list[str] = []
         for name in report.phantom:
+            if str(name).strip().lower() in manual:
+                continue
             fresh, _kind = _fill_ctx(name)
             if fresh:
                 continue
@@ -1512,7 +1565,14 @@ class TradingBot(
         from src.strategy.types import PositionState
 
         positions = getattr(self.strategy, "positions", None)
+        manual = getattr(self, "_manual_holdings", None) or {}
         for key in sorted(set(broker) | set(ledger) | set(memory)):
+            if key in manual:
+                # 不接管的仓只记账：不安装策略仓、不自动补平，等用户自己处理。
+                if int(broker.get(key, 0)) == 0 and int(ledger.get(key, 0)) == 0:
+                    manual.pop(key, None)
+                    self._frozen_symbols.discard(key)
+                continue
             at_broker = int(broker.get(key, 0))
             at_ledger = int(ledger.get(key, 0))
             at_memory = int(memory.get(key, 0))
@@ -1622,6 +1682,7 @@ class TradingBot(
                 "executor": str((self.cfg.get("trade") or {}).get("executor", "")),
                 "reconcile": dict(self._reconcile_state or {}),
                 "frozen_symbols": sorted(self._frozen_symbols),
+                "manual_holdings": dict(self._manual_holdings or {}),
                 "protective": str(getattr(self, "_protective_state", "none")),
                 "unprotected": self._unprotected_flag_path().exists(),
             },
@@ -1791,6 +1852,101 @@ class TradingBot(
         self.cfg.setdefault("risk", {})["max_daily_loss"] = max_daily_loss
         self.risk.set_max_daily_loss(float(max_daily_loss))
 
+    def _sizer_for(self, symbol: str | None) -> PositionSizer | None:
+        """按合约取手数计算器；大小写不敏感，找不到退回主腿。"""
+        name = str(symbol or "").strip()
+        if not name:
+            return None
+        sizers = getattr(self, "_sizers", None) or {}
+        lower = getattr(self, "_sizers_lower", None) or {}
+        return sizers.get(name) or lower.get(name.lower())
+
+    def _generic_stop_for(self, symbol: str | None) -> GenericStopOverlay | None:
+        """按合约取通用止损；找不到退回主腿。"""
+        name = str(symbol or "").strip()
+        if not name:
+            return None
+        stops = getattr(self, "_generic_stops", None) or {}
+        lower = getattr(self, "_generic_stops_lower", None) or {}
+        return stops.get(name) or lower.get(name.lower())
+
+    def _leg_cfg_for(self, symbol: str | None) -> dict[str, Any] | None:
+        name = str(symbol or "").strip()
+        if not name:
+            return None
+        cfgs = getattr(self, "_leg_cfgs", None) or {}
+        if name in cfgs:
+            return cfgs[name]
+        for key, value in cfgs.items():
+            if key.lower() == name.lower():
+                return value
+        return None
+
+    def _all_sizers(self) -> list[PositionSizer]:
+        from src.scheduler.sizers import all_sizers
+
+        return all_sizers(self)
+
+    def _leg_flatten_at_close(self, symbol: str | None) -> bool:
+        """每条腿可以单独覆盖收盘清仓；没写就继承策略/组合。"""
+        leg_cfg = self._leg_cfg_for(symbol) or self.cfg
+        st = leg_cfg.get("strategy") or {}
+        value = st.get("flatten_at_close")
+        if value is None:
+            return bool(getattr(getattr(self, "strategy", None), "flatten_at_close", False))
+        return bool(value)
+
+    def _refresh_leg_runtime(self, cfg: dict[str, Any]) -> None:
+        """配置保存后重建每腿 sizer/通用止损，保留权益、可用资金与腿配额。"""
+        from src.strategy.leg_config import cfg_for_leg, parse_legs
+
+        legs = parse_legs(cfg)
+        new_cfgs: dict[str, dict[str, Any]] = {}
+        new_sizers: dict[str, PositionSizer] = {}
+        new_sizers_lower: dict[str, PositionSizer] = {}
+        new_stops: dict[str, GenericStopOverlay] = {}
+        new_stops_lower: dict[str, GenericStopOverlay] = {}
+        for leg in legs:
+            name = str(leg.get("symbol") or "").strip()
+            if not name:
+                continue
+            leg_cfg = cfg_for_leg(cfg, leg, symbol=name)
+            new_cfgs[name] = leg_cfg
+            sizer = PositionSizer(leg_cfg)
+            old = self._sizer_for(name)
+            if old is not None:
+                sizer.capital = old.capital
+                sizer.cash_available = old.cash_available
+                sizer.leg_quota = old.leg_quota
+                sizer.leg_lot_margin = dict(old.leg_lot_margin)
+            new_sizers[name] = sizer
+            new_sizers_lower[name.lower()] = sizer
+
+            overlay = GenericStopOverlay(leg_cfg)
+            old_overlay = self._generic_stop_for(name)
+            if old_overlay is not None:
+                overlay._armed = dict(getattr(old_overlay, "_armed", {}))
+                overlay._signature = dict(getattr(old_overlay, "_signature", {}))
+                overlay._last_hit = dict(getattr(old_overlay, "_last_hit", {}))
+            new_stops[name] = overlay
+            new_stops_lower[name.lower()] = overlay
+
+        current = getattr(self, "sizer", None)
+        capital = current.capital if current is not None else None
+        cash = getattr(current, "cash_available", None)
+        self._leg_cfgs = new_cfgs
+        self._sizers = new_sizers
+        self._sizers_lower = new_sizers_lower
+        self._generic_stops = new_stops
+        self._generic_stops_lower = new_stops_lower
+        primary = self._primary_symbol()
+        self.sizer = self._sizer_for(primary) or PositionSizer(cfg)
+        self.generic_stop = self._generic_stop_for(primary) or GenericStopOverlay(cfg)
+        if capital is not None:
+            self.sizer.capital = float(capital)
+        if cash is not None:
+            self.sizer.cash_available = cash
+
     def set_capital(self, balance: float) -> None:
         """
         账户页或账本改了余额后，把这笔钱同步给算手数的一侧。
@@ -1800,7 +1956,8 @@ class TradingBot(
         """
         amount = float(balance)
         with self._trade_lock:
-            self.sizer.capital = amount
+            for sizer in self._all_sizers():
+                sizer.capital = amount
             self.cfg.setdefault("risk", {})["capital"] = amount
 
     def apply_runtime_config(self, cfg: dict[str, Any]) -> None:
@@ -1816,9 +1973,11 @@ class TradingBot(
         limit = float((cfg.get("risk") or {}).get("max_daily_loss") or 0)
         with self._trade_lock:
             self.scan_interval = interval
+            self.cfg = cfg
             self.cfg.setdefault("schedule", {})["trading_sessions"] = sessions
             if isinstance(contracts, dict):
                 self.cfg.setdefault("risk", {})["contracts"] = contracts
+            self._refresh_leg_runtime(self.cfg)
             self._refresh_sessions()
             self.sync_risk_limits(limit)
             # 单笔最大手数改了要立刻生效；公共配置与当前券商档案取小，和启动时一致。
@@ -2021,6 +2180,7 @@ class TradingBot(
             "halt_kind": str(getattr(self.risk, "halt_kind", "") or ""),
             "positions": snapshot_positions(self.strategy),
             "symbols": self.symbols,
+            "legs": self.strategy.leg_summary() if hasattr(self.strategy, "leg_summary") else [],
             "scan_symbols": list(getattr(self, "scan_symbols", None) or []),
             "last_alert": _safe_last_alert(
                 self.risk.max_daily_loss, root=self.root, run_id=self.run_id
@@ -2033,6 +2193,7 @@ class TradingBot(
             "dynamic": self._dynamic_status_text(),
             "reconcile": dict(self._reconcile_state or {}),
             "frozen_symbols": sorted(self._frozen_symbols),
+            "manual_holdings": dict(self._manual_holdings or {}),
             "protective": str(getattr(self, "_protective_state", "none")),
             "unprotected_resume": bool(getattr(self, "_unprotected_resume", False)),
         }
@@ -2165,6 +2326,8 @@ class TradingBot(
             except Exception as e:  # noqa: BLE001
                 logger.warning("{} 的日线没拿到，这一轮看不清方向，不开新仓: {}", symbol, e)
 
+        self._last_bars[str(symbol).lower()] = (closed, trail_closed, trend_closed)
+
         # 启动后第一轮才考虑回溯。已有持仓、或最近信号 K 线已经开过，都不再补。
         from src.scheduler.catch_up import CatchUpSettings, find_catch_up_open
 
@@ -2264,23 +2427,31 @@ class TradingBot(
                 reason=decision.reason,
             )
             logger.warning(
-                "{} 持仓来自柜台对账，暂停策略动作（{}），只保留通用止损",
+                "{} 持仓来自柜台对账，暂停策略动作（{}），"
+                "策略不接管，保留通用止损",
                 symbol,
                 decision.action.value,
             )
             decision = StrategyDecision(
-                StrategyAction.HOLD, symbol, "柜台对账持仓，仅允许通用止损"
+                StrategyAction.HOLD, symbol, "柜台对账持仓，策略不接管，保留通用止损"
             )
 
         # 通用止损：和策略自身止损相互独立，策略没让平仓时由公共止损补一刀。
         # 策略要反手/开仓时不抢，它本身也会先平掉旧仓；谁先触发都算平仓。
-        if decision.action == StrategyAction.HOLD and not self._symbol_is_flat(symbol):
+        # 策略声明 skip_generic_stop 时只用它自己的两层止损；柜台接管仓仍保留通用止损。
+        broker_origin = str(getattr(pos_now, "origin", "") or "") == "broker"
+        skip_gs = bool(getattr(leg, "skip_generic_stop", False)) and not broker_origin
+        if (
+            decision.action == StrategyAction.HOLD
+            and not self._symbol_is_flat(symbol)
+            and not skip_gs
+        ):
             gs_bars = trail_closed if trail_closed is not None else closed
             decision, gs_hit = apply_generic_stop(
-                self.generic_stop,
+                self._generic_stop_for(symbol) or self.generic_stop,
                 symbol,
                 decision,
-                self._position_for(symbol),
+                pos_now,
                 gs_bars,
                 flat=False,
                 # 盘中那根也拿去判触及；回溯补开仓是历史场景，不掺今天的盘中数据。

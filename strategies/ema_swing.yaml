@@ -8,11 +8,13 @@ principle:
   - 方向选择器两根均线自己填根数（出厂 60/120）金叉只做多、死叉只做空
   - 信号三均线自己填根数（出厂 5/10/30，前面要比后面小）按方向排好；跳空错过交叉也可以开
   - 多空分界线（出厂 120）：做多要在上面、做空要在下面
-  - 止损均线（出厂 120）开仓后跟着走
-  - 倾角均线（出厂 120）走平不开；三根可以分开填
-  - 可选斜率 t 值下限（出厂关）：角度够陡但拟合不可信时也不开
-  - 可选自适应阈值（出厂关）：按过去 500 根的 |角度| 分位自动调门槛，夹在基准 0.7~1.3 倍内
-  - 「倾角不够就平仓」出厂关；打开后手里的仓也会平，方便对照收益
+  - 当前信号周期 SAR 红点做多、绿点做空；开仓时的 SAR 只用来确认方向
+  - 逻辑止损=开仓三条件任一失效：长期双均线反交叉、短期三线排列破坏、SAR 翻向
+  - 固定价格止损是每笔最大亏损的兜底：atr=开仓价±倍数ATR（默认 2.5）、sar=开仓 SAR，开仓后不移动
+  - 多空分界线（出厂 120）：开仓要在正确一侧；要额外按收盘破线离场，打开 logical_exit_boundary
+  - 止损均线（出厂 120）只用来算乖离率；SAR 关闭时 price_stop=sar 回退到它
+  - 乖离率过滤：价格离止损均线超过设定倍数 ATR 就不追，等回调；0=关
+  - 乖离率阈值可切 fixed（固定倍数）或 quantile（历史分位），默认 fixed
   - 空仓时日盘/夜盘收盘前若干分钟不开新仓（出厂 30，可改；午休不算）
   - 默认可拿到隔夜
 
@@ -21,16 +23,23 @@ defaults:
   sig_ema_triple: 5/10/30
   side_ema: 120
   stop_ema: 120
-  slope_ema: 120
-  slope_min_deg: 3.0
-  slope_min_t: 0.0
-  slope_adaptive: false
-  slope_adaptive_quantile: 0.8
-  slope_adaptive_window: 500
-  slope_adaptive_daily: true
-  slope_lookback: 20
-  slope_method: reg
-  slope_exit: false
+  use_sar: true
+  sar_af_start: 0.02
+  sar_af_step: 0.02
+  sar_af_max: 0.2
+  max_entry_bias_atr: 2.5
+  # 主力连续 A/B：lh 用 20 最优（PF3.18），fu 偏好 60（PF1.55）；全局取 20，lh 权重更高。
+  bias_atr_period: 20
+  bias_mode: fixed
+  bias_quantile: 0.90
+  bias_quantile_window: 500
+  # fixed=开仓固定止损（默认）；trail=旧移动止损，仅用于对照，不进界面。
+  stop_style: fixed
+  # 固定价格止损取线：atr=开仓价±stop_atr_mult 倍ATR（默认）；sar=开仓 SAR。
+  price_stop: atr
+  stop_atr_mult: 2.5
+  # 逻辑止损=开仓三条件任一失效；分界线默认只做开仓把关。
+  logical_exit_boundary: false
   no_open_before_close_min: 30
   flatten_at_close: false
 

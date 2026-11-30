@@ -503,6 +503,13 @@ def load_config(
                 "配置文件里的乘数/保证金可能是旧值，请检查 config/品种与合约.xlsx: {}",
                 exc,
             )
+        # 策略腿是唯一来源：总表会用 Excel 启用列反写 symbols，必须最后再按腿派生一次。
+        try:
+            from src.strategy.leg_config import normalize_strategy_legs
+
+            normalize_strategy_legs(cfg)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("整理策略腿配置时出错，仍按当前配置加载: {}", exc)
 
     return cfg
 
@@ -539,6 +546,12 @@ def save_config(cfg: dict[str, Any], config_path: str | Path | None = None) -> P
             "请检查 config/品种与合约.xlsx: {}",
             exc,
         )
+    try:
+        from src.strategy.leg_config import normalize_strategy_legs
+
+        normalize_strategy_legs(cfg)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("保存前整理策略腿配置时出错，仍按当前内存配置写入: {}", exc)
 
     # 只改准备写盘的副本。trade 是嵌套字典，浅拷贝后若直接改 ctp，会把内存里的认证码一并清掉。
     dump = {k: v for k, v in cfg.items() if not str(k).startswith("_")}

@@ -184,13 +184,13 @@ def test_create_ema_swing() -> None:
     assert strategy.sig_c == 30
     assert strategy.stop_ema == 120
     assert strategy.side_ema == 120
-    assert strategy.slope_ema == 120
+    assert strategy.use_sar is True
+    assert strategy.max_entry_bias_atr == 2.5
     assert not hasattr(strategy, "macd_fast")
     assert not hasattr(strategy, "cluster_width")
-    assert strategy.slope_min_deg == 3.0
-    assert strategy.slope_lookback == 20
+    assert not hasattr(strategy, "slope_ema")
+    assert strategy.bias_atr_period == 20
     assert strategy.no_open_before_close_min == 30
-    assert strategy.slope_exit is False
 
 
 def test_create_daily_body() -> None:

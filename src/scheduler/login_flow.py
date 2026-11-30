@@ -210,6 +210,15 @@ class LoginFlowMixin:
                 risk=self.risk,
                 trader=self.trader,
             )
+            # 多腿各有一套 sizer，权益和可用资金要一起对齐。
+            from src.scheduler.sizers import all_sizers
+
+            primary = getattr(self, "sizer", None)
+            for item in all_sizers(self):
+                if item is primary:
+                    continue
+                item.capital = primary.capital if primary is not None else item.capital
+                item.cash_available = getattr(primary, "cash_available", None)
         except Exception as exc:  # noqa: BLE001
             logger.warning("按柜台资金改本地账失败，开平仓规则不变: {}", exc)
 

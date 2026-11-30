@@ -76,6 +76,16 @@ def test_config_defaults_are_off() -> None:
     assert got.lookback == 200
 
 
+def test_ema_swing_declares_skip_generic_stop() -> None:
+    """均线波段只用固定价格 + 逻辑两层止损，不叠加通用止损。"""
+    from src.strategy.ema_swing import EmaSwingStrategy
+
+    strategy = EmaSwingStrategy(
+        {"strategy": {"ema_swing": {}}, "trade": {"symbol": "bu2612", "volume": 1}}
+    )
+    assert strategy.skip_generic_stop is True
+
+
 def test_prior_extreme_long_touch_and_close_modes() -> None:
     closes = [105.0] * 21
     bars = _frame(closes, lows=[104.0] * 20 + [105.0])
@@ -156,7 +166,7 @@ def test_sar_waits_until_it_flips_to_the_same_side() -> None:
 
 
 def test_sar_next_level_is_the_point_where_the_next_bar_flips() -> None:
-    """SAR 止损线要按「下一根会翻向的价位」算，不是最后一根自己的 SAR 值。"""
+    """SAR 止损线按「下一根会翻向的价位」算：就是最后一根的 SAR 值。"""
     from src.strategy.indicators import parabolic_sar, parabolic_sar_next_level
 
     closes = [100.0 - i for i in range(10)]
@@ -164,8 +174,9 @@ def test_sar_next_level_is_the_point_where_the_next_bar_flips() -> None:
     level = parabolic_sar_next_level(bars["high"], bars["low"])
     assert level is not None
     last_sar = float(parabolic_sar(bars["high"], bars["low"]).iloc[-1])
-    # 空头趋势里 SAR 逐根往价格靠，下一根的线比最后一根的 SAR 值更低，不能直接用最后一根。
-    assert level < last_sar
+    # 本根 SAR 已用本根高低点修正过：空头 SAR 不低于本根最高价，
+    # 下一根只有最高价涨过这条线才翻向，所以翻向线就是最后一根的 SAR。
+    assert abs(level - last_sar) < 1e-9
 
     # 差一点点没碰到：不翻向。
     calm = _frame(
@@ -199,7 +210,7 @@ def test_sar_short_stops_at_the_flip_level_not_the_last_sar_value() -> None:
     level = parabolic_sar_next_level(bars["high"], bars["low"])
     assert level is not None
 
-    # 这根最高价只比翻向线高一点，但还没到最后一根 SAR 值上方：仍然要按翻向线平。
+    # 这根最高价刚过翻向线一点：按翻向线平。
     touch = _frame(
         closes + [float(bars["close"].iloc[-1])],
         highs=[c + 1 for c in closes] + [level + 0.5],

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -13,9 +14,16 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 
+def _want_legacy_ui(argv: list[str]) -> bool:
+    """旧 Tk 界面回退：--legacy-ui 或 AUTO_TRADING_UI=tk。"""
+    if "--legacy-ui" in argv:
+        return True
+    return str(os.environ.get("AUTO_TRADING_UI", "")).strip().lower() == "tk"
+
+
 def _want_gui(argv: list[str]) -> bool:
     """无参数或显式 --gui → 开界面；--once / --sim-test / tick 命令 → 命令行。"""
-    if "--gui" in argv:
+    if "--gui" in argv or "--legacy-ui" in argv:
         return True
     cli_flags = (
         "--once",
@@ -74,9 +82,20 @@ def main() -> int:
         return 2
 
     if _want_gui(argv):
-        from src.ui import run_app
+        if _want_legacy_ui(argv):
+            from src.ui import run_app
 
-        run_app()
+            run_app()
+            return 0
+        try:
+            from src.qt_ui import run_app as qt_run_app
+
+            qt_run_app()
+        except ImportError as exc:
+            print(f"PySide6 界面不可用（{exc}），回退旧界面。", file=sys.stderr)
+            from src.ui import run_app
+
+            run_app()
         return 0
 
     from src.main import main as cli_main

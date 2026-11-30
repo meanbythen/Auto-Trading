@@ -249,6 +249,17 @@ class BacktestActionsMixin:
         st = cfg["strategy"]
         if engine_override:
             st["engine"] = engine_override
+        # 合约命中策略腿且引擎一致时，按这条腿的参数和周期跑；否则按页面选择走模板。
+        try:
+            from src.strategy.factory import normalize_engine
+            from src.strategy.leg_config import cfg_for_leg, legs_for_symbol
+
+            leg = legs_for_symbol(cfg, symbol)
+            if leg and normalize_engine(st.get("engine")) == normalize_engine(leg.get("engine")):
+                cfg = cfg_for_leg(cfg, leg, symbol=symbol)
+                st = cfg["strategy"]
+        except Exception as exc:  # noqa: BLE001
+            self._append_log(f"按策略腿取参数失败，改用页面模板参数: {exc}")
         box = result_box if result_box is not None else getattr(self, "bt_result_box", None)
         self._mark_research_busy(header)
 

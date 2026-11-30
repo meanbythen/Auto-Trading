@@ -1,0 +1,38 @@
+{
+  "现状": {
+    "trades": 98,
+    "net_pnl": 4015.6,
+    "win_rate": 49.0,
+    "pf": 1.34,
+    "avg_trade": 41.0,
+    "max_dd": 4411.0,
+    "max_dd_pct": 0.4,
+    "payoff": 1.4,
+    "expectancy": 0.173,
+    "rejected": 1
+  },
+  "关闭ATR": {
+    "trades": 101,
+    "net_pnl": 4345.5,
+    "win_rate": 47.5,
+    "pf": 1.37,
+    "avg_trade": 43.0,
+    "max_dd": 4643.5,
+    "max_dd_pct": 0.5,
+    "payoff": 1.51,
+    "expectancy": 0.193,
+    "rejected": 1
+  },
+  "ADX30豁免": {
+    "trades": 99,
+    "net_pnl": 4159.4,
+    "win_rate": 48.5,
+    "pf": 1.36,
+    "avg_trade": 42.0,
+    "max_dd": 4601.5,
+    "max_dd_pct": 0.5,
+    "payoff": 1.44,
+    "expectancy": 0.183,
+    "rejected": 3
+  }
+}

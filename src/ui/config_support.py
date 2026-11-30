@@ -65,86 +65,6 @@ class ConfigSupportMixin:
         build_rule_editor_tab(self, tab)
 
 
-    def _pack_watch_editor(self, parent: ctk.CTkFrame) -> None:
-        """
-        配置页的关注品种。
-
-        下拉框是已经加入的具体合约，选中的那一个会显示在运行页顶部。
-        右边的文本框用来手工填写品种加合约，例如 bu2612，点添加后才进入下拉框。
-        """
-        row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", pady=5)
-        ctk.CTkLabel(
-            row, text="关注品种", font=T.FONT_BODY, text_color=T.TEXT_DIM, width=140, anchor="w"
-        ).pack(side="left", padx=(0, 8))
-        values = self._watch_symbols or ["（还没有）"]
-        self.watch_menu = self._option(row, self.watch_choice_var, values, width=140)
-        self.watch_menu.configure(command=self._on_watch_picked)
-        self.watch_menu.pack(side="left")
-        ctk.CTkEntry(
-            row,
-            textvariable=self.watch_add_var,
-            width=110,
-            fg_color=T.BG_ELEVATED,
-            border_color=T.BORDER,
-            text_color=T.TEXT,
-            placeholder_text="如 bu2612",
-        ).pack(side="left", padx=(8, 0))
-        ctk.CTkButton(
-            row,
-            text="添加",
-            width=64,
-            height=32,
-            fg_color=T.ACCENT,
-            hover_color=T.ACCENT_HOVER,
-            text_color=T.ACCENT_ON,
-            command=self._on_watch_add,
-        ).pack(side="left", padx=(8, 0))
-        ctk.CTkButton(
-            row,
-            text="移出",
-            width=64,
-            height=32,
-            fg_color=T.BG_ELEVATED,
-            hover_color=T.BORDER,
-            border_width=1,
-            border_color=T.BORDER,
-            text_color=T.TEXT,
-            command=self._on_watch_remove,
-        ).pack(side="left", padx=(8, 0))
-        ctk.CTkLabel(
-            parent,
-            text="下拉是当前启用的合约。添加/移出会同步进「品种与合约」总表",
-            font=T.FONT_SMALL,
-            text_color=T.TEXT_DIM,
-            wraplength=520,
-            justify="left",
-        ).pack(anchor="w", pady=(0, 6))
-        # 黄条边线画在控件最外一圈。贴着父容器 pack 时，左右/上下会被裁掉半根线。
-        # 外面先留 2 像素空隙，边线画在内层框上，整圈才能看见。
-        self.main_contract_hint_shell = ctk.CTkFrame(parent, fg_color="transparent")
-        self.main_contract_hint_shell.pack(fill="x", pady=(0, 4))
-        self.main_contract_hint_box = ctk.CTkFrame(
-            self.main_contract_hint_shell,
-            fg_color="transparent",
-            corner_radius=8,
-            border_width=0,
-        )
-        self.main_contract_hint_box.pack(fill="x", padx=2, pady=2)
-        self.main_contract_hint = ctk.CTkLabel(
-            self.main_contract_hint_box,
-            text="",
-            font=T.FONT_BODY,
-            text_color=T.TEXT_DIM,
-            fg_color="transparent",
-            height=1,
-            anchor="w",
-            justify="left",
-            wraplength=500,
-        )
-        self.main_contract_hint.pack(fill="x", padx=0, pady=0)
-
-
     def _refresh_strategy_param_panel(self, *_args: object) -> None:
         """
         右边只显示当前策略的参数面板。
@@ -354,6 +274,20 @@ class ConfigSupportMixin:
         if projection_error:
             self._append_log(f"账号 SQLite 投影同步失败（不影响账号与交易）：{projection_error}")
         path = save_config(cfg)
+        # 腿是唯一来源：把腿合约同步到「品种与合约」表的启用列，保证只维护一处。
+        try:
+            from src.risk.universe_table import sync_watch_symbols_to_table
+            from src.strategy.leg_config import parse_legs
+
+            leg_symbols = [str(leg["symbol"]) for leg in parse_legs(cfg)]
+            if leg_symbols:
+                sync_watch_symbols_to_table(
+                    self._margin_table_abs_path(),
+                    leg_symbols,
+                    contracts=(cfg.get("risk") or {}).get("contracts") or {},
+                )
+        except Exception as sync_exc:  # noqa: BLE001
+            logger.warning("策略腿合约没有写入品种与合约表: {}", sync_exc)
         # 首次保存时把 secrets.local.yaml 的明文搬进 Windows 凭据库；原文件保留做只读备份。
         try:
             from src.utils.config_loader import load_secrets
@@ -779,8 +713,12 @@ class ConfigSupportMixin:
 
 
     def _refresh_margin_table_summary(self) -> None:
-        """刷新上方关注下拉（界面不再显示保证金说明文字）。"""
-        symbols = list((self.cfg.get("strategy") or {}).get("symbols") or [])
+        """刷新上方关注下拉（界面不再显示保证金说明文字）。腿是唯一来源，只补空。"""
+        from src.strategy.leg_config import parse_legs
+
+        symbols = [str(leg["symbol"]) for leg in parse_legs(self.cfg)]
+        if not symbols:
+            symbols = list((self.cfg.get("strategy") or {}).get("symbols") or [])
         if symbols and symbols != list(self._watch_symbols):
             try:
                 self._set_watch_codes(symbols, select=symbols[0], save=False)
@@ -803,6 +741,11 @@ class ConfigSupportMixin:
             symbols, contracts = apply_universe_table_to_cfg(
                 self.cfg, path=path, create_if_missing=True
             )
+            from src.strategy.leg_config import normalize_strategy_legs
+
+            legs = normalize_strategy_legs(self.cfg)
+            if legs:
+                symbols = [str(leg["symbol"]) for leg in legs]
             if symbols:
                 self._set_watch_codes(symbols, select=symbols[0], save=False)
             self._refresh_margin_table_summary()

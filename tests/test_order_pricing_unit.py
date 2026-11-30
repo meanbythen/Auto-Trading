@@ -8,6 +8,7 @@ import pytest
 from src.scheduler.order_pricing import (
     OrderPricingMixin,
     ctp_opponent_limit,
+    entry_bias_blocked,
     entry_slip_blocked,
 )
 from src.strategy import StrategyAction, StrategyDecision
@@ -141,6 +142,87 @@ def test_entry_slip_blocked_boundaries(
     assert blocked is expected[0]
     assert chase == pytest.approx(expected[1])
     assert limit == pytest.approx(expected[2])
+
+
+@pytest.mark.parametrize(
+    ("order_price", "stop_price", "atr", "limit", "expected"),
+    [
+        (130, 95, 10, 2.5, (True, 3.5, 2.5)),
+        (120, 95, 10, 2.5, (False, 2.5, 2.5)),
+        (100, 95, 10, 2.5, (False, 0.5, 2.5)),
+        (80, 95, 10, 2.5, (False, 1.5, 2.5)),
+        (130, 95, 0, 2.5, (False, 0.0, 0.0)),
+        (130, 95, 10, 0, (False, 0.0, 0.0)),
+        (0, 95, 10, 2.5, (False, 0.0, 0.0)),
+        (130, 0, 10, 2.5, (False, 0.0, 0.0)),
+    ],
+)
+def test_entry_bias_blocked_boundaries(order_price, stop_price, atr, limit, expected):
+    blocked, ratio, allow = entry_bias_blocked(
+        order_price, stop_price, atr, limit_atr=limit
+    )
+    assert blocked is expected[0]
+    assert ratio == pytest.approx(expected[1])
+    assert allow == pytest.approx(expected[2])
+
+
+def test_open_bias_blocked_records_event_and_respects_limit():
+    class _Leg:
+        timeframe = "15"
+
+        @staticmethod
+        def _atr(bars):
+            return 10.0
+
+    pricing = _Pricing(
+        {"trade": {"max_entry_bias_atr": 2.5}},
+        kline=_FakeKline(latest=0, df=pd.DataFrame({"close": [100.0]})),
+        strategy=object(),
+    )
+    pricing._strategy_for = lambda symbol: _Leg()
+    decision = _decision(StrategyAction.BUY_OPEN, entry=100.0, stop=95.0)
+    assert pricing._ctp_open_bias_blocked(decision, 130.0) is True
+    assert pricing.events[0][0] == "bias_block_open"
+    assert pricing._ctp_open_bias_blocked(decision, 120.0) is False
+
+
+def test_open_bias_blocked_disabled_and_atr_missing_allow():
+    decision = _decision(StrategyAction.BUY_OPEN, entry=100.0, stop=95.0)
+
+    off = _Pricing(
+        {"trade": {"max_entry_bias_atr": 0}},
+        kline=_FakeKline(latest=0, df=pd.DataFrame({"close": [100.0]})),
+        strategy=object(),
+    )
+    off._strategy_for = lambda symbol: object()
+    assert off._ctp_open_bias_blocked(decision, 999.0) is False
+
+    no_atr = _Pricing(
+        {"trade": {"max_entry_bias_atr": 2.5}},
+        kline=_FakeKline(latest=0, df=None),
+        strategy=object(),
+    )
+    no_atr._strategy_for = lambda symbol: object()
+    assert no_atr._ctp_open_bias_blocked(decision, 999.0) is False
+    assert no_atr.events == []
+
+
+def test_open_bias_blocked_falls_back_to_bar_atr_without_leg_atr():
+    class _Leg:
+        timeframe = "15"
+
+    bars = pd.DataFrame(
+        {"high": [101.0] * 25, "low": [100.0] * 25, "close": [100.5] * 25}
+    )
+    pricing = _Pricing(
+        {"trade": {"max_entry_bias_atr": 2.5}},
+        kline=_FakeKline(latest=0, df=bars),
+        strategy=object(),
+    )
+    pricing._strategy_for = lambda symbol: _Leg()
+    decision = _decision(StrategyAction.BUY_OPEN, entry=100.0, stop=95.0)
+    assert pricing._ctp_open_bias_blocked(decision, 130.0) is True
+    assert pricing.events[0][0] == "bias_block_open"
 
 
 def test_price_tick_prefers_contract_table_then_ctp_then_trade():

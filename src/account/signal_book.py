@@ -645,7 +645,7 @@ def describe(book: dict[str, Any], multipliers: dict[str, float] | None = None) 
 
 def describe_ctp_funds(book: dict[str, Any] | None) -> str:
     """华泰账右边说明：柜台资金 + 日历盈亏 + 程序成交。资金数字不按程序估的盈亏改。"""
-    from src.trader.ctp_display import account_headline, account_pairs
+    from src.trader.ctp_display import account_headline
 
     if not isinstance(book, dict):
         return (
@@ -691,9 +691,7 @@ def describe_ctp_funds(book: dict[str, Any] | None) -> str:
                 + (f"  {row.get('reason')}" if row.get("reason") else "")
             )
     lines.append("")
-    lines.append("下面和交易台「资金」页是同一份柜台查询，原样保存：")
-    for title, text in account_pairs(snap):
-        lines.append(f"{title}    {text}")
+    lines.append("完整柜台资金字段请在「账户分析 · 资金」页查看。")
     return "\n".join(lines)
 
 

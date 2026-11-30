@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import customtkinter as ctk
 
 from src.ui import theme as T
+from src.ui.config_tab_controls import choice_row
 from src.ui.config_tab_controls import cta_param
 from src.ui.config_tab_controls import cta_switch
 from src.ui.config_tab_controls import detail_panel
@@ -33,7 +34,7 @@ def build_strategy_section(
 
     # 左侧按内容定宽；右侧 grid 铺满剩余横向空间。不用 pack_propagate(False) 手改宽高，
     # 避免宽/高算成 0 或异常值时 Tk 画圆角框触发 CreateDIBSection「参数错误」。
-    app._strategy_left_min_width = 560  # 关注品种那一行最宽
+    app._strategy_left_min_width = 760  # 策略腿一行最宽
     app._strategy_param_min_width = 360
     app._strategy_param_hint_wrap = 200
     app._strategy_param_entry_w = 120
@@ -91,9 +92,70 @@ def build_strategy_section(
     except Exception:  # noqa: BLE001
         pass
     app._refresh_tq_hint()
-    app.engine_menu = app._option_row(left, "策略引擎", app.engine_var, list(engine_choices), width=220)
-    # 日常改合约最常用：紧挨策略引擎，不用滚到扫描间隔下面。
-    app._pack_watch_editor(left)
+    # 策略腿是唯一品种来源：1 条=单品种，≥2 条=多品种。点「参数」编辑右侧面板。
+    from src.strategy.leg_config import parse_legs
+
+    ctk.CTkLabel(
+        left, text="策略腿", font=T.FONT_SMALL, text_color=T.ACCENT, anchor="w"
+    ).pack(fill="x", padx=4, pady=(4, 2))
+    app._leg_engine_choices = list(engine_choices)
+    app._leg_rows = []
+    head = ctk.CTkFrame(left, fg_color="transparent")
+    head.pack(fill="x", padx=4, pady=(4, 2))
+    for text, width in (
+        ("合约", 110),
+        ("策略", 160),
+        ("信号周期", 90),
+        ("自定义", 52),
+        ("止损周期", 90),
+        ("自定义", 52),
+        ("", 56),
+    ):
+        ctk.CTkLabel(
+            head,
+            text=text,
+            font=T.FONT_SMALL,
+            text_color=T.TEXT_DIM,
+            width=width,
+            anchor="w",
+        ).pack(side="left", padx=(0, 6))
+    host = ctk.CTkFrame(left, fg_color="transparent")
+    host.pack(fill="x")
+    app._leg_rows_host = host
+    from src.ui.config_tab_sections import add_leg_and_select, add_leg_row
+
+    for leg in parse_legs(app.cfg):
+        add_leg_row(
+            app,
+            leg["symbol"],
+            leg["engine"],
+            leg["timeframe"],
+            leg["trail_timeframe"],
+            params=leg.get("params"),
+        )
+    ctk.CTkButton(
+        left,
+        text="＋ 添加一条腿",
+        width=130,
+        fg_color=T.BG_PANEL,
+        hover_color=T.ACCENT_HOVER,
+        border_width=1,
+        border_color=T.BORDER,
+        text_color=T.TEXT,
+        command=lambda: add_leg_and_select(app),
+    ).pack(anchor="w", padx=4, pady=(8, 2))
+    ctk.CTkLabel(
+        left,
+        text=(
+            "1 条腿就是单品种，2 条及以上自动多品种。点某条腿的「参数」，在右侧改它自己的策略参数。\n"
+            "腿里的合约保存时自动写进「品种与合约」表的启用列；同一合约只能出现一次。"
+        ),
+        font=T.FONT_SMALL,
+        text_color=T.TEXT_DIM,
+        wraplength=720,
+        justify="left",
+        anchor="w",
+    ).pack(fill="x", padx=4, pady=(0, 4))
 
     app._strategy_detail_title = ctk.CTkLabel(
         right_shell,
@@ -353,12 +415,13 @@ def build_strategy_section(
     note_block(
         macd_swing_box,
         "方向选择器金叉后只做多、死叉后只做空，没再叉就不改。框里填根数，比如 21 和 122。"
-        "开仓：三条信号均线按从快到慢排好，且收盘在多空分界线正确一侧。"
+        "开仓要同时满足：三条信号均线按从快到慢排好；收盘在多空分界线正确一侧；"
+        "当前信号周期 SAR 红点做多、绿点做空；价格离止损均线不超过乖离率上限（超了就等回调，不追）。"
+        "SAR 同时作为初始止损和移动止损；SAR 关闭时止损回退用止损均线。"
         "做多要收盘站在分界线上面，做空要在下面；贴着也不开。"
         "信号三根前面要比后面小，保存时会自动排好。"
-        "不用 MACD 柱子。跳空错过交叉那根也可以开。倾角均线太平或斜反了不开新仓。"
-        "「倾角不够就平仓」出厂关；打开后手里的仓也会平（不反手），用来对照收益。"
-        "多空分界线、止损、倾角出厂都是 120，可以分开填。"
+        "不用 MACD 柱子。跳空错过交叉那根也可以开。"
+        "多空分界线、止损均线出厂都是 120；SAR 开启时止损均线只用来算乖离率。"
         "空仓时日盘/夜盘收盘前若干分钟不再开（出厂 30，可改；午休不算）。"
         "仓位、信号周期都用配置页公共项。这套适合更大级别：建议信号和止损都用 15 分钟，5 分钟容易被影线扫止损。"
         "主力连续换月时，旧仓在段末平掉，新主力按策略重新开，不沿用上一手方向。"
@@ -391,63 +454,86 @@ def build_strategy_section(
         macd_swing_box,
         "止损均线",
         [app.macd_swing_stop_ema_var],
-        hint="开仓后止损跟着它走。出厂 120",
-    )
-    ema_num_row(
-        app,
-        macd_swing_box,
-        "倾角均线",
-        [app.macd_swing_slope_ema_var],
-        hint="只看这根斜不斜。出厂 120",
-    )
-    param_entry(
-        app,
-        macd_swing_box,
-        "最小倾角(度)",
-        app.macd_swing_slope_var,
-        hint="看倾角均线自己斜不斜，不是 K 线的斜。出厂 3。填 0 关掉",
-    )
-    param_entry(
-        app,
-        macd_swing_box,
-        "斜率回看根数",
-        app.macd_swing_slope_lookback_var,
-        hint="用最近几根算倾角均线倾角。出厂 20",
+        hint="SAR 开启时只用来算乖离率；SAR 关闭时作止损。出厂 120",
     )
     switch_row(
         app,
         macd_swing_box,
-        "自适应阈值",
-        app.macd_swing_slope_adaptive_var,
-        hint="开=阈值改成过去若干根倾角绝对值的中高分位；关=固定用最小倾角。出厂开",
+        "SAR红绿点确认",
+        app.macd_swing_use_sar_var,
+        hint="做多要 SAR 红点（价在线上方），做空要绿点（价在线下方）。出厂开",
     )
     param_entry(
         app,
         macd_swing_box,
-        "自适应分位",
-        app.macd_swing_slope_adaptive_quantile_var,
-        hint="0.05~0.95，0.8 表示约 20% 的 K 线算趋势。出厂 0.8",
+        "SAR起始加速",
+        app.macd_swing_sar_af_start_var,
+        hint="SAR 加速因子起点。出厂 0.02",
     )
     param_entry(
         app,
         macd_swing_box,
-        "自适应窗口",
-        app.macd_swing_slope_adaptive_window_var,
-        hint="用过去多少根算分位，50~5000。出厂 500",
+        "SAR加速步长",
+        app.macd_swing_sar_af_step_var,
+        hint="每创新高/新低加多少。出厂 0.02",
     )
-    switch_row(
+    param_entry(
         app,
         macd_swing_box,
-        "日线开盘冻结",
-        app.macd_swing_slope_adaptive_daily_var,
-        hint="开=同一交易日只算一次阈值，盘内不再跳；关=逐根更新。出厂开",
+        "SAR加速上限",
+        app.macd_swing_sar_af_max_var,
+        hint="加速因子封顶。出厂 0.2",
     )
-    switch_row(
+    choice_row(
         app,
         macd_swing_box,
-        "倾角不够就平仓",
-        app.macd_swing_slope_exit_var,
-        hint="关=只拦新开仓。开=倾角不够也平掉已有仓，不反手。用来对照收益。出厂关",
+        "固定止损取线",
+        app.macd_swing_price_stop_var,
+        ["atr", "sar"],
+        hint="atr=开仓价±倍数ATR（默认）；sar=开仓SAR。开仓后不再移动",
+    )
+    param_entry(
+        app,
+        macd_swing_box,
+        "固定止损ATR倍数",
+        app.macd_swing_stop_atr_mult_var,
+        hint="固定止损取线=atr 时用，默认 2.5，夹在 0.2~10 倍",
+    )
+    param_entry(
+        app,
+        macd_swing_box,
+        "乖离率上限(倍ATR)",
+        app.macd_swing_bias_atr_var,
+        hint="价格离止损均线超过这么多倍 ATR 就不追，等回调。出厂 2.5。填 0 关掉",
+    )
+    param_entry(
+        app,
+        macd_swing_box,
+        "乖离率ATR根数",
+        app.macd_swing_bias_atr_period_var,
+        hint="算乖离率用几根 ATR。出厂 20",
+    )
+    choice_row(
+        app,
+        macd_swing_box,
+        "乖离率阈值口径",
+        app.macd_swing_bias_mode_var,
+        ["fixed", "quantile"],
+        hint="fixed=固定倍数；quantile=最近窗口历史分位。默认 fixed",
+    )
+    param_entry(
+        app,
+        macd_swing_box,
+        "乖离率分位",
+        app.macd_swing_bias_quantile_var,
+        hint="quantile 模式用，填 0.90 或 90。默认 0.90",
+    )
+    param_entry(
+        app,
+        macd_swing_box,
+        "分位回看根数",
+        app.macd_swing_bias_quantile_window_var,
+        hint="按信号周期 K 线算，默认 500 根",
     )
     param_entry(
         app,
@@ -629,6 +715,20 @@ def build_strategy_section(
         )
         cta_param(app, parent, "ATR回看根数", vars_["atr_lookback"], hint="默认 60，按当前信号周期的根数算")
         cta_param(app, parent, "ATR低分位(%)", vars_["atr_low_pct"], hint="默认 20，填百分数")
+        cta_param(
+            app,
+            parent,
+            "强ADX豁免(ADX)",
+            vars_["adx_exempt"],
+            hint="ADX≥它时不再因ATR压缩否决开仓；0=关闭，建议 30",
+        )
+        cta_param(
+            app,
+            parent,
+            "豁免ATR底线(%)",
+            vars_["adx_exempt_atr_floor"],
+            hint="豁免时仍低于这个分位就不开；0=不设底线，填百分数",
+        )
         if show_score:
             cta_param(
                 app,
@@ -882,6 +982,13 @@ def build_strategy_section(
         "开仓滑点上限(点)",
         app.max_slip_points_var,
         hint="直接写死多少点；0=不用。和上一行同时开，取更严的那个",
+        width=160,
+    )
+    app._entry_row(
+        left,
+        "开仓乖离上限(×ATR)",
+        app.max_bias_var,
+        hint="实际限价离初始止损超过它就不开，等下一根；0=关闭。只拦开仓",
         width=160,
     )
     from src.strategy.session_scope import SCOPE_LABELS

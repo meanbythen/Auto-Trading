@@ -1,0 +1,740 @@
+{
+ "CU": {
+  "mult": 5.0,
+  "tick": 10.0,
+  "margin_rate": 13.0,
+  "fee_per_lot": 68.9,
+  "margin_per_lot": 50501.0,
+  "price": 91820.0,
+  "name": "铜"
+ },
+ "AL": {
+  "mult": 5.0,
+  "tick": 5.0,
+  "margin_rate": 13.0,
+  "fee_per_lot": 6.0,
+  "margin_per_lot": 11717.75,
+  "price": 21305.0,
+  "name": "铝"
+ },
+ "ZN": {
+  "mult": 5.0,
+  "tick": 5.0,
+  "margin_rate": 13.0,
+  "fee_per_lot": 3.0,
+  "margin_per_lot": 13145.0,
+  "price": 23900.0,
+  "name": "锌"
+ },
+ "PB": {
+  "mult": 5.0,
+  "tick": 5.0,
+  "margin_rate": 13.0,
+  "fee_per_lot": 3.1,
+  "margin_per_lot": 8489.25,
+  "price": 15435.0,
+  "name": "铅"
+ },
+ "NI": {
+  "mult": 1.0,
+  "tick": 10.0,
+  "margin_rate": 18.0,
+  "fee_per_lot": 6.0,
+  "margin_per_lot": 14294.4,
+  "price": 119120.0,
+  "name": "镍"
+ },
+ "SN": {
+  "mult": 1.0,
+  "tick": 10.0,
+  "margin_rate": 21.0,
+  "fee_per_lot": 6.0,
+  "margin_per_lot": 41430.2,
+  "price": 295930.0,
+  "name": "锡"
+ },
+ "SS": {
+  "mult": 5.0,
+  "tick": 5.0,
+  "margin_rate": 13.0,
+  "fee_per_lot": 2.0,
+  "margin_per_lot": 4831.75,
+  "price": 13805.0,
+  "name": "不锈钢"
+ },
+ "RB": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 13.0,
+  "fee_per_lot": 6.1,
+  "margin_per_lot": 2151.1,
+  "price": 3073.0,
+  "name": "螺纹钢"
+ },
+ "HC": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 13.0,
+  "fee_per_lot": 6.3,
+  "margin_per_lot": 2218.3,
+  "price": 3169.0,
+  "name": "热轧卷板"
+ },
+ "WR": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 15.0,
+  "fee_per_lot": 1.3,
+  "margin_per_lot": 3955.2,
+  "price": 3296.0,
+  "name": "线材"
+ },
+ "AU": {
+  "mult": 1000.0,
+  "tick": 0.02,
+  "margin_rate": 14.0,
+  "fee_per_lot": 10.0,
+  "margin_per_lot": 124028.8,
+  "price": 775.18,
+  "name": "黄金"
+ },
+ "AG": {
+  "mult": 15.0,
+  "tick": 1.0,
+  "margin_rate": 17.0,
+  "fee_per_lot": 3.0,
+  "margin_per_lot": 32904.3,
+  "price": 9971.0,
+  "name": "白银"
+ },
+ "BR": {
+  "mult": 5.0,
+  "tick": 5.0,
+  "margin_rate": 20.0,
+  "fee_per_lot": 3.1,
+  "margin_per_lot": 9162.0,
+  "price": 15270.0,
+  "name": "丁二烯橡胶"
+ },
+ "RU": {
+  "mult": 10.0,
+  "tick": 5.0,
+  "margin_rate": 14.0,
+  "fee_per_lot": 3.0,
+  "margin_per_lot": 16843.5,
+  "price": 18715.0,
+  "name": "天然橡胶"
+ },
+ "FU": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 20.0,
+  "fee_per_lot": 2.0,
+  "margin_per_lot": 7870.0,
+  "price": 3935.0,
+  "name": "燃料油"
+ },
+ "BU": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 18.0,
+  "fee_per_lot": 2.2,
+  "margin_per_lot": 6969.6,
+  "price": 4356.0,
+  "name": "石油沥青"
+ },
+ "SP": {
+  "mult": 10.0,
+  "tick": 2.0,
+  "margin_rate": 14.0,
+  "fee_per_lot": 0.9,
+  "margin_per_lot": 3294.2,
+  "price": 4706.0,
+  "name": "纸浆"
+ },
+ "AO": {
+  "mult": 20.0,
+  "tick": 1.0,
+  "margin_rate": 15.0,
+  "fee_per_lot": 10.2,
+  "margin_per_lot": 5610.0,
+  "price": 2550.0,
+  "name": "氧化铝"
+ },
+ "SC": {
+  "mult": 1000.0,
+  "tick": 0.1,
+  "margin_rate": 24.0,
+  "fee_per_lot": 20.0,
+  "margin_per_lot": 119580.0,
+  "price": 597.9,
+  "name": "原油"
+ },
+ "LU": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 18.0,
+  "fee_per_lot": 0.9,
+  "margin_per_lot": 9478.0,
+  "price": 4739.0,
+  "name": "低硫燃料油"
+ },
+ "NR": {
+  "mult": 10.0,
+  "tick": 5.0,
+  "margin_rate": 14.0,
+  "fee_per_lot": 3.2,
+  "margin_per_lot": 14364.0,
+  "price": 15960.0,
+  "name": "20号胶"
+ },
+ "BC": {
+  "mult": 5.0,
+  "tick": 10.0,
+  "margin_rate": 13.0,
+  "fee_per_lot": 4.1,
+  "margin_per_lot": 45232.0,
+  "price": 82240.0,
+  "name": "国际铜"
+ },
+ "EC": {
+  "mult": 50.0,
+  "tick": 0.1,
+  "margin_rate": 22.0,
+  "fee_per_lot": 291.5,
+  "margin_per_lot": 27531.5,
+  "price": 3239.0,
+  "name": "集运指数(欧线)"
+ },
+ "A": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 12.0,
+  "fee_per_lot": 4.0,
+  "margin_per_lot": 3532.9,
+  "price": 5047.0,
+  "name": "黄大豆1号"
+ },
+ "B": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 15.0,
+  "fee_per_lot": 2.0,
+  "margin_per_lot": 2707.6,
+  "price": 3868.0,
+  "name": "黄大豆2号"
+ },
+ "M": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 12.0,
+  "fee_per_lot": 3.0,
+  "margin_per_lot": 2211.3,
+  "price": 3159.0,
+  "name": "豆粕"
+ },
+ "Y": {
+  "mult": 10.0,
+  "tick": 2.0,
+  "margin_rate": 13.0,
+  "fee_per_lot": 5.0,
+  "margin_per_lot": 5992.0,
+  "price": 8560.0,
+  "name": "豆油"
+ },
+ "P": {
+  "mult": 10.0,
+  "tick": 2.0,
+  "margin_rate": 14.0,
+  "fee_per_lot": 5.0,
+  "margin_per_lot": 6761.6,
+  "price": 8452.0,
+  "name": "棕榈油"
+ },
+ "C": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 11.0,
+  "fee_per_lot": 2.4,
+  "margin_per_lot": 1516.9,
+  "price": 2167.0,
+  "name": "玉米"
+ },
+ "CS": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 11.0,
+  "fee_per_lot": 3.0,
+  "margin_per_lot": 1462.2,
+  "price": 2437.0,
+  "name": "玉米淀粉"
+ },
+ "JD": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 14.0,
+  "fee_per_lot": 9.5,
+  "margin_per_lot": 2223.2,
+  "price": 3176.0,
+  "name": "鸡蛋"
+ },
+ "RR": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 9.0,
+  "fee_per_lot": 2.0,
+  "margin_per_lot": 2155.8,
+  "price": 3593.0,
+  "name": "粳米"
+ },
+ "L": {
+  "mult": 5.0,
+  "tick": 1.0,
+  "margin_rate": 13.0,
+  "fee_per_lot": 2.0,
+  "margin_per_lot": 2894.5,
+  "price": 8270.0,
+  "name": "聚乙烯"
+ },
+ "V": {
+  "mult": 5.0,
+  "tick": 1.0,
+  "margin_rate": 13.0,
+  "fee_per_lot": 2.0,
+  "margin_per_lot": 1767.15,
+  "price": 5049.0,
+  "name": "聚氯乙烯"
+ },
+ "PP": {
+  "mult": 5.0,
+  "tick": 1.0,
+  "margin_rate": 13.0,
+  "fee_per_lot": 2.0,
+  "margin_per_lot": 3084.55,
+  "price": 8813.0,
+  "name": "聚丙烯"
+ },
+ "EB": {
+  "mult": 5.0,
+  "tick": 1.0,
+  "margin_rate": 17.0,
+  "fee_per_lot": 2.0,
+  "margin_per_lot": 3354.0,
+  "price": 8385.0,
+  "name": "苯乙烯"
+ },
+ "EG": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 15.0,
+  "fee_per_lot": 6.0,
+  "margin_per_lot": 3701.6,
+  "price": 5288.0,
+  "name": "乙二醇"
+ },
+ "PG": {
+  "mult": 20.0,
+  "tick": 1.0,
+  "margin_rate": 15.0,
+  "fee_per_lot": 12.0,
+  "margin_per_lot": 11928.4,
+  "price": 5422.0,
+  "name": "液化石油气"
+ },
+ "I": {
+  "mult": 100.0,
+  "tick": 0.5,
+  "margin_rate": 23.0,
+  "fee_per_lot": 13.1,
+  "margin_per_lot": 5244.0,
+  "price": 655.5,
+  "name": "铁矿石"
+ },
+ "JM": {
+  "mult": 60.0,
+  "tick": 0.5,
+  "margin_rate": 28.0,
+  "fee_per_lot": 18.2,
+  "margin_per_lot": 10926.0,
+  "price": 1517.5,
+  "name": "焦煤"
+ },
+ "J": {
+  "mult": 100.0,
+  "tick": 0.5,
+  "margin_rate": 28.0,
+  "fee_per_lot": 58.3,
+  "margin_per_lot": 24978.0,
+  "price": 2081.5,
+  "name": "焦炭"
+ },
+ "FB": {
+  "mult": 10.0,
+  "tick": 0.5,
+  "margin_rate": 20.0,
+  "fee_per_lot": 1.2,
+  "margin_per_lot": 955.6,
+  "price": 1194.5,
+  "name": "纤维板"
+ },
+ "BB": {
+  "mult": 500.0,
+  "tick": 0.05,
+  "margin_rate": 70.0,
+  "fee_per_lot": 7.4,
+  "margin_per_lot": 5898.0,
+  "price": 147.45,
+  "name": "胶合板"
+ },
+ "LH": {
+  "mult": 16.0,
+  "tick": 5.0,
+  "margin_rate": 11.0,
+  "fee_per_lot": 60.5,
+  "margin_per_lot": 15136.0,
+  "price": 9460.0,
+  "name": "生猪"
+ },
+ "SI": {
+  "mult": 5.0,
+  "tick": 5.0,
+  "margin_rate": 14.0,
+  "fee_per_lot": 4.2,
+  "margin_per_lot": 4170.0,
+  "price": 8340.0,
+  "name": "工业硅"
+ },
+ "LC": {
+  "mult": 1.0,
+  "tick": 50.0,
+  "margin_rate": 17.0,
+  "fee_per_lot": 13.3,
+  "margin_per_lot": 12468.0,
+  "price": 83120.0,
+  "name": "碳酸锂"
+ },
+ "WH": {
+  "mult": 20.0,
+  "tick": 1.0,
+  "margin_rate": 60.0,
+  "fee_per_lot": 60.0,
+  "margin_per_lot": 9594.0,
+  "price": 3198.0,
+  "name": "强麦"
+ },
+ "PM": {
+  "mult": 50.0,
+  "tick": 1.0,
+  "margin_rate": 60.0,
+  "fee_per_lot": 60.0,
+  "margin_per_lot": 23415.0,
+  "price": 3122.0,
+  "name": "普麦"
+ },
+ "RI": {
+  "mult": 20.0,
+  "tick": 1.0,
+  "margin_rate": 60.0,
+  "fee_per_lot": 5.0,
+  "margin_per_lot": 7437.0,
+  "price": 2479.0,
+  "name": "早籼稻"
+ },
+ "LR": {
+  "mult": 20.0,
+  "tick": 1.0,
+  "margin_rate": 60.0,
+  "fee_per_lot": null,
+  "margin_per_lot": null,
+  "price": null,
+  "name": "晚籼稻"
+ },
+ "JR": {
+  "mult": 20.0,
+  "tick": 1.0,
+  "margin_rate": 60.0,
+  "fee_per_lot": 6.0,
+  "margin_per_lot": 7986.0,
+  "price": 2662.0,
+  "name": "粳稻"
+ },
+ "AP": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 17.0,
+  "fee_per_lot": 15.0,
+  "margin_per_lot": 5654.7,
+  "price": 6283.0,
+  "name": "苹果"
+ },
+ "CJ": {
+  "mult": 5.0,
+  "tick": 5.0,
+  "margin_rate": 18.0,
+  "fee_per_lot": 6.0,
+  "margin_per_lot": 2390.0,
+  "price": 5975.0,
+  "name": "红枣"
+ },
+ "CF": {
+  "mult": 5.0,
+  "tick": 5.0,
+  "margin_rate": 15.0,
+  "fee_per_lot": 4.3,
+  "margin_per_lot": 5433.75,
+  "price": 15525.0,
+  "name": "棉花"
+ },
+ "CY": {
+  "mult": 5.0,
+  "tick": 5.0,
+  "margin_rate": 15.0,
+  "fee_per_lot": 1.0,
+  "margin_per_lot": 5246.25,
+  "price": 20985.0,
+  "name": "棉纱"
+ },
+ "SR": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 13.0,
+  "fee_per_lot": 2.0,
+  "margin_per_lot": 3123.0,
+  "price": 5205.0,
+  "name": "白糖"
+ },
+ "RS": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 60.0,
+  "fee_per_lot": 2.0,
+  "margin_per_lot": 4227.2,
+  "price": 5284.0,
+  "name": "油菜籽"
+ },
+ "OI": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 17.0,
+  "fee_per_lot": 4.0,
+  "margin_per_lot": 7049.0,
+  "price": 10070.0,
+  "name": "菜籽油"
+ },
+ "RM": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 17.0,
+  "fee_per_lot": 1.5,
+  "margin_per_lot": 1593.9,
+  "price": 2277.0,
+  "name": "菜籽粕"
+ },
+ "ZC": {
+  "mult": 100.0,
+  "tick": 0.2,
+  "margin_rate": 62.0,
+  "fee_per_lot": 300.0,
+  "margin_per_lot": 40070.0,
+  "price": 801.4,
+  "name": "动力煤"
+ },
+ "FG": {
+  "mult": 20.0,
+  "tick": 1.0,
+  "margin_rate": 23.0,
+  "fee_per_lot": 4.0,
+  "margin_per_lot": 1587.6,
+  "price": 882.0,
+  "name": "玻璃"
+ },
+ "SA": {
+  "mult": 20.0,
+  "tick": 1.0,
+  "margin_rate": 23.0,
+  "fee_per_lot": 3.8,
+  "margin_per_lot": 1528.0,
+  "price": 955.0,
+  "name": "纯碱"
+ },
+ "MA": {
+  "mult": 10.0,
+  "tick": 1.0,
+  "margin_rate": 17.0,
+  "fee_per_lot": 6.3,
+  "margin_per_lot": 2839.5,
+  "price": 3155.0,
+  "name": "甲醇"
+ },
+ "TA": {
+  "mult": 5.0,
+  "tick": 2.0,
+  "margin_rate": 15.0,
+  "fee_per_lot": 3.0,
+  "margin_per_lot": 2756.7,
+  "price": 6126.0,
+  "name": "PTA"
+ },
+ "UR": {
+  "mult": 20.0,
+  "tick": 1.0,
+  "margin_rate": 17.0,
+  "fee_per_lot": 7.0,
+  "margin_per_lot": 2814.4,
+  "price": 1759.0,
+  "name": "尿素"
+ },
+ "SM": {
+  "mult": 5.0,
+  "tick": 2.0,
+  "margin_rate": 19.0,
+  "fee_per_lot": 2.0,
+  "margin_per_lot": 2081.1,
+  "price": 5946.0,
+  "name": "锰硅"
+ },
+ "SF": {
+  "mult": 5.0,
+  "tick": 2.0,
+  "margin_rate": 19.0,
+  "fee_per_lot": 2.0,
+  "margin_per_lot": 2088.1,
+  "price": 5966.0,
+  "name": "硅铁"
+ },
+ "PF": {
+  "mult": 5.0,
+  "tick": 2.0,
+  "margin_rate": 16.0,
+  "fee_per_lot": 2.0,
+  "margin_per_lot": 2769.2,
+  "price": 7912.0,
+  "name": "短纤"
+ },
+ "PX": {
+  "mult": 5.0,
+  "tick": 2.0,
+  "margin_rate": 20.0,
+  "fee_per_lot": 4.2,
+  "margin_per_lot": 3756.6,
+  "price": 8348.0,
+  "name": "对二甲苯"
+ },
+ "SH": {
+  "mult": 30.0,
+  "tick": 1.0,
+  "margin_rate": 20.0,
+  "fee_per_lot": 4.7,
+  "margin_per_lot": 3748.8,
+  "price": 1562.0,
+  "name": "烧碱"
+ },
+ "PK": {
+  "mult": 5.0,
+  "tick": 2.0,
+  "margin_rate": 13.0,
+  "fee_per_lot": 4.0,
+  "margin_per_lot": 2642.5,
+  "price": 7550.0,
+  "name": "花生"
+ },
+ "IC": {
+  "mult": 200.0,
+  "tick": 0.2,
+  "margin_rate": 14.0,
+  "fee_per_lot": 291.0,
+  "margin_per_lot": 138004.8,
+  "price": 5750.2,
+  "name": "中证500股指期货"
+ },
+ "IM": {
+  "mult": 200.0,
+  "tick": 0.2,
+  "margin_rate": 14.0,
+  "fee_per_lot": 274.1,
+  "margin_per_lot": 130017.6,
+  "price": 5417.4,
+  "name": "中证1000股指期货"
+ },
+ "IH": {
+  "mult": 300.0,
+  "tick": 0.2,
+  "margin_rate": 14.0,
+  "fee_per_lot": 206.3,
+  "margin_per_lot": 97855.2,
+  "price": 2718.2,
+  "name": "上证50股指期货"
+ },
+ "IF": {
+  "mult": 300.0,
+  "tick": 0.2,
+  "margin_rate": 14.0,
+  "fee_per_lot": 291.8,
+  "margin_per_lot": 138384.0,
+  "price": 3844.0,
+  "name": "沪深300股指期货"
+ },
+ "HO": {
+  "mult": 100.0,
+  "tick": 0.2,
+  "margin_rate": NaN,
+  "fee_per_lot": null,
+  "margin_per_lot": null,
+  "price": null,
+  "name": "上证50股指期权"
+ },
+ "IO": {
+  "mult": 100.0,
+  "tick": 0.2,
+  "margin_rate": NaN,
+  "fee_per_lot": null,
+  "margin_per_lot": null,
+  "price": null,
+  "name": "沪深300股指期权"
+ },
+ "MO": {
+  "mult": 100.0,
+  "tick": 0.2,
+  "margin_rate": NaN,
+  "fee_per_lot": null,
+  "margin_per_lot": null,
+  "price": null,
+  "name": "中证1000股指期权"
+ },
+ "TS": {
+  "mult": 20000.0,
+  "tick": 0.002,
+  "margin_rate": 0.8,
+  "fee_per_lot": 3.0,
+  "margin_per_lot": 10269.0,
+  "price": 102.69,
+  "name": "2年期国债"
+ },
+ "TF": {
+  "mult": 10000.0,
+  "tick": 0.005,
+  "margin_rate": 1.7,
+  "fee_per_lot": 3.0,
+  "margin_per_lot": 12814.8,
+  "price": 106.79,
+  "name": "5年期国债"
+ },
+ "TL": {
+  "mult": 10000.0,
+  "tick": 0.01,
+  "margin_rate": 5.0,
+  "fee_per_lot": 3.0,
+  "margin_per_lot": 41020.0,
+  "price": 117.2,
+  "name": "30年期国债"
+ },
+ "T": {
+  "mult": 10000.0,
+  "tick": 0.005,
+  "margin_rate": 2.5,
+  "fee_per_lot": 3.0,
+  "margin_per_lot": 21989.0,
+  "price": 109.945,
+  "name": "10年期国债"
+ }
+}

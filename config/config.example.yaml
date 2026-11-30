@@ -40,8 +40,9 @@ account:
   skip_auto_login: true
   force_relogin: false
 
-# 多品种实盘（方案见 docs/多品种实盘方案与实施规划.md）
-# enabled 只在仿真/自测账户生效；真实账户还要 allow_live: true，且通过方案门 3/4。
+# 多品种实盘
+# 58.0.0 起不再有独立「启用多品种」开关：1 条策略腿=单品种，2 条及以上=多品种。
+# enabled/symbols 由策略腿派生，只是写回给人看的；真实账户还要 allow_live: true 才放行。
 # 白名单里的空仓品种也会进扫描；GUI 通道打开也会被忽略。
 live:
   multi_symbol:
@@ -87,17 +88,33 @@ strategy:
   # 关注列表。第一项是当前合约，例如 bu2612。界面上选中的会排到第一项，启动时只盯第一项
   symbols:
     - "bu2612"
-  # 策略腿：每条腿可以各用不同策略和周期，实盘和交叉测试页的组合回测都按这里跑。
-  # 可在交易配置页「多品种策略腿」里编辑，也可直接手工改本段。
-  # 不写或留空时，按关注品种各生成一条腿，共用上面的 engine / timeframe。
+  # 策略腿：唯一品种来源。1 条=单品种，2 条及以上=多品种（自动判定）。
+  # 可在交易配置页「策略腿」里逐条编辑，也可直接手工改本段。
+  # 每条腿独立设置合约、策略、信号周期、止损周期，以及该策略自己的 params 快照。
+  # 不写或留空时，按下面的 symbols 各生成一条腿，共用 engine / timeframe，
+  # 参数取全局策略小节的快照。
   # 同一合约只能出现一次：持仓是每合约一个方向净仓，同品种多腿会互相覆盖止损。
+  # modules 是这条腿的可选覆盖；不写某模块 = 继承组合级（risk.capital、strategy.generic_stop 等）。
   legs: []
   # - symbol: "lh2701"
   #   engine: multi_factor
   #   timeframe: "15"
+  #   trail_timeframe: "15"
+  #   params_version: 1
+  #   params:
+  #     multi_factor: {threshold: 0.6}
+  #   modules: {}
   # - symbol: "fu2701"
   #   engine: ema_swing
   #   timeframe: "30"
+  #   trail_timeframe: "30"
+  #   params_version: 1
+  #   params:
+  #     ema_swing: {stop_atr_mult: 3.0}
+  #   modules:
+  #     risk: {sizing_mode: fixed, fixed_volume: 2}
+  #     stop: {stop_mode: close, generic_stop: {kind: sar, lookback: 20}}
+  #     flatten: {flatten_at_close: true, flatten_times: ["14:55", "22:55"]}
   # 交叉测试要跑的策略。不写就用程序里的每一套。正在用的策略仍是上面的 engine。
   cross_engines:
     - daily_body
@@ -256,7 +273,7 @@ strategy:
     filter_atr_low_pct: 0.2
 
   # 均线波段（engine=ema_swing）。方向、信号均线根数自己填。
-  # 多空分界线 / 止损 / 倾角各一根，出厂都是 120。旧名 macd_swing。
+  # 多空分界线 / 止损各一根，出厂都是 120。旧名 macd_swing。
   ema_swing:
     dir_ema_pair: 60/120
     sig_ema_triple: 5/10/30
@@ -270,20 +287,25 @@ strategy:
     sig_ema_c: 30
     side_ema: 120
     stop_ema: 120
-    slope_ema: 120
-    slope_min_deg: 3.0
-    # 斜率 t 值下限：0=只看角度（出厂）。20 根回看可用 2.1，先 A/B 再改。
-    slope_min_t: 0.0
-    # 自适应阈值：过去窗口 |角度| 的分位，夹在基准 0.7~1.3 倍内。
-    # 默认关闭；打开后 min_deg 只作为基准值。
-    slope_adaptive: false
-    slope_adaptive_quantile: 0.8
-    slope_adaptive_window: 500
-    # 日线开盘冻结：同一交易日只算一次自适应阈值；夜盘 21:00 起算下一交易日。
-    slope_adaptive_daily: true
-    slope_lookback: 20
-    slope_method: reg
-    slope_exit: false
+    # 当前信号周期 SAR 红绿点确认：做多要红点（价在上方），做空要绿点。
+    use_sar: true
+    sar_af_start: 0.02
+    sar_af_step: 0.02
+    sar_af_max: 0.2
+    # 乖离率过滤：价格离止损均线超过这么多倍 ATR 就不追，等回调。0=关。
+    max_entry_bias_atr: 2.5
+    # 主力连续 A/B：lh 用 20 最优，fu 偏好 60；全局取 20。
+    bias_atr_period: 20
+    bias_mode: fixed
+    bias_quantile: 0.90
+    bias_quantile_window: 500
+    # fixed=开仓固定止损（默认）；trail=旧移动止损，仅用于对照。
+    stop_style: fixed
+    # 固定价格止损取线：atr=开仓价±stop_atr_mult 倍ATR（默认）；sar=开仓 SAR。
+    price_stop: atr
+    stop_atr_mult: 2.5
+    # 逻辑止损=开仓三条件任一失效；分界线默认只做开仓把关，打开后额外按收盘破线离场。
+    logical_exit_boundary: false
     no_open_before_close_min: 30
     flatten_at_close: false
 
@@ -361,6 +383,10 @@ strategy:
       adx_quantile_window: 500
       atr_lookback: 60
       atr_low_pct: 0.2
+      # 强 ADX 豁免：ADX≥该值时不再因 ATR 压缩否决开仓；0=关闭。
+      adx_exempt: 0.0
+      # 豁免时仍保留的 ATR 底线：再低到这个分位仍不开；0=不设底线。
+      adx_exempt_atr_floor: 0.0
       weak_score: 0.75
       weak_size: 0.5
       weak_votes: 0
@@ -641,6 +667,8 @@ evaluation:
   max_consecutive_losses: 8
   range_pf_max: 1.0
   range_trade_share_max: 0.3
+  # 震荡组笔数低于这个数只作观察，不判红线（ADX 滞后 + 小样本容易误判）。
+  range_min_trades: 30
   slippage_extra_ticks: 1.0
   slippage_pf_min: 1.2
   perturbation_step_pct: 0.1
@@ -669,6 +697,9 @@ trade:
   max_entry_slip_atr: 0.5
   # 再叠一个绝对点数上限，和上面同时开就取更严的；0=不用
   max_entry_slip_points: 0
+  # 开仓乖离闸门：实际限价离初始止损超过 N×ATR 就不开，等下一根。0=关闭
+  # 日线评估：>2.5×ATR 的交易平均 R 从 0.51 掉到 0.12，先按 2.5 落地。
+  max_entry_bias_atr: 2.5
   # 期权实盘开关：关=真实账号只平不开期权，仿真账号不受影响；账户开通期权权限后再打开。
   option_live_enabled: false
   ctp:
@@ -782,12 +813,13 @@ risk:
   # 分策略腿凯利：从当前账本已平仓记录滚动统计；样本不足退回固定风险，负期望拒绝新开。
   # auto_from_ledger=false 时才使用下面手工填写的全账户胜率/盈亏比（兼容旧研究口径）。
   kelly:
-    enabled: false
+    enabled: true
     auto_from_ledger: true
     min_samples: 30        # 至少这么多笔净平仓才启用动态凯利
     window: 50             # 每条腿只取最近这么多笔
     fraction: 0.25         # 实盘默认四分之一凯利，降低估计误差和回撤
-    max_f_pct: 1           # 凯利自身封顶；还会与 risk_per_trade_pct 取更小值
+    max_f_pct: 10          # 凯利自身封顶；还会与 risk_per_trade_pct 取更小值
+    match: product         # product=同一品种跨合约累计；symbol=只认完整合约
     win_rate_pct: 46       # 仅 auto_from_ledger=false 时使用
     payoff: 1.2            # 平均盈利 ÷ 平均亏损，不是盈利因子
   # 当前账户余额。配置页只显示，不在这里手改。要改去账户分析。

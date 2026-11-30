@@ -140,12 +140,19 @@ def parse_session_text(raw: Any) -> list[list[str]]:
 
 
 def parse_clock_list(raw: Any) -> list[str]:
-    """把「14:55,02:25」收成钟点列表。"""
+    """把「14:55,02:25」收成钟点列表；也接受已经是列表的腿级覆盖值。"""
+    if isinstance(raw, (list, tuple)):
+        out: list[str] = []
+        for item in raw:
+            piece = str(item or "").strip()
+            if ":" in piece:
+                out.append(piece[:5])
+        return out
     text = str(raw or "").strip()
     if not text:
         return []
     text = text.replace("，", ",").replace("；", ",").replace(";", ",")
-    out: list[str] = []
+    out = []
     for part in text.split(","):
         piece = part.strip()
         if ":" not in piece:

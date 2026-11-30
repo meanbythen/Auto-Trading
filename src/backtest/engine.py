@@ -906,19 +906,23 @@ def _decide_bar(run: _BacktestRun, i: int, view: Any) -> _BarContext:
         _upnl = (float(_pos_eq.entry_price or 0) - px) * int(_pos_eq.volume) * run.mult
     run.limits.note_equity(run.cash + _upnl)
     # 通用止损：策略自身止损之外的公共止损，策略没让平仓时由它补一刀。
+    # 策略声明 skip_generic_stop 时只用它自己的两层止损。
     held_pos = strategy.positions.get(symbol)
     stop_bars = trail_df if trail_df is not None and len(trail_df) > 0 else signal_df
-    decision, gs_hit = apply_generic_stop(
-        run.generic_stop,
-        symbol,
-        decision,
-        held_pos,
-        stop_bars,
-        mode=getattr(strategy, "stop_mode", "touch"),
-        # 标一下：这是通用止损打掉的，不是策略自己让平。
-        # 成交价要按止损线算，不能退回下一根开盘。
-        meta={"generic_stop": True},
-    )
+    if getattr(strategy, "skip_generic_stop", False):
+        gs_hit = None
+    else:
+        decision, gs_hit = apply_generic_stop(
+            run.generic_stop,
+            symbol,
+            decision,
+            held_pos,
+            stop_bars,
+            mode=getattr(strategy, "stop_mode", "touch"),
+            # 标一下：这是通用止损打掉的，不是策略自己让平。
+            # 成交价要按止损线算，不能退回下一根开盘。
+            meta={"generic_stop": True},
+        )
     # 记住触发的那根止损周期K线，成交按它判跳空，而不是按信号K线。
     gs_bar = gs_hit.bar if gs_hit is not None else None
     # 交割月不再交易这一手：日盘收盘后若夜盘已算交割月，当根收盘平掉，也不再开。
@@ -1721,6 +1725,8 @@ def _params_snapshot(setup: _BacktestSetup, run: _BacktestRun) -> dict[str, Any]
     trade_from = setup.trade_from
     return {
         "engine": st.get("engine"),
+        # 参数来源：leg=按策略腿快照跑，template=全局模板。
+        "param_source": cfg.get("_leg_param_source") or "template",
         # 记下这一次用的行情来源。送到交叉测试时，下拉框可以跟着变成同一家。
         "data_source": (cfg.get("data") or {}).get("source") or "akshare",
         "flatten_at_close": bool(getattr(strategy, "flatten_at_close", True)),
@@ -1837,6 +1843,7 @@ def run_backtest(
     inherit_position: dict[str, Any] | None = None,
     source: str = "backtest",
     run_id: str | None = None,
+    kelly_seed: list[dict[str, Any]] | None = None,
 ) -> BacktestResult:
     """
     对单个品种跑完整回测。
@@ -1886,7 +1893,7 @@ def run_backtest(
     strategy.set_last_entry_bar(symbol, "")
     # 通用止损：和策略自身止损相互独立，谁先触发就按谁平。
     generic_stop = GenericStopOverlay(cfg)
-    limits = BacktestLimits(cfg)
+    limits = BacktestLimits(cfg, kelly_seed=kelly_seed)
     limits.force_volume = int(volume) if volume is not None else None
     limits.note_equity(capital0)
     n = len(bars_signal)

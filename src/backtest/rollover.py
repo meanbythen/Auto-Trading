@@ -469,6 +469,8 @@ def run_backtest_rollover(
     capital = start_capital
     # 各段盈亏仍累计到同一条净值曲线：段间只做平移，不影响段内手数。
     equity_offset = 0.0
+    # 凯利样本跨段累计：按品种聚合，换月后仍沿用同一品种的已平仓记录。
+    kelly_seed: list[dict[str, Any]] = []
     for period, seg_start, seg_end in segments:
         try:
             # 新主力从空仓开始。不把上一手方向搬过去：远近月价差会让止损立刻被扫。
@@ -485,6 +487,7 @@ def run_backtest_rollover(
                 trail_timeframe=trail_timeframe,
                 chain_capital=bool(chain_capital),
                 source=source,
+                kelly_seed=kelly_seed,
             )
         except Exception as e:  # noqa: BLE001
             reason = str(e).strip() or type(e).__name__
@@ -503,6 +506,14 @@ def run_backtest_rollover(
         lasts.append(result)
         total_bars += int(result.bars)
         trades.extend(result.trades)
+        for trade in result.trades:
+            kelly_seed.append(
+                {
+                    "symbol": trade.symbol,
+                    "pnl": float(trade.pnl),
+                    "volume": int(trade.volume),
+                }
+            )
         rejected.extend(result.rejected)
         ambiguities.extend(result.ambiguities)
         if result.equity:

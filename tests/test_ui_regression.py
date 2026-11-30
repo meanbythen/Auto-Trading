@@ -455,10 +455,13 @@ def test_backtest_source_hint_margin_trace_and_opt_sync(real_app, monkeypatch) -
 
 def test_config_mapping_save_and_reload_round_trip(real_app) -> None:
     real_app._set_watch_codes(["bu2612", "rb2610"], select="bu2612", save=False)
-    real_app.engine_var.set("daily_body")
+    row = real_app._leg_rows[0]
+    row["symbol_var"].set("bu2612")
+    row["engine_var"].set("daily_body")
+    real_app._set_period_vars("60", row["tf_var"], row["tf_custom_var"])
+    real_app._set_period_vars("D", row["trail_var"], row["trail_custom_var"])
+    real_app._sync_watch_from_legs()
     real_app.source_var.set("天勤")
-    real_app._set_period_vars("60", real_app.tf_var, real_app.tf_custom_var)
-    real_app._set_period_vars("D", real_app.trail_var, real_app.trail_custom_var)
     real_app.flatten_at_close_var.set(False)
     real_app.sizing_mode_var.set("fixed")
     real_app.capital_var.set("234567")
@@ -504,8 +507,10 @@ def test_config_mapping_save_and_reload_round_trip(real_app) -> None:
     assert cfg["risk"]["max_orders_per_day"] == 7
     # 单笔最大手数是本机保护上限，配置页改完要落到 trade.ctp。
     assert cfg["trade"]["ctp"]["max_order_volume"] == 4
+    # 界面参数进当前腿，废弃旧键在收集时就清掉；全局节只作新建腿的模板，保持原样。
+    leg_body = (cfg["strategy"]["legs"][0]["params"] or {}).get("daily_body") or {}
     for key in ("skip_gap_ticks", "max_box_ticks", "max_chase_ticks", "initial_atr_mult", "reverse_atr_mult", "stop_mode"):
-        assert key not in cfg["strategy"]["daily_body"]
+        assert key not in leg_body
     assert "market_filter" not in cfg["strategy"]
     assert "quote_check" not in cfg["data"]
     assert "max_position" not in cfg["risk"]
@@ -539,10 +544,8 @@ def test_config_page_edits_multi_symbol_legs(real_app) -> None:
     real_app._rebuild_leg_rows()
     assert [row["symbol_var"].get() for row in real_app._leg_rows] == ["fu2701", "lh2701"]
 
-    real_app.ms_enabled_var.set(True)
     real_app.ms_allow_live_var.set(False)
     real_app.ms_interval_var.set("20")
-    real_app.legs_enabled_var.set(True)
     first = real_app._leg_rows[0]
     first["engine_var"].set("daily_body")
     real_app._set_period_vars("60", first["tf_var"], first["tf_custom_var"])
@@ -561,28 +564,31 @@ def test_config_page_edits_multi_symbol_legs(real_app) -> None:
     assert legs[0]["trail_timeframe"] == "D"
     assert real_app._legs_ui_problem() == ""
 
-    real_app.legs_enabled_var.set(False)
+    # 只剩一条腿自动回到单品种。
+    real_app._leg_rows[-1]["frame"].destroy()
+    real_app._leg_rows.pop()
     cfg = real_app._apply_ui_to_cfg()
-    assert "legs" not in cfg["strategy"]
+    assert cfg["live"]["multi_symbol"]["enabled"] is False
+    assert len(cfg["strategy"]["legs"]) == 1
 
 
 def test_multi_factor_bias_ma_is_editable_and_clamped(real_app) -> None:
-    """日线方向均线可在配置页改，保存时落到 strategy.multi_factor.bias_ma。"""
+    """日线方向均线可在配置页改，保存时落到当前策略腿的 multi_factor.bias_ma。"""
     real_app.multi_bias_ma_var.set("20")
     cfg = real_app._apply_ui_to_cfg()
-    assert cfg["strategy"]["multi_factor"]["bias_ma"] == 20
+    assert cfg["strategy"]["legs"][0]["params"]["multi_factor"]["bias_ma"] == 20
 
     real_app.multi_bias_ma_var.set("abc")
     cfg = real_app._apply_ui_to_cfg()
-    assert cfg["strategy"]["multi_factor"]["bias_ma"] == 60
+    assert cfg["strategy"]["legs"][0]["params"]["multi_factor"]["bias_ma"] == 60
 
     real_app.multi_bias_ma_var.set("1")
     cfg = real_app._apply_ui_to_cfg()
-    assert cfg["strategy"]["multi_factor"]["bias_ma"] == 2
+    assert cfg["strategy"]["legs"][0]["params"]["multi_factor"]["bias_ma"] == 2
 
 
-def test_legs_editor_blocks_duplicate_and_unwatched_symbols(real_app) -> None:
-    """腿里的合约不在关注名单，或同一合约重复时，保存前给出提示。"""
+def test_legs_editor_blocks_duplicate_and_empty_symbols(real_app) -> None:
+    """空合约或同一合约重复时，保存前给出提示。"""
     from src.ui.config_tab_sections import add_leg_row
 
     real_app._set_watch_codes(["fu2701"], select="fu2701", save=False)
@@ -590,7 +596,6 @@ def test_legs_editor_blocks_duplicate_and_unwatched_symbols(real_app) -> None:
     strategy.pop("legs", None)
     strategy["symbols"] = ["fu2701"]
     real_app._rebuild_leg_rows()
-    real_app.legs_enabled_var.set(False)
     add_leg_row(
         real_app,
         symbol="lh2701",
@@ -598,10 +603,123 @@ def test_legs_editor_blocks_duplicate_and_unwatched_symbols(real_app) -> None:
         timeframe="15",
         trail_timeframe="15",
     )
-    assert "关注品种" in real_app._legs_ui_problem()
+    assert real_app._legs_ui_problem() == ""
+
+    real_app._leg_rows[-1]["symbol_var"].set("")
+    assert "合约不能为空" in real_app._legs_ui_problem()
 
     real_app._leg_rows[-1]["symbol_var"].set("fu2701")
     assert "只能出现一次" in real_app._legs_ui_problem()
+
+
+def test_leg_params_follow_selection_and_keep_template(real_app) -> None:
+    """选中腿改参数只写这条腿；切走再切回保留；全局模板不变；重载后恢复。"""
+    real_app._set_watch_codes(["fu2701", "lh2701"], select="fu2701", save=False)
+    strategy = real_app.cfg.setdefault("strategy", {})
+    strategy.pop("legs", None)
+    strategy.update(
+        engine="ema_swing",
+        timeframe="15",
+        trail_timeframe="15",
+        symbols=["fu2701", "lh2701"],
+        ema_swing={"stop_atr_mult": 2.5},
+    )
+    real_app._rebuild_leg_rows()
+    first, second = real_app._leg_rows
+    real_app._select_leg_row(first)
+    assert real_app.macd_swing_stop_atr_mult_var.get() in ("2.5", "2.50")
+
+    real_app.macd_swing_stop_atr_mult_var.set("3.0")
+    real_app._select_leg_row(second)
+    assert real_app.macd_swing_stop_atr_mult_var.get() in ("2.5", "2.50")
+    real_app._select_leg_row(first)
+    assert real_app.macd_swing_stop_atr_mult_var.get() == "3.0"
+
+    cfg = real_app._apply_ui_to_cfg()
+    assert float(cfg["strategy"]["legs"][0]["params"]["ema_swing"]["stop_atr_mult"]) == 3.0
+    assert float(cfg["strategy"]["ema_swing"]["stop_atr_mult"]) == 2.5
+
+    save_config(cfg)
+    real_app.engine_var.set("daily_body")
+    real_app._reload_values_only()
+    assert float(real_app._leg_rows[0]["params"]["ema_swing"]["stop_atr_mult"]) == 3.0
+    assert real_app.macd_swing_stop_atr_mult_var.get() == "3.0"
+
+
+def test_takeover_button_bound_to_merged_handler(real_app, monkeypatch) -> None:
+    """「接管持仓」必须绑定合并后的 _on_claim_lots，并能处理 unclaimed/manual/选中品种。"""
+    from tkinter import messagebox
+
+    calls: list[str] = []
+
+    class FakeBot:
+        is_running = False
+
+        def status_snapshot(self):
+            return {
+                "reconcile": {
+                    "unclaimed": ["fu2701"],
+                    "phantom": ["lh2703"],
+                    "broker": {"fu2701": 1, "sa2601": -1, "lh2703": 0},
+                },
+                "positions": {},
+                "manual_holdings": {
+                    "sa2601": {"side": "short", "volume": 1, "entry_price": 100.0}
+                },
+            }
+
+        def adopt_position(self, symbol):
+            calls.append(symbol)
+            return True, f"已接管 {symbol}"
+
+    real_app.worker.bot = FakeBot()
+    real_app.watch_choice_var.set("lh2703")
+    monkeypatch.setattr(messagebox, "askyesno", lambda *a, **k: True)
+    monkeypatch.setattr(messagebox, "showinfo", lambda *a, **k: None)
+    monkeypatch.setattr(messagebox, "showwarning", lambda *a, **k: None)
+    monkeypatch.setattr(real_app, "_refresh_status_cards", lambda: None)
+
+    assert real_app.btn_claim_lots.cget("text") == "接管持仓"
+    assert real_app.btn_claim_lots._command == real_app._on_claim_lots
+    assert not hasattr(real_app, "_on_adopt_selected")
+
+    real_app._on_claim_lots()
+
+    # unclaimed 和 manual_holdings 接管；phantom/选中 lh2703 跳过。
+    assert calls == ["fu2701", "sa2601"]
+
+
+def test_position_card_shows_manual_holdings(real_app) -> None:
+    """不接管的仓只出现在「不接管」行，不进程序持仓。"""
+    text = real_app._position_card_text(
+        {
+            "positions": {},
+            "manual_holdings": {
+                "lh2703": {"side": "long", "volume": 1, "entry_price": 9585.0}
+            },
+        }
+    )
+    assert "不接管" in text
+    assert "lh2703" in text
+
+
+def test_status_engine_card_shows_all_legs(real_app) -> None:
+    """组合腿生效时，状态栏要列出每条腿的合约和引擎，而不是只显示全局引擎。"""
+    real_app._set_watch_codes(["fu2701", "lh2701"], select="fu2701", save=False)
+    strategy = real_app.cfg.setdefault("strategy", {})
+    strategy["legs"] = [
+        {"symbol": "fu2701", "engine": "multi_factor", "timeframe": "5", "trail_timeframe": "5"},
+        {"symbol": "lh2701", "engine": "ema_swing", "timeframe": "15", "trail_timeframe": "15"},
+    ]
+    real_app._rebuild_leg_rows()
+
+    real_app._refresh_status_cards()
+
+    engine_text = str(real_app.card_engine.cget("text"))
+    timeframe_text = str(real_app.card_timeframe.cget("text"))
+    assert "fu2701" in engine_text and "lh2701" in engine_text
+    assert "多因子" in engine_text and "均线波段" in engine_text
+    assert "5分" in timeframe_text and "15分" in timeframe_text
 
 
 def test_live_scan_cfg_keeps_whitelist_when_multi_enabled(real_app) -> None:
@@ -611,14 +729,13 @@ def test_live_scan_cfg_keeps_whitelist_when_multi_enabled(real_app) -> None:
     strategy.pop("legs", None)
     strategy["symbols"] = ["fu2701", "lh2701"]
     real_app._rebuild_leg_rows()
-    real_app.ms_enabled_var.set(True)
-    real_app.legs_enabled_var.set(True)
 
     cfg = real_app._cfg_for_live_scan()
     assert cfg["strategy"]["symbols"] == ["lh2701", "fu2701"]
     assert cfg["trade"]["symbol"] == "lh2701"
 
-    real_app.ms_enabled_var.set(False)
+    real_app._leg_rows[-1]["frame"].destroy()
+    real_app._leg_rows.pop()
     cfg = real_app._cfg_for_live_scan()
     assert cfg["strategy"]["symbols"] == ["lh2701"]
 
@@ -720,6 +837,7 @@ def test_prepare_backtest_run_clones_and_normalizes_without_live_leak(real_app) 
     real_app.bt_limits_on_var.set(False)
     config_path = real_app.root_dir / "config" / "config.yaml"
     before = config_path.read_bytes()
+    live_engine = real_app.cfg["strategy"]["legs"][0]["engine"]
 
     prepared = real_app._prepare_backtest_run()
 
@@ -734,7 +852,8 @@ def test_prepare_backtest_run_clones_and_normalizes_without_live_leak(real_app) 
     assert cfg["risk"]["apply_limits"] is False
     assert cfg["risk"]["sizing_mode"] == "fixed"
     assert cfg["trade"]["volume"] == 1
-    assert real_app.cfg["strategy"]["engine"] == "multi_factor"
+    # 回测页的引擎只作用在副本上；实盘配置的腿仍是原来的策略。
+    assert real_app.cfg["strategy"]["legs"][0]["engine"] == live_engine
     assert real_app.cfg["data"]["source"] == "akshare"
     assert "apply_limits" not in real_app.cfg["risk"]
     assert config_path.read_bytes() == before

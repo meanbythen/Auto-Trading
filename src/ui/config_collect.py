@@ -188,7 +188,15 @@ class ConfigCollectMixin:
             )
         rate = float(stats["win_rate"])
         payoff = float(stats["payoff"])
-        tail = "负期望，停开" if full_kelly_f(rate, payoff) <= 1e-12 else "正期望"
+        if full_kelly_f(rate, payoff) <= 1e-12:
+            try:
+                fixed = float((self.cfg.get("risk") or {}).get("risk_per_trade_pct", 1.0) or 0.0)
+                max_f = float(box.get("max_f_pct", 10.0) or 10.0)
+            except (TypeError, ValueError):
+                fixed, max_f = 1.0, 10.0
+            tail = f"负期望，回退固定风险 {min(fixed, max_f):g}%"
+        else:
+            tail = "正期望"
         return (
             f" ｜ 当前 {shown}：最近 {count} 笔{note}，"
             f"胜率 {rate:.0%}、盈亏比 {payoff:.2f}（{tail}）。"
@@ -228,6 +236,14 @@ class ConfigCollectMixin:
         data["tq"] = tq_box
 
         st = self.cfg.setdefault("strategy", {})
+        from src.strategy.leg_config import legs_param_sections
+
+        # 界面上的引擎参数属于“当前选中的腿”；收集完要恢复全局模板，别被某条腿覆盖。
+        template_engine_backup = {
+            name: copy.deepcopy(value)
+            for name, value in st.items()
+            if name in legs_param_sections() and isinstance(value, dict)
+        }
         st["engine"] = self.engine_var.get()
         # 自定义规则引擎（rule_dsl:文件名）同时把文件指针写回去，兼容只读 rule_dsl.file 的旧路径。
         rule_stem = rule_engine_stem(st["engine"])
@@ -367,10 +383,14 @@ class ConfigCollectMixin:
         macd_box["flatten_at_close"] = False
         from src.strategy.ema_swing import (
             format_sig_triple,
+            parse_bias_atr,
             parse_close_guard_min,
             parse_dir_pair,
             parse_ema_len,
+            parse_positive_float,
+            parse_price_stop,
             parse_sig_triple,
+            parse_stop_atr_mult,
         )
 
         d_fast, d_slow = parse_dir_pair(
@@ -400,33 +420,52 @@ class ConfigCollectMixin:
         self.macd_swing_sig_c_var.set(str(sc))
         macd_box["side_ema"] = parse_ema_len(self.macd_swing_side_ema_var.get(), 120)
         macd_box["stop_ema"] = parse_ema_len(self.macd_swing_stop_ema_var.get(), 120)
-        macd_box["slope_ema"] = parse_ema_len(self.macd_swing_slope_ema_var.get(), 120)
         self.macd_swing_side_ema_var.set(str(macd_box["side_ema"]))
         self.macd_swing_stop_ema_var.set(str(macd_box["stop_ema"]))
-        self.macd_swing_slope_ema_var.set(str(macd_box["slope_ema"]))
+        macd_box["use_sar"] = bool(self.macd_swing_use_sar_var.get())
+        macd_box["sar_af_start"] = parse_positive_float(self.macd_swing_sar_af_start_var.get(), 0.02)
+        macd_box["sar_af_step"] = parse_positive_float(self.macd_swing_sar_af_step_var.get(), 0.02)
+        macd_box["sar_af_max"] = parse_positive_float(self.macd_swing_sar_af_max_var.get(), 0.2)
+        self.macd_swing_sar_af_start_var.set(str(macd_box["sar_af_start"]))
+        self.macd_swing_sar_af_step_var.set(str(macd_box["sar_af_step"]))
+        self.macd_swing_sar_af_max_var.set(str(macd_box["sar_af_max"]))
+        macd_box["max_entry_bias_atr"] = parse_bias_atr(self.macd_swing_bias_atr_var.get(), 2.5)
+        self.macd_swing_bias_atr_var.set(str(macd_box["max_entry_bias_atr"]))
         try:
-            macd_box["slope_min_deg"] = max(0.0, min(80.0, float(self.macd_swing_slope_var.get())))
-        except (TypeError, ValueError):
-            macd_box["slope_min_deg"] = 3.0
-        try:
-            macd_box["slope_lookback"] = max(2, min(120, int(float(self.macd_swing_slope_lookback_var.get()))))
-        except (TypeError, ValueError):
-            macd_box["slope_lookback"] = 20
-        macd_box["slope_exit"] = bool(self.macd_swing_slope_exit_var.get())
-        macd_box["slope_adaptive"] = bool(self.macd_swing_slope_adaptive_var.get())
-        try:
-            macd_box["slope_adaptive_quantile"] = min(
-                0.95, max(0.05, float(self.macd_swing_slope_adaptive_quantile_var.get()))
+            macd_box["bias_atr_period"] = max(
+                2, min(200, int(float(self.macd_swing_bias_atr_period_var.get())))
             )
         except (TypeError, ValueError):
-            macd_box["slope_adaptive_quantile"] = 0.8
+            macd_box["bias_atr_period"] = 20
+        self.macd_swing_bias_atr_period_var.set(str(macd_box["bias_atr_period"]))
+        mode = str(self.macd_swing_bias_mode_var.get() or "fixed").strip().lower()
+        macd_box["bias_mode"] = (
+            "quantile" if mode in {"quantile", "分位", "自适应", "adaptive"} else "fixed"
+        )
+        self.macd_swing_bias_mode_var.set(str(macd_box["bias_mode"]))
         try:
-            macd_box["slope_adaptive_window"] = max(
-                50, min(5000, int(float(self.macd_swing_slope_adaptive_window_var.get())))
+            quantile = float(self.macd_swing_bias_quantile_var.get())
+            if quantile > 1:
+                quantile = quantile / 100.0
+            macd_box["bias_quantile"] = min(0.99, max(0.5, quantile))
+        except (TypeError, ValueError):
+            macd_box["bias_quantile"] = 0.90
+        self.macd_swing_bias_quantile_var.set(str(macd_box["bias_quantile"]))
+        try:
+            macd_box["bias_quantile_window"] = max(
+                50, min(5000, int(float(self.macd_swing_bias_quantile_window_var.get())))
             )
         except (TypeError, ValueError):
-            macd_box["slope_adaptive_window"] = 500
-        macd_box["slope_adaptive_daily"] = bool(self.macd_swing_slope_adaptive_daily_var.get())
+            macd_box["bias_quantile_window"] = 500
+        self.macd_swing_bias_quantile_window_var.set(
+            str(macd_box["bias_quantile_window"])
+        )
+        macd_box["price_stop"] = parse_price_stop(self.macd_swing_price_stop_var.get())
+        self.macd_swing_price_stop_var.set(str(macd_box["price_stop"]))
+        macd_box["stop_atr_mult"] = parse_stop_atr_mult(
+            self.macd_swing_stop_atr_mult_var.get(), 2.5
+        )
+        self.macd_swing_stop_atr_mult_var.set(str(macd_box["stop_atr_mult"]))
         macd_box["no_open_before_close_min"] = parse_close_guard_min(
             self.macd_swing_close_guard_var.get(), 30
         )
@@ -838,6 +877,10 @@ class ConfigCollectMixin:
             trade["max_entry_slip_points"] = max(0.0, float(self.max_slip_points_var.get()))
         except ValueError:
             trade["max_entry_slip_points"] = 0.0
+        try:
+            trade["max_entry_bias_atr"] = max(0.0, float(self.max_bias_var.get()))
+        except ValueError:
+            trade["max_entry_bias_atr"] = 2.5
         # 期权实盘开关默认关；仿真账号不受影响，真实账号只平不开。
         trade["option_live_enabled"] = bool(self.option_live_enabled_var.get())
         if st["symbols"]:
@@ -885,7 +928,19 @@ class ConfigCollectMixin:
             # 读表失败不影响收集，保证金沿用配置里的值。
             logger.warning("读取品种与合约表失败: {}", exc)
         # 多品种白名单和策略腿：和关注名单同一份口径，保存时一起写回。
-        self._apply_legs_to_cfg(self.cfg.setdefault("strategy", {}))
+        from src.strategy.leg_config import derive_from_legs, snapshot_leg_params
+
+        collected = snapshot_leg_params(st)
+        record = getattr(self, "_active_leg_record", None)
+        if isinstance(record, dict):
+            record["params"] = collected
+        for name in legs_param_sections():
+            if name in template_engine_backup:
+                st[name] = template_engine_backup[name]
+            else:
+                st.pop(name, None)
+        self._apply_legs_to_cfg(st)
+        derive_from_legs(self.cfg)
         # 「启用限制」只属于回测和优化这一次。留在这里的话，下次保存会把回测开关写进实盘配置。
         risk_pre.pop("apply_limits", None)
 
@@ -958,9 +1013,11 @@ class ConfigCollectMixin:
         """
         return copy.deepcopy(self._merge_disk_gui_coords(self._apply_ui_to_cfg()))
 
-    def _legs_from_ui(self) -> list[dict[str, str]]:
+    def _legs_from_ui(self) -> list[dict[str, Any]]:
         """把界面上的策略腿收成配置列表；空合约跳过，重复合约留给保存前检查。"""
-        legs: list[dict[str, str]] = []
+        from src.strategy.leg_config import LEG_PARAMS_VERSION, prune_leg_modules, prune_leg_params
+
+        legs: list[dict[str, Any]] = []
         for record in list(getattr(self, "_leg_rows", [])):
             symbol = str(record["symbol_var"].get()).strip()  # type: ignore[union-attr]
             if not symbol:
@@ -975,28 +1032,30 @@ class ConfigCollectMixin:
                     "trail_timeframe": self._period_code(  # type: ignore[arg-type]
                         record["trail_var"], record["trail_custom_var"]
                     ),
+                    "params": prune_leg_params(record.get("params")),
+                    "params_version": LEG_PARAMS_VERSION,
+                    "modules": prune_leg_modules(record.get("modules")),
                 }
             )
         return legs
 
     def _legs_ui_problem(self) -> str:
-        """保存前检查腿和关注名单；有问题返回提示文本，没问题返回空串。"""
-        legs = self._legs_from_ui()
-        symbols = [leg["symbol"] for leg in legs]
-        if self.legs_enabled_var.get() and len(legs) < 2:
-            return "启用「按策略腿分策略/周期」时，至少要填两条腿。"
-        if self.ms_enabled_var.get() and not symbols:
-            return "启用多品种实盘时，至少要填一条策略腿的合约。"
+        """保存前检查腿：至少一条、合约不能空、合约不能重复。"""
+        rows = list(getattr(self, "_leg_rows", []))
+        if not rows:
+            return "至少要填一条策略腿的合约。"
+        symbols: list[str] = []
+        for record in rows:
+            symbol = str(record["symbol_var"].get()).strip()  # type: ignore[union-attr]
+            if not symbol:
+                return "策略腿的合约不能为空，请填写或删掉这一条。"
+            symbols.append(symbol)
         if len({item.lower() for item in symbols}) != len(symbols):
             return "同一合约只能出现一次，请删掉重复的策略腿。"
-        watch = {str(item).lower() for item in self._watch_symbols}
-        missing = [item for item in symbols if item.lower() not in watch]
-        if missing:
-            return f"这些合约还不在关注品种里：{'、'.join(missing)}。请先在「关注品种」添加。"
         return ""
 
     def _apply_legs_to_cfg(self, st: dict[str, Any]) -> None:
-        """写回策略腿与多品种白名单。开关关掉时不写 legs，回到全局策略。"""
+        """写回策略腿；重复合约只留第一条。多品种开不开由腿数自动判定。"""
         live = self.cfg.get("live")
         if not isinstance(live, dict):
             live = {}
@@ -1005,7 +1064,6 @@ class ConfigCollectMixin:
         if not isinstance(ms, dict):
             ms = {}
             live["multi_symbol"] = ms
-        ms["enabled"] = bool(self.ms_enabled_var.get())
         ms["allow_live"] = bool(self.ms_allow_live_var.get())
         try:
             interval = int(float(self.ms_interval_var.get()))
@@ -1013,7 +1071,7 @@ class ConfigCollectMixin:
             interval = 15
         ms["scan_interval_sec"] = max(5, min(600, interval))
 
-        legs: list[dict[str, str]] = []
+        legs: list[dict[str, Any]] = []
         seen: set[str] = set()
         for leg in self._legs_from_ui():
             key = leg["symbol"].lower()
@@ -1022,13 +1080,6 @@ class ConfigCollectMixin:
                 continue
             seen.add(key)
             legs.append(leg)
-        if self.legs_enabled_var.get() and len(legs) >= 2:
-            st["legs"] = legs
-        else:
-            st.pop("legs", None)
-
-        if ms["enabled"]:
-            names = [leg["symbol"] for leg in legs]
-            ms["symbols"] = names or list(self._watch_symbols)
-        else:
-            ms.pop("symbols", None)
+        st["legs"] = legs
+        ms["enabled"] = len(legs) >= 2
+        ms["symbols"] = [leg["symbol"] for leg in legs]

@@ -19,6 +19,7 @@ from loguru import logger
 
 from src.backtest.metrics import calc_performance
 from src.backtest.risk_metrics import format_risk_lines, risk_summary
+from src.strategy.leg_config import cfg_for_leg, parse_legs  # noqa: F401  （parse_legs 兼容旧导入路径）
 from src.domain.contracts import MARGIN_RATE
 
 WEIGHT_MODES = ("equal", "inverse_vol", "risk_budget", "fixed")
@@ -33,75 +34,6 @@ MIN_VOL_DAYS = 3
 # 日收益相关性的分档：≥0.7 当同一风险来源，0.3–0.7 可持有但别都加满，<0.3 分散有效。
 CORR_HIGH = 0.7
 CORR_MID = 0.3
-
-
-def _resolve_engine(value: Any, fallback: str) -> str:
-    """把策略腿里的引擎名收成正式名；认不出时退回全局引擎，不静默换成别的策略。"""
-    raw = str(value or "").strip()
-    if not raw:
-        return fallback
-    try:
-        from src.strategy.factory import normalize_engine
-
-        name = normalize_engine(raw)
-    except Exception:  # noqa: BLE001
-        name = ""
-    if name:
-        return name
-    logger.warning("策略腿的引擎 {} 认不出，改用 {}", raw, fallback or "全局默认")
-    return fallback
-
-
-def parse_legs(cfg: dict[str, Any] | None) -> list[dict[str, str]]:
-    """读「策略腿」：每条腿 = 合约 + 引擎 + 信号周期（可选止损周期）。
-
-    strategy.legs 没写时退回旧口径：关注品种各一条腿，共用 strategy.engine/timeframe。
-    同一合约只保留第一条腿 —— 现有持仓是每合约一个方向净仓，同品种多腿会互相覆盖止损。
-    """
-    st = _box((cfg or {}).get("strategy"))
-    base_engine = str(st.get("engine") or "").strip()
-    base_tf = str(st.get("timeframe") or "").strip()
-    base_trail = str(st.get("trail_timeframe") or "").strip()
-    out: list[dict[str, str]] = []
-    seen: set[str] = set()
-
-    def _add(symbol: Any, engine: Any, timeframe: Any, trail: Any) -> None:
-        text = str(symbol or "").strip()
-        if not text:
-            return
-        key = text.lower()
-        if key in seen:
-            logger.warning("策略腿 {} 重复，只保留第一条", text)
-            return
-        seen.add(key)
-        raw_tf = str(timeframe or "").strip()
-        tf = raw_tf or base_tf
-        raw_trail = str(trail or "").strip()
-        if raw_trail:
-            trail_tf = raw_trail
-        elif raw_tf:
-            # 只写了一个周期时，信号和止损用同一档。
-            trail_tf = raw_tf
-        else:
-            trail_tf = base_trail
-        out.append(
-            {
-                "symbol": text,
-                "engine": _resolve_engine(engine, base_engine),
-                "timeframe": tf,
-                "trail_timeframe": trail_tf,
-            }
-        )
-
-    raw = st.get("legs")
-    if isinstance(raw, list):
-        for item in raw:
-            box = _box(item)
-            _add(box.get("symbol"), box.get("engine"), box.get("timeframe"), box.get("trail_timeframe"))
-    if not out:
-        for symbol in st.get("symbols") or []:
-            _add(symbol, base_engine, base_tf, base_trail)
-    return out
 
 
 def _box(value: Any) -> dict[str, Any]:
@@ -917,7 +849,7 @@ def run_portfolio_backtest(
         capital = 100_000.0
 
     skipped: list[dict[str, str]] = []
-    wanted: list[dict[str, str]] = []
+    wanted: list[dict[str, Any]] = []
     if legs is not None:
         for item in legs:
             box = _box(item)
@@ -927,9 +859,10 @@ def run_portfolio_backtest(
             wanted.append(
                 {
                     "symbol": symbol,
-                    "engine": _resolve_engine(box.get("engine"), str(engine or "")),
+                    "engine": str(box.get("engine") or engine or "").strip(),
                     "timeframe": str(box.get("timeframe") or "").strip(),
                     "trail_timeframe": str(box.get("trail_timeframe") or "").strip(),
+                    "params": box.get("params") if isinstance(box.get("params"), dict) else {},
                 }
             )
     else:
@@ -941,7 +874,7 @@ def run_portfolio_backtest(
                 {"symbol": symbol, "engine": str(engine or ""), "timeframe": "", "trail_timeframe": ""}
             )
     # 同一合约只跑一条腿：持仓是每合约一个方向净仓，两条腿会互相覆盖止损。
-    unique: list[dict[str, str]] = []
+    unique: list[dict[str, Any]] = []
     seen_symbols: set[str] = set()
     for item in wanted:
         key = item["symbol"].lower()
@@ -971,7 +904,8 @@ def run_portfolio_backtest(
         if item.get("trail_timeframe"):
             call["trail_timeframe"] = item["trail_timeframe"]
         try:
-            one = runner(cfg, **call, **kwargs)
+            leg_cfg = cfg_for_leg(cfg, item, symbol=symbol)
+            one = runner(leg_cfg, **call, **kwargs)
         except Exception as exc:  # noqa: BLE001
             logger.debug("组合回测单腿失败 {}: {}", symbol, exc)
             skipped.append({"symbol": symbol, "reason": str(exc) or exc.__class__.__name__})
@@ -980,7 +914,11 @@ def run_portfolio_backtest(
             PortfolioLeg(
                 symbol=symbol,
                 result=one,
-                extra={"engine": item.get("engine", ""), "timeframe": item.get("timeframe", "")},
+                extra={
+                    "engine": item.get("engine", ""),
+                    "timeframe": item.get("timeframe", ""),
+                    "param_source": "leg" if item.get("params") else "template",
+                },
             )
         )
     legs = legs_out

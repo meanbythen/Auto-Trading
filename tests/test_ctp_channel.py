@@ -1502,7 +1502,7 @@ def test_strategy_volume_cannot_exceed_risk_sized_lots(tmp_path: Path) -> None:
 
 
 def test_live_size_open_uses_current_books_net_kelly_samples(tmp_path: Path, monkeypatch) -> None:
-    """实盘和回测走同一个 plan_from_config，账本净样本足够且负期望时停开。"""
+    """实盘和回测走同一个 plan_from_config，账本净样本足够但负期望时回退固定风险。"""
     from types import SimpleNamespace
 
     from src.risk.sizing import PositionSizer
@@ -1567,9 +1567,9 @@ def test_live_size_open_uses_current_books_net_kelly_samples(tmp_path: Path, mon
         StrategyAction.BUY_OPEN, "bu2701", "测试", entry_price=100, stop_price=99
     )
     volume, reason = TradingBot._size_open(stub, decision)
-    assert volume == 0
+    assert volume > 0
     assert "最近2笔净平仓" in reason
-    assert "正期望" in reason
+    assert "回退固定风险" in reason
 
 
 def test_order_volume_cap_reads_the_ctp_settings() -> None:

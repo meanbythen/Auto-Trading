@@ -56,6 +56,10 @@ def default_cta_filter(kind: str) -> dict[str, Any]:
         "adx_quantile_window": 500,
         "atr_lookback": 60,
         "atr_low_pct": 0.2,
+        # 强 ADX 豁免：ADX≥该值时，不再因 ATR 分位低否决开仓；0=关闭。
+        "adx_exempt": 0.0,
+        # 豁免时仍保留的 ATR 底线（0.02=2%）：再低到这个分位仍不开；0=不设底线。
+        "adx_exempt_atr_floor": 0.0,
         "weak_score": 0.75,
         "weak_size": 0.5,
         "weak_votes": 3,
@@ -92,6 +96,10 @@ class CtaFilterParams:
     adx_quantile_window: int = 500
     atr_lookback: int = 60
     atr_low_pct: float = 0.2
+    # 强 ADX 豁免：ADX≥该值时跳过 ATR 压缩否决；0=关闭。
+    adx_exempt: float = 0.0
+    # 豁免时仍保留的 ATR 下限分位；0=不设底线。
+    adx_exempt_atr_floor: float = 0.0
     weak_score: float = 0.75
     weak_size: float = 0.5
     weak_votes: int = 3
@@ -106,6 +114,8 @@ class CtaFilterParams:
         seed = default_cta_filter(kind)
         merged = {**seed, **filt}
         atr_low = min(0.9, max(0.01, _as_float(merged.get("atr_low_pct"), 0.2)))
+        adx_exempt = min(90.0, max(0.0, _as_float(merged.get("adx_exempt"), 0.0)))
+        atr_floor = min(0.9, max(0.0, _as_float(merged.get("adx_exempt_atr_floor"), 0.0)))
         weak_size = min(1.0, max(0.1, _as_float(merged.get("weak_size"), seed["weak_size"])))
         weak_score = min(0.95, max(0.0, _as_float(merged.get("weak_score"), seed["weak_score"])))
         return cls(
@@ -141,6 +151,8 @@ class CtaFilterParams:
             ),
             atr_lookback=_as_int(merged.get("atr_lookback"), 60),
             atr_low_pct=atr_low,
+            adx_exempt=adx_exempt,
+            adx_exempt_atr_floor=atr_floor,
             weak_score=weak_score,
             weak_size=weak_size,
             weak_votes=max(0, int(merged.get("weak_votes", seed["weak_votes"]) or 0)),
@@ -171,6 +183,8 @@ class CtaFilterParams:
             "adx_quantile_window": self.adx_quantile_window,
             "atr_lookback": self.atr_lookback,
             "atr_low_pct": self.atr_low_pct,
+            "adx_exempt": self.adx_exempt,
+            "adx_exempt_atr_floor": self.adx_exempt_atr_floor,
             "weak_score": self.weak_score,
             "weak_size": self.weak_size,
             "weak_votes": self.weak_votes,
@@ -248,10 +262,19 @@ def gate_from_values(
                 reasons.append(f"ADX={adx:.1f} 没有继续抬升")
         elif adx_ref is not None and adx <= adx_ref:
             reasons.append(f"ADX={adx:.1f} 没有高于{rise_bars}根前的{adx_ref:.1f}")
+    atr_exempted = False
     if params.use_atr and atr_rank <= params.atr_low_pct:
-        reasons.append(
-            f"ATR处于{atr_rank:.0%}分位，低于{params.atr_low_pct:.0%} 波动压缩"
+        strong = params.adx_exempt > 0 and adx >= params.adx_exempt
+        floor_hit = (
+            params.adx_exempt_atr_floor > 0
+            and atr_rank <= params.adx_exempt_atr_floor
         )
+        if strong and not floor_hit:
+            atr_exempted = True
+        else:
+            reasons.append(
+                f"ATR处于{atr_rank:.0%}分位，低于{params.atr_low_pct:.0%} 波动压缩"
+            )
     if reasons:
         return CtaGate(
             False,
@@ -279,7 +302,11 @@ def gate_from_values(
             f"弱趋势加严"
         )
     else:
-        reason = "行情适合多因子"
+        reason = (
+            "强ADX豁免ATR压缩，行情适合多因子"
+            if atr_exempted
+            else "行情适合多因子"
+        )
     return CtaGate(
         True, reason, adx=adx, atr_rank=atr_rank, gray=gray,
         size_scale=size, di_diff=di_diff,

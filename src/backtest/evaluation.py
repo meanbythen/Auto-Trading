@@ -3,7 +3,9 @@
 功能：把回测/成交按同一套门槛打分，给出「通过 / 观察 / 淘汰」结论和不达标项。
 原理：门槛取自 docs/策略评估标准/评估指标.md。
       - 红线（fail）：盈利因子过低、滑点后盈利因子掉到 1 以下、卡尔玛过低、
-        回撤过大、参数扰动断崖、震荡组大量开仓且持续赚钱。
+        回撤过大、参数扰动断崖。
+      - 震荡组（ADX<门槛）只作观察：小样本不判，赚钱也不直接淘汰（ADX 滞后），
+        提示用 MFE/持有期复核。
       - 观察（watch）：没碰红线，但低于最低合格门槛（样本、收益期望、盈利覆盖、连亏等）。
         样本不足只压到观察，不判红线：笔数少说明统计显著性不足，不等于策略无效。
       - 通过（pass）：全部达到最低门槛；到优秀标准时在说明里标「优秀」。
@@ -94,6 +96,8 @@ class EvaluationThresholds:
     max_consecutive_losses_excellent: int = 5
     range_pf_max: float = 1.0
     range_trade_share_max: float = 0.30
+    # 震荡组笔数低于这个数只作观察，不判红线：小样本 + ADX 滞后，容易误判。
+    range_min_trades: int = 30
     slippage_extra_ticks: float = 1.0
     slippage_pf_min: float = 1.2
     slippage_pf_red: float = 1.0
@@ -164,6 +168,7 @@ class EvaluationThresholds:
             range_trade_share_max=_clamp(
                 _num(box.get("range_trade_share_max"), base.range_trade_share_max), 0.0, 1.0
             ),
+            range_min_trades=max(0, _int(box.get("range_min_trades"), base.range_min_trades)),
             slippage_extra_ticks=max(
                 0.0, _num(box.get("slippage_extra_ticks"), base.slippage_extra_ticks)
             ),
@@ -201,6 +206,7 @@ class EvaluationThresholds:
             "max_consecutive_losses": self.max_consecutive_losses,
             "range_pf_max": self.range_pf_max,
             "range_trade_share_max": self.range_trade_share_max,
+            "range_min_trades": self.range_min_trades,
             "slippage_extra_ticks": self.slippage_extra_ticks,
             "slippage_pf_min": self.slippage_pf_min,
             "perturbation_step_pct": self.perturbation_step_pct,
@@ -651,30 +657,43 @@ def _check_range(groups: dict[str, Any] | None, th: EvaluationThresholds) -> Eva
     pf = float(groups.get("range_pf") or 0)
     range_losses = int(groups.get("range_losses") or 0)
     value = f"{count}笔({share:.0%}) PF{pf:.2f}"
+    threshold = f"PF≤{th.range_pf_max:.2f}"
     if count and range_losses < th.profit_factor_min_losses:
         return EvaluationCheck(
             key="range_group",
             label="震荡组",
             value=value,
-            threshold=f"PF≤{th.range_pf_max:.2f}",
+            threshold=threshold,
             status=SKIP,
             note="震荡组亏损样本太少，PF 不参与判定",
         )
-    if count and pf > th.range_pf_max and share > th.range_trade_share_max:
+    if count and count < th.range_min_trades:
+        # 小样本不判红线：ADX 本身滞后，笔数少时 PF 更容易被个别大单带偏。
         return EvaluationCheck(
             key="range_group",
             label="震荡组",
             value=value,
-            threshold=f"PF≤{th.range_pf_max:.2f}",
-            status=FAIL,
-            note="震荡里开仓偏多且赚钱，ADX 过滤可能失效",
+            threshold=threshold,
+            status=WATCH if pf > th.range_pf_max else PASS,
+            note=f"震荡组仅{count}笔（<{th.range_min_trades}），样本偏少，不判红线",
+        )
+    if count and pf > th.range_pf_max and share > th.range_trade_share_max:
+        # 低 ADX 入场还赚钱不等于过滤失效：趋势启动时 ADX 往往还没升起来。
+        # 只提醒复核（MFE / 持有期是否快速反向），不直接淘汰。
+        return EvaluationCheck(
+            key="range_group",
+            label="震荡组",
+            value=value,
+            threshold=threshold,
+            status=WATCH,
+            note="震荡组仍赚钱且占比偏高；可能是 ADX 误判，建议用 MFE/持有期复核，不直接淘汰",
         )
     if count and pf > th.range_pf_max:
         return EvaluationCheck(
             key="range_group",
             label="震荡组",
             value=value,
-            threshold=f"PF≤{th.range_pf_max:.2f}",
+            threshold=threshold,
             status=WATCH,
             note="震荡组仍赚钱，注意是否过滤不足",
         )
@@ -682,7 +701,7 @@ def _check_range(groups: dict[str, Any] | None, th: EvaluationThresholds) -> Eva
         key="range_group",
         label="震荡组",
         value=value,
-        threshold=f"PF≤{th.range_pf_max:.2f}",
+        threshold=threshold,
         status=PASS,
         note="没有震荡组" if not count else "",
     )

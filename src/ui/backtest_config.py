@@ -244,6 +244,39 @@ class BacktestConfigMixin:
         self.engine_var.set(engine)
         self._set_period_vars(tf_code, self.tf_var, self.tf_custom_var)
         self._set_period_vars(trail_code, self.trail_var, self.trail_custom_var)
+        # 策略腿是唯一来源：把回测的合约/策略/周期写进命中的那条腿（没有就写当前腿）。
+        try:
+            from src.strategy.leg_config import effective_strategy
+
+            rows = list(getattr(self, "_leg_rows", []))
+            target = next(
+                (
+                    row
+                    for row in rows
+                    if str(row["symbol_var"].get()).strip().lower() == symbol.lower()
+                ),
+                getattr(self, "_active_leg_record", None) or (rows[0] if rows else None),
+            )
+            if target is not None:
+                self._flush_active_leg()
+                self._leg_syncing = True
+                try:
+                    target["symbol_var"].set(symbol)
+                    target["engine_var"].set(engine)
+                    self._set_period_vars(tf_code, target["tf_var"], target["tf_custom_var"])
+                    self._set_period_vars(
+                        trail_code, target["trail_var"], target["trail_custom_var"]
+                    )
+                finally:
+                    self._leg_syncing = False
+                self._active_leg_record = target
+                self._fill_strategy_vars(
+                    effective_strategy(self.cfg.get("strategy") or {}, target.get("params") or {})
+                )
+                self._refresh_strategy_param_panel()
+                self._sync_watch_from_legs()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("把回测参数写进策略腿失败: {}", exc)
         if source_label and not live_keeps_source:
             self.source_var.set(source_label)
         self.flatten_at_close_var.set(flatten_on)

@@ -18,11 +18,18 @@ class AppStateMixin:
         cfg = self._clone_cfg()
         current = self.watch_choice_var.get().strip()
         symbols = list((cfg.get("strategy") or {}).get("symbols") or [])
+        try:
+            rows = self._legs_from_ui()
+        except Exception:  # noqa: BLE001
+            rows = []
+        if rows:
+            symbols = [str(row["symbol"]) for row in rows if str(row["symbol"]).strip()]
         if not current or current == "（还没有）":
             return cfg
         st = cfg.setdefault("strategy", {})
         ms_box = (cfg.get("live") or {}).get("multi_symbol") or {}
-        if ms_box.get("enabled"):
+        # 腿数决定单/多品种；未保存的界面腿也按这里走。
+        if len(rows) >= 2 or (not rows and ms_box.get("enabled")):
             ordered = [current] + [item for item in symbols if item.lower() != current.lower()]
             st["symbols"] = ordered
             cfg.setdefault("trade", {})["symbol"] = current

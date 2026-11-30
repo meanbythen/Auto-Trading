@@ -29,6 +29,10 @@ class ConfigVarsMixin:
         secrets = load_secrets()
 
         self.engine_var = ctk.StringVar(value=_ui_engine(st.get("engine", "daily_body")))
+        # 右侧参数面板跟着“当前选中的策略腿”走，不改全局模板。
+        self._leg_panel_engine_var = self.engine_var
+        self._active_leg_record: dict[str, Any] | None = None
+        self._leg_syncing = False
         # 自定义规则编辑器：保存用的文件名、状态提示。
         self.rule_name_var = ctk.StringVar(value="")
         self.rule_status_var = ctk.StringVar(value="")
@@ -97,21 +101,25 @@ class ConfigVarsMixin:
         self.trail_var = ctk.StringVar(value=trail_label)
         self.trail_custom_var = ctk.StringVar(value=trail_custom)
         self.symbols_var = ctk.StringVar(value=",".join(str(x) for x in st.get("symbols", ["bu", "c"])))
-        # 关注列表。下拉框选中的那一个，就是运行页顶部显示的当前合约。
-        self._watch_symbols = self._parse_list(self.symbols_var.get())
+        # 关注列表由策略腿派生：腿是唯一来源，“当前盯盘”只切显示。
+        try:
+            from src.strategy.leg_config import parse_legs
+
+            leg_symbols = [str(leg["symbol"]) for leg in parse_legs(self.cfg)]
+        except Exception:  # noqa: BLE001
+            leg_symbols = []
+        self._watch_symbols = leg_symbols or self._parse_list(self.symbols_var.get())
         self.watch_choice_var = ctk.StringVar(
             value=self._watch_symbols[0] if self._watch_symbols else "（还没有）"
         )
         self.watch_add_var = ctk.StringVar(value="")
-        # 多品种实盘与策略腿。界面只改这两段，扫描和回测都按这里的腿跑。
+        # 多品种运行参数；开不开多品种由腿数自动判定。
         live_box = self.cfg.get("live")
         live_box = live_box if isinstance(live_box, dict) else {}
         ms_box = live_box.get("multi_symbol")
         ms_box = ms_box if isinstance(ms_box, dict) else {}
-        self.ms_enabled_var = ctk.BooleanVar(value=bool(ms_box.get("enabled", False)))
         self.ms_allow_live_var = ctk.BooleanVar(value=bool(ms_box.get("allow_live", False)))
         self.ms_interval_var = ctk.StringVar(value=str(ms_box.get("scan_interval_sec", 15)))
-        self.legs_enabled_var = ctk.BooleanVar(value=bool(st.get("legs")))
         self._leg_rows: list[dict[str, Any]] = []
         self._leg_rows_host: ctk.CTkFrame | None = None
         self._leg_engine_choices: list[str] = []
@@ -128,6 +136,7 @@ class ConfigVarsMixin:
         self.volume_var = ctk.StringVar(value=str(trade.get("volume", 1)))
         self.max_slip_var = ctk.StringVar(value=str(trade.get("max_entry_slip_atr", 0.5)))
         self.max_slip_points_var = ctk.StringVar(value=str(trade.get("max_entry_slip_points", 0)))
+        self.max_bias_var = ctk.StringVar(value=str(trade.get("max_entry_bias_atr", 2.5)))
         # 期权实盘开关：默认关闭，先只跑仿真；账户开通期权权限后再打开。
         self.option_live_enabled_var = ctk.BooleanVar(
             value=bool(trade.get("option_live_enabled", False))
@@ -258,7 +267,9 @@ class ConfigVarsMixin:
             parse_close_guard_min,
             parse_dir_pair,
             parse_ema_len,
+            parse_price_stop,
             parse_sig_triple,
+            parse_stop_atr_mult,
         )
 
         d_fast, d_slow = parse_dir_pair(
@@ -279,24 +290,36 @@ class ConfigVarsMixin:
         self.macd_swing_sig_c_var = ctk.StringVar(value=str(sc))
         stop_n = parse_ema_len(macd_box.get("stop_ema", 120), 120)
         side_n = parse_ema_len(macd_box.get("side_ema", stop_n), stop_n)
-        slope_n = parse_ema_len(macd_box.get("slope_ema", stop_n), stop_n)
         self.macd_swing_side_ema_var = ctk.StringVar(value=str(side_n))
         self.macd_swing_stop_ema_var = ctk.StringVar(value=str(stop_n))
-        self.macd_swing_slope_ema_var = ctk.StringVar(value=str(slope_n))
-        self.macd_swing_slope_var = ctk.StringVar(value=str(macd_box.get("slope_min_deg", 3)))
-        self.macd_swing_slope_lookback_var = ctk.StringVar(value=str(macd_box.get("slope_lookback", 20)))
-        self.macd_swing_slope_exit_var = ctk.BooleanVar(value=bool(macd_box.get("slope_exit", False)))
-        self.macd_swing_slope_adaptive_var = ctk.BooleanVar(
-            value=bool(macd_box.get("slope_adaptive", False))
+        self.macd_swing_use_sar_var = ctk.BooleanVar(value=bool(macd_box.get("use_sar", True)))
+        self.macd_swing_sar_af_start_var = ctk.StringVar(
+            value=str(macd_box.get("sar_af_start", 0.02))
         )
-        self.macd_swing_slope_adaptive_quantile_var = ctk.StringVar(
-            value=str(macd_box.get("slope_adaptive_quantile", 0.8))
+        self.macd_swing_sar_af_step_var = ctk.StringVar(
+            value=str(macd_box.get("sar_af_step", 0.02))
         )
-        self.macd_swing_slope_adaptive_window_var = ctk.StringVar(
-            value=str(macd_box.get("slope_adaptive_window", 500))
+        self.macd_swing_sar_af_max_var = ctk.StringVar(value=str(macd_box.get("sar_af_max", 0.2)))
+        self.macd_swing_bias_atr_var = ctk.StringVar(
+            value=str(macd_box.get("max_entry_bias_atr", 2.5))
         )
-        self.macd_swing_slope_adaptive_daily_var = ctk.BooleanVar(
-            value=bool(macd_box.get("slope_adaptive_daily", True))
+        self.macd_swing_bias_atr_period_var = ctk.StringVar(
+            value=str(macd_box.get("bias_atr_period", 20))
+        )
+        self.macd_swing_bias_mode_var = ctk.StringVar(
+            value=str(macd_box.get("bias_mode", "fixed"))
+        )
+        self.macd_swing_bias_quantile_var = ctk.StringVar(
+            value=str(macd_box.get("bias_quantile", 0.90))
+        )
+        self.macd_swing_bias_quantile_window_var = ctk.StringVar(
+            value=str(macd_box.get("bias_quantile_window", 500))
+        )
+        self.macd_swing_price_stop_var = ctk.StringVar(
+            value=parse_price_stop(macd_box.get("price_stop", "atr"))
+        )
+        self.macd_swing_stop_atr_mult_var = ctk.StringVar(
+            value=str(parse_stop_atr_mult(macd_box.get("stop_atr_mult", 2.5), 2.5))
         )
         self.macd_swing_close_guard_var = ctk.StringVar(
             value=str(parse_close_guard_min(macd_box.get("no_open_before_close_min", 30), 30))
@@ -656,6 +679,10 @@ class ConfigVarsMixin:
                 "adx_rising": ctk.BooleanVar(value=bool(p.adx_rising)),
                 "atr_lookback": ctk.StringVar(value=str(p.atr_lookback)),
                 "atr_low_pct": ctk.StringVar(value=f"{p.atr_low_pct * 100:g}"),
+                "adx_exempt": ctk.StringVar(value=f"{p.adx_exempt:g}"),
+                "adx_exempt_atr_floor": ctk.StringVar(
+                    value=f"{p.adx_exempt_atr_floor * 100:g}"
+                ),
                 "weak_score": ctk.StringVar(value=f"{p.weak_score:g}"),
                 "weak_size": ctk.StringVar(value=f"{p.weak_size:g}"),
                 "weak_votes": ctk.StringVar(value=str(p.weak_votes)),
@@ -683,6 +710,8 @@ class ConfigVarsMixin:
             vars_["adx_rising"].set(bool(p.adx_rising))
             vars_["atr_lookback"].set(str(p.atr_lookback))
             vars_["atr_low_pct"].set(f"{p.atr_low_pct * 100:g}")
+            vars_["adx_exempt"].set(f"{p.adx_exempt:g}")
+            vars_["adx_exempt_atr_floor"].set(f"{p.adx_exempt_atr_floor * 100:g}")
             vars_["weak_score"].set(f"{p.weak_score:g}")
             vars_["weak_size"].set(f"{p.weak_size:g}")
             vars_["weak_votes"].set(str(p.weak_votes))
@@ -709,6 +738,16 @@ class ConfigVarsMixin:
             atr_low = min(90.0, max(1.0, float(vars_["atr_low_pct"].get()))) / 100.0
         except ValueError:
             atr_low = float(seed["atr_low_pct"])
+        try:
+            adx_exempt = min(90.0, max(0.0, float(vars_["adx_exempt"].get())))
+        except ValueError:
+            adx_exempt = float(seed["adx_exempt"])
+        try:
+            atr_floor = (
+                min(90.0, max(0.0, float(vars_["adx_exempt_atr_floor"].get()))) / 100.0
+            )
+        except ValueError:
+            atr_floor = float(seed["adx_exempt_atr_floor"])
         try:
             weak_score = min(0.95, max(0.0, float(vars_["weak_score"].get())))
         except ValueError:
@@ -737,6 +776,8 @@ class ConfigVarsMixin:
             "atr_lookback": lookback,
             "adx_rising": bool(vars_["adx_rising"].get()),
             "atr_low_pct": atr_low,
+            "adx_exempt": adx_exempt,
+            "adx_exempt_atr_floor": atr_floor,
             "weak_score": weak_score,
             "weak_size": weak_size,
             "weak_votes": weak_votes,
@@ -760,12 +801,13 @@ class ConfigVarsMixin:
                 "atr_low_pct": ctk.StringVar(value=f"{p.atr_low_pct * 100:g}"),
             }
 
-    def _fill_trend_filter_vars(self) -> None:
+    def _fill_trend_filter_vars(self, cfg: dict | None = None) -> None:
         """从配置重新灌进趋势策略各自的过滤控件。"""
         from src.strategy.market_state import TREND_FILTER_SECTIONS, trend_params_for_section
 
+        source = cfg or self.cfg
         for section in TREND_FILTER_SECTIONS:
-            p = trend_params_for_section(self.cfg, section)
+            p = trend_params_for_section(source, section)
             vars_ = self._trend_filter_vars[section]
             vars_["enabled"].set(bool(p.enabled))
             vars_["adx_period"].set(str(p.adx_period))
@@ -886,6 +928,168 @@ class ConfigVarsMixin:
             return
         self._fill_ctp_profile_vars()
 
+    def _cfg_view(self, st: dict) -> dict:
+        """把一份 strategy 包成临时 cfg，供只读 strategy 的辅助函数使用。"""
+        view = dict(self.cfg)
+        view["strategy"] = st
+        return view
+
+    def _fill_strategy_vars(self, st: dict) -> None:
+        """把一份 strategy 的引擎参数灌回界面变量（当前选中腿的编辑缓冲区）。"""
+        view = self._cfg_view(st)
+        self.eth_min_var.set(str(_eth_minutes_from_strategy(st)))
+        body_box = st.get("daily_body") or {}
+        trend_box = st.get("trend_follow") or {}
+        st_box = st.get("supertrend") or {}
+        dual_box = st.get("dual_ma") or {}
+        from src.strategy.factory import format_atr_mult
+
+        self.body_stop_ticks_var.set(str(body_box.get("stop_extra_ticks", 1)))
+        self.body_skip_gap_var.set(format_atr_mult(body_box.get("skip_gap_atr_mult"), 2.5))
+        self.body_max_box_var.set(format_atr_mult(body_box.get("max_box_atr_mult"), 5.0))
+        self.body_max_chase_var.set(format_atr_mult(body_box.get("max_chase_atr_mult"), 1.0))
+        self.body_ema_period_var.set(str(body_box.get("ema_period", 20)))
+        self.body_ema_buffer_var.set(str(body_box.get("ema_buffer_ticks", 2)))
+        self.body_day_cutoff_var.set(str(body_box.get("day_cutoff", "10:30")))
+        self.body_night_cutoff_var.set(str(body_box.get("night_cutoff", "22:15")))
+        self.body_eth2_var.set(str(body_box.get("eth_minutes2", 30)))
+        from src.strategy.market_state import range_params_for_daily_body
+
+        body_rp = range_params_for_daily_body(view)
+        self.body_filter_enabled_var.set(bool(body_rp.enabled))
+        self.body_filter_adx_period_var.set(str(body_rp.adx_period))
+        self.body_filter_atr_period_var.set(str(body_rp.atr_period))
+        self.body_filter_lookback_var.set(str(body_rp.lookback))
+        self.body_filter_adx_upper_var.set(f"{body_rp.adx_upper:g}")
+        body_atr_high_ui = 0 if body_rp.atr_high_pct >= 0.999 else body_rp.atr_high_pct * 100
+        self.body_filter_atr_high_var.set(f"{body_atr_high_ui:g}")
+        self._fill_trend_filter_vars(view)
+        self.trend_entry_bars_var.set(str(trend_box.get("entry_bars", 36)))
+        self.trend_atr_mult_var.set(str(trend_box.get("atr_mult", 2.0)))
+        self.st_atr_period_var.set(str(st_box.get("atr_period", 10)))
+        self.st_multiplier_var.set(str(st_box.get("multiplier", 3.0)))
+        self.dual_short_var.set(str(dual_box.get("short_period", 20)))
+        self.dual_long_var.set(str(dual_box.get("long_period", 60)))
+        self.dual_reverse_var.set(bool(dual_box.get("reverse_on_cross", True)))
+        macd_box = st.get("ema_swing") or st.get("macd_swing") or {}
+        from src.strategy.ema_swing import (
+            parse_close_guard_min,
+            parse_dir_pair,
+            parse_ema_len,
+            parse_price_stop,
+            parse_sig_triple,
+            parse_stop_atr_mult,
+        )
+
+        d_fast, d_slow = parse_dir_pair(
+            macd_box.get("dir_ema_pair"),
+            macd_box.get("dir_ema_fast", macd_box.get("ema_fast", 60)),
+            macd_box.get("dir_ema_slow", macd_box.get("ema_slow", 120)),
+        )
+        self.macd_swing_dir_fast_var.set(str(d_fast))
+        self.macd_swing_dir_slow_var.set(str(d_slow))
+        sa, sb, sc = parse_sig_triple(
+            macd_box.get("sig_ema_triple"),
+            macd_box.get("sig_ema_a", 5),
+            macd_box.get("sig_ema_b", 10),
+            macd_box.get("sig_ema_c", 30),
+        )
+        self.macd_swing_sig_a_var.set(str(sa))
+        self.macd_swing_sig_b_var.set(str(sb))
+        self.macd_swing_sig_c_var.set(str(sc))
+        stop_n = parse_ema_len(macd_box.get("stop_ema", 120), 120)
+        side_n = parse_ema_len(macd_box.get("side_ema", stop_n), stop_n)
+        self.macd_swing_side_ema_var.set(str(side_n))
+        self.macd_swing_stop_ema_var.set(str(stop_n))
+        self.macd_swing_use_sar_var.set(bool(macd_box.get("use_sar", True)))
+        self.macd_swing_sar_af_start_var.set(str(macd_box.get("sar_af_start", 0.02)))
+        self.macd_swing_sar_af_step_var.set(str(macd_box.get("sar_af_step", 0.02)))
+        self.macd_swing_sar_af_max_var.set(str(macd_box.get("sar_af_max", 0.2)))
+        self.macd_swing_bias_atr_var.set(str(macd_box.get("max_entry_bias_atr", 2.5)))
+        self.macd_swing_bias_atr_period_var.set(str(macd_box.get("bias_atr_period", 20)))
+        self.macd_swing_bias_mode_var.set(str(macd_box.get("bias_mode", "fixed")))
+        self.macd_swing_bias_quantile_var.set(str(macd_box.get("bias_quantile", 0.90)))
+        self.macd_swing_bias_quantile_window_var.set(
+            str(macd_box.get("bias_quantile_window", 500))
+        )
+        self.macd_swing_price_stop_var.set(
+            parse_price_stop(macd_box.get("price_stop", "atr"))
+        )
+        self.macd_swing_stop_atr_mult_var.set(
+            str(parse_stop_atr_mult(macd_box.get("stop_atr_mult", 2.5), 2.5))
+        )
+        self.macd_swing_close_guard_var.set(
+            str(parse_close_guard_min(macd_box.get("no_open_before_close_min", 30), 30))
+        )
+        boll_box = st.get("bollinger") or {}
+        self.boll_window_var.set(str(boll_box.get("boll_window", 20)))
+        self.boll_dev_var.set(str(boll_box.get("boll_dev", 2.0)))
+        self.boll_atr_mult_var.set(str(boll_box.get("atr_stop_mult", 1.5)))
+        kb_box = st.get("kelly_break") or {}
+        self.kb_lookback_var.set(str(kb_box.get("lookback", 20)))
+        self.kb_atr_period_var.set(str(kb_box.get("atr_period", 14)))
+        self.kb_stop_atr_var.set(str(kb_box.get("stop_atr", 1.2)))
+        self.kb_take_profit_var.set(bool(kb_box.get("take_profit", True)))
+        self.kb_reward_risk_var.set(str(kb_box.get("reward_risk", 2.5)))
+        self.kb_min_atr_ratio_var.set(str(kb_box.get("min_atr_ratio", 0.0)))
+        ls_box = st.get("liq_stop") or {}
+        self.ls_zone_lookback_var.set(str(ls_box.get("zone_lookback", 20)))
+        self.ls_zone_tol_var.set(str(ls_box.get("zone_tol", 0.005)))
+        self.ls_atr_period_var.set(str(ls_box.get("atr_period", 20)))
+        self.ls_adx_period_var.set(str(ls_box.get("adx_period", 14)))
+        self.ls_adx_min_var.set(str(ls_box.get("adx_min", 20.0)))
+        self.ls_break_window_var.set(str(ls_box.get("break_window", 3)))
+        self.ls_entry_offset_var.set(str(ls_box.get("entry_offset", 0.5)))
+        self.ls_stop_atr_var.set(str(ls_box.get("stop_atr", 1.0)))
+        self.ls_take_profit_var.set(bool(ls_box.get("take_profit", True)))
+        self.ls_reward_risk_var.set(str(ls_box.get("reward_risk", 2.0)))
+        self.ls_vol_mult_var.set(str(ls_box.get("vol_mult", 0.0)))
+        sar_box = st.get("sar_trend") or {}
+        self.sar_ma_filter_var.set(str(sar_box.get("ma_filter", 20)))
+        self.sar_af_step_var.set(str(sar_box.get("af_step", 0.02)))
+        multi_box = st.get("multi_factor") or {}
+        self.multi_threshold_var.set(str(multi_box.get("threshold", 0.6)))
+        self.multi_ma_short_var.set(str(multi_box.get("ma_short", 20)))
+        self.multi_ma_long_var.set(str(multi_box.get("ma_long", 60)))
+        self.multi_bias_ma_var.set(str(multi_box.get("bias_ma", 60)))
+        self.multi_channel_var.set(str(multi_box.get("channel", 20)))
+        self.multi_atr_mult_var.set(str(multi_box.get("atr_stop_mult", 2.0)))
+        self.multi_disagree_var.set(str(multi_box.get("disagree_max", 0.7)))
+        self.multi_use_sar_var.set(bool(multi_box.get("use_sar", True)))
+        self._fill_cta_filter_vars(multi_box)
+        swing_box = st.get("swing_trend") or {}
+        from src.strategy.swing_trend import DEFAULT_SCALE, resolve_scale_pair, scale_label
+
+        scale_code, _t, _s = resolve_scale_pair(swing_box if isinstance(swing_box, dict) else {})
+        self.swing_scale_var.set(self._swing_label_by_scale.get(scale_code, scale_label(DEFAULT_SCALE)))
+        self.swing_daily_ma_var.set(str(swing_box.get("daily_ma", 20)))
+        self.swing_unit_var.set(str(swing_box.get("unit_volume", 1)))
+        self.swing_max_adds_var.set(str(swing_box.get("max_adds", 2)))
+        self.swing_add_atr_var.set(str(swing_box.get("add_min_atr", 1.0)))
+        self.swing_reduce_atr_var.set(str(swing_box.get("reduce_extend_atr", 2.5)))
+        sbox = st.get("swing_box") or {}
+        self.sbox_lookback_var.set(str(sbox.get("lookback", 40)))
+        self.sbox_height_atr_var.set(str(sbox.get("height_atr", 1.2)))
+        self.sbox_adx_min_var.set(str(sbox.get("adx_min", 20)))
+        self.sbox_stop_atr_var.set(str(sbox.get("stop_atr", 0.5)))
+        self.sbox_trail_atr_var.set(str(sbox.get("trail_atr", 2.0)))
+        self.sbox_trail_h_var.set(str(sbox.get("trail_start_h", 1.0)))
+        from src.strategy.dual_cycle import htf_label, parse_fractal_mode
+
+        dd_box = st.get("dual_donchian") or {}
+        self.dd_htf_var.set(htf_label(str(dd_box.get("trend_timeframe") or "D")))
+        self.dd_entry_var.set(str(dd_box.get("entry_bars", 55)))
+        self.dd_exit_var.set(str(dd_box.get("exit_bars", 20)))
+        self.dd_adx_min_var.set(str(dd_box.get("adx_min", 22)))
+        self.dd_atr_mult_var.set(str(dd_box.get("atr_mult", 2.5)))
+        df_box = st.get("dual_fractal") or {}
+        mode_code = parse_fractal_mode(str(df_box.get("trend_mode") or "ema"))
+        self.df_htf_var.set(htf_label(str(df_box.get("trend_timeframe") or "D")))
+        self.df_mode_var.set(self._fractal_mode_labels.get(mode_code, "指数均线"))
+        self.df_ema_var.set(str(df_box.get("trend_ema", 20)))
+        self.df_adx_min_var.set(str(df_box.get("adx_min", 22)))
+        self.df_atr_mult_var.set(str(df_box.get("atr_mult", 2.8)))
+
     def _reload_values_only(self) -> None:
         self.cfg = load_config()
         st = self.cfg.get("strategy", {})
@@ -941,14 +1145,13 @@ class ConfigVarsMixin:
         live_box = live_box if isinstance(live_box, dict) else {}
         ms_box = live_box.get("multi_symbol")
         ms_box = ms_box if isinstance(ms_box, dict) else {}
-        self.ms_enabled_var.set(bool(ms_box.get("enabled", False)))
         self.ms_allow_live_var.set(bool(ms_box.get("allow_live", False)))
         self.ms_interval_var.set(str(ms_box.get("scan_interval_sec", 15)))
-        self.legs_enabled_var.set(bool(st.get("legs")))
         self._rebuild_leg_rows()
         self.volume_var.set(str(trade.get("volume", 1)))
         self.max_slip_var.set(str(trade.get("max_entry_slip_atr", 0.5)))
         self.max_slip_points_var.set(str(trade.get("max_entry_slip_points", 0)))
+        self.max_bias_var.set(str(trade.get("max_entry_bias_atr", 2.5)))
         self.option_live_enabled_var.set(bool(trade.get("option_live_enabled", False)))
         self.sizing_mode_var.set(str(risk.get("sizing_mode", "risk_pct")))
         self.capital_var.set(str(risk.get("capital", 1000000)))
@@ -1030,7 +1233,9 @@ class ConfigVarsMixin:
             parse_close_guard_min,
             parse_dir_pair,
             parse_ema_len,
+            parse_price_stop,
             parse_sig_triple,
+            parse_stop_atr_mult,
         )
 
         d_fast, d_slow = parse_dir_pair(
@@ -1051,22 +1256,24 @@ class ConfigVarsMixin:
         self.macd_swing_sig_c_var.set(str(sc))
         stop_n = parse_ema_len(macd_box.get("stop_ema", 120), 120)
         side_n = parse_ema_len(macd_box.get("side_ema", stop_n), stop_n)
-        slope_n = parse_ema_len(macd_box.get("slope_ema", stop_n), stop_n)
         self.macd_swing_side_ema_var.set(str(side_n))
         self.macd_swing_stop_ema_var.set(str(stop_n))
-        self.macd_swing_slope_ema_var.set(str(slope_n))
-        self.macd_swing_slope_var.set(str(macd_box.get("slope_min_deg", 3)))
-        self.macd_swing_slope_lookback_var.set(str(macd_box.get("slope_lookback", 20)))
-        self.macd_swing_slope_exit_var.set(bool(macd_box.get("slope_exit", False)))
-        self.macd_swing_slope_adaptive_var.set(bool(macd_box.get("slope_adaptive", False)))
-        self.macd_swing_slope_adaptive_quantile_var.set(
-            str(macd_box.get("slope_adaptive_quantile", 0.8))
+        self.macd_swing_use_sar_var.set(bool(macd_box.get("use_sar", True)))
+        self.macd_swing_sar_af_start_var.set(str(macd_box.get("sar_af_start", 0.02)))
+        self.macd_swing_sar_af_step_var.set(str(macd_box.get("sar_af_step", 0.02)))
+        self.macd_swing_sar_af_max_var.set(str(macd_box.get("sar_af_max", 0.2)))
+        self.macd_swing_bias_atr_var.set(str(macd_box.get("max_entry_bias_atr", 2.5)))
+        self.macd_swing_bias_atr_period_var.set(str(macd_box.get("bias_atr_period", 20)))
+        self.macd_swing_bias_mode_var.set(str(macd_box.get("bias_mode", "fixed")))
+        self.macd_swing_bias_quantile_var.set(str(macd_box.get("bias_quantile", 0.90)))
+        self.macd_swing_bias_quantile_window_var.set(
+            str(macd_box.get("bias_quantile_window", 500))
         )
-        self.macd_swing_slope_adaptive_window_var.set(
-            str(macd_box.get("slope_adaptive_window", 500))
+        self.macd_swing_price_stop_var.set(
+            parse_price_stop(macd_box.get("price_stop", "atr"))
         )
-        self.macd_swing_slope_adaptive_daily_var.set(
-            bool(macd_box.get("slope_adaptive_daily", True))
+        self.macd_swing_stop_atr_mult_var.set(
+            str(parse_stop_atr_mult(macd_box.get("stop_atr_mult", 2.5), 2.5))
         )
         self.macd_swing_close_guard_var.set(
             str(parse_close_guard_min(macd_box.get("no_open_before_close_min", 30), 30))
@@ -1186,15 +1393,32 @@ class ConfigVarsMixin:
                 pull(force=True)
             except Exception as exc:  # noqa: BLE001 - 对权益失败不影响其他配置重读
                 logger.debug("重读配置后对账户权益跳过: {}", exc)
+        # 上面按全局模板重填了一遍参数；最后按当前选中的腿再覆盖一次，
+        # 否则重载后右侧显示的是模板值，不是这条腿真正生效的参数。
+        record = getattr(self, "_active_leg_record", None)
+        if isinstance(record, dict):
+            from src.strategy.leg_config import effective_strategy
+
+            try:
+                self._fill_strategy_vars(
+                    effective_strategy(self.cfg.get("strategy") or {}, record.get("params") or {})
+                )
+                self._refresh_strategy_param_panel()
+                self._refresh_strategy_edit_header()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("重载后恢复策略腿参数失败: {}", exc)
 
     def _rebuild_leg_rows(self) -> None:
-        """按当前配置重画策略腿输入行；页面还没建好时什么都不做。"""
+        """按当前配置重画策略腿输入行；画完默认编辑第一条腿。"""
         host = getattr(self, "_leg_rows_host", None)
         if host is None:
             return
-        from src.backtest.portfolio import parse_legs
+        from src.strategy.leg_config import parse_legs
         from src.ui.config_tab_sections import add_leg_row, clear_leg_rows
 
+        keep = ""
+        if isinstance(self._active_leg_record, dict):
+            keep = str(self._active_leg_record.get("symbol_var").get()).strip()
         clear_leg_rows(self)
         for leg in parse_legs(self.cfg):
             add_leg_row(
@@ -1203,4 +1427,111 @@ class ConfigVarsMixin:
                 leg["engine"],
                 leg["timeframe"],
                 leg["trail_timeframe"],
+                params=leg.get("params"),
+                modules=leg.get("modules"),
             )
+        rows = list(getattr(self, "_leg_rows", []))
+        if not rows:
+            self._active_leg_record = None
+            return
+        self._sync_watch_from_legs()
+        target = next(
+            (r for r in rows if str(r["symbol_var"].get()).strip().lower() == keep.lower()),
+            rows[0],
+        )
+        try:
+            self._select_leg_row(target)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("选中策略腿参数时出错: {}", exc)
+
+    def _sync_watch_from_legs(self) -> None:
+        """腿是唯一来源：把腿合约同步给关注缓存、当前盯盘和 symbols_var。"""
+        symbols = [
+            str(record["symbol_var"].get()).strip()
+            for record in getattr(self, "_leg_rows", [])
+            if str(record["symbol_var"].get()).strip()
+        ]
+        if not symbols:
+            return
+        self._watch_symbols = list(symbols)
+        self.symbols_var.set(",".join(symbols))
+        if str(self.watch_choice_var.get()) not in symbols:
+            self.watch_choice_var.set(symbols[0])
+
+    def _flush_active_leg(self) -> None:
+        """把右侧面板当前的值写回选中的腿；失败不影响配置。"""
+        if not isinstance(self._active_leg_record, dict):
+            return
+        import copy
+
+        backup = copy.deepcopy(self.cfg)
+        try:
+            self._apply_ui_to_cfg()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("暂存策略腿参数失败: {}", exc)
+        finally:
+            self.cfg = backup
+
+    def _refresh_strategy_edit_header(self) -> None:
+        """右侧标题写明正在编辑哪条腿。"""
+        title = getattr(self, "_strategy_edit_title", None)
+        if title is None:
+            return
+        record = self._active_leg_record
+        if not isinstance(record, dict):
+            title.configure(text="策略参数（先添加一条策略腿）")
+            return
+        from src.ui.app_common import ENGINE_LABELS, _ui_engine
+
+        symbol = str(record["symbol_var"].get()).strip() or "未填合约"
+        engine = _ui_engine(str(record["engine_var"].get()))
+        title.configure(text=f"正在编辑：{symbol} · {ENGINE_LABELS.get(engine, engine)}")
+
+    def _select_leg_row(self, record: dict) -> None:
+        """点某条腿：先存上一条的编辑值，再把这条腿的参数灌进右侧面板。"""
+        if record is self._active_leg_record:
+            self._refresh_strategy_edit_header()
+            return
+        self._flush_active_leg()
+        self._active_leg_record = record
+        from src.strategy.leg_config import effective_strategy
+
+        engine = str(record["engine_var"].get())
+        self._leg_syncing = True
+        try:
+            self.engine_var.set(engine)
+            self._set_period_vars(str(record["tf_var"].get()), self.tf_var, self.tf_custom_var)
+            self._set_period_vars(
+                str(record["trail_var"].get()), self.trail_var, self.trail_custom_var
+            )
+        finally:
+            self._leg_syncing = False
+        st = effective_strategy(self.cfg.get("strategy") or {}, record.get("params") or {})
+        try:
+            self._fill_strategy_vars(st)
+            self._refresh_strategy_param_panel()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("刷新策略腿参数面板失败: {}", exc)
+        self._refresh_strategy_edit_header()
+
+    def _on_leg_engine_changed(self, record: dict) -> None:
+        """行内换策略：先把旧引擎那一节存进腿，再显示新引擎的参数。"""
+        if getattr(self, "_leg_syncing", False):
+            return
+        if record is not self._active_leg_record:
+            return
+        self._flush_active_leg()
+        from src.strategy.leg_config import effective_strategy
+
+        self._leg_syncing = True
+        try:
+            self.engine_var.set(str(record["engine_var"].get()))
+        finally:
+            self._leg_syncing = False
+        st = effective_strategy(self.cfg.get("strategy") or {}, record.get("params") or {})
+        try:
+            self._fill_strategy_vars(st)
+            self._refresh_strategy_param_panel()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("切换策略腿引擎后刷新参数失败: {}", exc)
+        self._refresh_strategy_edit_header()

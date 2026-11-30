@@ -81,6 +81,10 @@ if _rules_dir.is_dir():
     datas.append((str(_rules_dir), "config/rules"))
 # 策略说明：整目录进资源，首次运行按白名单拷到 exe 旁。
 datas.append((str(ROOT / "strategies"), "strategies"))
+# Qt 主题：qss.py 按 __file__ 同目录读取；漏打会让 Qt 界面退化成默认白底。
+_qt_qss = ROOT / "src" / "qt_ui" / "theme" / "style.qss"
+if _qt_qss.exists():
+    datas.append((str(_qt_qss), "src/qt_ui/theme"))
 
 binaries = []
 hiddenimports = []

@@ -49,7 +49,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", type=str, default=None, help="配置文件路径")
     parser.add_argument("--once", action="store_true", help="只执行一次登录+扫描")
     parser.add_argument("--sim-test", action="store_true", help="运行模拟盘完整测试")
-    parser.add_argument("--gui", action="store_true", help="启动图形控制台")
+    parser.add_argument("--gui", action="store_true", help="启动图形控制台（默认 Qt）")
+    parser.add_argument("--legacy-ui", action="store_true", help="回退旧 CustomTkinter 界面")
     parser.add_argument("--tick-record", action="store_true", help="常驻采集天勤实时 tick 并入库")
     parser.add_argument("--tick-status", action="store_true", help="打印天勤 tick 采集心跳")
     parser.add_argument(
@@ -68,14 +69,32 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _run_gui() -> None:
+    """默认 Qt 界面；--legacy-ui 或 AUTO_TRADING_UI=tk 回退旧 Tk 界面。"""
+    import os
+
+    legacy = "--legacy-ui" in sys.argv or str(os.environ.get("AUTO_TRADING_UI", "")).strip().lower() == "tk"
+    if legacy:
+        from src.ui import run_app
+
+        run_app()
+        return
+    try:
+        from src.qt_ui import run_app as qt_run_app
+
+        qt_run_app()
+    except ImportError:
+        from src.ui import run_app
+
+        run_app()
+
+
 def main() -> None:
     """主函数。"""
     args = parse_args()
 
-    if args.gui:
-        from src.ui import run_app
-
-        run_app()
+    if args.gui or getattr(args, "legacy_ui", False):
+        _run_gui()
         return
 
     if args.sim_test:
@@ -244,9 +263,7 @@ if __name__ == "__main__":
     # Cursor 直接点运行本文件（不是 python -m）且无额外参数 → 打开图形界面
     # python -m src.main 时 __package__ == "src"，仍走命令行常驻逻辑
     if __package__ is None and len(sys.argv) == 1:
-        from src.ui import run_app
-
-        run_app()
+        _run_gui()
     else:
         main()
 """  """

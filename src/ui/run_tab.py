@@ -97,7 +97,7 @@ class RunTabMixin:
             state="disabled",
         )
         self.btn_stop.pack(side="left", expand=True, fill="x", padx=(6, 0))
-        # 核对委托：点单和记账之间崩溃后的熔断。和持仓卡「同步柜台 / 不同步柜台」不是一回事。
+        # 核对委托：点单和记账之间崩溃后的熔断。和持仓卡「接管持仓 / 不接管持仓」不是一回事。
         self.btn_confirm = ctk.CTkButton(
             btn_row,
             text="核对委托",
@@ -941,9 +941,9 @@ class RunTabMixin:
             return
         if not messagebox.askyesno(
             "核对委托",
-            "这和程序持仓卡下的「同步柜台 / 不同步柜台」不是同一件事。\n\n"
+            "这和程序持仓卡下的「接管持仓 / 不接管持仓」不是同一件事。\n\n"
             "这里只清掉「点单后程序崩溃、还没记上账」留下的告警，不改持仓。\n"
-            "柜台手数和程序账对不上，请用程序持仓卡下的「同步柜台」或「不同步柜台」。\n\n"
+            "柜台手数和程序账对不上，请用程序持仓卡下的「接管持仓」或「不接管持仓」。\n\n"
             "请先在交易软件里核对实际持仓与委托。如果这笔其实已成交，先用「手工单录入」补进程序账。\n\n"
             "确认无误后解除熔断并继续扫描？",
         ):
@@ -964,71 +964,136 @@ class RunTabMixin:
         return list(dict.fromkeys([*(rec.get("unclaimed") or []), *(rec.get("phantom") or [])]))
 
     def _on_claim_lots(self) -> None:
-        """同步柜台：以华泰柜台为准，改程序账（原「认领仓单」）。"""
+        """接管持仓：柜台多出来/不接管的仓收进策略，并按该腿策略监控止损。"""
         bot = getattr(self.worker, "bot", None)
         if bot is None:
-            messagebox.showinfo("同步柜台", "常驻没有在跑。启动常驻后再同步柜台。")
+            messagebox.showinfo("接管持仓", "常驻没有在跑。启动常驻后再接管。")
             return
+        snap = bot.status_snapshot() or {}
+        rec = snap.get("reconcile") or {}
+        positions = snap.get("positions") or {}
+        manual = {
+            str(item).strip().lower()
+            for item in (snap.get("manual_holdings") or {})
+            if str(item).strip()
+        }
+        broker = {
+            str(name).strip().lower(): int(value or 0)
+            for name, value in (rec.get("broker") or {}).items()
+        }
         pending = self._reconcile_pending_symbols()
-        rec = (bot.status_snapshot() or {}).get("reconcile") or {}
         unclaimed = {str(item).strip().lower() for item in (rec.get("unclaimed") or [])}
-        if not pending:
-            messagebox.showinfo("同步柜台", "现在柜台和程序账是对齐的，不用同步。")
+        skipped_pending = [
+            str(item).strip()
+            for item in pending
+            if str(item).strip().lower() not in unclaimed
+        ]
+        selected = str(self._config_symbol_now() or "").strip()
+        raw_names = [s for s in pending if str(s).strip().lower() in unclaimed]
+        raw_names.extend(manual)
+        if selected:
+            raw_names.append(selected)
+        seen: set[str] = set()
+        candidates: list[str] = []
+        for name in raw_names:
+            key = str(name).strip().lower()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            candidates.append(str(name).strip())
+        adoptable: list[str] = []
+        skipped: list[str] = list(dict.fromkeys(skipped_pending))
+        for name in candidates:
+            key = name.lower()
+            at_broker = int(broker.get(key, 0))
+            if at_broker == 0:
+                if (key in unclaimed or key in manual) and name not in skipped:
+                    skipped.append(name)
+                continue
+            side = "long" if at_broker > 0 else "short"
+            volume = abs(at_broker)
+            row = next(
+                (
+                    value
+                    for symbol, value in positions.items()
+                    if str(symbol).strip().lower() == key
+                ),
+                None,
+            )
+            held_side = str((row or {}).get("side") or "flat") if isinstance(row, dict) else "flat"
+            held_volume = int((row or {}).get("volume") or 0) if isinstance(row, dict) else 0
+            if key not in unclaimed and key not in manual and held_side == side and held_volume == volume:
+                # 已经是程序在管的同向同量仓，不重复认领，避免重复记账。
+                continue
+            adoptable.append(name)
+        if not adoptable:
+            if skipped:
+                messagebox.showinfo(
+                    "接管持仓",
+                    "当前只有程序账有、柜台没有的持仓："
+                    f"{'、'.join(skipped)}\n\n"
+                    "接管只处理柜台多出来的持仓；这些请用「不接管持仓」或手工平仓。",
+                )
+            else:
+                messagebox.showinfo("接管持仓", "现在没有需要接管的持仓。")
             return
-        names = "、".join(pending)
+        names = "、".join(adoptable)
+        extra = f"\n\n会跳过：{'、'.join(skipped)}（程序有仓、柜台没有，接管不适用）" if skipped else ""
         if not messagebox.askyesno(
-            "同步柜台",
-            "将以华泰柜台为准，改程序持仓和本地账本。\n"
-            f"涉及：{names}\n\n"
-            "柜台有仓、程序账没有：把柜台的仓收进程序。\n"
-            "柜台已空、程序账还有：按现价把程序账也改成空（手机刚平完选这个）。\n\n"
-            "这会把程序账改成和柜台一致；如果只想保留程序账、不改账本，"
-            "请点「否」，改用「不同步柜台」。",
+            "接管持仓",
+            "将以柜台持仓为准，接管不是程序自己开的仓，并按该品种策略挂止损。\n"
+            f"涉及：{names}{extra}\n\n"
+            "接管后只监控止损和离场，不加仓、不减仓。",
         ):
             return
-        for symbol in pending:
-            if str(symbol).strip().lower() in unclaimed:
-                ok, msg = bot.adopt_broker_position(symbol)
+        adopt_one = getattr(bot, "adopt_position", None)
+        for symbol in adoptable:
+            if callable(adopt_one):
+                ok, msg = adopt_one(symbol)
             else:
-                ok, msg = bot.close_broker_position(symbol)
+                ok, msg = bot.adopt_broker_position(symbol)
             self._append_log(msg)
             if not ok:
-                messagebox.showwarning("同步柜台", msg)
+                messagebox.showwarning("接管持仓", msg)
+        for symbol in skipped:
+            self._append_log(f"跳过 {symbol}：程序有仓、柜台没有，接管不适用")
         self._refresh_status_cards()
 
     def _on_reject_lots(self) -> None:
-        """不同步柜台：以程序账为准，不跟柜台改（原「拒绝仓单」）。柜台已空时也不会把账本平掉。"""
+        """不接管持仓：只记录柜台/程序不一致，不挂止损、不自动平，由用户管理。"""
         bot = getattr(self.worker, "bot", None)
         if bot is None:
-            messagebox.showinfo("不同步柜台", "常驻没有在跑。启动常驻后再处理。")
+            messagebox.showinfo("不接管持仓", "常驻没有在跑。启动常驻后再处理。")
             return
         pending = self._reconcile_pending_symbols()
         if not pending:
-            messagebox.showinfo("不同步柜台", "现在柜台和程序账是对齐的，不用处理。")
+            messagebox.showinfo("不接管持仓", "现在柜台和程序账是对齐的，没有要记录的差异。")
             return
         names = "、".join(pending)
         if not messagebox.askyesno(
-            "不同步柜台",
-            "将保留程序账，不按柜台改持仓。\n"
+            "不接管持仓",
+            "只把柜台/程序不一致记录下来，不接管，也不改策略持仓。\n"
             f"涉及：{names}\n\n"
-            "柜台有仓、程序账没有：不把柜台的仓收进来。\n"
-            "柜台已空、程序账还有：程序账仍记着仓，不会替你平掉；该品种暂停自动开仓。\n\n"
-            "如果手机已经平完、要把程序账也改成空，请点「否」，改用「同步柜台」。",
+            "程序不挂止损、不自动平仓；品种保持冻结，由你自己管理止损和离场。",
         ):
             return
-        reject = getattr(bot, "reject_broker_lots", None)
+        hold = getattr(bot, "hold_broker_position", None)
         for symbol in pending:
-            if callable(reject):
-                ok, msg = reject(symbol)
+            if callable(hold):
+                ok, msg = hold(symbol)
             else:
-                ok, msg = bot.ignore_reconcile_symbol(symbol)
+                reject = getattr(bot, "reject_broker_lots", None)
+                if callable(reject):
+                    ok, msg = reject(symbol)
+                else:
+                    ok, msg = bot.ignore_reconcile_symbol(symbol)
             self._append_log(msg)
             if not ok:
-                messagebox.showwarning("不同步柜台", msg)
+                messagebox.showwarning("不接管持仓", msg)
         self._refresh_status_cards()
 
     def _on_reconcile_actions(self) -> None:
-        """旧入口转到「同步柜台」。"""
+        """旧入口转到「接管持仓」。"""
         self._on_claim_lots()
 
 

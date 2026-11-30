@@ -484,7 +484,10 @@ class FillReconcileMixin:
                 self._ledger_failed = False
                 return balance
             if abs(balance - before) > 0.009:
-                self.sizer.capital = balance
+                from src.scheduler.sizers import all_sizers
+
+                for item in all_sizers(self):
+                    item.capital = balance
             self.cfg.setdefault("risk", {})["capital"] = balance
             write_capital_to_config(balance)
             self._ledger_failed = False

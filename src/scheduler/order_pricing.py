@@ -8,6 +8,7 @@ from __future__ import annotations
 from loguru import logger
 
 from src.strategy import StrategyAction, StrategyDecision
+from src.strategy.indicators import average_true_range
 from src.trader.order_timeline import now_iso
 
 
@@ -89,6 +90,39 @@ def entry_slip_blocked(
         return False, 0.0, 0.0
     chase = (live_price - entry_price) if is_long else (entry_price - live_price)
     return chase > limit, chase, limit
+
+
+def bars_atr(bars, period: int = 20) -> float:
+    """从 K 线直接算最近 ATR；数据不足或算不出返回 0。"""
+    try:
+        if bars is None or len(bars) < period + 1:
+            return 0.0
+        series = average_true_range(
+            bars["high"], bars["low"], bars["close"], period=period
+        )
+        value = float(series.iloc[-1])
+    except Exception:  # noqa: BLE001
+        return 0.0
+    return value if value > 0 and value == value else 0.0
+
+
+def entry_bias_blocked(
+    order_price: float,
+    stop_price: float,
+    atr: float,
+    *,
+    limit_atr: float,
+) -> tuple[bool, float, float]:
+    """
+    开仓乖离闸门：实际下单价离初始止损（ema_swing 即 EMA60）太远就不开。
+
+    返回 (是否拦下, 实际乖离倍数, 允许上限倍数)。
+    数据不全（价格或 ATR 取不到）时放行，与滑点闸门一致。
+    """
+    if order_price <= 0 or stop_price <= 0 or atr <= 0 or limit_atr <= 0:
+        return False, 0.0, 0.0
+    ratio = abs(float(order_price) - float(stop_price)) / float(atr)
+    return ratio > float(limit_atr), ratio, float(limit_atr)
 
 
 class OrderPricingMixin:
@@ -235,6 +269,23 @@ class OrderPricingMixin:
             )
         return price
 
+    def _entry_atr(self, decision: StrategyDecision, fallback_period: int = 0) -> float:
+        """按策略腿自己的周期取 ATR；腿没有 _atr 时可按 fallback_period 现算。"""
+        try:
+            leg = self._strategy_for(decision.symbol)
+            bars = self.kline.fetch(decision.symbol, period=str(leg.timeframe))
+            if bars is None or len(bars) == 0:
+                return 0.0
+            if hasattr(leg, "_atr"):
+                got = leg._atr(bars)
+                if got and float(got) > 0:
+                    return float(got)
+            if fallback_period > 0:
+                return bars_atr(bars, fallback_period)
+        except Exception:  # noqa: BLE001
+            return 0.0
+        return 0.0
+
     def _ctp_open_slip_blocked(self, decision: StrategyDecision, order_price: float) -> bool:
         """开仓对手价比信号价追得太远就放弃这一根，平仓不拦。"""
         trade = (getattr(self, "cfg", None) or {}).get("trade") or {}
@@ -246,15 +297,7 @@ class OrderPricingMixin:
             limit_points = float(trade.get("max_entry_slip_points", 0) or 0)
         except (TypeError, ValueError):
             limit_points = 0.0
-        atr = 0.0
-        try:
-            leg = self._strategy_for(decision.symbol)
-            bars = self.kline.fetch(decision.symbol, period=str(leg.timeframe))
-            if bars is not None and len(bars) > 0 and hasattr(leg, "_atr"):
-                got = leg._atr(bars)
-                atr = float(got or 0)
-        except Exception:  # noqa: BLE001
-            atr = 0.0
+        atr = self._entry_atr(decision)
         blocked, chase, limit = entry_slip_blocked(
             float(decision.entry_price or 0),
             float(order_price or 0),
@@ -273,5 +316,32 @@ class OrderPricingMixin:
                 limit,
             )
             self._record_event("slip_block_open", symbol=decision.symbol, reason="对手价滑点过大")
+        return blocked
+
+    def _ctp_open_bias_blocked(self, decision: StrategyDecision, order_price: float) -> bool:
+        """实际限价离初始止损超过 max_entry_bias_atr 倍 ATR 就不开；0=关闭。"""
+        trade = (getattr(self, "cfg", None) or {}).get("trade") or {}
+        try:
+            limit_atr = float(trade.get("max_entry_bias_atr", 2.5) or 0)
+        except (TypeError, ValueError):
+            limit_atr = 2.5
+        if limit_atr <= 0:
+            return False
+        blocked, ratio, limit = entry_bias_blocked(
+            float(order_price or 0),
+            float(decision.stop_price or 0),
+            self._entry_atr(decision, fallback_period=20),
+            limit_atr=limit_atr,
+        )
+        if blocked:
+            logger.warning(
+                "{} 开仓乖离过大，放弃开仓 | 限价 {:.2f} 止损 {:.2f} 乖离 {:.2f}×ATR > 上限 {:.2f}×ATR",
+                decision.symbol,
+                float(order_price or 0),
+                float(decision.stop_price or 0),
+                ratio,
+                limit,
+            )
+            self._record_event("bias_block_open", symbol=decision.symbol, reason="开仓乖离过大")
         return blocked
 

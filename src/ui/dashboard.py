@@ -25,7 +25,7 @@ def symbol_card_text(current: str, scan_symbols: list[str]) -> str:
 
 def reconcile_needs_human(rec: dict[str, Any] | None) -> bool:
     """
-    程序持仓卡下的「同步柜台 / 不同步柜台」要不要点亮。
+    程序持仓卡下的「接管持仓 / 不接管持仓」要不要点亮。
 
     本程序自己的成交回报会直接改账本，按钮保持灰色。
     只有柜台多出来或账本多出来（又不是刚成交）才变红。
@@ -84,7 +84,7 @@ class DashboardMixin:
         return val
 
     def _mount_position_lot_buttons(self, card: ctk.CTkFrame) -> None:
-        """程序持仓卡底下固定两颗按钮：平时灰，对账时变红。"""
+        """程序持仓卡底下两颗按钮：接管=收进策略并挂止损；不接管=只记账不管理。"""
         row = ctk.CTkFrame(card, fg_color="transparent")
         row.pack(fill="x", padx=8, pady=(0, 8))
         kw = {
@@ -94,13 +94,13 @@ class DashboardMixin:
         }
         self.btn_claim_lots = ctk.CTkButton(
             row,
-            text="同步柜台",
+            text="接管持仓",
             command=self._on_claim_lots,
             **kw,
         )
         self.btn_reject_lots = ctk.CTkButton(
             row,
-            text="不同步柜台",
+            text="不接管持仓",
             command=self._on_reject_lots,
             **kw,
         )
@@ -149,6 +149,51 @@ class DashboardMixin:
                 label.configure(wraplength=wrap)
 
 
+    def _status_legs(self, snap: dict[str, Any], running: bool) -> list[dict[str, str]]:
+        """状态栏用：运行中优先用实际腿快照；未运行用当前界面上的组合腿。"""
+        if running:
+            rows = snap.get("legs")
+            if isinstance(rows, list) and len(rows) >= 2:
+                return [dict(row) for row in rows if isinstance(row, dict)]
+            # 运行中的快照才是准的；不要拿还没保存的界面腿覆盖实际运行状态。
+            return []
+        try:
+            rows = self._legs_from_ui()
+        except Exception:  # noqa: BLE001
+            return []
+        if len(rows) >= 2:
+            return rows
+        return []
+
+    def _leg_engine_text(self, legs: list[dict[str, str]]) -> str:
+        """一条腿一行：合约 + 引擎中文名；周期放在下一张卡，避免这里过长。"""
+        lines: list[str] = []
+        for leg in legs:
+            symbol = str(leg.get("symbol") or "").strip()
+            engine = str(leg.get("engine") or "").strip()
+            label = str(ENGINE_LABELS.get(engine, engine) or engine)
+            # 状态卡很窄，去掉「多因子CTA（加权打分）」这类括号说明，只留主名。
+            label = label.split("（", 1)[0].strip()
+            text = " ".join(part for part in (symbol, label) if part)
+            if text:
+                lines.append(text)
+        return "\n".join(lines)
+
+    def _leg_timeframe_text(self, legs: list[dict[str, str]]) -> str:
+        """组合腿周期去重后显示，例如「15分 / 5分」。"""
+        labels: list[str] = []
+        for leg in legs:
+            code = str(leg.get("timeframe") or "").strip()
+            if not code:
+                continue
+            try:
+                label = str(period_label(code) or code).replace("分钟", "分")
+            except Exception:  # noqa: BLE001
+                label = code
+            if label and label not in labels:
+                labels.append(label)
+        return " / ".join(labels)
+
     def _refresh_status_cards(self) -> None:
         running = self.worker.running
         snap = self.worker.status_snapshot() if running else {}
@@ -174,13 +219,22 @@ class DashboardMixin:
                 text="运行中" if running else self._status,
                 text_color=T.OK if running else T.TEXT,
             )
-        eng = self.engine_var.get()
-        self.card_engine.configure(text=ENGINE_LABELS.get(eng, eng))
-        try:
-            tf_code = self._period_code(self.tf_var, self.tf_custom_var)
-            self.card_timeframe.configure(text=period_label(tf_code) or "-")
-        except Exception:  # noqa: BLE001
-            self.card_timeframe.configure(text="-")
+        legs = self._status_legs(snap, running)
+        if legs:
+            self.card_engine.configure(text=self._leg_engine_text(legs), font=T.FONT_BODY)
+            self.card_timeframe.configure(
+                text=self._leg_timeframe_text(legs) or "-", font=T.FONT_BODY
+            )
+        else:
+            eng = self.engine_var.get()
+            self.card_engine.configure(text=ENGINE_LABELS.get(eng, eng), font=T.FONT_TITLE)
+            try:
+                tf_code = self._period_code(self.tf_var, self.tf_custom_var)
+                self.card_timeframe.configure(
+                    text=period_label(tf_code) or "-", font=T.FONT_TITLE
+                )
+            except Exception:  # noqa: BLE001
+                self.card_timeframe.configure(text="-", font=T.FONT_TITLE)
         ex = self.exec_var.get()
         exec_txt = format_exec_card(
             ex,
@@ -352,6 +406,33 @@ class DashboardMixin:
         if running and snap.get("orders_paused"):
             alert_text = (alert_text + "  " if alert_text else "") + "已暂停开新仓，止损和清仓仍会发"
         self._show_status_notes(alert_text, health_text, health_tone, dyn_text, rec=rec, alert_tone=alert_tone)
+        # 对账按钮：有待办、手工不接管仓，或选中品种柜台/程序不一致时点亮。
+        manual = (snap or {}).get("manual_holdings") or {}
+        positions = (snap or {}).get("positions") or {}
+        broker = {
+            str(name).strip().lower(): int(value or 0)
+            for name, value in (rec.get("broker") or {}).items()
+        }
+        selected = str(self._config_symbol_now() or "").strip().lower()
+        selected_needs = False
+        if selected and int(broker.get(selected, 0)) != 0:
+            at_broker = int(broker[selected])
+            side = "long" if at_broker > 0 else "short"
+            volume = abs(at_broker)
+            row = next(
+                (
+                    value
+                    for symbol, value in positions.items()
+                    if str(symbol).strip().lower() == selected
+                ),
+                None,
+            )
+            held_side = str((row or {}).get("side") or "flat") if isinstance(row, dict) else "flat"
+            held_volume = int((row or {}).get("volume") or 0) if isinstance(row, dict) else 0
+            selected_needs = held_side != side or held_volume != volume
+        self._set_lot_reconcile_buttons(
+            reconcile_needs_human(rec) or bool(manual) or selected_needs
+        )
         # 跑着：左边停止常驻，右边暂停/恢复报单。没跑：只能点启动。
         if running:
             paused = bool(snap.get("orders_paused"))
@@ -456,17 +537,24 @@ class DashboardMixin:
         常驻开着时用内存里的仓，这样刚下完单马上能看见。
         没开常驻时读 data/bot_state.json，关掉再打开也能看到上次记下的仓。
         """
-        from src.utils.state_store import format_position_text, load_state
+        from src.utils.state_store import default_state_path, format_position_text, load_state
 
         positions = (snap or {}).get("positions") if snap else None
-        if positions is None:
+        manual = (snap or {}).get("manual_holdings") if snap else None
+        if positions is None or manual is None:
             try:
-                from src.utils.state_store import default_state_path
-
-                positions = load_state(default_state_path(self.root_dir)).get("positions") or {}
+                state = load_state(default_state_path(self.root_dir)) if not snap else {}
             except Exception:  # noqa: BLE001
-                positions = {}
-        return format_position_text(positions)
+                state = {}
+            if positions is None:
+                positions = state.get("positions") or {}
+            if manual is None:
+                manual = state.get("manual_holdings") or {}
+        text = format_position_text(positions)
+        if isinstance(manual, dict) and manual:
+            suffix = "不接管 " + format_position_text(manual)
+            return f"{text}\n{suffix}" if text and text != "空仓" else suffix
+        return text
 
 
     def _tick(self) -> None:

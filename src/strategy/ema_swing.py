@@ -2,15 +2,16 @@
 均线波段（可隔夜）。
 
 功能：方向均线金叉后只做多、死叉后只做空，没再叉就不改方向。
-     开仓看三条信号均线有没有按方向排好，且价格在多空分界线正确一侧。
+     开仓要同时满足：三条信号均线按方向排好；价格在多空分界线正确一侧；
+     当前信号周期 SAR 红点（多）/ 绿点（空）；价格离止损均线不太远（乖离率过滤）。
      不要求抓住交叉那一根（跳空错过也可以开）。
-     倾角均线走平或斜反了，不开新仓。
-     「倾角不够就平仓」开关打开时，手里的仓也会平掉（不反手）。出厂关掉。
      空仓时，日盘/夜盘收盘前若干分钟不再开新仓（出厂 30，可改；午休 11:30 不算收盘）。
-     止损跟着止损均线走。不用 MACD 柱子或 DIF/DEA。
-原理：慢均线定大方向；快线排列给出场点。
-     多空分界线、止损、倾角各看一根均线，出厂都是 120，根数可自己填。
-     临近收盘再开，剩下的波动不够赔跳空和滑点。
+     逻辑止损=开仓三条件任一失效：长期双均线反交叉、短期三线排列破坏、SAR 翻向。
+     固定价格止损是每笔最大亏损的兜底，开仓时定死（SAR / 止损均线 / 倍数ATR 三选一），
+     之后不再移动；逻辑先判，逻辑没破再看价格。
+原理：慢均线定大方向；快线排列给出场点；SAR 红绿点确认顺势；
+     乖离率过滤避免追高/追低，等回调靠近止损均线再开。
+     多空分界线、止损各看一根均线，出厂都是 120，根数可自己填。
      仓位和信号周期用配置页公共项。
 """
 
@@ -24,13 +25,9 @@ import pandas as pd
 from loguru import logger
 
 from .base import StrategyBase
-from .indicators import ema_series
+from .indicators import average_true_range, ema_series, parabolic_sar, parabolic_sar_last
 from .session_scope import scope_allows, scope_from_cfg
-from .slope import (
-    adaptive_threshold_from_bars,
-    latest_atr,
-    measure_slope,
-)
+from .slope import latest_atr
 from .types import (
     STOP_MODE_TOUCH,
     PositionState,
@@ -43,7 +40,7 @@ from .types import (
 
 
 class EmaSwingStrategy(StrategyBase):
-    """均线波段：方向均线定多空，信号均线排好就开，止损跟指定均线。
+    """均线波段：方向均线定多空，信号均线排好 + SAR 确认就开，开仓后用固定止损。
 
     引擎名、配置节、下单记录都用 ema_swing / 「均线波段」。
     """
@@ -52,6 +49,8 @@ class EmaSwingStrategy(StrategyBase):
     SECTION = "ema_swing"  # 配置文件里这一节的名字
     # 空仓时，离日盘/夜盘收盘不到这么多分钟就不开。已有仓继续拿。出厂 30。
     NO_OPEN_BEFORE_CLOSE_MIN = 30
+    # 本策略只用「固定价格 + 逻辑」两层止损，不再叠加通用止损。
+    skip_generic_stop = True
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         super().__init__()
@@ -81,49 +80,34 @@ class EmaSwingStrategy(StrategyBase):
             box.get("sig_ema_b", 10),
             box.get("sig_ema_c", 30),
         )
-        # 止损、多空分界线、倾角默认同一根。旧配置只写了 stop_ema 时，另外两根跟着它。
+        # 止损、多空分界线默认同一根。旧配置只写了 stop_ema 时，分界线跟着它。
         self.stop_ema = parse_ema_len(box.get("stop_ema", 120), 120)
         self.side_ema = parse_ema_len(box.get("side_ema", self.stop_ema), self.stop_ema)
-        self.slope_ema = parse_ema_len(box.get("slope_ema", self.stop_ema), self.stop_ema)
 
-        # 只看倾角均线自己斜不斜。0=关掉。
-        try:
-            self.slope_min_deg = float(box.get("slope_min_deg", 3) or 0)
-        except (TypeError, ValueError):
-            self.slope_min_deg = 3.0
-        if self.slope_min_deg < 0:
-            self.slope_min_deg = 0.0
-        try:
-            self.slope_lookback = int(float(box.get("slope_lookback", 20) or 20))
-        except (TypeError, ValueError):
-            self.slope_lookback = 20
-        self.slope_lookback = max(2, min(120, self.slope_lookback))
-        # 斜率估计方式：reg=最近 N 根线性回归（抗端点毛刺，默认），diff=首尾两点差（旧口径）。
-        method = str(box.get("slope_method", "reg") or "reg").strip().lower()
-        self.slope_method = method if method in {"reg", "diff"} else "reg"
-        # 斜率的 t 值门槛：0=关（默认）。角度管陡不陡，t 值管这条线可不可信。
-        try:
-            self.slope_min_t = abs(float(box.get("slope_min_t", 0.0) or 0))
-        except (TypeError, ValueError):
-            self.slope_min_t = 0.0
-        # 自适应阈值：0 关闭时完全走固定角度；打开后阈值 = 过去窗口 |角度| 的分位数，
-        # 夹在基准的 0.7~1.3 倍内，每天不跳、逐根都能算。
-        self.slope_adaptive = config_flag(box.get("slope_adaptive", False), default=False)
-        try:
-            self.slope_adaptive_quantile = float(box.get("slope_adaptive_quantile", 0.80) or 0.80)
-        except (TypeError, ValueError):
-            self.slope_adaptive_quantile = 0.80
-        self.slope_adaptive_quantile = min(max(self.slope_adaptive_quantile, 0.05), 0.95)
-        try:
-            self.slope_adaptive_window = int(float(box.get("slope_adaptive_window", 500) or 500))
-        except (TypeError, ValueError):
-            self.slope_adaptive_window = 500
-        self.slope_adaptive_window = max(50, min(5000, self.slope_adaptive_window))
-        # 日线开盘冻结：同一交易日只算一次阈值；夜盘 21:00 起算下一交易日。
-        self.slope_adaptive_daily = config_flag(box.get("slope_adaptive_daily", True), default=True)
-        self._adaptive_cache: dict[str, tuple[str, float]] = {}
-        # 出厂关：倾角只拦新开仓。打开后倾角不够也会平掉已有仓，方便对照收益。
-        self.slope_exit = config_flag(box.get("slope_exit", False), default=False)
+        # SAR 红绿点确认：做多要红点（价在 SAR 上方），做空要绿点（价在 SAR 下方）。
+        self.use_sar = config_flag(box.get("use_sar", True), default=True)
+        self.sar_af_start = parse_positive_float(box.get("sar_af_start", 0.02), 0.02)
+        self.sar_af_step = parse_positive_float(box.get("sar_af_step", 0.02), 0.02)
+        self.sar_af_max = parse_positive_float(box.get("sar_af_max", 0.2), 0.2)
+        # 乖离率过滤：价格离止损均线超过这么多倍 ATR 就不追，等回调。0=关。
+        self.max_entry_bias_atr = parse_bias_atr(box.get("max_entry_bias_atr", 2.5), 2.5)
+        self.bias_atr_period = _period(box.get("bias_atr_period", 20), 20, 2, 200)
+        # 止损口径：fixed=开仓快照（默认）；trail=旧移动止损，仅用于对照。
+        self.stop_style = parse_stop_style(box.get("stop_style", "fixed"))
+        # 固定价格止损取哪条线：atr=开仓价±倍数ATR（默认）；sar=开仓 SAR。
+        self.price_stop = parse_price_stop(box.get("price_stop", "atr"))
+        self.stop_atr_mult = parse_stop_atr_mult(box.get("stop_atr_mult", 2.5), 2.5)
+        # 逻辑止损=开仓三条件任一失效（交叉反向 / 三线排列破坏 / SAR 翻向）。
+        # 分界线只做开仓把关；要额外按收盘破线离场，把 logical_exit_boundary 打开。
+        self.logical_exit_boundary = config_flag(
+            box.get("logical_exit_boundary", False), default=False
+        )
+        # 分位阈值：默认 fixed，保持原来的固定倍数；quantile 时按最近窗口 |bias| 的分位。
+        self.bias_mode = parse_bias_mode(box.get("bias_mode", "fixed"))
+        self.bias_quantile = parse_bias_quantile(box.get("bias_quantile", 0.90), 0.90)
+        self.bias_quantile_window = _period(
+            box.get("bias_quantile_window", 500), 500, 50, 5000
+        )
         # 尾盘空仓不开：填 0 等于关掉这一条。
         self.no_open_before_close_min = parse_close_guard_min(
             box.get("no_open_before_close_min", self.NO_OPEN_BEFORE_CLOSE_MIN),
@@ -150,12 +134,8 @@ class EmaSwingStrategy(StrategyBase):
 
     @property
     def required_bars(self) -> int:
-        """均线最长根数 + 倾角回看，少了算不热。"""
-        return (
-            max(self.slow_ma, self.stop_ema, self.side_ema, self.slope_ema, self.sig_c)
-            + max(2, self.slope_lookback)
-            + 2
-        )
+        """均线最长根数 + 几根缓冲，少了算不热。"""
+        return max(self.slow_ma, self.stop_ema, self.side_ema, self.sig_c) + 5
 
     def set_rollover_carry(self, side: str, volume: int = 1) -> None:
         """回测换月：下一根空仓时按这个方向在新主力开仓。"""
@@ -173,11 +153,15 @@ class EmaSwingStrategy(StrategyBase):
 
         return in_flatten_window(self.flatten_times, now or datetime.now())
 
+    def _is_daily_or_weekly(self) -> bool:
+        """日线/周线没有盘中交易时段，别把 00:00 当成非交易时段。"""
+        return str(self.timeframe or "").strip().upper() in {"D", "1D", "W", "1W", "DAY", "DAILY"}
+
     def _too_close_to_session_close(self, now: datetime, symbol: str | None = None) -> bool:
         """空仓专用：日盘 15:00、夜盘 23:00/02:30 前若干分钟不开。午休不算。填 0 关掉。"""
         if self.no_open_before_close_min <= 0:
             return False
-        if str(self.timeframe).upper() in {"D", "W"}:
+        if self._is_daily_or_weekly():
             return False
         from src.utils.session_clock import near_session_close, sessions_for_symbol
 
@@ -189,7 +173,7 @@ class EmaSwingStrategy(StrategyBase):
         )
 
     def in_entry_session(self, now: datetime, symbol: str | None = None) -> bool:
-        if str(self.timeframe).upper() in {"D", "W"}:
+        if self._is_daily_or_weekly():
             return True
         if not scope_allows(self.session_scope, now):
             return False
@@ -240,13 +224,11 @@ class EmaSwingStrategy(StrategyBase):
         now: datetime | None = None,
         trail_bars: pd.DataFrame | None = None,
     ) -> StrategyDecision:
-        """空仓看信号均线排好没有；有仓时止损跟着止损均线，方向均线反向交叉则平。"""
+        """空仓看信号排列 + SAR 红绿点 + 乖离率；有仓时止损跟止损均线，方向反向交叉则平。"""
         _ = trail_bars
         now = now or datetime.now()
         pos = self.positions.setdefault(symbol, PositionState(symbol=symbol))
-        need = max(self.slow_ma, self.stop_ema, self.side_ema, self.slope_ema, self.sig_c) + max(
-            2, self.slope_lookback
-        ) + 2
+        need = max(self.slow_ma, self.stop_ema, self.side_ema, self.sig_c) + 5
         if bars is None or len(bars) < need:
             return StrategyDecision(
                 StrategyAction.HOLD,
@@ -264,13 +246,7 @@ class EmaSwingStrategy(StrategyBase):
         ema_slow = ema_series(close_s, self.slow_ma)
         ema_stop = ema_series(close_s, self.stop_ema)
         ema_side = ema_stop if self.side_ema == self.stop_ema else ema_series(close_s, self.side_ema)
-        if self.slope_ema == self.stop_ema:
-            ema_slope = ema_stop
-        elif self.slope_ema == self.side_ema:
-            ema_slope = ema_side
-        else:
-            ema_slope = ema_series(close_s, self.slope_ema)
-        series_ok = (ema_a, ema_b, ema_c, ema_fast, ema_slow, ema_stop, ema_side, ema_slope)
+        series_ok = (ema_a, ema_b, ema_c, ema_fast, ema_slow, ema_stop, ema_side)
         if any(pd.isna(s.iloc[i]) for s in series_ok for i in (-1, -2)):
             return StrategyDecision(StrategyAction.HOLD, symbol, "均线还没算稳")
 
@@ -286,6 +262,30 @@ class EmaSwingStrategy(StrategyBase):
         cross_up = e_fast_p <= e_slow_p and e_fast > e_slow
         cross_down = e_fast_p >= e_slow_p and e_fast < e_slow
         stacked = _fast_stacked(last_cross, va, vb, vc)
+        sar_now: float | None = None
+        sar_bull: bool | None = None
+        if self.use_sar:
+            if "high" not in bars.columns or "low" not in bars.columns:
+                return StrategyDecision(StrategyAction.HOLD, symbol, "K线没有高低价，算不出 SAR")
+            sar_state = parabolic_sar_last(
+                bars["high"],
+                bars["low"],
+                af_start=self.sar_af_start,
+                af_step=self.sar_af_step,
+                af_max=self.sar_af_max,
+            )
+            if sar_state is None:
+                return StrategyDecision(StrategyAction.HOLD, symbol, "SAR 还没算稳")
+            sar_now, sar_bull = sar_state
+
+        def entry_stop(side: str) -> float:
+            """固定价格止损：开仓时定死，之后不移动。ATR 或开仓 SAR。"""
+            if self.price_stop == "atr":
+                atr_now = latest_atr(bars, close_s, self.bias_atr_period)
+                if atr_now > 0:
+                    mult = self.stop_atr_mult * atr_now
+                    return close - mult if side == "long" else close + mult
+            return sar_now if (self.use_sar and sar_now is not None) else e_stop
 
         if pos.side != "flat" and self.is_flatten_time(now):
             return self._close_decision(symbol, pos, now, bar_id, "收盘清仓时间到，均线波段强制平仓")
@@ -299,22 +299,30 @@ class EmaSwingStrategy(StrategyBase):
                 close,
                 high=float(bar.get("high", close)),
                 low=float(bar.get("low", close)),
-                stop_line=e_stop,
+                stop_line=entry_stop(pos.side),
+                side_ma=e_side,
                 cross_up=cross_up,
                 cross_down=cross_down,
-                bars=bars,
-                close_s=close_s,
-                ema_slope=ema_slope,
+                stacked=_fast_stacked(pos.side, va, vb, vc),
+                sar_now=sar_now,
+                sar_bull=sar_bull,
             )
 
-        # 换月移仓：不再等三线排列和倾角。大方向已经反了，或站到分界线错边，就取消移仓，改走普通开仓。
+        # 换月移仓：方向、分界线、三线排列、SAR 同向都要满足；乖离率仍不拦移仓。
         if self._carry_side in {"long", "short"}:
             wait_side = self._carry_side
             if self.is_flatten_time(now):
                 return StrategyDecision(StrategyAction.HOLD, symbol, "收盘清仓时段，换月移仓等下一根")
             if not self.in_entry_session(now, symbol):
                 return StrategyDecision(StrategyAction.HOLD, symbol, "非交易时段，换月移仓等下一根")
-            if not last_cross or last_cross != wait_side or _broke_stop_ma(wait_side, close, e_side):
+            sar_against = self.use_sar and sar_bull is not None and sar_bull != (wait_side == "long")
+            if (
+                not last_cross
+                or last_cross != wait_side
+                or _broke_stop_ma(wait_side, close, e_side)
+                or not _fast_stacked(wait_side, va, vb, vc)
+                or sar_against
+            ):
                 self._carry_side = None
             else:
                 lots = max(1, int(self._carry_volume or 1))
@@ -325,7 +333,7 @@ class EmaSwingStrategy(StrategyBase):
                     bar_id,
                     close,
                     wait_side,
-                    e_stop,
+                    entry_stop(wait_side),
                     va,
                     vb,
                     vc,
@@ -381,26 +389,129 @@ class EmaSwingStrategy(StrategyBase):
                     f"（现在 {va:.2f}/{vb:.2f}/{vc:.2f}）"
                 ),
             )
-        blocked, slope_msg = _stop_ma_too_flat(
-            last_cross,
-            ema_slope,
-            bars,
-            close_s,
-            lookback=self.slope_lookback,
-            min_deg=self.slope_min_deg,
-            period=self.slope_ema,
-            method=self.slope_method,
-            min_t=self.slope_min_t,
-            adaptive=self.slope_adaptive,
-            adaptive_quantile=self.slope_adaptive_quantile,
-            adaptive_window=self.slope_adaptive_window,
-            adaptive_daily=self.slope_adaptive_daily,
-            adaptive_cache=self._adaptive_cache,
-            symbol=symbol,
-        )
+        if self.use_sar and sar_bull is not None:
+            if last_cross == "long" and not sar_bull:
+                return StrategyDecision(
+                    StrategyAction.HOLD,
+                    symbol,
+                    "大方向多，但 SAR 还是绿点（价在 SAR 下方），等翻红再做多",
+                )
+            if last_cross == "short" and sar_bull:
+                return StrategyDecision(
+                    StrategyAction.HOLD,
+                    symbol,
+                    "大方向空，但 SAR 还是红点（价在 SAR 上方），等翻绿再做空",
+                )
+        blocked, bias_msg = self._bias_blocks(close, e_stop, bars, close_s, ema_stop)
         if blocked:
-            return StrategyDecision(StrategyAction.HOLD, symbol, slope_msg)
-        return self._open(symbol, now, bar_id, close, last_cross, e_stop, va, vb, vc)
+            return StrategyDecision(StrategyAction.HOLD, symbol, bias_msg)
+        return self._open(
+            symbol, now, bar_id, close, last_cross, entry_stop(last_cross), va, vb, vc
+        )
+
+    def _bias_blocks(
+        self,
+        close: float,
+        stop_ma: float,
+        bars: pd.DataFrame,
+        close_s: pd.Series,
+        ema_stop: pd.Series,
+    ) -> tuple[bool, str]:
+        """价格离止损均线超过阈值就不追，等回调。0=关掉；quantile 用历史分位。"""
+        base = self.max_entry_bias_atr
+        if base <= 0:
+            return False, ""
+        if "high" not in bars.columns or "low" not in bars.columns:
+            return False, ""
+        atr_s = average_true_range(
+            bars["high"], bars["low"], bars["close"], self.bias_atr_period
+        )
+        if len(atr_s) != len(close_s):
+            return False, ""
+        atr_s = pd.to_numeric(atr_s, errors="coerce")
+        bias_s = (pd.to_numeric(close_s, errors="coerce") - pd.to_numeric(ema_stop, errors="coerce")).abs()
+        bias_s = bias_s / atr_s.where(atr_s > 0)
+        bias_s = bias_s.replace([math.inf, -math.inf], float("nan"))
+        current = bias_s.iloc[-1]
+        if not math.isfinite(float(current)):
+            return False, ""
+        bias = float(current)
+        limit = base
+        extra = ""
+        if self.bias_mode == "quantile":
+            hist = bias_s.dropna().iloc[-self.bias_quantile_window :]
+            if len(hist) >= 50:
+                raw = float(hist.quantile(self.bias_quantile))
+                if math.isfinite(raw) and raw > 0:
+                    limit = min(max(raw, base * 0.7), base * 1.3)
+                    extra = f"（{self.bias_quantile:.0%}分位，基准{base:g}倍）"
+        if bias > limit:
+            return True, (
+                f"乖离率 {bias:.2f} 倍ATR 超过上限 {limit:.2f}{extra}，"
+                f"离止损均线 EMA{self.stop_ema}={stop_ma:.2f} 太远，不追，等回调"
+            )
+        return False, ""
+
+    def adopt_position(
+        self,
+        symbol: str,
+        side: str,
+        volume: int,
+        entry_price: float,
+        *,
+        bars: pd.DataFrame | None = None,
+        trail_bars: pd.DataFrame | None = None,
+        trend_bars: pd.DataFrame | None = None,
+        current_price: float = 0.0,
+    ) -> float:
+        """接管柜台仓：固定止损挂 SAR（否则挂止损均线）；若已在现价不利侧，外扩 0.5×ATR。"""
+        super().adopt_position(
+            symbol,
+            side,
+            volume,
+            entry_price,
+            bars=bars,
+            trail_bars=trail_bars,
+            trend_bars=trend_bars,
+            current_price=current_price,
+        )
+        pos = self.positions.get(symbol)
+        if pos is None or pos.side == "flat" or bars is None or len(bars) < 2:
+            return 0.0
+        close = pd.to_numeric(bars["close"], errors="coerce").astype(float)
+        stop = 0.0
+        if self.use_sar and "high" in bars.columns and "low" in bars.columns:
+            sar = parabolic_sar(
+                bars["high"],
+                bars["low"],
+                af_start=self.sar_af_start,
+                af_step=self.sar_af_step,
+                af_max=self.sar_af_max,
+            )
+            if len(sar) and not pd.isna(sar.iloc[-1]):
+                stop = float(sar.iloc[-1])
+        if not math.isfinite(stop) or stop <= 0:
+            ema_stop = ema_series(close, self.stop_ema)
+            stop = float(ema_stop.iloc[-1]) if len(ema_stop) else 0.0
+        if not math.isfinite(stop) or stop <= 0:
+            return 0.0
+        atr = latest_atr(bars, close)
+        if self.price_stop == "atr":
+            atr_fixed = latest_atr(bars, close, self.bias_atr_period)
+            if atr_fixed > 0:
+                mult = self.stop_atr_mult * atr_fixed
+                stop = float(close.iloc[-1]) - mult if side == "long" else float(close.iloc[-1]) + mult
+        stop = self._safe_adopt_stop(side, stop, current_price, atr)
+        pos.initial_stop = stop
+        pos.trail_stop = stop
+        pos.trail_armed = True
+        return stop
+
+    def _stop_label(self) -> str:
+        """固定止损线的名字：ATR 或 SAR。"""
+        if self.price_stop == "atr":
+            return f"{self.stop_atr_mult:g}×ATR{self.bias_atr_period}"
+        return "SAR" if self.use_sar else f"EMA{self.stop_ema}"
 
     def _manage(
         self,
@@ -413,16 +524,28 @@ class EmaSwingStrategy(StrategyBase):
         high: float,
         low: float,
         stop_line: float,
+        side_ma: float,
         cross_up: bool,
         cross_down: bool,
-        bars: pd.DataFrame,
-        close_s: pd.Series,
-        ema_slope: pd.Series,
+        stacked: bool | None = None,
+        sar_now: float | None = None,
+        sar_bull: bool | None = None,
     ) -> StrategyDecision:
-        # 本根算出的 EMA 止损下一根才用来判止损；判定和成交都用上一根已知的线。
-        prev_stop = float(pos.trail_stop or pos.initial_stop or 0.0)
-        judge_stop = prev_stop or float(stop_line)
-        pos.trail_stop = float(stop_line)
+        # 固定价格止损：只认开仓时的快照；旧仓没有快照时用当前线补一次，之后不再移动。
+        # stop_style=trail 仅用于对照旧行为：每根把止损线往上/往下推。
+        if self.stop_style == "trail":
+            judge_stop = float(pos.trail_stop or pos.initial_stop or stop_line or 0.0)
+            if stop_line > 0:
+                pos.trail_stop = float(stop_line)
+        else:
+            if not pos.initial_stop:
+                pos.initial_stop = float(pos.trail_stop or stop_line or 0.0)
+                if not pos.trail_stop:
+                    pos.trail_stop = pos.initial_stop
+            judge_stop = float(pos.initial_stop or pos.trail_stop or 0.0)
+
+        # 逻辑止损=开仓三条件任一失效：方向交叉反向 / 三线排列破坏 / SAR 翻向。
+        # 先走逻辑，逻辑没破再看固定价格止损兜底。
         opposite = (pos.side == "long" and cross_down) or (pos.side == "short" and cross_up)
         if opposite:
             return self._close_decision(
@@ -434,7 +557,43 @@ class EmaSwingStrategy(StrategyBase):
                 f"{'死叉' if cross_down else '金叉'}，大方向反了，平"
                 f"{'多' if pos.side == 'long' else '空'}",
             )
+        if stacked is False:
+            return self._close_decision(
+                symbol,
+                pos,
+                now,
+                bar_id,
+                f"短期 EMA{self.sig_a}/{self.sig_b}/{self.sig_c} "
+                f"{'多头' if pos.side == 'long' else '空头'}排列破坏，开仓逻辑不成立，平"
+                f"{'多' if pos.side == 'long' else '空'}",
+            )
+        if self.use_sar and sar_bull is not None:
+            against = (pos.side == "long" and not sar_bull) or (pos.side == "short" and sar_bull)
+            if against:
+                dot = "绿点" if pos.side == "long" else "红点"
+                text = f"{sar_now:.2f}" if sar_now is not None else "另一侧"
+                return self._close_decision(
+                    symbol,
+                    pos,
+                    now,
+                    bar_id,
+                    f"SAR 翻{dot}（收盘 {close:.2f} 到 SAR {text} "
+                    f"{'下方' if pos.side == 'long' else '上方'}），开仓逻辑不成立，平"
+                    f"{'多' if pos.side == 'long' else '空'}",
+                )
+        if self.logical_exit_boundary and _broke_stop_ma(pos.side, close, side_ma):
+            side_name = "跌破" if pos.side == "long" else "站上"
+            return self._close_decision(
+                symbol,
+                pos,
+                now,
+                bar_id,
+                f"收盘 {close:.2f} {side_name}多空分界线 EMA{self.side_ema}={side_ma:.2f}，"
+                f"结构破了，平{'多' if pos.side == 'long' else '空'}",
+            )
 
+        stop_word = "移动" if self.stop_style == "trail" else "固定"
+        stop_note = "" if self.stop_style == "trail" else "（开仓后不再移动）"
         if judge_stop > 0 and stop_triggered(
             side=pos.side, stop=judge_stop, close=close, high=high, low=low, mode=self.stop_mode
         ):
@@ -443,43 +602,16 @@ class EmaSwingStrategy(StrategyBase):
                 pos,
                 now,
                 bar_id,
-                f"碰到 EMA{self.stop_ema} 止损 {judge_stop:.2f}，平仓",
+                f"碰到{stop_word} {self._stop_label()} 止损 {judge_stop:.2f}，平仓",
                 stop_price=judge_stop,
             )
-
-        if self.slope_exit:
-            blocked, slope_msg = _stop_ma_too_flat(
-                pos.side,
-                ema_slope,
-                bars,
-                close_s,
-                lookback=self.slope_lookback,
-                min_deg=self.slope_min_deg,
-                period=self.slope_ema,
-                method=self.slope_method,
-                min_t=self.slope_min_t,
-                adaptive=self.slope_adaptive,
-                adaptive_quantile=self.slope_adaptive_quantile,
-                adaptive_window=self.slope_adaptive_window,
-                adaptive_daily=self.slope_adaptive_daily,
-                adaptive_cache=self._adaptive_cache,
-                symbol=symbol,
-            )
-            if blocked:
-                return self._close_decision(
-                    symbol,
-                    pos,
-                    now,
-                    bar_id,
-                    f"倾角不够就平仓：{slope_msg}",
-                )
 
         return StrategyDecision(
             StrategyAction.HOLD,
             symbol,
             f"均线波段持有{'多' if pos.side == 'long' else '空'}，"
-            f"止损跟着 EMA{self.stop_ema}={stop_line:.2f}",
-            stop_price=stop_line,
+            f"{stop_word}止损 {self._stop_label()}={judge_stop:.2f}{stop_note}",
+            stop_price=judge_stop,
             entry_price=pos.entry_price,
         )
 
@@ -503,14 +635,15 @@ class EmaSwingStrategy(StrategyBase):
             text = (
                 f"换月移仓：上一段还是{'多' if side == 'long' else '空'}，"
                 f"新主力同方向开{'多' if side == 'long' else '空'}，"
-                f"止损改挂 EMA{self.stop_ema}={stop:.2f}"
+                f"止损改挂 {self._stop_label()}={stop:.2f}"
             )
         else:
             text = (
-                f"均线波段快线{'多头' if side == 'long' else '空头'}排列开"
+                f"均线波段{'多头' if side == 'long' else '空头'}排列 + SAR"
+                f"{'红点' if side == 'long' else '绿点'}，开"
                 f"{'多' if side == 'long' else '空'} "
                 f"（EMA{self.sig_a}={e_a:.2f} {self.sig_b}={e_b:.2f} {self.sig_c}={e_c:.2f}），"
-                f"止损 EMA{self.stop_ema}={stop:.2f}"
+                f"止损 {self._stop_label()}={stop:.2f}"
             )
         self._pending[symbol] = {"time": now, "stop": stop, "bar_id": bar_id}
         self._signaled_bar[symbol] = bar_id
@@ -565,6 +698,74 @@ def _period(value: Any, default: int, lo: int, hi: int) -> int:
 def parse_close_guard_min(value: Any, default: int = 30) -> int:
     """尾盘空仓不开的分钟数。0=关掉。最多 180（三个小时）。"""
     return _period(value, default, 0, 180)
+
+
+def parse_positive_float(value: Any, default: float) -> float:
+    """正浮点数参数（SAR 加速等）。写错或非正数用默认。"""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(out) or out <= 0:
+        return float(default)
+    return out
+
+
+def parse_bias_atr(value: Any, default: float = 2.5) -> float:
+    """乖离率上限（倍 ATR）。0=关掉；最多 20 倍。写错用默认。"""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(out):
+        return float(default)
+    return max(0.0, min(20.0, out))
+
+
+def parse_bias_mode(value: Any) -> str:
+    """乖离率阈值口径：fixed=固定倍数（默认），quantile=历史分位。"""
+    text = str(value or "").strip().lower()
+    if text in {"quantile", "分位", "自适应", "adaptive"}:
+        return "quantile"
+    return "fixed"
+
+
+def parse_stop_style(value: Any) -> str:
+    """止损口径：fixed=开仓快照（默认）；trail=旧移动止损，仅用于对照。"""
+    text = str(value or "").strip().lower()
+    return "trail" if text == "trail" else "fixed"
+
+
+def parse_price_stop(value: Any) -> str:
+    """固定价格止损取哪条线：atr=开仓价±倍数ATR（默认）、sar=开仓 SAR。"""
+    text = str(value or "").strip().lower()
+    if text in {"sar", "抛物线"}:
+        return "sar"
+    return "atr"
+
+
+def parse_stop_atr_mult(value: Any, default: float = 2.5) -> float:
+    """ATR 止损倍数。夹在 0.2~10 倍，写错用默认。"""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(out):
+        return float(default)
+    return min(max(out, 0.2), 10.0)
+
+
+def parse_bias_quantile(value: Any, default: float = 0.90) -> float:
+    """分位阈值。填 90 或 0.90 都认；夹在 50%~99%。"""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(out):
+        return float(default)
+    if out > 1.0:
+        out = out / 100.0
+    return min(max(out, 0.5), 0.99)
 
 
 def parse_ema_len(value: Any, default: int = 120) -> int:
@@ -655,88 +856,6 @@ def format_sig_triple(a: int, b: int, c: int) -> str:
     """写成 5/10/30，给优化网格和配置对照。"""
     x, y, z = parse_sig_triple(f"{a}/{b}/{c}")
     return f"{x}/{y}/{z}"
-
-
-def _stop_ma_too_flat(
-    side: str,
-    ema_stop: pd.Series,
-    bars: pd.DataFrame,
-    close_s: pd.Series,
-    *,
-    lookback: int,
-    min_deg: float,
-    period: int,
-    method: str = "reg",
-    min_t: float = 0.0,
-    adaptive: bool = False,
-    adaptive_quantile: float = 0.80,
-    adaptive_window: int = 500,
-    adaptive_daily: bool = True,
-    adaptive_cache: dict[str, tuple[str, float]] | None = None,
-    symbol: str = "",
-) -> tuple[bool, str]:
-    """倾角均线走平或斜反了，拦新开仓。已经持仓的不管。
-
-    method="reg" 默认：最近 N+1 根做一元线性回归，用拟合斜率换算 N 根累计涨幅；
-    method="diff" 旧口径：只看首尾两点。两种都按 N × ATR 归一化。
-    min_t 是斜率 t 值的下限：角度够陡但拟合不可信（噪声大）时仍按震荡处理。
-    adaptive=True 时阈值改成过去 window 根 |角度| 的分位数，夹在基准 0.7~1.3 倍内。
-    """
-    if min_deg <= 0 and min_t <= 0:
-        return False, ""
-    n = max(2, int(lookback))
-    if len(ema_stop) <= n:
-        return True, f"EMA{period} 还不够 {n} 根，算不出倾角，先不开"
-    atr = latest_atr(bars, close_s)
-    measure = measure_slope(ema_stop, atr, lookback=n, method=method)
-    if measure is None:
-        return True, f"EMA{period} 倾角还没算稳，先不开"
-    ang = measure.angle_deg
-    threshold = min_deg
-    note = ""
-    if adaptive and min_deg > 0:
-        threshold = adaptive_threshold_from_bars(
-            bars,
-            ema_stop,
-            base_deg=min_deg,
-            lookback=n,
-            method=method,
-            quantile=adaptive_quantile,
-            window=adaptive_window,
-            daily=adaptive_daily,
-            cache=adaptive_cache,
-            key=symbol,
-        )
-        if abs(threshold - min_deg) > 1e-9:
-            note = f"（自适应阈值 {threshold:.1f}°，基准 {min_deg:g}°）"
-    if min_deg > 0:
-        if side == "long" and ang < threshold:
-            return True, (
-                f"EMA{period} 近 {n} 根倾角 {ang:.1f}°，不够往上（要 ≥ {threshold:g}°），"
-                f"走平或在往下，当震荡不开多{note}"
-            )
-        if side == "short" and ang > -threshold:
-            return True, (
-                f"EMA{period} 近 {n} 根倾角 {ang:.1f}°，不够往下（要 ≤ -{threshold:g}°），"
-                f"走平或在往上，当震荡不开空{note}"
-            )
-    if min_t > 0:
-        t_val = measure.t_stat
-        want = "多" if side == "long" else "空"
-        if math.isnan(t_val):
-            return True, (
-                f"EMA{period} 近 {n} 根斜率 t 值算不出（{method} 口径），"
-                f"这条线不够可信，当震荡不开{want}"
-            )
-        if abs(t_val) < min_t:
-            return True, (
-                f"EMA{period} 近 {n} 根斜率 t 值 {t_val:.2f}，绝对值低于 {min_t:g}，"
-                f"这条线不够可信，当震荡不开{want}"
-            )
-    msg = f"EMA{period} 倾角 {ang:.1f}°{note}"
-    if min_t > 0:
-        msg += f"，t 值 {measure.t_stat:.2f}"
-    return False, msg
 
 
 def _fast_stacked(side: str, e_a: float, e_b: float, e_c: float) -> bool:

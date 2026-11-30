@@ -29,6 +29,8 @@ class PositionState:
     opened_at: str = ""
     # 仓位来源：""=程序自己开的，"broker"=对账从柜台补的，"ledger"=按信号账户重建的。
     origin: str = ""
+    # 接管仓：只监控止损/离场，不允许策略再加仓或减仓。
+    managed_only: bool = False
 
     def reduce_close(self, volume: int) -> bool:
         """
@@ -56,6 +58,7 @@ class PositionState:
             "trail_armed": bool(self.trail_armed),
             "opened_at": str(self.opened_at or ""),
             "origin": str(self.origin or ""),
+            "managed_only": bool(self.managed_only),
             "box_high": float(self.box_high or 0),
             "box_low": float(self.box_low or 0),
             "box_height": float(self.box_height or 0),
@@ -77,6 +80,7 @@ class PositionState:
             symbol=str(symbol),
             opened_at=str(raw.get("opened_at", "") or ""),
             origin=str(raw.get("origin", "") or ""),
+            managed_only=bool(raw.get("managed_only", False)),
             box_high=float(raw.get("box_high", 0) or 0),
             box_low=float(raw.get("box_low", 0) or 0),
             box_height=float(raw.get("box_height", 0) or 0),

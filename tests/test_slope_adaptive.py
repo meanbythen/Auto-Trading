@@ -6,7 +6,6 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.strategy.ema_swing import _stop_ma_too_flat
 from src.strategy.indicators import average_true_range
 from src.strategy.slope import (
     SlopeGate,
@@ -111,33 +110,6 @@ def test_gate_adaptive_raises_threshold() -> None:
     assert "自适应阈值" in why
 
 
-def test_ema_swing_adaptive_raises_threshold() -> None:
-    vals = _ramp(80, 30, 0.35, 0.1118)
-    df = _frame(vals)
-    ema = pd.Series(vals, index=df.index, dtype=float)
-    close_s = df["close"]
-
-    fixed, _ = _stop_ma_too_flat(
-        "long", ema, df, close_s, lookback=2, min_deg=3.0, period=2
-    )
-    assert not fixed
-
-    blocked, msg = _stop_ma_too_flat(
-        "long",
-        ema,
-        df,
-        close_s,
-        lookback=2,
-        min_deg=3.0,
-        period=2,
-        adaptive=True,
-        adaptive_quantile=0.8,
-        adaptive_window=100,
-    )
-    assert blocked
-    assert "自适应阈值" in msg
-
-
 def test_load_slope_gate_parses_adaptive() -> None:
     cfg = load_slope_gate(
         {
@@ -237,28 +209,3 @@ def test_gate_daily_cache_and_per_bar_switch() -> None:
     assert per_bar._daily_cache == {}
 
 
-def test_ema_swing_daily_freeze_keeps_threshold() -> None:
-    """同一天换一段历史，冻结后的阈值不变，结论也不变。"""
-    steep = _frame(_ramp(80, 40, 0.35, 0.1118))
-    calm = _frame(_ramp(80, 40, 0.05, 0.1118))
-    cache: dict[str, tuple[str, float]] = {}
-    kw = dict(
-        lookback=2,
-        min_deg=3.0,
-        period=2,
-        adaptive=True,
-        adaptive_quantile=0.8,
-        adaptive_window=100,
-        adaptive_daily=True,
-        adaptive_cache=cache,
-        symbol="lh",
-    )
-    blocked1, msg1 = _stop_ma_too_flat(
-        "long", steep["close"].ewm(span=2, adjust=False).mean(), steep, steep["close"], **kw
-    )
-    blocked2, msg2 = _stop_ma_too_flat(
-        "long", calm["close"].ewm(span=2, adjust=False).mean(), calm, calm["close"], **kw
-    )
-    assert blocked1 and blocked2
-    assert "自适应阈值 3.9°" in msg1
-    assert "自适应阈值 3.9°" in msg2

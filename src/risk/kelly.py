@@ -2,7 +2,7 @@
 凯利仓位（可选）
 
 功能：优先按每条策略腿最近的净平仓记录动态计算胜率、盈亏比和凯利目标；
-     样本不足退回固定风险，样本充分但没有正期望时拒绝新开仓。
+     样本不足或没有正期望时回退固定风险，由日亏/回撤熔断负责停手。
 原理：全凯利 f* = 胜率 − 败率÷盈亏比。实盘默认只用四分之一，
      并同时受凯利自身封顶和 risk_per_trade_pct 固定风险硬上限约束。
 
@@ -220,11 +220,25 @@ def plan_from_stats(
     )
 
 
+def _product_key_of(symbol: str) -> str:
+    """fu2701 → fu；期权保持完整合约，避免不同行权价混在一起。"""
+    text = str(symbol or "").strip().lower()
+    if not text:
+        return ""
+    from src.domain.options import is_option
+
+    if is_option(text):
+        return text
+    alpha = "".join(ch for ch in text if ch.isalpha())
+    return alpha or text
+
+
 def summarize_closed_rows(
     rows: list[dict[str, Any]] | None,
     symbol: str,
     *,
     window: int = DEFAULT_WINDOW,
+    match: str = "product",
 ) -> dict[str, float | int]:
     """
     把一条腿的净平仓盈亏汇成凯利统计。
@@ -233,11 +247,18 @@ def summarize_closed_rows(
     同一波行情被重复计权；回测每行本身就是一笔完整平仓，没有时间字段，按行计。
     盈亏恰好为 0 的打平单不计入样本，单独返回笔数——它既不赚也不亏，
     算进胜率会把胜负两端同时扭曲。
+
+    match=product 时按品种聚合（换月后仍沿用同一品种的样本）；
+    match=symbol 时只认完整合约。
     """
+    mode = "product" if str(match or "").strip().lower() == "product" else "symbol"
     target = str(symbol or "").strip().lower()
+    target_key = _product_key_of(target) if mode == "product" else target
     grouped: dict[tuple[Any, ...], float] = {}
     for index, row in enumerate(rows or []):
-        if target and str(row.get("symbol") or "").strip().lower() != target:
+        row_symbol = str(row.get("symbol") or "").strip().lower()
+        row_key = _product_key_of(row_symbol) if mode == "product" else row_symbol
+        if target and row_key != target_key:
             continue
         try:
             value = float(row.get("net_pnl", row.get("pnl", 0.0)) or 0.0)
@@ -321,7 +342,12 @@ def plan_from_config(
             min_samples = max(1, int(box.get("min_samples", DEFAULT_MIN_SAMPLES) or DEFAULT_MIN_SAMPLES))
         except (TypeError, ValueError):
             window, min_samples = DEFAULT_WINDOW, DEFAULT_MIN_SAMPLES
-        stats = summarize_closed_rows(closed_rows, str(symbol or ""), window=window)
+        stats = summarize_closed_rows(
+            closed_rows,
+            str(symbol or ""),
+            window=window,
+            match=str(box.get("match", "product") or "product"),
+        )
         count = int(stats["sample_count"])
         flat = int(stats.get("flat_count", 0) or 0)
         flat_note = f"，另有{flat}笔打平未计" if flat else ""
@@ -352,12 +378,38 @@ def plan_from_config(
         plan.sample_count = count
         plan.source = "leg"
         plan.reason = f"{symbol or '本腿'}最近{count}笔净平仓{flat_note}；" + plan.reason
+        if not plan.ok:
+            # 负期望不冻结策略：回退固定风险，停手交给账户级日亏/回撤熔断。
+            capped = min(fixed_pct, max_f_pct)
+            plan = KellyPlan(
+                capped > 1e-12,
+                (
+                    f"{symbol or '本腿'}最近{count}笔净平仓{flat_note}负期望"
+                    f"（胜率{float(stats['win_rate']):.0%}、盈亏比{float(stats['payoff']):.2f}），"
+                    f"回退固定风险{capped:g}%（日亏/回撤熔断决定停手）"
+                ),
+                win_rate=float(stats["win_rate"]),
+                payoff=float(stats["payoff"]),
+                sample_count=count,
+                source="fixed_fallback",
+                risk_pct=capped,
+            )
         return _with_fixed_cap(plan, fixed_pct)
     rate, payoff = read_manual_factors(box)
     if rate is None or payoff is None:
         return KellyPlan(False, "请先填写凯利胜率和凯利盈亏比（从历史回测结果抄）。")
     plan = plan_from_stats(win_rate=rate, payoff=payoff, fraction=fraction, max_f_pct=max_f_pct)
     plan.source = "manual"
+    if not plan.ok:
+        # 手填参数没有正期望时同样回退固定风险，不再永久停开。
+        capped = min(fixed_pct, max_f_pct)
+        plan.ok = capped > 1e-12
+        plan.risk_pct = capped
+        plan.source = "fixed_fallback"
+        plan.reason = (
+            f"手填胜率{rate:.0%}、盈亏比{payoff:.2f}没有正期望，"
+            f"回退固定风险{capped:g}%（日亏/回撤熔断决定停手）"
+        )
     return _with_fixed_cap(plan, fixed_pct)
 
 
@@ -370,6 +422,6 @@ def status_text(cfg: dict[str, Any] | None) -> str:
         return (
             "分腿动态凯利已启用：胜率和盈亏比按每条腿最近净平仓自动算，"
             "下面手填的两项不参与（要改用手填值：配置 risk.kelly.auto_from_ledger: false）；"
-            "样本不足用固定风险，负期望停开。"
+            "样本不足或负期望用固定风险；是否停手看日亏/回撤熔断。"
         )
     return plan_from_config(cfg).reason

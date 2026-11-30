@@ -17,6 +17,7 @@ psutil==7.0.0
 uiautomation==2.0.29
 loguru==0.7.3
 customtkinter==6.0.0
+PySide6==6.8.2.1
 keyboard==0.13.5
 pytest==9.1.1
 openctp-ctp==6.7.11.0

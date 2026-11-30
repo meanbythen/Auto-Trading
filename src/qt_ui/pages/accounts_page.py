@@ -1,0 +1,989 @@
+"""账户分析页：账本 + 柜台持仓、委托、成交、资金与合约。"""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any
+
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import (
+    QComboBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.account import describe, multiplier_map, open_position_rows, today_realized_pnl
+from src.account.ctp_sync import can_pull_from_trader
+from src.account.signal_book import describe_ctp_funds, load_named_book, matched_closes, shown_equity
+from src.account.workspace import labels, load_active_id, resolve_choice
+from src.qt_ui.context import AppContext
+from src.qt_ui.widgets.card import Card
+from src.qt_ui.widgets.dialogs import confirm, error, warn
+from src.trader.ctp_display import (
+    account_pairs,
+    cancelled_volume,
+    contract_search_key,
+    ctp_row_to_universe_costs,
+    describe_contract,
+    format_contract_row,
+    hedge_cn,
+    money_text,
+    remaining_volume,
+)
+from src.trader.ctp_gateway import STATUS_TEXT
+from src.trader.ctp_logic import direction_cn, offset_cn, position_avg_price, symbol_key
+
+COUNTER_POSITION_HEADERS = [
+    "合约",
+    "买卖",
+    "手数",
+    "今仓",
+    "昨仓",
+    "均价",
+    "浮盈",
+    "保证金",
+    "资金占比",
+    "投保",
+    "操作",
+]
+ORDER_HEADERS = [
+    "时间",
+    "合约",
+    "状态",
+    "买卖",
+    "开平",
+    "委托价",
+    "委托量",
+    "可撤",
+    "已成交",
+    "已撤",
+    "主场号",
+    "投保",
+    "编号",
+]
+TRADE_HEADERS = [
+    "时间",
+    "合约",
+    "买卖",
+    "开平",
+    "成交价",
+    "成交量",
+    "平仓盈亏",
+    "手续费",
+    "主场号",
+    "投保",
+    "编号",
+]
+CONTRACT_HEADERS = [
+    "交易代码",
+    "合约名称",
+    "市场",
+    "类别",
+    "每手数量",
+    "最小变动价位",
+    "多头保证金率",
+    "空头保证金率",
+    "开仓手续费",
+    "平仓手续费",
+    "平今手续费",
+    "开仓手续费率",
+    "平仓手续费率",
+    "平今手续费率",
+    "上市日",
+]
+FUND_HEADERS = ["项目", "数值"]
+
+
+def _order_sort_key(row: dict[str, Any]) -> tuple[str, int]:
+    """委托/成交按时间从新到旧。同一秒再看编号，大的在上。"""
+    ref = str(row.get("order_ref") or "").strip()
+    try:
+        number = int(ref)
+    except ValueError:
+        number = 0
+    return (str(row.get("time") or ""), number)
+
+
+class AccountsPage(QWidget):
+    """按账号读取账本；柜台只读展示，手工下单仍在交易台。"""
+
+    def __init__(self, context: AppContext, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.context = context
+        self._current_id = ""
+        self._pulling = False
+        self._follow_active = True
+        self._contracts_cache: list[dict[str, Any]] = []
+        self._build_ui()
+        self._render_counter_empty()
+        self.reload()
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setInterval(10000)
+        self._auto_timer.timeout.connect(lambda: self._pull_counter(silent=True))
+
+    # ---------- 界面 ----------
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 14, 22, 14)
+        root.setSpacing(10)
+
+        bar = Card(
+            "账本",
+            "默认跟随「交易账号」页设为当前账号的账本；下拉只临时查看其他账，不会切换当前账号。",
+        )
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.book_combo = QComboBox()
+        self.book_combo.setMinimumWidth(260)
+        self.book_combo.currentIndexChanged.connect(self._on_book_changed)
+        row.addWidget(self.book_combo)
+        refresh = QPushButton("刷新")
+        refresh.setObjectName("Ghost")
+        refresh.clicked.connect(self.reload)
+        row.addWidget(refresh)
+        self.counter_btn = QPushButton("从柜台刷新")
+        self.counter_btn.setObjectName("Primary")
+        self.counter_btn.clicked.connect(lambda: self._pull_counter(silent=False))
+        row.addWidget(self.counter_btn)
+        row.addStretch(1)
+        bar.body().addLayout(row)
+        self.counter_hint = QLabel("常驻运行时可每 10 秒自动从柜台同步")
+        self.counter_hint.setObjectName("CardNote")
+        self.counter_hint.setWordWrap(True)
+        bar.body().addWidget(self.counter_hint)
+        root.addWidget(bar)
+
+        root.addWidget(self._build_metrics())
+
+        self.tabs = QTabWidget()
+        self.counter_positions = self._table(COUNTER_POSITION_HEADERS)
+        self.tabs.addTab(self.counter_positions, "柜台持仓")
+        self.tabs.addTab(self._build_orders_tab(), "委托")
+        self.trades = self._table(TRADE_HEADERS)
+        self.tabs.addTab(self.trades, "成交")
+        self.funds = self._table(FUND_HEADERS)
+        self.tabs.addTab(self.funds, "资金")
+        self.tabs.addTab(self._build_contracts_tab(), "合约")
+        self.positions = self._table(["合约", "方向", "手数", "成本价", "止损", "开仓时间"])
+        self.tabs.addTab(self.positions, "程序持仓")
+        self.closes = self._table(["合约", "方向", "手数", "开仓价", "平仓价", "盈亏", "平仓时间"])
+        self.tabs.addTab(self.closes, "已平仓")
+        self.ledger = QPlainTextEdit()
+        self.ledger.setReadOnly(True)
+        self.ledger.setPlaceholderText("账本说明")
+        self.tabs.addTab(self.ledger, "账本明细")
+        root.addWidget(self.tabs, 1)
+
+    def _build_metrics(self) -> Card:
+        card = Card("账户摘要")
+        row = QHBoxLayout()
+        row.setSpacing(26)
+        self._metrics: dict[str, QLabel] = {}
+        for key, label in (
+            ("balance", "当前余额"),
+            ("today", "今日已实现盈亏"),
+            ("open", "未平仓"),
+            ("closed", "已平仓"),
+        ):
+            box = QVBoxLayout()
+            box.setSpacing(1)
+            value = QLabel("-")
+            value.setObjectName("MetricValue")
+            value.setStyleSheet("font-size: 13pt;")
+            title = QLabel(label)
+            title.setObjectName("MetricLabel")
+            box.addWidget(value)
+            box.addWidget(title)
+            row.addLayout(box)
+            self._metrics[key] = value
+        row.addStretch(1)
+        card.body().addLayout(row)
+        return card
+
+    def _build_orders_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.cancel_btn = QPushButton("撤选中委托")
+        self.cancel_btn.setObjectName("Danger")
+        self.cancel_btn.clicked.connect(self.cancel_selected)
+        bar.addWidget(self.cancel_btn)
+        hint = QLabel("今天的委托，含已成交。选中一行后点「撤选中委托」。")
+        hint.setObjectName("CardNote")
+        hint.setWordWrap(True)
+        bar.addWidget(hint, 1)
+        layout.addLayout(bar)
+        self.orders = self._table(ORDER_HEADERS)
+        layout.addWidget(self.orders, 1)
+        return page
+
+    def _build_contracts_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        bar.addWidget(QLabel("合约搜索"))
+        self.contract_q = QLineEdit()
+        self.contract_q.setPlaceholderText("合约代码或前缀，如 fu / rb2601")
+        self.contract_q.setMinimumWidth(180)
+        self.contract_q.returnPressed.connect(self.query_contracts)
+        bar.addWidget(self.contract_q)
+        query = QPushButton("查询")
+        query.setObjectName("Ghost")
+        query.clicked.connect(self.query_contracts)
+        bar.addWidget(query)
+        write = QPushButton("写入品种表")
+        write.setObjectName("Ghost")
+        write.clicked.connect(self.write_contract_to_universe)
+        bar.addWidget(write)
+        bar.addStretch(1)
+        layout.addLayout(bar)
+        self.contract_detail = QLabel("输入合约代码或前缀后点查询；点一行可查保证金和手续费。")
+        self.contract_detail.setObjectName("CardNote")
+        self.contract_detail.setWordWrap(True)
+        layout.addWidget(self.contract_detail)
+        self.contracts = self._table(CONTRACT_HEADERS, stretch=False)
+        self.contracts.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self.contracts.itemClicked.connect(lambda _item: self._load_contract_costs())
+        layout.addWidget(self.contracts, 1)
+        return page
+
+    @staticmethod
+    def _table(headers: list[str], *, stretch: bool = True) -> QTableWidget:
+        table = QTableWidget(0, len(headers))
+        table.setHorizontalHeaderLabels(headers)
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectRows)
+        table.setAlternatingRowColors(True)
+        if stretch:
+            table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        return table
+
+    # ---------- 数据 ----------
+    def on_show(self) -> None:
+        # 每次进入账户分析都重新跟随「交易账号」页选中的当前账号。
+        self._follow_active = True
+        self.reload()
+        self._auto_timer.start()
+        self._pull_counter(silent=True)
+
+    def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        self._auto_timer.stop()
+        super().hideEvent(event)
+
+    def _trader(self) -> Any:
+        if not self.context.running:
+            return None
+        bot = getattr(self.context.worker, "bot", None)
+        return getattr(bot, "trader", None)
+
+    def _pull_counter(self, *, silent: bool) -> None:
+        """从常驻已登录的柜台刷新资金、持仓、委托与成交。"""
+        trader = self._trader()
+        if trader is None:
+            self.counter_hint.setText("常驻未启动：先启动常驻并登录柜台，才能同步")
+            self._render_counter_empty()
+            if not silent:
+                warn(self, "无法同步", "先启动常驻并登录柜台，再使用「从柜台刷新」。")
+            return
+        if self._pulling:
+            return
+        mismatch = bool(self._current_id) and not can_pull_from_trader(trader, self._current_id)
+        self._pulling = True
+        if mismatch:
+            self.counter_hint.setText("正在从柜台同步（当前账本与柜台账号不一致，只展示柜台数据）…")
+        else:
+            self.counter_hint.setText("正在从柜台同步…")
+        threading.Thread(target=self._pull_worker, args=(trader, silent, mismatch), daemon=True).start()
+
+    def _pull_worker(self, trader: Any, silent: bool, mismatch: bool) -> None:
+        payload: dict[str, Any] = {"ok": False, "error": "", "text": "", "silent": silent, "mismatch": mismatch}
+        try:
+            ok, text = trader.fetch_account_snapshot()
+            order_ok, _order_text = trader.fetch_working_orders()
+            trade_ok, _trade_text = trader.fetch_trades()
+            gateway = getattr(trader, "gateway", None)
+            payload["ok"] = bool(ok)
+            payload["text"] = str(text or "")
+            if not ok:
+                payload["error"] = str(text or "柜台资金查询失败")
+            payload["account"] = dict(getattr(gateway, "account", None) or {})
+            payload["positions"] = self._copy_positions(gateway)
+            payload["orders"] = self._copy_orders(gateway) if order_ok else []
+            payload["trades"] = self._copy_trades(gateway) if trade_ok else []
+        except Exception as exc:  # noqa: BLE001 - 柜台异常只提示，不让界面崩
+            payload["error"] = str(exc)
+            payload["text"] = str(exc)
+        self.context.post_to_main(lambda: self._after_pull(payload))
+
+    @staticmethod
+    def _copy_positions(gateway: Any) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for symbol, view in dict(getattr(gateway, "positions", None) or {}).items():
+            rows.append(
+                {
+                    "symbol": str(symbol),
+                    "long_today": int(getattr(view, "long_today", 0) or 0),
+                    "long_yesterday": int(getattr(view, "long_yesterday", 0) or 0),
+                    "short_today": int(getattr(view, "short_today", 0) or 0),
+                    "short_yesterday": int(getattr(view, "short_yesterday", 0) or 0),
+                    "long_open_cost": float(getattr(view, "long_open_cost", 0.0) or 0.0),
+                    "short_open_cost": float(getattr(view, "short_open_cost", 0.0) or 0.0),
+                    "long_profit": float(getattr(view, "long_profit", 0.0) or 0.0),
+                    "short_profit": float(getattr(view, "short_profit", 0.0) or 0.0),
+                    "long_margin": float(getattr(view, "long_margin", 0.0) or 0.0),
+                    "short_margin": float(getattr(view, "short_margin", 0.0) or 0.0),
+                    "hedge": str(getattr(view, "hedge", "") or ""),
+                }
+            )
+        return rows
+
+    @staticmethod
+    def _copy_orders(gateway: Any) -> list[dict[str, Any]]:
+        table = getattr(gateway, "table", None)
+        orders = dict(getattr(table, "orders", None) or {})
+        rows: list[dict[str, Any]] = []
+        for order in orders.values():
+            status = str(getattr(order, "status", "") or "")
+            terminal = status in {"filled", "cancelled", "rejected"}
+            rows.append(
+                {
+                    "time": str(getattr(order, "insert_time", "") or ""),
+                    "symbol": symbol_key(str(getattr(order, "symbol", "") or "")),
+                    "status": status,
+                    "direction": str(getattr(order, "direction", "") or ""),
+                    "offset": str(getattr(order, "offset", "") or ""),
+                    "price": float(getattr(order, "price", 0.0) or 0.0),
+                    "volume": int(getattr(order, "volume", 0) or 0),
+                    "can_cancel": 0 if terminal else remaining_volume(order),
+                    "filled": int(getattr(order, "filled", 0) or 0),
+                    "cancelled": cancelled_volume(order),
+                    "order_sys_id": str(getattr(order, "order_sys_id", "") or "").strip(),
+                    "hedge": str(getattr(order, "hedge", "") or ""),
+                    "order_ref": str(getattr(order, "order_ref", "") or "").strip(),
+                }
+            )
+        return rows
+
+    @staticmethod
+    def _copy_trades(gateway: Any) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for item in list(getattr(gateway, "trades", None) or []):
+            if isinstance(item, dict):
+                rows.append(dict(item))
+        return rows
+
+    def _after_pull(self, payload: dict[str, Any]) -> None:
+        self._pulling = False
+        text = str(payload.get("text") or "")
+        error_text = str(payload.get("error") or "")
+        silent = bool(payload.get("silent"))
+        if error_text:
+            self.counter_hint.setText(f"同步失败：{error_text}")
+        elif payload.get("mismatch"):
+            self.counter_hint.setText(f"已从柜台同步（仅展示；当前账本与柜台账号不一致）：{text[:60]}")
+            self.context.emit_log(f"账户分析已从柜台同步：{text}")
+        else:
+            self.counter_hint.setText(f"已从柜台同步：{text[:80]}")
+            self.context.emit_log(f"账户分析已从柜台同步：{text}")
+        if payload.get("ok"):
+            self._render_counter(payload)
+            self.reload()
+            return
+        if not silent:
+            warn(self, "同步失败", text or "柜台没有返回资金与持仓")
+
+    def _render_counter(self, payload: dict[str, Any]) -> None:
+        self._render_counter_positions(
+            list(payload.get("positions") or []),
+            dict(payload.get("account") or {}),
+        )
+        self._render_orders(list(payload.get("orders") or []))
+        self._render_trades(list(payload.get("trades") or []))
+        self._render_funds(dict(payload.get("account") or {}))
+
+    def _render_counter_empty(self) -> None:
+        self.counter_positions.setRowCount(0)
+        self.orders.setRowCount(0)
+        self.trades.setRowCount(0)
+        self.funds.setRowCount(1)
+        self.funds.setItem(0, 0, QTableWidgetItem("资金"))
+        self.funds.setItem(0, 1, QTableWidgetItem("常驻未启动或还没查询"))
+
+    def _render_counter_positions(self, rows: list[dict[str, Any]], account: dict[str, Any]) -> None:
+        multipliers = multiplier_map(self.context.cfg)
+        try:
+            balance = float(account.get("balance") or 0)
+        except (TypeError, ValueError):
+            balance = 0.0
+        items: list[list[str]] = []
+        for row in sorted(rows, key=lambda item: str(item.get("symbol") or "")):
+            long_qty = int(row.get("long_today") or 0) + int(row.get("long_yesterday") or 0)
+            short_qty = int(row.get("short_today") or 0) + int(row.get("short_yesterday") or 0)
+            if long_qty > 0:
+                items.append(
+                    self._position_values(
+                        row,
+                        "买",
+                        long_qty,
+                        int(row.get("long_today") or 0),
+                        int(row.get("long_yesterday") or 0),
+                        float(row.get("long_open_cost") or 0.0),
+                        float(row.get("long_profit") or 0.0),
+                        float(row.get("long_margin") or 0.0),
+                        multipliers,
+                        balance,
+                    )
+                )
+            if short_qty > 0:
+                items.append(
+                    self._position_values(
+                        row,
+                        "卖",
+                        short_qty,
+                        int(row.get("short_today") or 0),
+                        int(row.get("short_yesterday") or 0),
+                        float(row.get("short_open_cost") or 0.0),
+                        float(row.get("short_profit") or 0.0),
+                        float(row.get("short_margin") or 0.0),
+                        multipliers,
+                        balance,
+                    )
+                )
+        self.counter_positions.setRowCount(len(items))
+        states = self._position_states()
+        action_col = len(COUNTER_POSITION_HEADERS) - 1
+        for index, values in enumerate(items):
+            for col, text in enumerate(values):
+                self.counter_positions.setItem(index, col, QTableWidgetItem(text))
+            symbol = values[0]
+            state = states.get(symbol_key(symbol).lower(), "")
+            self.counter_positions.setCellWidget(
+                index, action_col, self._position_action_widget(symbol, state)
+            )
+
+    @staticmethod
+    def _position_values(
+        row: dict[str, Any],
+        side: str,
+        lots: int,
+        today: int,
+        yesterday: int,
+        open_cost: float,
+        profit: float,
+        margin: float,
+        multipliers: dict[str, float],
+        balance: float,
+    ) -> list[str]:
+        symbol = str(row.get("symbol") or "")
+        multiplier = float(multipliers.get(symbol, 0.0) or 0.0)
+        avg = position_avg_price(open_cost, lots, multiplier)
+        share = f"{margin / balance * 100:.2f}%" if balance > 0 and margin > 0 else ""
+        return [
+            symbol,
+            side,
+            str(lots),
+            str(today),
+            str(yesterday),
+            f"{avg:g}" if avg is not None else "—",
+            f"{profit:+.2f}",
+            f"{margin:,.2f}" if margin else "",
+            share,
+            hedge_cn(str(row.get("hedge") or "")),
+            "",
+        ]
+
+    # ---------- 接管 / 不接管 ----------
+    def _bot_snapshot(self) -> dict[str, Any]:
+        if not self.context.running:
+            return {}
+        bot = getattr(self.context.worker, "bot", None)
+        if bot is None:
+            return {}
+        try:
+            snapshot = bot.status_snapshot()
+        except Exception:  # noqa: BLE001 - 快照失败不影响表格展示
+            return {}
+        return snapshot if isinstance(snapshot, dict) else {}
+
+    def _position_states(self) -> dict[str, str]:
+        """按合约给出当前处理方式：手工记下的算不接管，程序在管的算接管。"""
+        snapshot = self._bot_snapshot()
+        states: dict[str, str] = {}
+        for name in snapshot.get("manual_holdings") or {}:
+            key = symbol_key(str(name)).lower()
+            if key:
+                states[key] = "不接管"
+        for name, row in (snapshot.get("positions") or {}).items():
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("side") or "flat") not in {"long", "short"}:
+                continue
+            try:
+                volume = int(row.get("volume") or 0)
+            except (TypeError, ValueError):
+                volume = 0
+            key = symbol_key(str(name)).lower()
+            if key and volume > 0 and key not in states:
+                states[key] = "接管"
+        return states
+
+    def _position_action_widget(self, symbol: str, state: str) -> QComboBox:
+        combo = QComboBox()
+        combo.addItems(["接管", "不接管"])
+        if state in {"接管", "不接管"}:
+            combo.setCurrentText(state)
+        else:
+            combo.setCurrentIndex(-1)
+            combo.setPlaceholderText("选择")
+        combo.setMinimumWidth(76)
+        combo.setToolTip("接管=收进策略并挂止损；不接管=只记账，不挂止损、不自动平仓")
+        combo.activated.connect(
+            lambda _index, name=symbol, box=combo, previous=state: self._on_position_action(
+                name, box, previous
+            )
+        )
+        return combo
+
+    def _on_position_action(self, symbol: str, combo: QComboBox, previous: str) -> None:
+        action = combo.currentText()
+        if previous in {"接管", "不接管"} and action == previous:
+            self.counter_hint.setText(f"{symbol} 已经是「{previous}」状态，不用重复处理。")
+            return
+        bot = getattr(self.context.worker, "bot", None) if self.context.running else None
+        if bot is None:
+            self._restore_position_combo(combo, previous)
+            warn(self, "无法处理", "常驻未启动：先启动常驻并登录柜台，再接管或不接管持仓。")
+            return
+        if action == "接管":
+            title = "接管持仓"
+            prompt = (
+                f"以柜台持仓为准，接管 {symbol}，并按该品种策略挂止损。\n"
+                "接管后只监控止损和离场，不加仓、不减仓。\n\n确定？"
+            )
+        else:
+            title = "不接管持仓"
+            prompt = (
+                f"只记录 {symbol} 的柜台/程序不一致，不接管，也不改策略持仓。\n"
+                "程序不挂止损、不自动平仓，品种保持冻结，由你自己管理止损和离场。\n\n确定？"
+            )
+        if not confirm(self, title, prompt):
+            self._restore_position_combo(combo, previous)
+            return
+        combo.setEnabled(False)
+        threading.Thread(
+            target=self._position_action_worker,
+            args=(bot, symbol, action),
+            daemon=True,
+        ).start()
+
+    @staticmethod
+    def _restore_position_combo(combo: QComboBox, previous: str) -> None:
+        if previous in {"接管", "不接管"}:
+            combo.setCurrentText(previous)
+        else:
+            combo.setCurrentIndex(-1)
+
+    def _position_action_worker(self, bot: Any, symbol: str, action: str) -> None:
+        try:
+            if action == "接管":
+                handler = getattr(bot, "adopt_position", None) or getattr(
+                    bot, "adopt_broker_position", None
+                )
+            else:
+                handler = getattr(bot, "hold_broker_position", None) or getattr(
+                    bot, "reject_broker_lots", None
+                )
+            if not callable(handler):
+                ok, message = False, "常驻没有提供接管/不接管接口"
+            else:
+                ok, message = handler(symbol)
+        except Exception as exc:  # noqa: BLE001 - 柜台/策略异常只回显
+            ok, message = False, f"{action}持仓异常：{exc}"
+        self.context.post_to_main(lambda: self._after_position_action(symbol, action, ok, message))
+
+    def _after_position_action(self, symbol: str, action: str, ok: bool, message: str) -> None:
+        self.context.emit_log(f"{action}持仓 {symbol}：{'成功' if ok else '失败'} {message}")
+        if ok:
+            self.counter_hint.setText(f"{action}持仓 {symbol}：{message[:80]}")
+        else:
+            error(self, f"{action}持仓失败", message or "常驻没有返回原因")
+        self.reload()
+        self._pull_counter(silent=True)
+
+    def _render_orders(self, rows: list[dict[str, Any]]) -> None:
+        rows = sorted(rows, key=_order_sort_key, reverse=True)
+        self.orders.setRowCount(len(rows))
+        for index, row in enumerate(rows):
+            status = str(row.get("status") or "")
+            values = [
+                str(row.get("time") or ""),
+                str(row.get("symbol") or ""),
+                STATUS_TEXT.get(status, status),
+                direction_cn(str(row.get("direction") or "")),
+                offset_cn(str(row.get("offset") or "")),
+                f"{float(row.get('price') or 0):g}" if float(row.get("price") or 0) else "",
+                str(row.get("volume") or 0),
+                str(row.get("can_cancel") or 0),
+                str(row.get("filled") or 0),
+                str(row.get("cancelled") or 0),
+                str(row.get("order_sys_id") or ""),
+                hedge_cn(str(row.get("hedge") or "")),
+                str(row.get("order_ref") or ""),
+            ]
+            for col, text in enumerate(values):
+                self.orders.setItem(index, col, QTableWidgetItem(text))
+
+    def _render_trades(self, rows: list[dict[str, Any]]) -> None:
+        rows = sorted(rows, key=_order_sort_key, reverse=True)
+        self.trades.setRowCount(len(rows))
+        for index, row in enumerate(rows):
+            close_pnl = float(row.get("close_profit") or 0)
+            fee = float(row.get("commission") or 0)
+            values = [
+                str(row.get("time") or ""),
+                str(row.get("symbol") or ""),
+                direction_cn(str(row.get("direction") or "")),
+                offset_cn(str(row.get("offset") or "")),
+                f"{float(row.get('price') or 0):g}",
+                str(row.get("volume") or ""),
+                money_text(close_pnl) if abs(close_pnl) > 1e-9 else "—",
+                money_text(fee) if abs(fee) > 1e-9 else "—",
+                str(row.get("order_sys_id") or ""),
+                hedge_cn(str(row.get("hedge") or "")),
+                str(row.get("order_ref") or ""),
+            ]
+            for col, text in enumerate(values):
+                self.trades.setItem(index, col, QTableWidgetItem(text))
+
+    def _render_funds(self, account: dict[str, Any]) -> None:
+        if not account:
+            self.funds.setRowCount(1)
+            self.funds.setItem(0, 0, QTableWidgetItem("资金"))
+            self.funds.setItem(0, 1, QTableWidgetItem("柜台还没返回资金；先启动常驻并刷新"))
+            return
+        pairs = account_pairs(account)
+        self.funds.setRowCount(len(pairs))
+        for index, (title, value) in enumerate(pairs):
+            self.funds.setItem(index, 0, QTableWidgetItem(title))
+            self.funds.setItem(index, 1, QTableWidgetItem(value))
+
+    # ---------- 合约 ----------
+    def query_contracts(self) -> None:
+        trader = self._trader()
+        if trader is None:
+            warn(self, "无法查询", "常驻未启动：先启动常驻并登录柜台，再查询合约。")
+            return
+        keyword = contract_search_key(self.contract_q.text().strip(), "")
+        if not keyword:
+            warn(self, "无法查询", "请填写合约代码或前缀，如 fu、rb2601。")
+            return
+        self.contract_detail.setText(f"正在查询合约 {keyword}…")
+        threading.Thread(target=self._contracts_worker, args=(trader, keyword), daemon=True).start()
+
+    def _contracts_worker(self, trader: Any, keyword: str) -> None:
+        try:
+            ok, text = trader.fetch_contracts(keyword)
+        except Exception as exc:  # noqa: BLE001
+            ok, text = False, f"查询异常：{exc}"
+        if ok:
+            gateway = getattr(trader, "gateway", None)
+            rows = [dict(item) for item in list(getattr(gateway, "contracts", None) or [])]
+        else:
+            rows = []
+        self.context.post_to_main(lambda: self._after_contracts(ok, text, rows))
+
+    def _after_contracts(self, ok: bool, text: str, rows: list[dict[str, Any]]) -> None:
+        if not ok:
+            self.contract_detail.setText(f"查询失败：{text}")
+            warn(self, "查询失败", text)
+            return
+        self._contracts_cache = rows
+        self._render_contracts(rows)
+        self.contract_detail.setText(f"{text}。点一行可查保证金和手续费。")
+
+    def _render_contracts(self, rows: list[dict[str, Any]]) -> None:
+        selected = self._selected_contract_code()
+        ordered = sorted(rows, key=lambda item: str(item.get("symbol") or ""))
+        self.contracts.setRowCount(len(ordered))
+        restore = -1
+        for index, item in enumerate(ordered):
+            for col, text in enumerate(format_contract_row(item)):
+                self.contracts.setItem(index, col, QTableWidgetItem(text))
+            if selected and str(item.get("symbol") or "") == selected:
+                restore = index
+        if restore >= 0:
+            self.contracts.selectRow(restore)
+
+    def _selected_contract_code(self) -> str:
+        model = self.contracts.selectionModel()
+        if model is None:
+            return ""
+        for index in model.selectedRows():
+            item = self.contracts.item(index.row(), 0)
+            if item is not None and item.text().strip():
+                return item.text().strip()
+        return ""
+
+    def _contract_row(self, code: str) -> dict[str, Any] | None:
+        want = symbol_key(code)
+        for item in self._contracts_cache:
+            if symbol_key(str(item.get("symbol") or "")) == want:
+                return item
+        return None
+
+    @staticmethod
+    def _has_contract_costs(row: dict[str, Any]) -> bool:
+        return any(
+            abs(float(row.get(key) or 0)) > 1e-12
+            for key in (
+                "long_margin_money",
+                "short_margin_money",
+                "open_money",
+                "open_volume",
+                "close_money",
+                "close_volume",
+                "close_today_money",
+                "close_today_volume",
+            )
+        )
+
+    def _load_contract_costs(self) -> None:
+        """点中一行后补保证金和手续费。"""
+        code = self._selected_contract_code()
+        if not code:
+            return
+        row = self._contract_row(code)
+        if row is not None and self._has_contract_costs(row):
+            self.contract_detail.setText(describe_contract(row))
+            return
+        trader = self._trader()
+        if trader is None:
+            self.contract_detail.setText("常驻未启动：先启动常驻并登录柜台，再查这一行。")
+            return
+        self.contract_detail.setText(f"正在查询 {code} 的保证金和手续费…")
+        threading.Thread(target=self._contract_costs_worker, args=(trader, code), daemon=True).start()
+
+    def _contract_costs_worker(self, trader: Any, code: str) -> None:
+        try:
+            time.sleep(1.1)
+            ok, _row = trader.fetch_contract_costs(code)
+        except Exception as exc:  # noqa: BLE001
+            ok, _row = False, {"error": str(exc)}
+        if ok:
+            gateway = getattr(trader, "gateway", None)
+            rows = [dict(item) for item in list(getattr(gateway, "contracts", None) or [])]
+        else:
+            rows = []
+        self.context.post_to_main(lambda: self._after_contract_costs(code, ok, rows))
+
+    def _after_contract_costs(self, code: str, ok: bool, rows: list[dict[str, Any]]) -> None:
+        if ok and rows:
+            self._contracts_cache = rows
+            self._render_contracts(rows)
+        row = self._contract_row(code)
+        if ok and row is not None and self._has_contract_costs(row):
+            self.contract_detail.setText(describe_contract(row))
+        else:
+            self.contract_detail.setText(f"已选 {code}，但保证金或手续费这次没查到。")
+
+    def write_contract_to_universe(self) -> None:
+        """把选中合约的每手数量、最小变动、保证金、手续费写入品种表。"""
+        from src.risk.universe_table import resolve_universe_path, sync_ctp_contract_to_universe
+        from src.utils.config_loader import load_config
+
+        code = self._selected_contract_code()
+        if not code:
+            warn(self, "写入品种表", "请先查询并点中一行合约。")
+            return
+        row = self._contract_row(code)
+        if row is None:
+            warn(self, "写入品种表", "表格里还没有这一行。请先点「查询」，再点中合约。")
+            return
+        if not self._has_contract_costs(row):
+            warn(self, "写入品种表", "这一行还没查到保证金和手续费。请再点一次该行，等下面出现说明后再写入。")
+            return
+        fields, note = ctp_row_to_universe_costs(row, 0.0)
+        if not fields.get("symbol"):
+            warn(self, "写入品种表", note)
+            return
+        if not confirm(
+            self,
+            "写入品种表",
+            note
+            + "\n\n会写入 config/品种与合约.xlsx。"
+            "不改「启用」「交易时段」「清仓时刻」。"
+            "同品种其它月份的保证金和手续费也会改成一样。"
+            "请先关掉正在打开的 Excel。\n\n确定写入？",
+        ):
+            return
+        cfg = load_config()
+        path = resolve_universe_path(cfg, root=self.context.root_dir)
+        try:
+            sync_ctp_contract_to_universe(path, fields)
+        except PermissionError:
+            error(self, "写不进去", "品种表正在被 Excel 打开。请先关掉 Excel 再点一次。")
+            return
+        except Exception as exc:  # noqa: BLE001
+            error(self, "写入失败", str(exc))
+            return
+        self.context.emit_log(f"已写入品种表 {path.name}：{note}")
+        QMessageBox.information(
+            self,
+            "已写入",
+            f"{note}\n\n品种表已更新。正在挂机的手数要下次启动常驻才按新保证金算。",
+        )
+
+    # ---------- 撤单 ----------
+    def cancel_selected(self) -> None:
+        trader = self._trader()
+        if trader is None:
+            warn(self, "无法撤单", "常驻未启动，没有可用的柜台连接。")
+            return
+        refs: list[str] = []
+        model = self.orders.selectionModel()
+        for index in (model.selectedRows() if model is not None else []):
+            item = self.orders.item(index.row(), ORDER_HEADERS.index("编号"))
+            if item is not None and item.text().strip():
+                refs.append(item.text().strip())
+        if not refs:
+            warn(self, "未选择委托", "请先在「委托」表里选中要撤销的行。")
+            return
+        if not confirm(self, "撤销委托", f"确定撤销 {len(refs)} 笔委托？\n{'、'.join(refs)}"):
+            return
+        threading.Thread(target=self._cancel_worker, args=(trader, refs), daemon=True).start()
+
+    def _cancel_worker(self, trader: Any, refs: list[str]) -> None:
+        messages: list[str] = []
+        for ref in refs:
+            try:
+                result = trader.cancel_ref(ref)
+                messages.append(f"{ref}: {result.message}")
+            except Exception as exc:  # noqa: BLE001
+                messages.append(f"{ref}: 撤单异常 {exc}")
+        self.context.post_to_main(lambda: self._after_cancel(messages))
+
+    def _after_cancel(self, messages: list[str]) -> None:
+        text = "；".join(messages)
+        self.context.emit_log(f"撤单结果：{text}")
+        warn(self, "撤单结果", text)
+        self._pull_counter(silent=True)
+
+    # ---------- 账本 ----------
+    def reload(self) -> None:
+        root = self.context.root_dir
+        names = labels(root)
+        if self._follow_active:
+            target = resolve_choice(load_active_id(root), root)
+        else:
+            target = self._current_id
+        self.book_combo.blockSignals(True)
+        self.book_combo.clear()
+        self.book_combo.addItems(names)
+        if target:
+            for index, label in enumerate(names):
+                if resolve_choice(label, root) == target:
+                    self.book_combo.setCurrentIndex(index)
+                    break
+        self.book_combo.blockSignals(False)
+        self._load_selected()
+
+    def _on_book_changed(self, _index: int) -> None:
+        # 用户自己下拉 = 临时查看别的账，本次停留期间不再被自动同步拉回当前账号。
+        self._follow_active = False
+        self._load_selected()
+
+    def _load_selected(self) -> None:
+        text = self.book_combo.currentText().strip()
+        if not text:
+            self._render(None)
+            return
+        account_id = resolve_choice(text, self.context.root_dir)
+        self._current_id = account_id
+        try:
+            book = load_named_book(self.context.root_dir, account_id)
+        except Exception as exc:  # noqa: BLE001 - 账本文件坏了只显示错误
+            self._render(None)
+            self.ledger.setPlainText(f"读取账本失败：{exc}")
+            return
+        self._render(book)
+
+    def _render(self, book: dict[str, Any] | None) -> None:
+        multipliers = multiplier_map(self.context.cfg)
+        if not isinstance(book, dict):
+            self._metrics["balance"].setText("-")
+            self._metrics["today"].setText("-")
+            self._metrics["open"].setText("-")
+            self._metrics["closed"].setText("-")
+            self.positions.setRowCount(0)
+            self.closes.setRowCount(0)
+            self.ledger.setPlainText("这本账还没有成交或资金记录。程序产生信号后这里会自动出现。")
+            return
+
+        # 华泰账的余额以柜台动态权益为准；旧版界面也是这么显示的。
+        # 只用 balance_of 会把「资金变动」的初始本金当成余额，常驻一停就退回开户时的数。
+        self._metrics["balance"].setText(f"{shown_equity(book, multipliers):,.0f}")
+        try:
+            today = today_realized_pnl(book, multipliers)
+        except Exception:  # noqa: BLE001
+            today = 0.0
+        self._metrics["today"].setText(f"{today:,.0f}")
+
+        opens = open_position_rows(book, multipliers)
+        closed = matched_closes(book, multipliers)
+        self._metrics["open"].setText(str(sum(int(row.get("volume") or 0) for row in opens)))
+        self._metrics["closed"].setText(str(len(closed)))
+
+        self.positions.setRowCount(len(opens))
+        for index, item in enumerate(opens):
+            values = [
+                str(item.get("symbol") or ""),
+                "多" if str(item.get("side") or "") == "long" else "空",
+                str(item.get("volume") or 0),
+                f"{float(item.get('cost') or 0):.2f}",
+                f"{float(item.get('stop_price') or 0):.2f}",
+                str(item.get("opened_at") or "")[:16],
+            ]
+            for col, text in enumerate(values):
+                self.positions.setItem(index, col, QTableWidgetItem(text))
+
+        recent = list(reversed(closed))[:300]
+        self.closes.setRowCount(len(recent))
+        for index, item in enumerate(recent):
+            values = [
+                str(item.get("symbol") or ""),
+                "多" if str(item.get("direction") or item.get("side") or "") in {"long", "多"} else "空",
+                str(item.get("volume") or 0),
+                f"{float(item.get('entry_price') or item.get('open_price') or 0):.2f}",
+                f"{float(item.get('exit_price') or item.get('close_price') or 0):.2f}",
+                f"{float(item.get('pnl') or 0):,.0f}",
+                str(item.get("exit_time") or item.get("time") or "")[:16],
+            ]
+            for col, text in enumerate(values):
+                self.closes.setItem(index, col, QTableWidgetItem(text))
+
+        try:
+            # 华泰账的余额只认柜台回报；用通用账本说明会显示成本金，和柜台对不上。
+            if str(book.get("funding") or "") == "ctp":
+                self.ledger.setPlainText(describe_ctp_funds(book))
+            else:
+                self.ledger.setPlainText(describe(book, multipliers))
+        except Exception as exc:  # noqa: BLE001
+            self.ledger.setPlainText(f"生成账本说明失败：{exc}")

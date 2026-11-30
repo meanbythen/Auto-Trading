@@ -35,7 +35,7 @@ def test_kept_engine_aliases_keep_their_name() -> None:
     for old_engine, section, key, value in (
         ("supertrend", "supertrend", "multiplier", 3.5),
         ("dual_ma", "dual_ma", "short_period", 10),
-        ("ema_swing", "ema_swing", "slope_min_deg", 3.0),
+        ("ema_swing", "ema_swing", "max_entry_bias_atr", 2.5),
         ("bollinger", "bollinger", "period", 20),
     ):
         restored = apply_snapshot_to_config(
@@ -102,6 +102,39 @@ def test_optimize_write_stays_inside_one_strategy() -> None:
     assert st["symbols"] == ["bu2612"]
     assert st["trend_follow"]["entry_bars"] == 48
     assert st["daily_body"]["eth_minutes"] == 20
+
+
+def test_optimize_write_keeps_existing_leg_params() -> None:
+    """优化只写全局模板；已有策略腿保留自己的参数，新腿才继承模板。"""
+    cfg = {
+        "strategy": {
+            "engine": "dual_ma",
+            "timeframe": "15",
+            "symbols": ["fu2701"],
+            "dual_ma": {"short_period": 10, "long_period": 30},
+            "legs": [
+                {
+                    "symbol": "fu2701",
+                    "engine": "dual_ma",
+                    "timeframe": "15",
+                    "trail_timeframe": "15",
+                    "params": {"dual_ma": {"short_period": 5, "long_period": 60}},
+                }
+            ],
+        },
+        "trade": {"symbol": "fu2701"},
+    }
+    updated = apply_params_to_config(cfg, {"short_period": 8, "long_period": 40}, engine="dual_ma")
+    st = updated["strategy"]
+    # 全局模板被更新。
+    assert st["dual_ma"] == {"short_period": 8, "long_period": 40}
+    # 已有腿不动。
+    assert st["legs"][0]["params"]["dual_ma"] == {"short_period": 5, "long_period": 60}
+    # 运行时仍取腿参数。
+    from src.strategy.leg_config import cfg_for_leg, parse_legs
+
+    leg_cfg = cfg_for_leg(updated, parse_legs(updated)[0])
+    assert leg_cfg["strategy"]["dual_ma"] == {"short_period": 5, "long_period": 60}
 
 
 def test_writing_daily_body_keeps_the_flatten_switch_used_to_score() -> None:

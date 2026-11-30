@@ -234,7 +234,7 @@ ENGINE_AUDIT_MODES: dict[str, MarketFilterMode | None] = {
     "st": "trend",          # 别名
     "dual_ma": "trend",
     "ma_cross": "trend",    # 别名
-    "ema_swing": None,  # 只用均线斜率，不用公共 ADX 过滤
+    "ema_swing": None,  # 方向 + 信号排列 + SAR 红绿点 + 乖离率，不接公共 ADX 过滤
     "macd_swing": None,
     "bollinger": "trend",
     "boll": "trend",        # 别名
@@ -396,11 +396,23 @@ def sanitize_strategy_config(cfg: dict[str, Any]) -> dict[str, Any]:
             ema_box["dir_ema_fast"] = ema_box.get("ema_fast")
         if "dir_ema_slow" not in ema_box and ema_box.get("ema_slow") is not None:
             ema_box["dir_ema_slow"] = ema_box.get("ema_slow")
-        # 旧配置只有止损均线：多空分界线、倾角先跟它，拆开后行为不变。
+        # 旧配置只有止损均线：多空分界线先跟它，拆开后行为不变。
         if "side_ema" not in ema_box:
             ema_box["side_ema"] = ema_box.get("stop_ema", 120)
-        if "slope_ema" not in ema_box:
-            ema_box["slope_ema"] = ema_box.get("stop_ema", 120)
+        # 倾角/斜率已从均线波段删除，旧配置残留的键清掉，避免误以为还在生效。
+        for dead in (
+            "slope_ema",
+            "slope_min_deg",
+            "slope_min_t",
+            "slope_adaptive",
+            "slope_adaptive_quantile",
+            "slope_adaptive_window",
+            "slope_adaptive_daily",
+            "slope_lookback",
+            "slope_method",
+            "slope_exit",
+        ):
+            ema_box.pop(dead, None)
 
     # 止损触发方式已从日内实体挪到 strategy 根，全策略共用；旧配置写在 daily_body 里，迁上来。
     legacy_stop_mode = body.pop("stop_mode", None)

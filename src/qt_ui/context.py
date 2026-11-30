@@ -1,0 +1,170 @@
+"""Qt 共享应用上下文：配置、后台工人、事件总线、日志桥。"""
+
+from __future__ import annotations
+
+import copy
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from loguru import logger
+from PySide6.QtCore import QObject, Signal
+
+from src.kernel.events import Event, EventBus
+from src.ui.bot_worker import BotWorker
+from src.utils import load_config, save_config, setup_logger
+from src.utils.paths import project_root
+
+# 同一条日志在窗口内重复出现就只留第一条，避免 10 秒一次的柜台刷新把日志刷满。
+LOG_DEDUPE_WINDOW_SEC = 600.0
+LOG_DEDUPE_MAX_KEYS = 512
+
+
+class QtBridge(QObject):
+    """后台线程 -> 主线程的唯一通道。绝不让后台直接碰控件。"""
+
+    log_line = Signal(str)
+    event = Signal(str, object)
+    task_done = Signal(str, object)
+    call_requested = Signal(object)
+
+
+class AppContext:
+    """跨页面共享状态；页面只依赖这里，不互相拿控件。"""
+
+    def __init__(self, root: Path | None = None, cfg: dict[str, Any] | None = None) -> None:
+        self.root_dir = Path(root) if root is not None else project_root()
+        self.config_path = self.root_dir / "config" / "config.yaml"
+        from src.utils.config_loader import ensure_runtime_layout
+
+        ensure_runtime_layout()
+        self.cfg: dict[str, Any] = copy.deepcopy(cfg) if cfg is not None else load_config()
+        setup_logger(
+            log_dir=str(self.root_dir / self.cfg.get("logging", {}).get("dir", "logs")),
+            level="INFO",
+        )
+        self.bridge = QtBridge()
+        self._log_sink_id: int | None = None
+        self._log_lock = threading.Lock()
+        self._log_seen: dict[str, float] = {}
+        self._log_skipped: dict[str, int] = {}
+        self._attach_log_sink()
+
+        self.worker = BotWorker()
+        self.events = EventBus()
+        self.research_busy = ""
+        self.prep_busy = False
+        self.closing = False
+        self.thread_pool: Any = None
+        self.bridge.call_requested.connect(self._run_callable)
+
+    def _attach_log_sink(self) -> None:
+        """把 loguru 的每条日志转成 Qt 信号；格式保持简洁。"""
+
+        def _sink(message: Any) -> None:
+            try:
+                text = str(message).rstrip()
+                record = getattr(message, "record", None)
+                raw = str(record["message"]) if record is not None else text
+                level = str(record["level"].name) if record is not None else ""
+                if level in {"WARNING", "ERROR", "CRITICAL"}:
+                    # 警告和错误每次都保留，避免合并后漏掉反复出现的问题。
+                    self.bridge.log_line.emit(text)
+                else:
+                    self._emit_log_line(text, f"{level}|{raw}")
+            except Exception:  # noqa: BLE001 - 窗口销毁后丢弃
+                pass
+
+        self._log_sink_id = logger.add(_sink, level="INFO", format="{time:HH:mm:ss} | {level:<7} | {message}")
+
+    def _emit_log_line(self, line: str, key: str) -> None:
+        """同一条内容短时间内重复出现只保留第一次；被省略的次数会标在再次出现的行尾。"""
+        now = time.monotonic()
+        with self._log_lock:
+            if len(self._log_seen) > LOG_DEDUPE_MAX_KEYS:
+                cutoff = now - LOG_DEDUPE_WINDOW_SEC
+                self._log_seen = {
+                    name: stamp for name, stamp in self._log_seen.items() if stamp >= cutoff
+                }
+                if len(self._log_seen) > LOG_DEDUPE_MAX_KEYS:
+                    self._log_seen.clear()
+                    self._log_skipped.clear()
+            seen_at = self._log_seen.get(key)
+            if seen_at is not None and now - seen_at < LOG_DEDUPE_WINDOW_SEC:
+                self._log_skipped[key] = self._log_skipped.get(key, 0) + 1
+                return
+            skipped = self._log_skipped.pop(key, 0)
+            self._log_seen[key] = now
+        if skipped:
+            line = f"{line}（此前相同内容已省略 {skipped} 次）"
+        self.bridge.log_line.emit(line)
+
+    def detach_log_sink(self) -> None:
+        if self._log_sink_id is not None:
+            try:
+                logger.remove(self._log_sink_id)
+            except ValueError:
+                pass
+            self._log_sink_id = None
+
+    def _run_callable(self, func: object) -> None:
+        if callable(func):
+            try:
+                func()
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("主线程回调异常: {}", exc)
+
+    def post_to_main(self, func: Callable[[], None]) -> None:
+        """后台线程安全地排一个主线程回调。"""
+        self.bridge.call_requested.emit(func)
+
+    def emit_log(self, text: str) -> None:
+        line = str(text)
+        self._emit_log_line(line, line)
+
+    def subscribe_event(self, name: str, handler: Callable[[Event], None]) -> None:
+        def _forward(event: Event) -> None:
+            self.bridge.event.emit(str(event.name), dict(event.data))
+
+        self.events.subscribe(name, _forward)
+
+    def clone_cfg(self) -> dict[str, Any]:
+        return copy.deepcopy(self.cfg)
+
+    def reload(self) -> dict[str, Any]:
+        # 测试或首次运行时还没有落盘文件：保留内存里的同一份，避免回退到示例配置。
+        if self.config_path.exists():
+            self.cfg = load_config(self.config_path)
+        return copy.deepcopy(self.cfg)
+
+    def save(self, cfg: dict[str, Any] | None = None) -> Path:
+        target = copy.deepcopy(cfg if cfg is not None else self.cfg)
+        path = save_config(target, self.config_path)
+        self.cfg = target
+        self.emit_log(f"配置已保存: {path}")
+        return path
+
+    def start_bot(self, cfg: dict[str, Any], on_stopped: Callable[[], None] | None = None) -> None:
+        self.worker.start(cfg, on_stopped)
+
+    def stop_bot(self, *, wait: bool = False) -> bool:
+        return self.worker.stop(wait=wait)
+
+    @property
+    def running(self) -> bool:
+        return bool(self.worker.running)
+
+    def thread_count(self) -> int:
+        return threading.active_count()
+
+    def memory_text(self) -> str:
+        try:
+            import psutil
+
+            process = psutil.Process()
+            used = process.memory_info().rss / (1024 * 1024)
+            total = psutil.virtual_memory().total / (1024 * 1024)
+            return f"内存 {used:.0f}/{total:.0f} MB"
+        except Exception:  # noqa: BLE001
+            return "内存 -"

@@ -1,0 +1,64 @@
+{
+  "dd_r": {
+    "portfolio": 6.24,
+    "cf": 3.54,
+    "ta": 4.61
+  },
+  "risk_per_lot": {
+    "cf": {
+      "price": 15555.0,
+      "atr20": 199.57,
+      "ema60": 15714.16,
+      "risk_2_5atr_yuan": 2494.6,
+      "risk_ema60_yuan": 795.8
+    },
+    "ta": {
+      "price": 6086.0,
+      "atr20": 191.24,
+      "ema60": 6152.46,
+      "risk_2_5atr_yuan": 2390.5,
+      "risk_ema60_yuan": 332.3
+    }
+  },
+  "equities": [
+    {
+      "equity": 200000,
+      "cf_f_2.5N": 0.0125,
+      "cf_f_ema60": 0.004,
+      "ta_f_2.5N": 0.012,
+      "ta_f_ema60": 0.0017,
+      "exposure": 0.0244,
+      "dd_pct_2.5N": 0.0779,
+      "dd_pct_ema60": 0.0248,
+      "g6_pass": true
+    },
+    {
+      "equity": 250000,
+      "cf_f_2.5N": 0.01,
+      "cf_f_ema60": 0.0032,
+      "ta_f_2.5N": 0.0096,
+      "ta_f_ema60": 0.0013,
+      "exposure": 0.0195,
+      "dd_pct_2.5N": 0.0623,
+      "dd_pct_ema60": 0.0199,
+      "g6_pass": true
+    },
+    {
+      "equity": 300000,
+      "cf_f_2.5N": 0.0083,
+      "cf_f_ema60": 0.0027,
+      "ta_f_2.5N": 0.008,
+      "ta_f_ema60": 0.0011,
+      "exposure": 0.0163,
+      "dd_pct_2.5N": 0.0519,
+      "dd_pct_ema60": 0.0166,
+      "g6_pass": true
+    }
+  ],
+  "limits": {
+    "f_min": 0.005,
+    "f_max": 0.02,
+    "dd_budget": 0.2,
+    "exposure_max": 0.08
+  }
+}

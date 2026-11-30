@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from datetime import datetime
 from typing import Any
 
 
@@ -67,3 +69,61 @@ class StrategyBase:
             used = getattr(self, "_used_bar", None)
             if isinstance(used, dict):
                 used[key] = bid
+
+    def adopt_position(
+        self,
+        symbol: str,
+        side: str,
+        volume: int,
+        entry_price: float,
+        *,
+        bars: Any = None,
+        trail_bars: Any = None,
+        trend_bars: Any = None,
+        current_price: float = 0.0,
+    ) -> float:
+        """
+        接管外部仓位（柜台/手工）：写进策略持仓，返回策略算出的止损价。
+
+        默认只写持仓、不设止损；具体策略覆盖后用自身规则算止损。
+        接管仓标记 managed_only=True，策略只能管止损和离场，不能加仓/减仓。
+        """
+        positions = getattr(self, "positions", None)
+        if not isinstance(positions, dict):
+            return 0.0
+        if side not in ("long", "short") or int(volume or 0) <= 0 or float(entry_price or 0) <= 0:
+            return 0.0
+        pos = positions.get(symbol)
+        if pos is None:
+            return 0.0
+        pos.side = side
+        pos.volume = int(volume)
+        pos.entry_price = float(entry_price)
+        pos.initial_stop = 0.0
+        pos.trail_stop = 0.0
+        pos.trail_armed = False
+        pos.opened_at = datetime.now().isoformat(timespec="seconds")
+        pos.origin = "manual"
+        pos.managed_only = True
+        return 0.0
+
+    @staticmethod
+    def _safe_adopt_stop(
+        side: str,
+        stop: float,
+        current_price: float,
+        atr: float,
+        buffer_atr: float = 0.5,
+    ) -> float:
+        """接管时如果策略止损已在现价不利侧，往外让 0.5×ATR，避免一接管就平。"""
+        stop = float(stop or 0)
+        current = float(current_price or 0)
+        atr = float(atr or 0)
+        if not math.isfinite(stop) or stop <= 0 or current <= 0 or atr <= 0:
+            return stop if math.isfinite(stop) else 0.0
+        pad = max(0.0, float(buffer_atr)) * atr
+        if side == "long" and stop >= current:
+            return current - pad
+        if side == "short" and stop <= current:
+            return current + pad
+        return stop

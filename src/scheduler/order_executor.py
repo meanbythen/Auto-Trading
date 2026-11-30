@@ -13,11 +13,13 @@ from typing import Any
 
 from loguru import logger
 
+from src.domain.position import PositionState
 from src.kernel.risk_chain import TradeIntent, run_early_gates, run_send_gates
 from src.ops import journal
 from src.scheduler.fill_reconcile import FillReconcileMixin, ctp_fill_key as ctp_fill_key
 from src.scheduler.order_pricing import OrderPricingMixin, ctp_opponent_limit as ctp_opponent_limit
 from src.scheduler.order_state import OrderIntentMixin, OrderIntentWriteError as OrderIntentWriteError
+from src.scheduler.sizers import all_sizers, sizer_for
 from src.strategy import StrategyAction, StrategyDecision
 from src.trader.base import Capabilities, OrderRequest
 from src.trader.ctp_orders import ctp_order
@@ -384,6 +386,49 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
                 )
                 return False, "账本没记上，没有认领"
             pos.origin = ""
+            pos.managed_only = True
+            manual = getattr(self, "_manual_holdings", None)
+            if isinstance(manual, dict):
+                manual.pop(str(booked).lower(), None)
+            if not str(getattr(pos, "opened_at", "") or ""):
+                pos.opened_at = datetime.now().isoformat(timespec="seconds")
+            entry = float(getattr(pos, "entry_price", 0) or price)
+            leg = (
+                self.strategy.strategy_for(booked)
+                if hasattr(self.strategy, "strategy_for")
+                else self.strategy
+            )
+            bars, trail_bars, trend_bars = getattr(self, "_last_bars", {}).get(
+                str(booked).lower(), (None, None, None)
+            )
+            adopt = getattr(leg, "adopt_position", None)
+            stop = 0.0
+            if callable(adopt):
+                try:
+                    stop = float(
+                        adopt(
+                            booked,
+                            side,
+                            volume,
+                            entry,
+                            bars=bars,
+                            trail_bars=trail_bars,
+                            trend_bars=trend_bars,
+                            current_price=price,
+                        )
+                        or 0.0
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("{} 接管止损计算失败：{}", booked, exc)
+            if stop > 0:
+                pos.initial_stop = stop
+                pos.trail_stop = stop
+                pos.trail_armed = True
+            else:
+                logger.warning("{} 已接管，但暂时算不出止损；下一根K线由策略补", booked)
+            rebuild = getattr(self, "_rebuild_risk_positions", None)
+            if callable(rebuild):
+                rebuild()
             self._release_frozen_symbol(symbol)
             self._persist_state()
             self._record_event(
@@ -392,9 +437,41 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
                 side=side,
                 volume=volume,
                 price=price,
+                stop=stop,
                 balance=balance,
             )
-            return True, f"已认领 {booked} {side} {volume} 手 @{price:g}"
+            suffix = f"，策略止损 {stop:g}，之后只监控止损/离场" if stop > 0 else "，止损下一根K线补"
+            return True, f"已认领 {booked} {side} {volume} 手 @{price:g}{suffix}"
+
+    def adopt_position(self, symbol: str) -> tuple[bool, str]:
+        """接管选中品种的柜台仓，按该腿策略算止损；只监控止损/离场。"""
+        lock = getattr(self, "_trade_lock", None)
+        with (lock if lock is not None else nullcontext()):
+            key_fn = getattr(self, "_position_key", None)
+            key = key_fn(symbol) if callable(key_fn) else str(symbol)
+            rec = self._reconcile_state if isinstance(self._reconcile_state, dict) else {}
+            broker = {
+                str(name).lower(): int(value or 0)
+                for name, value in (rec.get("broker") or {}).items()
+            }
+            at_broker = int(broker.get(str(key).lower(), 0))
+            if at_broker == 0:
+                return False, "对账还没拿到这个品种的柜台持仓；等下一轮对账后再接管"
+            side = "long" if at_broker > 0 else "short"
+            pos = self._position_for(key)
+            held_side = str(getattr(pos, "side", "flat") or "flat") if pos is not None else "flat"
+            if held_side not in ("flat", side):
+                return False, f"程序账方向是{held_side}，柜台是{side}，请先人工处理"
+            held_volume = int(getattr(pos, "volume", 0) or 0) if pos is not None else 0
+            if pos is None or held_side == "flat" or held_volume != abs(at_broker):
+                price = self._reconcile_price(key, at_broker)
+                if price <= 0:
+                    return False, "拿不到柜台开仓价，无法接管"
+                self._install_position(key, at_broker, price, "broker")
+            ok, msg = self.adopt_broker_position(key)
+            if not ok:
+                return ok, msg
+            return True, msg
 
     def close_broker_position(self, symbol: str) -> tuple[bool, str]:
         """柜台已无持仓、账本还有的幽灵仓：按最新价补记平仓。"""
@@ -430,12 +507,12 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
 
     def reject_broker_lots(self, symbol: str) -> tuple[bool, str]:
         """
-        拒绝仓单：以程序账为准，不跟柜台改。
+        不接管（旧接口）：以程序账为准，不跟柜台改。
 
+        新界面用 hold_broker_position：把不一致记进 manual_holdings 并保持冻结。
+        这里保留给旧入口/外部调用：
         柜台有仓、账本没有：不把柜台的仓收进策略。
-        柜台已空、账本还有：账本不动（空仓不是一笔要收的仓，这里也不会替你平掉），
-        该品种继续暂停自动开仓，避免对着空气下单。
-        要把账本改成空，应走认领仓单（按柜台补记平仓）。
+        柜台已空、账本还有：账本不动，该品种继续暂停自动开仓。
         """
         lock = getattr(self, "_trade_lock", None)
         with (lock if lock is not None else nullcontext()):
@@ -468,6 +545,82 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             self._record_event("reconcile_ignored", symbol=symbol)
             return True, "已忽略提示，品种仍保持冻结"
 
+    def hold_broker_position(self, symbol: str) -> tuple[bool, str]:
+        """
+        不接管：只记录柜台/程序不一致，不挂策略止损、不自动平仓。
+
+        柜台多出来的仓：记进 manual_holdings，策略仓清空，品种冻结。
+        程序有、柜台没有的幽灵仓：记进 manual_holdings，账本保留，跳过自动补平。
+        两种情况都由用户自己管理止损和离场。
+        """
+        lock = getattr(self, "_trade_lock", None)
+        with (lock if lock is not None else nullcontext()):
+            key_fn = getattr(self, "_position_key", None)
+            key = key_fn(symbol) if callable(key_fn) else str(symbol)
+            state = self._reconcile_state if isinstance(self._reconcile_state, dict) else {}
+            broker = {
+                str(name).lower(): int(value or 0)
+                for name, value in (state.get("broker") or {}).items()
+            }
+            at_broker = int(broker.get(str(key).lower(), 0))
+            pos = self._position_for(key)
+            pos_side = str(getattr(pos, "side", "flat") or "flat") if pos is not None else "flat"
+            pos_volume = int(getattr(pos, "volume", 0) or 0) if pos is not None else 0
+            positions = getattr(self.strategy, "positions", {}) or {}
+            booked = next(
+                (name for name in positions if str(name).lower() == str(key).lower()),
+                str(key),
+            )
+            if at_broker != 0:
+                side = "long" if at_broker > 0 else "short"
+                volume = abs(at_broker)
+                entry = float(self._reconcile_price(key, at_broker) or 0)
+                if entry <= 0:
+                    entry = float(self.kline.latest_price(booked) or 0)
+                if entry <= 0:
+                    entry = float(getattr(pos, "entry_price", 0) or 0)
+                source = "broker"
+            elif pos_side in ("long", "short") and pos_volume > 0:
+                side = pos_side
+                volume = pos_volume
+                entry = float(getattr(pos, "entry_price", 0) or 0)
+                source = "ledger"
+            else:
+                return False, "没有可记录的持仓"
+            manual = getattr(self, "_manual_holdings", None)
+            if not isinstance(manual, dict):
+                manual = {}
+                self._manual_holdings = manual
+            manual[str(key).lower()] = {
+                "symbol": booked,
+                "side": side,
+                "volume": int(volume),
+                "entry_price": float(entry),
+                "source": source,
+            }
+            if isinstance(positions, dict):
+                # 不接管就不让策略再管这个仓：策略账置空，止损/离场全部停止。
+                positions[booked] = PositionState(symbol=booked)
+            self._frozen_symbols.add(str(key).lower())
+            self._drop_reconcile_pending(key)
+            rebuild = getattr(self, "_rebuild_risk_positions", None)
+            if callable(rebuild):
+                rebuild()
+            self._persist_state()
+            self._record_event(
+                "position_not_adopted",
+                symbol=booked,
+                side=side,
+                volume=int(volume),
+                price=float(entry),
+                source=source,
+            )
+            return (
+                True,
+                f"已记录 {booked} {side} {volume} 手 @{entry:g}，"
+                "不接管：程序不挂止损、不自动平，品种保持冻结",
+            )
+
     def _drop_reconcile_pending(self, symbol: str) -> None:
         """把品种从对账待处理列表里移走，但不解除冻结。只改内存。"""
         key = str(symbol or "").strip().lower()
@@ -495,7 +648,10 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
 
 
     def _contract_multiplier(self, symbol: str) -> float:
-        return float(self.sizer.multiplier_for(symbol))
+        sizer = sizer_for(self, symbol)
+        if sizer is None:
+            return 1.0
+        return float(sizer.multiplier_for(symbol))
 
 
     def _sync_leg_quota(self, prices: dict[str, float] | None = None) -> None:
@@ -514,7 +670,10 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
         if not callable(setter) or not callable(key_of):
             return
         if not getattr(self, "_multi_enabled", False):
-            setter(None)
+            for item in all_sizers(self):
+                setter = getattr(item, "set_leg_quota", None)
+                if callable(setter):
+                    setter(None)
             self._leg_quota_key = None
             return
         if getattr(sizer, "ignore_margin_cap", False):
@@ -611,6 +770,12 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             key = key_of(symbol)
             margins[key] = max(margins.get(key, 0.0), value)
         setter(quota, margins)
+        for item in all_sizers(self):
+            if item is sizer:
+                continue
+            other = getattr(item, "set_leg_quota", None)
+            if callable(other):
+                other(quota, margins)
         plan_key: tuple[Any, ...] = (tuple(sorted(quota.items())), round(budget))
         if plan_key != getattr(self, "_leg_quota_key", None):
             self._leg_quota_key = plan_key
@@ -681,7 +846,10 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             if action == StrategyAction.SELL_OPEN
             else None
         )
-        sized = self.sizer.calc_open(
+        sizer = sizer_for(self, decision.symbol)
+        if sizer is None:
+            return 0, "没有可用的手数计算器"
+        sized = sizer.calc_open(
             decision.symbol,
             decision.entry_price,
             decision.stop_price,
@@ -1110,12 +1278,13 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
                 self._record_event("order_no_price", symbol=decision.symbol, side=side)
                 self._release_signal_mark(decision)
                 return False
-            if (
-                decision.action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN)
-                and self._ctp_open_slip_blocked(decision, float(price))
-            ):
-                self._release_signal_mark(decision)
-                return False
+            if decision.action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
+                if self._ctp_open_slip_blocked(decision, float(price)):
+                    self._release_signal_mark(decision)
+                    return False
+                if self._ctp_open_bias_blocked(decision, float(price)):
+                    self._release_signal_mark(decision)
+                    return False
             if decision.action == StrategyAction.CLOSE:
                 held = self._position_for(decision.symbol)
                 position_side = getattr(held, "side", None)

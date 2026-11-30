@@ -145,36 +145,40 @@ def test_dynamic_kelly_is_always_capped_by_fixed_risk() -> None:
     assert "固定风险再封顶0.5%" in plan.reason
 
 
-def test_sufficient_negative_expectation_refuses_new_open() -> None:
+def test_sufficient_negative_expectation_falls_back_to_fixed_risk() -> None:
     cfg = _live_cfg({"enabled": True, "auto_from_ledger": True, "min_samples": 3})
     rows = [{"symbol": "bu2701", "net_pnl": -100}] * 3
     plan = plan_from_config(cfg, symbol="bu2701", closed_rows=rows)
-    assert not plan.ok
-    assert plan.source == "leg"
+    assert plan.ok
+    assert plan.source == "fixed_fallback"
     assert plan.sample_count == 3
+    assert abs(plan.risk_pct - 0.5) < 1e-12
+    assert "回退固定风险0.5%" in plan.reason
     sized = PositionSizer(cfg).calc_open("bu2701", 3000, 2990, kelly_rows=rows)
-    assert sized.volume == 0
-    assert "正期望" in sized.reason
+    assert sized.volume > 0
 
 
 def test_dynamic_negative_reason_says_computed_not_filled() -> None:
-    """动态模式：负期望说明要写清是最近净平仓算的，不能写成「填的」。"""
+    """动态模式：负期望回退固定风险，说明要写清是最近净平仓算的，不能写成「填的」。"""
     cfg = _live_cfg({"enabled": True, "auto_from_ledger": True, "min_samples": 3})
     rows = [{"symbol": "bu2701", "net_pnl": -100}] * 2 + [{"symbol": "bu2701", "net_pnl": 100}]
     plan = plan_from_config(cfg, symbol="bu2701", closed_rows=rows)
-    assert not plan.ok
+    assert plan.ok
+    assert plan.source == "fixed_fallback"
     assert "bu2701最近3笔净平仓" in plan.reason
     assert "胜率33%" in plan.reason
+    assert "回退固定风险" in plan.reason
     assert "填的" not in plan.reason
 
 
 def test_manual_negative_reason_still_says_filled() -> None:
-    """手工模式：确实是你填的数，说明里保留「填的」和填写提示。"""
+    """手工模式：负期望也回退固定风险，说明里保留「填的」并写清回退。"""
     cfg = _live_cfg({"enabled": True, "auto_from_ledger": False, "win_rate_pct": 40, "payoff": 1})
     plan = plan_from_config(cfg)
-    assert not plan.ok
-    assert "填的胜率40%" in plan.reason
-    assert "不要填盈利因子" in plan.reason
+    assert plan.ok
+    assert plan.source == "fixed_fallback"
+    assert "手填胜率40%" in plan.reason
+    assert "回退固定风险" in plan.reason
 
 
 def test_status_text_says_manual_fields_do_not_apply_in_auto_mode() -> None:
@@ -234,7 +238,7 @@ def test_kelly_live_text_reports_the_leg_stats(monkeypatch, tmp_path) -> None:
     text = app._kelly_live_text_now()
     assert "当前 fu2611" in text
     assert "胜率 33%" in text
-    assert "负期望，停开" in text
+    assert "负期望，回退固定风险" in text
 
 
 def test_symbol_statistics_and_rolling_window_are_isolated() -> None:
@@ -248,6 +252,19 @@ def test_symbol_statistics_and_rolling_window_are_isolated() -> None:
     assert stats == {"sample_count": 2, "win_rate": 1.0, "payoff": 5.0, "flat_count": 0}
     corn = summarize_closed_rows(rows, "c2701", window=2)
     assert corn["sample_count"] == 1
+
+
+def test_product_match_merges_contracts_after_rollover() -> None:
+    """换月后仍按品种累计：fu2603 和 fu2701 的样本一起算。"""
+    rows = [
+        {"symbol": "fu2603", "net_pnl": 100.0},
+        {"symbol": "fu2701", "net_pnl": -50.0},
+    ]
+    merged = summarize_closed_rows(rows, "fu2701", match="product")
+    assert merged["sample_count"] == 2
+    assert merged["win_rate"] == 0.5
+    exact = summarize_closed_rows(rows, "fu2701", match="symbol")
+    assert exact["sample_count"] == 1
 
 
 def test_segments_of_one_close_count_as_one_sample() -> None:

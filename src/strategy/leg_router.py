@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import copy
 from typing import Any
 
 from loguru import logger
@@ -68,6 +67,9 @@ class LegStrategyRouter:
     def on_filled(self, symbol: str, *args: Any, **kwargs: Any) -> Any:
         return self.strategy_for(symbol).on_filled(symbol, *args, **kwargs)
 
+    def adopt_position(self, symbol: str, *args: Any, **kwargs: Any) -> Any:
+        return self.strategy_for(symbol).adopt_position(symbol, *args, **kwargs)
+
     def on_trade_closed(self, symbol: str, *args: Any, **kwargs: Any) -> Any:
         """平仓后的进化/统计跟着这条腿走；腿不支持就静默跳过。"""
         callback = getattr(self.strategy_for(symbol), "on_trade_closed", None)
@@ -124,11 +126,15 @@ def _share_state(strategies: list[Any]) -> None:
 def create_leg_router(cfg: dict[str, Any], fallback: Any) -> Any:
     """按 strategy.legs 建实盘腿路由；腿不足两条或建不起来时退回原策略。"""
     try:
-        from src.backtest.portfolio import parse_legs
         from src.strategy.factory import create_strategy
+        from src.strategy.leg_config import cfg_for_leg, parse_legs
 
+        strategy_box = cfg.get("strategy") if isinstance(cfg.get("strategy"), dict) else {}
+        raw_legs = strategy_box.get("legs")
+        explicit_legs = isinstance(raw_legs, list) and len(raw_legs) >= 2
         legs = parse_legs(cfg)
         if len(legs) <= 1:
+            logger.info("策略腿不足两条，继续使用全局引擎")
             return fallback
         built: dict[str, Any] = {}
         cfgs: dict[str, dict[str, Any]] = {}
@@ -136,21 +142,25 @@ def create_leg_router(cfg: dict[str, Any], fallback: Any) -> Any:
             symbol = str(leg.get("symbol") or "").strip()
             if not symbol:
                 continue
-            leg_cfg = copy.deepcopy(cfg)
-            box = leg_cfg.setdefault("strategy", {})
-            box["engine"] = leg.get("engine") or box.get("engine")
-            box["timeframe"] = leg.get("timeframe") or box.get("timeframe")
-            box["trail_timeframe"] = leg.get("trail_timeframe") or box.get("trail_timeframe")
-            box["symbols"] = [symbol]
-            box.pop("legs", None)
+            leg_cfg = cfg_for_leg(cfg, leg, symbol=symbol)
             built[symbol] = create_strategy(leg_cfg)
             cfgs[symbol] = leg_cfg
         if len(built) <= 1:
+            logger.info("策略腿创建后不足两条，继续使用全局引擎")
             return fallback
         strategies = list(built.values())
         _share_state(strategies)
         router = LegStrategyRouter(built, list(built), cfgs)
-        logger.info("实盘策略腿已启用：{}", router.leg_summary())
+        if explicit_legs:
+            logger.info("按 strategy.legs 启用实盘策略腿：{}", router.leg_summary())
+        else:
+            logger.warning(
+                "未配置 strategy.legs，{} 个品种按全局引擎 {} / {} 回退：{}",
+                len(built),
+                strategy_box.get("engine"),
+                strategy_box.get("timeframe"),
+                router.leg_summary(),
+            )
         return router
     except Exception as exc:  # noqa: BLE001
         # 建腿失败不能把实盘带崩：退回全局引擎，按单策略继续跑。
