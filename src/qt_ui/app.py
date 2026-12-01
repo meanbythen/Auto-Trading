@@ -30,7 +30,17 @@ from src.version import __version__
 NAV_GROUPS: NavGroups = [
     ("监控", [("run", "运行"), ("account_analysis", "账户分析")]),
     ("交易", [("desk", "交易台"), ("accounts", "交易账号"), ("config", "交易配置"), ("rule_editor", "策略编辑器")]),
-    ("研究", [("research", "策略研究")]),
+    (
+        "策略研究",
+        [
+            ("research_backtest", "历史回测"),
+            ("research_cross", "交叉测试"),
+            ("research_optimize", "策略优化"),
+            ("research_review", "复盘"),
+            ("research_factor", "因子挖掘"),
+            ("research_governance", "研究治理"),
+        ],
+    ),
     ("数据", [("data", "数据管理")]),
 ]
 
@@ -41,7 +51,12 @@ PAGE_META: dict[str, tuple[str, str]] = {
     "accounts": ("交易账号", "仿真/真实账户与 CTP 登录"),
     "config": ("交易配置", "组合级设置与每条策略腿的模块化配置"),
     "rule_editor": ("策略编辑器", "自定义规则 YAML 的编辑与校验"),
-    "research": ("策略研究", "回测、交叉测试、优化、复盘与因子挖掘"),
+    "research_backtest": ("历史回测", "单品种/换月回测，报告写 data/backtest_last.json"),
+    "research_cross": ("交叉测试", "策略 × 合约 × 周期组合测试与优选"),
+    "research_optimize": ("策略优化", "网格搜索训练/检验分段，只出报告不自动写配置"),
+    "research_review": ("复盘", "用当天真实行情检验策略并保存基线"),
+    "research_factor": ("因子挖掘", "扫因子、识别市场状态并写入候选池"),
+    "research_governance": ("研究治理", "假设登记、追踪链、决策变更与再认证体检"),
     "data": ("数据管理", "K线、tick 与同花顺读图"),
 }
 
@@ -52,6 +67,9 @@ class MainWindow(QMainWindow):
     def __init__(self, context: AppContext | None = None) -> None:
         super().__init__()
         self.context = context or AppContext()
+        from src.qt_ui.widgets.wheel_guard import install_wheel_guard
+
+        install_wheel_guard()
         self.setWindowTitle(f"Auto-Trading {__version__} · 期货自动交易台")
         self.resize(1440, 900)
         self.setMinimumSize(1180, 760)
@@ -140,7 +158,11 @@ class MainWindow(QMainWindow):
         from src.qt_ui.pages.credentials_page import CredentialsPage
         from src.qt_ui.pages.data_page import DataPage
         from src.qt_ui.pages.desk_page import DeskPage
-        from src.qt_ui.pages.research_page import ResearchPage
+        from src.qt_ui.pages.research_cross_page import CrossTestPage
+        from src.qt_ui.pages.research_factor_page import FactorMiningPage
+        from src.qt_ui.pages.research_governance_page import GovernancePage
+        from src.qt_ui.pages.research_page import ResearchBacktestPage, ResearchOptimizePage
+        from src.qt_ui.pages.research_review_page import ReviewPage
         from src.qt_ui.pages.rule_editor_page import RuleEditorPage
         from src.qt_ui.pages.run_page import RunPage
 
@@ -150,7 +172,12 @@ class MainWindow(QMainWindow):
         _add("accounts", lambda: CredentialsPage(self.context), "交易账号")
         _add("config", lambda: ConfigPage(self.context, self), "交易配置")
         _add("rule_editor", lambda: RuleEditorPage(), "策略编辑器")
-        _add("research", lambda: ResearchPage(self.context), "策略研究")
+        _add("research_backtest", lambda: ResearchBacktestPage(self.context), "历史回测")
+        _add("research_cross", lambda: CrossTestPage(self.context), "交叉测试")
+        _add("research_optimize", lambda: ResearchOptimizePage(self.context), "策略优化")
+        _add("research_review", lambda: ReviewPage(self.context), "复盘")
+        _add("research_factor", lambda: FactorMiningPage(self.context), "因子挖掘")
+        _add("research_governance", lambda: GovernancePage(self.context), "研究治理")
         _add("data", lambda: DataPage(self.context), "数据管理")
 
     def _build_status_bar(self) -> None:

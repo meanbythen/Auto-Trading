@@ -80,7 +80,12 @@ def test_main_window_shell_and_config_page(qapp, tmp_path) -> None:
         "accounts",
         "config",
         "rule_editor",
-        "research",
+        "research_backtest",
+        "research_cross",
+        "research_optimize",
+        "research_review",
+        "research_factor",
+        "research_governance",
         "data",
     }
     assert window.sidebar.keys() == [
@@ -90,12 +95,67 @@ def test_main_window_shell_and_config_page(qapp, tmp_path) -> None:
         "accounts",
         "config",
         "rule_editor",
-        "research",
+        "research_backtest",
+        "research_cross",
+        "research_optimize",
+        "research_review",
+        "research_factor",
+        "research_governance",
         "data",
     ]
 
+    # 策略研究拆成六个独立页，不能退回占位页或混排页签。
+    assert [
+        type(window._pages[key]).__name__
+        for key in (
+            "research_backtest",
+            "research_cross",
+            "research_optimize",
+            "research_review",
+            "research_factor",
+            "research_governance",
+        )
+    ] == [
+        "ResearchBacktestPage",
+        "CrossTestPage",
+        "ResearchOptimizePage",
+        "ReviewPage",
+        "FactorMiningPage",
+        "GovernancePage",
+    ]
+    for key in (
+        "research_backtest",
+        "research_cross",
+        "research_optimize",
+        "research_review",
+        "research_factor",
+        "research_governance",
+    ):
+        window.navigate(key)
+        qapp.processEvents()
+
+    cross = window._pages["research_cross"]
+    assert cross.symbol_list.count() >= 1
+    assert cross.engine_list.count() >= 1
+    assert cross.period_list.count() >= 1
+    assert cross._date_range() == ("", "")
+
+    review = window._pages["research_review"]
+    values = review._read_form()
+    assert values is not None and values["symbol"] == "fu2701"
+
+    factor = window._pages["research_factor"]
+    assert factor._target_symbols() == ["fu2701"]
+
+    governance = window._pages["research_governance"]
+    governance.hyp_title.setText("冒烟假设")
+    governance.hyp_statement.setText("验证治理页能登记")
+    governance._register_hypothesis()
+    assert "已登记" in governance.hyp_status.text()
+    assert "冒烟假设" in governance.hyp_output.toPlainText()
+
     # 左侧是可折叠的树：收起分组后子项隐藏，从菜单导航过去会自动展开。
-    assert window.sidebar.group_names() == ["监控", "交易", "研究", "数据"]
+    assert window.sidebar.group_names() == ["监控", "交易", "策略研究", "数据"]
     window.sidebar.set_group_open("交易", False)
     qapp.processEvents()
     assert not window.sidebar.is_group_open("交易")
@@ -266,4 +326,67 @@ def test_click_second_leg_header_selects_it(qapp, tmp_path) -> None:
     assert "fu2703" in page.param_panel.title.text()
     assert page.param_panel.form.values()["stop_atr_mult"] == 2.0
     page.close()
+    qapp.processEvents()
+
+
+def test_wheel_guard_scrolls_page_not_setting(qapp) -> None:
+    """设置项上的滚轮不改变选中/数值，只滚外层页面。"""
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import (
+        QApplication,
+        QComboBox,
+        QLabel,
+        QScrollArea,
+        QSpinBox,
+        QVBoxLayout,
+        QWidget,
+    )
+
+    from src.qt_ui.widgets.wheel_guard import install_wheel_guard
+
+    install_wheel_guard()
+    area = QScrollArea()
+    area.resize(260, 140)
+    content = QWidget()
+    layout = QVBoxLayout(content)
+    combo = QComboBox()
+    combo.addItems(["a", "b", "c"])
+    layout.addWidget(combo)
+    spin = QSpinBox()
+    spin.setRange(0, 100)
+    spin.setValue(5)
+    layout.addWidget(spin)
+    for _ in range(20):
+        layout.addWidget(QLabel("行"))
+    area.setWidget(content)
+    area.show()
+    qapp.processEvents()
+
+    bar = area.verticalScrollBar()
+
+    def wheel_over(widget) -> None:
+        event = QWheelEvent(
+            QPointF(5, 5),
+            QPointF(5, 5),
+            QPoint(0, 0),
+            QPoint(0, -120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(widget, event)
+        qapp.processEvents()
+
+    bar.setValue(0)
+    wheel_over(combo)
+    assert combo.currentIndex() == 0
+    assert bar.value() > 0
+
+    bar.setValue(0)
+    wheel_over(spin)
+    assert spin.value() == 5
+    assert bar.value() > 0
+    area.close()
     qapp.processEvents()

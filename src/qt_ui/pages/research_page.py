@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -379,31 +378,32 @@ class OptimizePanel(QWidget):
         self.run_btn.setEnabled(True)
 
 
-class ResearchPage(QWidget):
-    """研究页：回测与优化。复盘、因子与治理仍在旧界面。"""
+class ResearchBacktestPage(QWidget):
+    """历史回测独立页；原「策略研究」二级页签拆开。"""
 
     def __init__(self, context: AppContext, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.context = context
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 14, 22, 14)
         layout.setSpacing(10)
-        self.tabs = QTabWidget()
-        self.backtest = BacktestPanel(context)
-        self.optimize = OptimizePanel(context)
-        self.tabs.addTab(self.backtest, "历史回测")
-        self.tabs.addTab(self.optimize, "策略优化")
-        self.tabs.addTab(self._legacy_tab(), "复盘 / 因子 / 治理")
-        layout.addWidget(self.tabs, 1)
-
-    def _legacy_tab(self) -> QWidget:
-        from src.qt_ui.pages.placeholder import PlaceholderPage
-
-        return PlaceholderPage(
-            "复盘 / 因子 / 治理",
-            "交叉测试、收盘复盘、因子挖掘和研究治理仍可先用旧界面；回测与优化已可在 Qt 页完成。",
-        )
+        self.panel = BacktestPanel(context)
+        layout.addWidget(self.panel, 1)
 
     def on_show(self) -> None:
-        self.backtest.on_show()
-        self.optimize.on_show()
+        self.panel.on_show()
+
+
+class ResearchOptimizePage(QWidget):
+    """策略优化独立页。"""
+
+    def __init__(self, context: AppContext, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 14, 22, 14)
+        layout.setSpacing(10)
+        self.panel = OptimizePanel(context)
+        layout.addWidget(self.panel, 1)
+
+    def on_show(self) -> None:
+        self.panel.on_show()
+
