@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+from loguru import logger
 from PySide6.QtCore import QDateTime, Qt, QTimer
 from PySide6.QtGui import QAction, QCloseEvent
 from PySide6.QtWidgets import (
@@ -314,6 +315,12 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt 命名
         self.context.closing = True
+        try:
+            saver = getattr(self._pages.get("config"), "save_if_dirty", None)
+            if callable(saver):
+                saver()
+        except Exception as exc:  # noqa: BLE001 - 关窗口前尽力保存
+            logger.exception("关闭前保存配置失败: {}", exc)
         try:
             if self.context.running:
                 self.context.stop_bot(wait=False)

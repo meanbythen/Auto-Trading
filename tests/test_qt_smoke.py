@@ -134,6 +134,38 @@ def test_main_window_shell_and_config_page(qapp, tmp_path) -> None:
     assert run_page.toggle_btn.text() == "启动常驻"
     assert run_page.toggle_btn.objectName() == "Primary"
 
+    # 状态卡颜色：运行中/已连接绿色，未连接红色；持仓多红空绿。
+    run_page._refresh_run_card({}, True)
+    assert "#30D158" in run_page._cards["run"][0].styleSheet()
+    run_page._refresh_channel_card(
+        {"trade": {"executor": "ctp"}},
+        {"ctp_ready": True, "ctp_user": "10001", "dry_run": False},
+        True,
+    )
+    assert "#30D158" in run_page._cards["channel"][0].styleSheet()
+    run_page._refresh_channel_card(
+        {"trade": {"executor": "ctp"}},
+        {"ctp_ready": False, "ctp_error": "登录失败", "dry_run": False},
+        True,
+    )
+    assert "#FF453A" in run_page._cards["channel"][0].styleSheet()
+    long_html = run_page._position_detail(
+        [{"symbol": "fu2701", "side": "long", "volume": 1, "entry_price": 2500}]
+    )
+    short_html = run_page._position_detail(
+        [{"symbol": "fu2701", "side": "short", "volume": 1, "entry_price": 2500}]
+    )
+    assert "#FF453A" in long_html and "多" in long_html
+    assert "#30D158" in short_html and "空" in short_html
+
+    # 腿周期改完切页会自动落盘，运行页按新周期显示。
+    card.timeframe.setCurrentText("5分钟")
+    assert page._dirty
+    window.navigate("run")
+    qapp.processEvents()
+    assert not page._dirty
+    assert run_page._cards["cycle"][0].text() == "5分"
+
     # 其余页面都应已迁移成真实页面（占位页只在初始化失败时兜底）。
     from src.qt_ui.pages.desk_page import DeskPage
     from src.qt_ui.pages.placeholder import PlaceholderPage

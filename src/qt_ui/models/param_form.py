@@ -9,7 +9,7 @@ import copy
 import json
 from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -51,6 +51,8 @@ def _deep_merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
 
 class ParamForm(QWidget):
     """一组策略参数的编辑控件；load() 重建，values() 收集。"""
+
+    changed = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -112,7 +114,20 @@ class ParamForm(QWidget):
                 continue
             widget = self._make_widget(path, value)
             self._widgets[path] = widget
+            self._connect_changed(widget)
             form.addRow(_label(path), widget)
+
+    def _connect_changed(self, widget: QWidget) -> None:
+        if isinstance(widget, QComboBox):
+            widget.currentIndexChanged.connect(self.changed)
+        elif isinstance(widget, QDoubleSpinBox):
+            widget.valueChanged.connect(self.changed)
+        elif isinstance(widget, QSpinBox):
+            widget.valueChanged.connect(self.changed)
+        elif isinstance(widget, QCheckBox):
+            widget.toggled.connect(self.changed)
+        elif isinstance(widget, QLineEdit):
+            widget.textEdited.connect(self.changed)
 
     def _make_widget(self, path: tuple[str, ...], value: Any) -> QWidget:
         key = path[-1]

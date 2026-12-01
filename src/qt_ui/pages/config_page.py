@@ -42,6 +42,7 @@ from src.strategy.leg_config import LEG_MODULE_NAMES, LEG_PARAMS_VERSION, parse_
 
 class BaseModule(QFrame):
     removed = Signal(str)
+    changed = Signal()
 
     title = "模块"
 
@@ -66,6 +67,19 @@ class BaseModule(QFrame):
         self.body = QVBoxLayout()
         self.body.setSpacing(4)
         outer.addLayout(self.body)
+
+    def _connect_changed(self, widget: QWidget) -> None:
+        """子控件一改就叫醒页面，保存提示才能跟上。"""
+        if isinstance(widget, QComboBox):
+            widget.currentIndexChanged.connect(self.changed)
+        elif isinstance(widget, QDoubleSpinBox):
+            widget.valueChanged.connect(self.changed)
+        elif isinstance(widget, QSpinBox):
+            widget.valueChanged.connect(self.changed)
+        elif isinstance(widget, QCheckBox):
+            widget.toggled.connect(self.changed)
+        elif isinstance(widget, QLineEdit):
+            widget.textEdited.connect(self.changed)
 
     def collect(self) -> dict[str, Any]:
         raise NotImplementedError
@@ -101,6 +115,14 @@ class RiskModule(BaseModule):
         self.fixed_volume.setValue(int(base.get("fixed_volume") or 1))
         form.add("固定手数", self.fixed_volume)
         self.body.addWidget(form)
+        for widget in (
+            self.mode,
+            self.risk_pct,
+            self.margin_pct,
+            self.min_volume,
+            self.fixed_volume,
+        ):
+            self._connect_changed(widget)
 
     @staticmethod
     def _double(value: Any, default: float) -> QDoubleSpinBox:
@@ -168,6 +190,15 @@ class StopModule(BaseModule):
         self.sar_step.setValue(float(generic.get("sar_af_step") or 0.02))
         form.add("SAR步长", self.sar_step)
         self.body.addWidget(form)
+        for widget in (
+            self.stop_mode,
+            self.kind,
+            self.lookback,
+            self.atr_period,
+            self.atr_mult,
+            self.sar_step,
+        ):
+            self._connect_changed(widget)
 
     def collect(self) -> dict[str, Any]:
         return {
@@ -199,6 +230,8 @@ class FlattenModule(BaseModule):
         self.at_close.setChecked(bool(base.get("flatten_at_close")))
         form.add("收盘清仓", self.at_close)
         self.body.addWidget(form)
+        self._connect_changed(self.times)
+        self._connect_changed(self.at_close)
 
     def collect(self) -> dict[str, Any]:
         from src.qt_ui.models.config_model import text_to_clocks
@@ -261,6 +294,10 @@ class LegCard(CollapsibleCard):
         self.trail_timeframe = _period_combo(str(leg.get("trail_timeframe") or leg.get("timeframe") or "15"))
         form.add("止损周期", self.trail_timeframe)
         self.content_layout.addWidget(form)
+        self.symbol.textEdited.connect(lambda _text: self.page.mark_dirty())
+        self.engine.currentIndexChanged.connect(lambda _index: self.page.mark_dirty())
+        self.timeframe.currentTextChanged.connect(lambda _text: self.page.mark_dirty())
+        self.trail_timeframe.currentTextChanged.connect(lambda _text: self.page.mark_dirty())
 
         module_bar = QHBoxLayout()
         module_bar.setSpacing(8)
@@ -318,6 +355,7 @@ class LegCard(CollapsibleCard):
         else:
             return None
         widget.removed.connect(self.remove_module)
+        widget.changed.connect(self.page.mark_dirty)
         self._modules[key] = widget
         self.modules_layout.addWidget(widget)
         if refresh:
@@ -326,12 +364,14 @@ class LegCard(CollapsibleCard):
 
     def add_module(self, key: str) -> None:
         self._add_module_widget(key, {})
+        self.page.mark_dirty()
 
     def remove_module(self, key: str) -> None:
         widget = self._modules.pop(key, None)
         if widget is not None:
             widget.setParent(None)
             widget.deleteLater()
+        self.page.mark_dirty()
 
     def module_values(self) -> dict[str, Any]:
         return {key: widget.collect() for key, widget in self._modules.items()}
@@ -413,6 +453,7 @@ class ConfigPage(QWidget):
         self.active: LegCard | None = None
         self._cards: list[LegCard] = []
         self._combo_widgets: dict[str, QWidget] = {}
+        self._dirty = False
         self._build_ui()
         self.reload()
 
@@ -423,7 +464,7 @@ class ConfigPage(QWidget):
         root.setSpacing(10)
 
         bar = QHBoxLayout()
-        self.status = QLabel("修改后点「保存配置」写回 config.yaml")
+        self.status = QLabel("修改后点「保存配置」写回 config.yaml；切到其他页会自动保存")
         self.status.setObjectName("CardNote")
         bar.addWidget(self.status, 1)
         reload_btn = QPushButton("重新载入")
@@ -432,7 +473,7 @@ class ConfigPage(QWidget):
         bar.addWidget(reload_btn)
         save_btn = QPushButton("保存配置")
         save_btn.setObjectName("Primary")
-        save_btn.clicked.connect(self.save)
+        save_btn.clicked.connect(lambda: self.save())
         bar.addWidget(save_btn)
         root.addLayout(bar)
 
@@ -452,10 +493,14 @@ class ConfigPage(QWidget):
         title = QLabel("策略腿")
         title.setObjectName("CardTitle")
         legs_head.addWidget(title)
-        note = QLabel("1 条=单品种，2 条及以上自动多品种")
+        note = QLabel("1 条=单品种，2 条及以上自动多品种；改完点保存，切页也会自动保存")
         note.setObjectName("CardNote")
         legs_head.addWidget(note)
         legs_head.addStretch(1)
+        save_legs = QPushButton("保存策略腿")
+        save_legs.setObjectName("Primary")
+        save_legs.clicked.connect(lambda: self.save())
+        legs_head.addWidget(save_legs)
         add_leg = QPushButton("＋ 添加一条腿")
         add_leg.setObjectName("Ghost")
         add_leg.clicked.connect(self._on_add_leg)
@@ -477,6 +522,7 @@ class ConfigPage(QWidget):
         right_layout.setContentsMargins(8, 0, 0, 0)
         right_layout.setSpacing(8)
         self.param_panel = ParamPanel()
+        self.param_panel.form.changed.connect(self.mark_dirty)
         right_layout.addWidget(self.param_panel)
         right_scroll.setWidget(right)
 
@@ -563,9 +609,20 @@ class ConfigPage(QWidget):
     # ---------- 数据 ----------
     def reload(self) -> None:
         self.context.reload()
+        self._dirty = False
+        self.status.setText("修改后点「保存配置」写回 config.yaml；切到其他页会自动保存")
+        self.status.setStyleSheet("")
         values = read_combo(self.context.cfg)
         self._fill_combo(values)
         self._rebuild_legs()
+
+    def mark_dirty(self) -> None:
+        """腿上任何控件改过就提示未保存；真正落盘在保存或切页时。"""
+        if self._dirty:
+            return
+        self._dirty = True
+        self.status.setText("有未保存修改：点「保存配置」写回；切到其他页会自动保存")
+        self.status.setStyleSheet("color: #FF9F0A;")
 
     def _fill_combo(self, values: dict[str, Any]) -> None:
         source = self._combo_widgets["source"]
@@ -700,6 +757,7 @@ class ConfigPage(QWidget):
         }
         card = self._append_card(leg, len(self._cards))
         self.select_leg(card)
+        self.mark_dirty()
 
     def remove_leg(self, card: LegCard) -> None:
         self._flush_active()
@@ -707,6 +765,7 @@ class ConfigPage(QWidget):
         self._cards.remove(card)
         card.setParent(None)
         card.deleteLater()
+        self.mark_dirty()
         for i, item in enumerate(self._cards):
             item.set_index(i)
         if not self._cards:
@@ -718,7 +777,7 @@ class ConfigPage(QWidget):
             self.select_leg(self._cards[min(index, len(self._cards) - 1)])
 
     # ---------- 保存 ----------
-    def save(self) -> None:
+    def save(self, *, auto: bool = False) -> None:
         self._flush_active()
         legs = [card.collect() for card in self._cards]
         problem = validate_legs(legs)
@@ -733,9 +792,28 @@ class ConfigPage(QWidget):
             self.status.setText(f"保存失败：{exc}")
             self.status.setStyleSheet("color: #FF453A;")
             return
-        self.status.setText("已保存到 config/config.yaml")
+        self._dirty = False
+        if self.context.running:
+            self.context.emit_log(
+                "配置已保存；常驻仍在用启动时的配置，停止后重新启动才会用新的策略腿周期"
+            )
+        if auto:
+            self.status.setText("离开页面已自动保存到 config/config.yaml")
+        else:
+            suffix = "；常驻运行中，停止后重新启动才会用新配置" if self.context.running else ""
+            self.status.setText(f"已保存到 config/config.yaml{suffix}")
         self.status.setStyleSheet("color: #30D158;")
-        self.reload()
+        if not auto:
+            self.reload()
+
+    def save_if_dirty(self) -> None:
+        """切页或关窗口时把没点的修改落盘，避免只改了控件没生效。"""
+        if self._dirty:
+            self.save(auto=True)
+
+    def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        self.save_if_dirty()
+        super().hideEvent(event)
 
     def on_show(self) -> None:
         if not self._cards:

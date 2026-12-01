@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.qt_ui.context import AppContext
+from src.qt_ui.theme import tokens
 from src.qt_ui.widgets.card import Card
 from src.qt_ui.widgets.dialogs import confirm, error, warn
 from src.strategy.factory import ENGINE_LABELS
@@ -196,6 +197,7 @@ class RunPage(QWidget):
     def _refresh_run_card(self, status: dict[str, Any], running: bool) -> None:
         value, detail = self._cards["run"]
         value.setText("运行中" if running else "待命")
+        self._set_value_color(value, tokens.OK if running else tokens.TEXT)
         now = QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss")
         if not running:
             detail.setText(f"尚未启动 · {now}")
@@ -221,7 +223,9 @@ class RunPage(QWidget):
             ctp_error=str(status.get("ctp_error") or ""),
         )
         lines = [item.strip() for item in text.splitlines() if item.strip()]
-        value.setText(lines[0] if lines else "-")
+        headline = lines[0] if lines else "-"
+        value.setText(headline)
+        self._set_value_color(value, self._channel_color(headline))
         detail.setText(" · ".join(lines[1:]))
 
     def _refresh_engine_card(self, cfg: dict[str, Any], status: dict[str, Any]) -> None:
@@ -248,6 +252,17 @@ class RunPage(QWidget):
             if label and label not in seen:
                 seen.append(label)
         value.setText(" / ".join(seen) if seen else "-")
+        running_legs = status.get("legs") or []
+        configured = [
+            str(item.get("timeframe") or "")
+            for item in ((cfg.get("strategy") or {}).get("legs") or [])
+            if isinstance(item, dict)
+        ]
+        if running_legs and configured:
+            running = [str(item.get("timeframe") or "") for item in running_legs]
+            if running != configured:
+                detail.setText("常驻仍用启动时的周期；停止后重新启动才会用新配置")
+                return
         detail.setText("按策略腿去重")
 
     def _refresh_symbols_card(self, cfg: dict[str, Any], status: dict[str, Any]) -> None:
@@ -283,21 +298,44 @@ class RunPage(QWidget):
             rows = [dict(item, symbol=key) for key, item in snapshot.items() if int(item.get("volume") or 0)]
         if not rows:
             value.setText("空仓")
+            self._set_value_color(value, tokens.TEXT)
             detail.setText("程序账没有未平仓持仓")
             return
         value.setText(f"{len(rows)} 个合约")
-        lines = []
+        self._set_value_color(value, tokens.TEXT)
+        detail.setText(self._position_detail(rows))
+
+    @staticmethod
+    def _position_detail(rows: list[dict[str, Any]]) -> str:
+        """持仓行按方向着色：多单红、空单绿；空仓和汇总保持普通颜色。"""
+        lines: list[str] = []
         for item in rows[:4]:
             side = "多" if str(item.get("side") or "").lower() in {"long", "buy", "多"} else "空"
-            lines.append(
+            color = tokens.DANGER if side == "多" else tokens.OK
+            text = (
                 f"{item.get('symbol') or '-'}  {side} {int(item.get('volume') or 0)} 手  "
                 f"均价 {float(item.get('entry_price') or 0):.2f}"
             )
+            lines.append(f'<span style="color:{color}">{text}</span>')
         if len(rows) > 4:
             lines.append(f"… 另有 {len(rows) - 4} 个合约")
-        detail.setText("\n".join(lines))
+        return "<br>".join(lines)
 
     # ---------- 工具 ----------
+    @staticmethod
+    def _set_value_color(label: QLabel, color: str) -> None:
+        label.setStyleSheet(f"font-size: 14pt; color: {color};")
+
+    @staticmethod
+    def _channel_color(headline: str) -> str:
+        """通道正常绿灯，未连接/失败红灯，其余保持普通文字色。"""
+        text = str(headline or "")
+        if any(word in text for word in ("已连接", "已登录", "已就绪")):
+            return tokens.OK
+        if any(word in text for word in ("未连接", "未挂机", "失败", "错误", "断开")):
+            return tokens.DANGER
+        return tokens.TEXT
+
     @staticmethod
     def _repolish(widget: QWidget) -> None:
         widget.style().unpolish(widget)
