@@ -31,11 +31,10 @@ class TradeIntent:
     already_sent_this_bar: bool = False
     # 本根已平过仓（人工/策略）。所有引擎共用：等下一根已收盘K线，禁止立刻补仓。
     bar_consumed: bool = False
-    # 通道能力：柜台能查持仓/委托，才需要上线阶段、未完成委托和对账这几道闸门。
+    # 通道能力：柜台能查持仓/委托，才需要未完成委托和对账这几道闸门。
     can_query_positions: bool = False
     can_query_orders: bool = False
     confirms_fill: bool = False
-    stage_block: str = ""
     has_working_order: bool = False
     blocks_new_opens: bool = False
     books_note: str = ""
@@ -113,14 +112,6 @@ def _volume(intent: TradeIntent, _risk: Any) -> GateResult | None:
     return None
 
 
-def _stage(intent: TradeIntent, _risk: Any) -> GateResult | None:
-    # 上线阶段只拦新开仓。已经持有的仓必须能止损、反手和收盘清仓，
-    # 否则阶段没批下来时，旧仓在夜里没人管。
-    if intent.can_query_orders and intent.stage_block and _is_open(intent.side):
-        return GateResult(False, "order_blocked_stage", intent.stage_block)
-    return None
-
-
 def _working(intent: TradeIntent, _risk: Any) -> GateResult | None:
     if intent.can_query_orders and intent.has_working_order:
         return GateResult(False, "order_working", "上一笔还没有最终回报，先不报新单")
@@ -179,7 +170,6 @@ EARLY_RULES: tuple[Callable[[TradeIntent, Any], GateResult | None], ...] = (
 )
 SEND_RULES: tuple[Callable[[TradeIntent, Any], GateResult | None], ...] = (
     _volume,
-    _stage,
     _working,
     _books,
     _guardian,

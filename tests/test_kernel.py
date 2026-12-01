@@ -111,21 +111,20 @@ def test_pass_open_when_risk_allows() -> None:
     assert result.ok is True
 
 
-def test_stage_block_only_stops_new_opens() -> None:
-    """上线阶段未批准只拦新开仓；止损、反手和收盘清仓必须放行。"""
+def test_stage_is_advisory_only() -> None:
+    """上线阶段只提示，不再拦截策略开仓；止损和清仓照常放行。"""
 
     class _Risk:
         def allow(self, side: str, volume: int, symbol: str = "") -> tuple[bool, str]:
             return True, ""
 
-    blocked = TradeIntent(
+    opened = TradeIntent(
         symbol="bu2612",
         side="buy_open",
         volume=1,
         can_query_positions=True,
         can_query_orders=True,
         confirms_fill=True,
-        stage_block="策略尚未进入实盘阶段",
     )
     closing = TradeIntent(
         symbol="bu2612",
@@ -134,10 +133,9 @@ def test_stage_block_only_stops_new_opens() -> None:
         can_query_positions=True,
         can_query_orders=True,
         confirms_fill=True,
-        stage_block="策略尚未进入实盘阶段",
     )
 
-    assert run_pretrade_gates(blocked, _Risk()).code == "order_blocked_stage"
+    assert run_pretrade_gates(opened, _Risk()).ok is True
     assert run_pretrade_gates(closing, _Risk()).ok is True
 
 

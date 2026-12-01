@@ -379,6 +379,8 @@ class TradingBot(
         self.logged_in = False
         # CTP 登录失败后的下次重试时刻；None 表示可以立即尝试。
         self._ctp_retry_at: datetime | None = None
+        # 最近一次 CTP 连接/登录失败原因，供状态卡在未就绪时显示。
+        self._ctp_last_error = ""
         self._running = False  # GUI / 外部可调用 stop() 结束循环
         self._stopped = threading.Event()
         self._stop_requested_at: float | None = None
@@ -1836,21 +1838,37 @@ class TradingBot(
         except Exception as exc:  # noqa: BLE001
             logger.debug("策略健康检查跳过：{}", exc)
 
-    def sync_risk_limits(self, max_daily_loss: float | None = None) -> None:
+    def sync_risk_limits(
+        self,
+        max_daily_loss: float | None = None,
+        min_order_interval_sec: int | None = None,
+        max_orders_per_day: int | None = None,
+    ) -> None:
         """
-        把配置页刚保存的日亏限额同步给运行中的风控。
+        把风控管理页刚保存的限额同步给运行中的风控。
 
         常驻机器人启动时就把限额固定下来了，之后改配置只改文件不改内存；
         不同步的话机器人会一直按旧限额熔断、界面按新限额删告警。
         """
+        risk_cfg = self.cfg.get("risk") or {}
         if max_daily_loss is None:
-            risk_cfg = self.cfg.get("risk") or {}
             try:
-                max_daily_loss = float(risk_cfg.get("max_daily_loss", self.risk.max_daily_loss))
+                max_daily_loss = float(
+                    risk_cfg.get("max_daily_loss", self.risk.max_daily_loss)
+                )
             except (TypeError, ValueError):
                 return
+        if min_order_interval_sec is None:
+            min_order_interval_sec = int(
+                risk_cfg.get("min_order_interval_sec", self.risk.min_order_interval_sec)
+            )
+        if max_orders_per_day is None:
+            max_orders_per_day = int(
+                risk_cfg.get("max_orders_per_day", self.risk.max_orders_per_day)
+            )
         self.cfg.setdefault("risk", {})["max_daily_loss"] = max_daily_loss
         self.risk.set_max_daily_loss(float(max_daily_loss))
+        self.risk.set_order_limits(min_order_interval_sec, max_orders_per_day)
 
     def _sizer_for(self, symbol: str | None) -> PositionSizer | None:
         """按合约取手数计算器；大小写不敏感，找不到退回主腿。"""
@@ -1971,6 +1989,8 @@ class TradingBot(
         sessions = list((cfg.get("schedule") or {}).get("trading_sessions") or [])
         contracts = (cfg.get("risk") or {}).get("contracts")
         limit = float((cfg.get("risk") or {}).get("max_daily_loss") or 0)
+        min_interval = (cfg.get("risk") or {}).get("min_order_interval_sec")
+        orders = (cfg.get("risk") or {}).get("max_orders_per_day")
         with self._trade_lock:
             self.scan_interval = interval
             self.cfg = cfg
@@ -1979,7 +1999,7 @@ class TradingBot(
                 self.cfg.setdefault("risk", {})["contracts"] = contracts
             self._refresh_leg_runtime(self.cfg)
             self._refresh_sessions()
-            self.sync_risk_limits(limit)
+            self.sync_risk_limits(limit, min_interval, orders)
             # 单笔最大手数改了要立刻生效；公共配置与当前券商档案取小，和启动时一致。
             ctp = (cfg.get("trade") or {}).get("ctp") or {}
             from src.trader.ctp_limits import effective_max_order_volume
@@ -2157,7 +2177,11 @@ class TradingBot(
             "ctp_ready": ready,
             "ctp_user": str(getattr(settings, "user_id", "") or ""),
             "ctp_kind": str(getattr(settings, "account_kind", "") or ""),
-            "ctp_error": str(getattr(session, "last_error", "") or ""),
+            "ctp_error": str(
+                getattr(session, "last_error", "")
+                or getattr(self, "_ctp_last_error", "")
+                or ""
+            ),
         }
 
     def status_snapshot(self) -> dict[str, Any]:

@@ -134,6 +134,11 @@ def run() -> dict[str, Any]:
         results.append(_fail("模拟登录", str(e)))
         return _finish(results, cfg)
 
+    # 自检用固定时间戳验证策略；下单链路的交易时段门看真实时钟，
+    # 会让同一份脚本在午休/夜盘外得出不同结果。这里只放开时段门，
+    # 风控、止损、清仓与成交同步仍走原逻辑。
+    bot._order_session_open = lambda *args, **kwargs: True
+
     # 3) K线 demo
     try:
         provider = KlineProvider(cfg)
@@ -150,7 +155,7 @@ def run() -> dict[str, Any]:
     try:
         st = DualMaStrategy(_ma_cfg(cfg))
         bars = _make_long_cross()
-        d = st.evaluate("c", bars, now=datetime(2026, 10, 13, 11, 55))
+        d = st.evaluate("c", bars, now=datetime(2026, 10, 13, 10, 0))
         if d.action == StrategyAction.BUY_OPEN and d.stop_price is not None:
             bot.strategy = st
             bot.risk = RiskGuardian.from_config(cfg)
@@ -173,10 +178,10 @@ def run() -> dict[str, Any]:
         rows = _make_long_cross().iloc[:-1].copy()
         extra = pd.DataFrame(
             [{"open": stop + 1, "high": stop + 1.2, "low": stop - 1, "close": stop - 0.4, "volume": 100}],
-            index=pd.DatetimeIndex([datetime(2026, 10, 13, 12, 0)]),
+            index=pd.DatetimeIndex([datetime(2026, 10, 13, 10, 15)]),
         )
         bars2 = pd.concat([rows, extra])
-        d2 = st.evaluate("c", bars2, now=datetime(2026, 10, 13, 12, 0))
+        d2 = st.evaluate("c", bars2, now=datetime(2026, 10, 13, 10, 15))
         if d2.action == StrategyAction.CLOSE:
             bot._execute(d2)
             if st.positions["c"].side == "flat":
@@ -193,7 +198,7 @@ def run() -> dict[str, Any]:
         st = DualMaStrategy(_ma_cfg(cfg))
         bot.strategy = st
         bot.risk = RiskGuardian.from_config(cfg)
-        d_sell = st.evaluate("bu", _make_short_cross(), now=datetime(2026, 10, 13, 11, 55))
+        d_sell = st.evaluate("bu", _make_short_cross(), now=datetime(2026, 10, 13, 10, 30))
         if d_sell.action != StrategyAction.SELL_OPEN:
             results.append(_fail("均线卖开", f"期望SELL_OPEN，实际={d_sell.action} {d_sell.reason}"))
         else:
@@ -213,7 +218,9 @@ def run() -> dict[str, Any]:
         st = DualMaStrategy(_ma_cfg(cfg))
         bot.strategy = st
         bot.risk = RiskGuardian.from_config(cfg)
-        d_buy = st.evaluate("c", _make_long_cross(), now=datetime(2026, 10, 13, 11, 55))
+        d_buy = st.evaluate("c", _make_long_cross(), now=datetime(2026, 10, 13, 10, 0))
+        bot._last_signal_bars = {}
+        bot._sent_bar = {}
         bot._execute(d_buy)
         d_day = st.evaluate("c", _make_long_cross(), now=datetime(2026, 10, 13, 14, 55))
         if d_day.action == StrategyAction.CLOSE:
@@ -242,7 +249,8 @@ def run() -> dict[str, Any]:
     try:
         bot2 = TradingBot(cfg)
         bot2.do_login()
-        bot2.force_scan_once()
+        bot2._order_session_open = lambda *args, **kwargs: True
+        bot2.scan_once(force=True)
         results.append(_ok("整机扫描一轮", "demo 扫描完成"))
     except Exception as e:  # noqa: BLE001
         results.append(_fail("整机扫描一轮", str(e)))

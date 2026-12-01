@@ -48,7 +48,6 @@ def text_to_clocks(text: str) -> list[str]:
 
 
 def read_combo(cfg: dict[str, Any]) -> dict[str, Any]:
-    risk = cfg.get("risk") or {}
     schedule = cfg.get("schedule") or {}
     strategy = cfg.get("strategy") or {}
     live = (cfg.get("live") or {}).get("multi_symbol") or {}
@@ -56,8 +55,6 @@ def read_combo(cfg: dict[str, Any]) -> dict[str, Any]:
     return {
         "source": str((cfg.get("data") or {}).get("source") or "akshare"),
         "scan_interval": int(schedule.get("scan_interval_sec") or live.get("scan_interval_sec") or 30),
-        "capital": float(risk.get("capital") or 1_000_000),
-        "max_daily_loss": float(risk.get("max_daily_loss") or 0),
         "sessions": sessions_to_text(schedule.get("trading_sessions")),
         "allow_live": bool(live.get("allow_live")),
         "stop_mode": str(strategy.get("stop_mode") or "close"),
@@ -81,10 +78,6 @@ def apply_combo(cfg: dict[str, Any], values: dict[str, Any]) -> None:
         sessions = text_to_sessions(str(values.get("sessions") or ""))
         if sessions:
             schedule["trading_sessions"] = sessions
-    risk = cfg.setdefault("risk", {})
-    if isinstance(risk, dict):
-        risk["capital"] = float(values.get("capital") or 0)
-        risk["max_daily_loss"] = float(values.get("max_daily_loss") or 0)
     live = cfg.setdefault("live", {})
     if isinstance(live, dict):
         multi = live.setdefault("multi_symbol", {})

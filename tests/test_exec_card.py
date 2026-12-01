@@ -40,3 +40,9 @@ def test_ctp_dry_run_does_not_pretend_connected() -> None:
     text = format_exec_card("ctp", running=True, dry_run=True, ctp_ready=False)
     assert "不连柜台" in text
     assert "已连接" not in text
+
+
+def test_ctp_starting_is_not_an_error() -> None:
+    """刚点启动、柜台还在认证时显示连接中，别吓成「未连接」。"""
+    text = format_exec_card("ctp", running=True, dry_run=False, ctp_ready=False)
+    assert text == "CTP 连接中\n正在登录柜台"

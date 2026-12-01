@@ -11,12 +11,14 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -345,8 +347,17 @@ class CredentialsPage(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 14, 22, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # 上线阶段卡加进来后整页变高，套滚动区，窗口矮时连接详情也能滚到。
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(22, 14, 22, 14)
+        layout.setSpacing(10)
 
         bar = Card(
             "账号",
@@ -382,7 +393,7 @@ class CredentialsPage(QWidget):
         row.addWidget(legacy)
         row.addStretch(1)
         bar.body().addLayout(row)
-        root.addWidget(bar)
+        layout.addWidget(bar)
 
         self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels(
@@ -400,11 +411,15 @@ class CredentialsPage(QWidget):
             "新增账号、改连接前置用上方按钮，点一行查看连接详情。",
         )
         table_card.body().addWidget(self.table)
-        root.addWidget(table_card, 2)
+        layout.addWidget(table_card, 2)
 
         self.detail = Card("连接详情", "密码与认证码只显示是否已保存")
         self._detail_form: FormGrid | None = None
-        root.addWidget(self.detail, 1)
+        layout.addWidget(self.detail, 1)
+        layout.addStretch(1)
+
+        scroll.setWidget(body)
+        root.addWidget(scroll, 1)
 
     def on_show(self) -> None:
         self.reload()

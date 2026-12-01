@@ -29,7 +29,7 @@ from src.version import __version__
 
 NAV_GROUPS: NavGroups = [
     ("监控", [("run", "运行"), ("account_analysis", "账户分析")]),
-    ("交易", [("desk", "交易台"), ("accounts", "交易账号"), ("config", "交易配置"), ("rule_editor", "策略编辑器")]),
+    ("交易", [("desk", "交易台"), ("accounts", "交易账号"), ("config", "交易配置"), ("risk_manage", "风控管理"), ("rule_editor", "策略编辑器")]),
     (
         "策略研究",
         [
@@ -42,14 +42,22 @@ NAV_GROUPS: NavGroups = [
         ],
     ),
     ("数据", [("data", "数据管理")]),
+    ("测试工具", [
+        ("test_go_live", "上线检查"),
+        ("sim_counter", "仿真柜台"),
+        ("test_once", "试跑一轮信号"),
+        ("test_order", "点击下单自检"),
+        ("test_full", "完整自检"),
+    ]),
 ]
 
 PAGE_META: dict[str, tuple[str, str]] = {
-    "run": ("运行", "启动、停止、单次扫描与运行日志"),
+    "run": ("运行", "启动、停止、暂停与运行日志"),
     "account_analysis": ("账户分析", "权益、程序/柜台持仓、委托、成交、资金与合约"),
     "desk": ("交易台", "状态、连接登录、行情订阅、5 行盘口与手工开平撤；明细在账户分析"),
     "accounts": ("交易账号", "仿真/真实账户与 CTP 登录"),
     "config": ("交易配置", "组合级设置与每条策略腿的模块化配置"),
+    "risk_manage": ("风控管理", "全局资金配额、日亏、凯利、动态减仓与下单频率"),
     "rule_editor": ("策略编辑器", "自定义规则 YAML 的编辑与校验"),
     "research_backtest": ("历史回测", "单品种/换月回测，报告写 data/backtest_last.json"),
     "research_cross": ("交叉测试", "策略 × 合约 × 周期组合测试与优选"),
@@ -58,6 +66,11 @@ PAGE_META: dict[str, tuple[str, str]] = {
     "research_factor": ("因子挖掘", "扫因子、识别市场状态并写入候选池"),
     "research_governance": ("研究治理", "假设登记、追踪链、决策变更与再认证体检"),
     "data": ("数据管理", "K线、tick 与同花顺读图"),
+    "sim_counter": ("仿真柜台", "本机柜台启停、报单场景、行情推送与柜台明细"),
+    "test_go_live": ("上线检查", "四阶段进度、华泰必测与上线前提示；只提示，不拦截策略开仓"),
+    "test_once": ("试跑一轮信号", "登录并只扫描一轮，跑完就停"),
+    "test_order": ("点击下单自检", "用常驻同一套点击验同花顺坐标与委托链路"),
+    "test_full": ("完整自检", "假K线跑通开平仓、止损、清仓与风控"),
 }
 
 LOG_MAX_BLOCKS = 4000
@@ -86,6 +99,12 @@ class MainWindow(QMainWindow):
         self._status_timer.timeout.connect(self._tick_status)
         self._status_timer.start(2000)
         self._tick_status()
+
+        # 登录时间自动启动放在主窗口：运行页隐藏后自己的计时器会停。
+        self._login_timer = QTimer(self)
+        self._login_timer.timeout.connect(self._check_login_time)
+        self._login_timer.start(20000)
+        self._check_login_time()
 
     # ---------- 外壳 ----------
     def _build_ui(self) -> None:
@@ -158,19 +177,26 @@ class MainWindow(QMainWindow):
         from src.qt_ui.pages.credentials_page import CredentialsPage
         from src.qt_ui.pages.data_page import DataPage
         from src.qt_ui.pages.desk_page import DeskPage
+        from src.qt_ui.pages.full_self_test_page import FullSelfTestPage
+        from src.qt_ui.pages.go_live_page import GoLivePage
+        from src.qt_ui.pages.order_simulator_page import OrderSimulatorPage
         from src.qt_ui.pages.research_cross_page import CrossTestPage
         from src.qt_ui.pages.research_factor_page import FactorMiningPage
         from src.qt_ui.pages.research_governance_page import GovernancePage
         from src.qt_ui.pages.research_page import ResearchBacktestPage, ResearchOptimizePage
         from src.qt_ui.pages.research_review_page import ReviewPage
+        from src.qt_ui.pages.risk_page import RiskPage
         from src.qt_ui.pages.rule_editor_page import RuleEditorPage
+        from src.qt_ui.pages.run_once_page import RunOncePage
         from src.qt_ui.pages.run_page import RunPage
+        from src.qt_ui.pages.sim_counter_page import SimCounterPage
 
         _add("run", lambda: RunPage(self.context), "运行")
         _add("account_analysis", lambda: AccountsPage(self.context), "账户分析")
         _add("desk", lambda: DeskPage(self.context), "交易台")
         _add("accounts", lambda: CredentialsPage(self.context), "交易账号")
         _add("config", lambda: ConfigPage(self.context, self), "交易配置")
+        _add("risk_manage", lambda: RiskPage(self.context, self), "风控管理")
         _add("rule_editor", lambda: RuleEditorPage(), "策略编辑器")
         _add("research_backtest", lambda: ResearchBacktestPage(self.context), "历史回测")
         _add("research_cross", lambda: CrossTestPage(self.context), "交叉测试")
@@ -179,6 +205,11 @@ class MainWindow(QMainWindow):
         _add("research_factor", lambda: FactorMiningPage(self.context), "因子挖掘")
         _add("research_governance", lambda: GovernancePage(self.context), "研究治理")
         _add("data", lambda: DataPage(self.context), "数据管理")
+        _add("sim_counter", lambda: SimCounterPage(self.context), "仿真柜台")
+        _add("test_once", lambda: RunOncePage(self.context), "试跑一轮信号")
+        _add("test_order", lambda: OrderSimulatorPage(self.context), "点击下单自检")
+        _add("test_full", lambda: FullSelfTestPage(self.context), "完整自检")
+        _add("test_go_live", lambda: GoLivePage(self.context), "上线检查")
 
     def _build_status_bar(self) -> None:
         bar = self.statusBar()
@@ -284,6 +315,12 @@ class MainWindow(QMainWindow):
     def current_page(self) -> QWidget | None:
         return self.stack.currentWidget()
 
+    def _check_login_time(self) -> None:
+        page = self._pages.get("run")
+        check = getattr(page, "maybe_start_at_login_time", None)
+        if callable(check):
+            check()
+
     # ---------- 菜单动作 ----------
     def _save_config(self) -> None:
         page = self.current_page()
@@ -343,9 +380,10 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt 命名
         self.context.closing = True
         try:
-            saver = getattr(self._pages.get("config"), "save_if_dirty", None)
-            if callable(saver):
-                saver()
+            for key in ("config", "risk_manage"):
+                saver = getattr(self._pages.get(key), "save_if_dirty", None)
+                if callable(saver):
+                    saver()
         except Exception as exc:  # noqa: BLE001 - 关窗口前尽力保存
             logger.exception("关闭前保存配置失败: {}", exc)
         try:
@@ -353,6 +391,19 @@ class MainWindow(QMainWindow):
                 self.context.stop_bot(wait=False)
         except Exception:  # noqa: BLE001
             pass
+        for page in self._pages.values():
+            shutdown_page = getattr(page, "shutdown", None)
+            if callable(shutdown_page):
+                try:
+                    shutdown_page()
+                except Exception as exc:  # noqa: BLE001 - 单页收尾失败不能拦住关窗
+                    logger.exception("关闭页面收尾失败: {}", exc)
+        try:
+            from src.ui.sim_counter import shutdown_owned_counter
+
+            shutdown_owned_counter(self.context)
+        except Exception as exc:  # noqa: BLE001 - 柜台回收失败不能拦住关窗
+            logger.exception("回收仿真柜台进程失败: {}", exc)
         self.context.detach_log_sink()
         event.accept()
 

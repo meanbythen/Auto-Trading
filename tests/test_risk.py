@@ -94,6 +94,13 @@ def test_crash_halt_is_not_overwritten_by_daily_loss() -> None:
     assert "未完成的下单记录" in g.halt_reason
 
 
+def test_order_limits_can_be_updated_while_running() -> None:
+    g = RiskGuardian(min_order_interval_sec=60, max_orders_per_day=20)
+    g.set_order_limits(15, 5)
+    assert g.min_order_interval_sec == 15
+    assert g.max_orders_per_day == 5
+
+
 def test_multiplier_does_not_treat_cu_as_corn() -> None:
     """cu 的字母里含有 c，手数计算必须用铜自己的乘数，不能用玉米。"""
     from src.risk.sizing import PositionSizer

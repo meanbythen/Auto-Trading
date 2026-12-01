@@ -417,6 +417,21 @@ def test_production_trader_blocks_oversized_order_before_counter(
         trader.shutdown()
 
 
+def test_strategy_order_volume_not_blocked_at_counter(counter: RunningCounter) -> None:
+    """策略路径手数已由仓位+风控决定，柜台发单层不再按本机上限拦截。"""
+    limited = settings()
+    limited.max_order_volume = 2
+    limited.desk_session = False
+    gate = CtpGateway(limited, SimCounterClient(port=counter.port))
+    trader = CtpTrader({"dry_run": False, "_project_root": str(ROOT)}, gate)
+    try:
+        assert trader.connect()[0]
+        opened = trader.place_order(ctp_order("fu2701", "buy_open", 3, 2500))
+        assert opened.ok, opened.message
+    finally:
+        trader.shutdown()
+
+
 def test_disconnect_scenario_is_visible_and_orders_recover(counter: RunningCounter) -> None:
     gate = gateway(counter)
     try:

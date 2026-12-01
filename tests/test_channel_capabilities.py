@@ -218,12 +218,11 @@ def test_unknown_executor_falls_back_to_sim_in_dry_run(tmp_path) -> None:
 
 
 def test_blind_channel_skips_broker_only_gates() -> None:
-    """柜台才需要的阶段/未完成委托/对账闸门，不会拦住只下单通道。"""
+    """柜台才需要的未完成委托/对账闸门，不会拦住只下单通道；上线阶段只提示不拦截。"""
     intent = TradeIntent(
         symbol="fu2701",
         side="buy_open",
         volume=1,
-        stage_block="策略尚未进入实盘阶段",
         has_working_order=True,
         blocks_new_opens=True,
     )
@@ -236,6 +235,5 @@ def test_blind_channel_skips_broker_only_gates() -> None:
         can_query_positions=True,
         can_query_orders=True,
         confirms_fill=True,
-        stage_block="策略尚未进入实盘阶段",
     )
-    assert run_pretrade_gates(broker, _Risk()).code == "order_blocked_stage"
+    assert run_pretrade_gates(broker, _Risk()).ok is True

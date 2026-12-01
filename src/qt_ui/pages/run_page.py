@@ -1,11 +1,14 @@
-"""运行页：启停常驻、单次扫描、暂停发单与运行状态卡。"""
+"""运行页：启停常驻、暂停发单与运行状态卡。
+
+单次扫描（旧版「试跑一轮」）已移到左侧「测试工具 → 试跑一轮信号」。
+"""
 
 from __future__ import annotations
 
 from datetime import datetime
 from typing import Any
 
-from PySide6.QtCore import QDateTime, QTimer
+from PySide6.QtCore import QDateTime, Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QGridLayout,
@@ -17,11 +20,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.data.quote_check import source_label
 from src.qt_ui.context import AppContext
 from src.qt_ui.theme import tokens
 from src.qt_ui.widgets.card import Card
 from src.qt_ui.widgets.dialogs import confirm, error, warn
-from src.strategy.factory import ENGINE_LABELS
+from src.strategy.factory import ENGINE_LABELS, engine_label
 from src.ui.app_common import format_exec_card
 
 LOG_MAX_BLOCKS = 4000
@@ -30,8 +34,8 @@ STATUS_CARDS: tuple[tuple[str, str], ...] = (
     ("run", "运行状态"),
     ("channel", "执行通道"),
     ("engine", "策略引擎"),
-    ("cycle", "信号周期"),
-    ("symbols", "关注品种"),
+    ("account", "当前账户"),
+    ("risk", "风控管理"),
     ("positions", "程序持仓"),
 )
 
@@ -58,6 +62,7 @@ class RunPage(QWidget):
         super().__init__(parent)
         self.context = context
         self._cards: dict[str, tuple[QLabel, QLabel]] = {}
+        self._login_fired: set[str] = set()
         self._build_ui()
         self.context.bridge.log_line.connect(self._append_log)
         self._timer = QTimer(self)
@@ -72,6 +77,8 @@ class RunPage(QWidget):
 
         root.addWidget(self._build_controls())
         root.addLayout(self._build_status_cards())
+        self.notice_card = self._build_notice_card()
+        root.addWidget(self.notice_card)
         root.addWidget(self._build_log_card(), 1)
 
     def _build_controls(self) -> Card:
@@ -83,24 +90,28 @@ class RunPage(QWidget):
         self.toggle_btn.clicked.connect(self._on_toggle)
         row.addWidget(self.toggle_btn)
 
-        self.once_btn = QPushButton("单次扫描")
-        self.once_btn.setObjectName("Ghost")
-        self.once_btn.clicked.connect(self.scan_once)
-        row.addWidget(self.once_btn)
-
-        self.pause_btn = QCheckBox("只停发单，不停扫描")
-        self.pause_btn.toggled.connect(self._on_pause)
+        # 旧版「暂停报单」：只停开新仓，扫描和止损/清仓照常；放在启动按钮旁边。
+        self.pause_btn = QPushButton("暂停报单")
+        self.pause_btn.setObjectName("Ghost")
+        self.pause_btn.setToolTip("扫描继续，只停开新仓；止损和收盘清仓仍会发")
+        self.pause_btn.setEnabled(False)
+        self.pause_btn.clicked.connect(self._on_pause_orders)
         row.addWidget(self.pause_btn)
-
         row.addStretch(1)
-        self.state_label = QLabel("待命")
-        self.state_label.setObjectName("TagMuted")
-        row.addWidget(self.state_label)
         card.body().addLayout(row)
-        self.config_hint = QLabel("")
-        self.config_hint.setObjectName("CardNote")
-        self.config_hint.setWordWrap(True)
-        card.body().addWidget(self.config_hint)
+
+        dry_row = QHBoxLayout()
+        dry_row.setSpacing(8)
+        self.dry_run_check = QCheckBox("模拟模式 dry_run（只算不下单）")
+        self.dry_run_check.setChecked(bool(self.context.cfg.get("dry_run", True)))
+        self.dry_run_check.setToolTip("勾选：不连柜台、不发真单；取消：实盘会真发单")
+        self.dry_run_check.setStyleSheet("font-weight: 600;")
+        self.dry_run_check.toggled.connect(self._on_dry_run_toggled)
+        dry_row.addWidget(self.dry_run_check)
+        self.dry_run_hint = QLabel("")
+        self.dry_run_hint.setWordWrap(True)
+        dry_row.addWidget(self.dry_run_hint, 1)
+        card.body().addLayout(dry_row)
         return card
 
     def _build_status_cards(self) -> QGridLayout:
@@ -111,18 +122,58 @@ class RunPage(QWidget):
             card = Card(title)
             value = QLabel("-")
             value.setObjectName("MetricValue")
-            value.setStyleSheet("font-size: 14pt;")
             detail = QLabel("")
             detail.setObjectName("CardNote")
             detail.setWordWrap(True)
-            card.body().addWidget(value)
+            if key == "engine":
+                # 汇总只做小字提示，卡片主体留给每条腿的「合约·策略·周期」。
+                value.setStyleSheet(f"font-size: 9pt; color: {tokens.TEXT_MUTED};")
+                card.body().addWidget(value)
+                self.engine_legs_box = QWidget()
+                self.engine_legs_layout = QVBoxLayout(self.engine_legs_box)
+                self.engine_legs_layout.setContentsMargins(0, 0, 0, 0)
+                self.engine_legs_layout.setSpacing(2)
+                self._engine_leg_labels: list[QLabel] = []
+                self._engine_signature: Any = None
+                card.body().addWidget(self.engine_legs_box)
+            else:
+                value.setStyleSheet("font-size: 14pt;")
+                card.body().addWidget(value)
+                if key == "channel":
+                    # 数据源健康与 CTP 主状态同级，沿用同一个 MetricValue 字体。
+                    self.channel_data_label = QLabel("")
+                    self.channel_data_label.setObjectName("MetricValue")
+                    self.channel_data_label.setWordWrap(True)
+                    self.channel_data_label.setStyleSheet(
+                        f"font-size: 14pt; color: {tokens.TEXT_MUTED};"
+                    )
+                    card.body().addWidget(self.channel_data_label)
             card.body().addWidget(detail)
             card.body().addStretch(1)
             self._cards[key] = (value, detail)
-            row, col = divmod(index, 3)
-            grid.addWidget(card, row, col)
+            # 6 列网格：每行 3 张常规卡；最后一行不足 3 张时均分整行，
+            # 避免 5 张卡时第二行两张挤在左边、右边留一大块空白。
+            per_row = 3
+            row, col_index = divmod(index, per_row)
+            last_count = len(STATUS_CARDS) % per_row or per_row
+            if row == len(STATUS_CARDS) // per_row and last_count < per_row:
+                span = 6 // last_count
+                grid.addWidget(card, row, col_index * span, 1, span)
+            else:
+                grid.addWidget(card, row, col_index * 2, 1, 2)
+        for col in range(6):
             grid.setColumnStretch(col, 1)
         return grid
+
+    def _build_notice_card(self) -> Card:
+        card = Card("运行提示", "只在有异常或提醒时出现")
+        self.notice_label = QLabel("")
+        self.notice_label.setTextFormat(Qt.RichText)
+        self.notice_label.setWordWrap(True)
+        self.notice_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        card.body().addWidget(self.notice_label)
+        card.hide()
+        return card
 
     def _build_log_card(self) -> Card:
         card = Card("运行日志", "只保留最近 4000 行")
@@ -155,8 +206,9 @@ class RunPage(QWidget):
         self._refresh_run_card(status, running)
         self._refresh_channel_card(cfg, status, running)
         self._refresh_engine_card(cfg, status)
-        self._refresh_cycle_card(cfg, status)
-        self._refresh_symbols_card(cfg, status)
+        self._refresh_account_card()
+        self._refresh_risk_card(cfg, status, running)
+        self._refresh_notices(status, running)
         self._refresh_positions_card()
 
     def _status(self, running: bool) -> dict[str, Any]:
@@ -168,10 +220,6 @@ class RunPage(QWidget):
             return {}
 
     def _refresh_controls(self, cfg: dict[str, Any], running: bool) -> None:
-        self.state_label.setText("运行中" if running else "待命")
-        self.state_label.setObjectName("Tag" if running else "TagMuted")
-        self._repolish(self.state_label)
-
         text = "停止常驻" if running else "启动常驻"
         if self.toggle_btn.text() != text:
             self.toggle_btn.setText(text)
@@ -180,19 +228,41 @@ class RunPage(QWidget):
             self.toggle_btn.setObjectName(name)
             self._repolish(self.toggle_btn)
 
-        self.once_btn.setEnabled(not running)
+        # 暂停报单仿旧版三态：待命灰色禁用，运行红色，已暂停强调色「恢复报单」。
+        paused = running and self.context.worker.orders_paused()
         self.pause_btn.setEnabled(running)
-        if not running and self.pause_btn.isChecked():
-            self.pause_btn.blockSignals(True)
-            self.pause_btn.setChecked(False)
-            self.pause_btn.blockSignals(False)
-
-        risk = cfg.get("risk") or {}
-        self.config_hint.setText(
-            f"资金配额 {float(risk.get('capital') or 0):,.0f} 元 · "
-            f"单日最大亏损 {float(risk.get('max_daily_loss') or 0):,.0f} 元 · "
-            f"数据源 {(cfg.get('data') or {}).get('source') or '-'}"
+        if not running:
+            name, pause_text = "Ghost", "暂停报单"
+        elif paused:
+            name, pause_text = "Primary", "恢复报单"
+        else:
+            name, pause_text = "Danger", "暂停报单"
+        if self.pause_btn.text() != pause_text:
+            self.pause_btn.setText(pause_text)
+        if self.pause_btn.objectName() != name:
+            self.pause_btn.setObjectName(name)
+            self._repolish(self.pause_btn)
+        self.pause_btn.setToolTip(
+            "扫描继续，只停开新仓；止损和收盘清仓仍会发" if not paused else "恢复开新仓"
         )
+
+        self.dry_run_check.setEnabled(not running)
+        if not running:
+            value = bool(cfg.get("dry_run", True))
+            if self.dry_run_check.isChecked() != value:
+                self.dry_run_check.blockSignals(True)
+                self.dry_run_check.setChecked(value)
+                self.dry_run_check.blockSignals(False)
+        if running:
+            mode = "模拟" if bool(cfg.get("dry_run", True)) else "实盘"
+            self.dry_run_hint.setText(f"运行中：本次按{mode}运行；停止后才能切换")
+            self.dry_run_hint.setStyleSheet(f"color: {tokens.TEXT_MUTED};")
+        elif self.dry_run_check.isChecked():
+            self.dry_run_hint.setText("当前模拟：不连柜台、不发真单")
+            self.dry_run_hint.setStyleSheet(f"color: {tokens.ACCENT};")
+        else:
+            self.dry_run_hint.setText("当前实盘：会连接柜台并真发单，请确认账户与资金")
+            self.dry_run_hint.setStyleSheet(f"color: {tokens.ACCENT};")
 
     def _refresh_run_card(self, status: dict[str, Any], running: bool) -> None:
         value, detail = self._cards["run"]
@@ -212,10 +282,10 @@ class RunPage(QWidget):
     def _refresh_channel_card(self, cfg: dict[str, Any], status: dict[str, Any], running: bool) -> None:
         value, detail = self._cards["channel"]
         executor = str((cfg.get("trade") or {}).get("executor") or "sim")
+        # 当日盈亏只在风控管理卡展示；执行通道只回答通道/连接问题。
         text = format_exec_card(
             executor,
             running=running,
-            daily_pnl=status.get("daily_pnl") if running else None,
             dry_run=bool(status.get("dry_run", cfg.get("dry_run", True))),
             ctp_ready=bool(status.get("ctp_ready")),
             ctp_user=str(status.get("ctp_user") or ""),
@@ -226,66 +296,355 @@ class RunPage(QWidget):
         headline = lines[0] if lines else "-"
         value.setText(headline)
         self._set_value_color(value, self._channel_color(headline))
-        detail.setText(" · ".join(lines[1:]))
+        # 已连接时柜台账号由「当前账户」卡负责，这里不再重复；错误/连接中仍保留说明。
+        detail.setText("" if "已连接" in headline else " · ".join(lines[1:]))
+
+        data_text, data_color, data_tip = self._data_health(cfg, status, running)
+        self.channel_data_label.setText(data_text)
+        self.channel_data_label.setStyleSheet(f"font-size: 14pt; color: {data_color};")
+        self.channel_data_label.setToolTip(data_tip)
+
+    def _data_health(
+        self, cfg: dict[str, Any], status: dict[str, Any], running: bool
+    ) -> tuple[str, str, str]:
+        """把逐品种的 market_health 收成一条数据源状态：正常/延迟/异常/待命。"""
+        label = source_label((cfg.get("data") or {}).get("source")) or "未知"
+        prefix = f"行情数据源 {label}"
+        if not running:
+            return f"{prefix} 待命", tokens.TEXT_MUTED, "启动常驻后检测行情连接"
+        rows = [
+            row
+            for row in (status.get("market_health") or {}).values()
+            if isinstance(row, dict)
+        ]
+        if not rows:
+            return f"{prefix} 检测中", tokens.TEXT_SECONDARY, "首轮扫描后显示行情状态"
+        errors = [
+            row for row in rows if str(row.get("status")) == "error" or row.get("error")
+        ]
+        if errors:
+            first = errors[0]
+            reason = str(
+                first.get("error") or first.get("issue") or "拉取失败"
+            ).strip()
+            return f"{prefix} 异常", tokens.DANGER, reason
+        stale = [
+            row
+            for row in rows
+            if str(row.get("status")) == "stale" or row.get("stale")
+        ]
+        if stale:
+            ages = [
+                float(row.get("signal_bar_age_minutes"))
+                for row in stale
+                if row.get("signal_bar_age_minutes") is not None
+            ]
+            detail = f"最新 K 线已 {max(ages):.1f} 分钟未更新" if ages else "行情延迟"
+            return f"{prefix} 延迟", tokens.WARN, detail
+        fallback = [
+            row
+            for row in rows
+            if str(row.get("status")) == "fallback" or row.get("fallback_from")
+        ]
+        if fallback:
+            reason = str(fallback[0].get("fallback_reason") or "已切换备用源").strip()
+            return f"{prefix} 回退", tokens.WARN, reason
+        slow = [row for row in rows if str(row.get("status")) in {"slow", "cache"}]
+        if slow:
+            reason = str(slow[0].get("issue") or slow[0].get("status") or "偏慢").strip()
+            return f"{prefix} 偏慢", tokens.WARN, reason
+        if any(row.get("synthetic") for row in rows):
+            return f"{prefix} 假数据", tokens.WARN, "当前为演示/合成行情"
+        last = rows[0]
+        bar_time = str(last.get("signal_bar_time") or last.get("latest_bar_time") or "-")
+        download = last.get("download_ms")
+        detail = f"最新 K 线 {bar_time}"
+        if download is not None:
+            detail += f" · 下载 {float(download):.0f}ms"
+        return f"{prefix} 正常", tokens.OK, detail
 
     def _refresh_engine_card(self, cfg: dict[str, Any], status: dict[str, Any]) -> None:
         value, detail = self._cards["engine"]
         legs = self._legs(cfg, status)
-        if not legs:
-            value.setText("-")
-            detail.setText("配置里还没有策略腿")
-            return
-        value.setText(f"{len(legs)} 条腿")
-        detail.setText(
-            "\n".join(
-                f"{str(leg.get('symbol') or '-')}  "
-                f"{ENGINE_LABELS.get(str(leg.get('engine') or ''), str(leg.get('engine') or '-'))}"
-                for leg in legs
+        lines: list[str] = []
+        configured = {
+            str(item.get("symbol") or "").strip().lower(): item
+            for item in ((cfg.get("strategy") or {}).get("legs") or [])
+            if isinstance(item, dict) and str(item.get("symbol") or "").strip()
+        }
+        for leg in legs:
+            symbol = str(leg.get("symbol") or "-")
+            current = configured.get(symbol.strip().lower()) or {}
+            engine = str(current.get("engine") or leg.get("engine") or "")
+            timeframe = str(current.get("timeframe") or leg.get("timeframe") or "")
+            trail = str(
+                current.get("trail_timeframe")
+                or leg.get("trail_timeframe")
+                or timeframe
             )
-        )
+            lines.append(
+                f"{symbol} · {self._engine_label(engine)} · "
+                f"信号 {self._timeframe_label(timeframe) or '-'} · "
+                f"止损 {self._timeframe_label(trail) or '-'}"
+            )
+        headline = f"{len(legs)} 条腿"
+        if self._legs_changed_after_start(cfg, status):
+            hint = "常驻仍用启动时的策略腿；停止后重新启动才会用新配置"
+        else:
+            hint = ""
+        signature = (headline, tuple(lines), hint)
+        if signature == self._engine_signature:
+            return
+        self._engine_signature = signature
+        value.setText(headline)
+        self._clear_engine_legs()
+        if not lines:
+            self._add_engine_leg("配置里还没有策略腿", muted=True)
+        else:
+            for line in lines:
+                self._add_engine_leg(line)
+        detail.setText(hint)
 
-    def _refresh_cycle_card(self, cfg: dict[str, Any], status: dict[str, Any]) -> None:
-        value, detail = self._cards["cycle"]
-        seen: list[str] = []
-        for leg in self._legs(cfg, status):
-            label = self._timeframe_label(str(leg.get("timeframe") or ""))
-            if label and label not in seen:
-                seen.append(label)
-        value.setText(" / ".join(seen) if seen else "-")
+    def _clear_engine_legs(self) -> None:
+        while self.engine_legs_layout.count():
+            item = self.engine_legs_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._engine_leg_labels = []
+
+    def _add_engine_leg(self, text: str, *, muted: bool = False) -> None:
+        label = QLabel(text)
+        label.setTextFormat(Qt.PlainText)
+        label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        if muted:
+            label.setObjectName("CardNote")
+        else:
+            label.setStyleSheet(f"font-size: 10.5pt; color: {tokens.TEXT};")
+        self.engine_legs_layout.addWidget(label)
+        self._engine_leg_labels.append(label)
+
+    def engine_legs_text(self) -> str:
+        """测试和辅助脚本读取每条腿的展示文字。"""
+        return "\n".join(label.text() for label in self._engine_leg_labels)
+
+    def _refresh_account_card(self) -> None:
+        """当前账号 / 连接 / 账本；只读，账号切换仍在「交易账号」页。"""
+        value, detail = self._cards["account"]
+        try:
+            from src.account.session import resolve_session
+
+            session = resolve_session(
+                self.context.root_dir, self.context.clone_cfg(), apply=False
+            )
+        except Exception:  # noqa: BLE001 - 只是展示，读不到就退回旧账本
+            session = None
+        if session is not None:
+            value.setText(session.display_name or session.account_id or "-")
+            self._set_value_color(value, tokens.TEXT)
+            env = "仿真 SIM" if session.environment == "sim" else "真实 LIVE"
+            # 通道状态归「执行通道」，这里只留账户身份与账本。
+            pieces = [env]
+            if session.book_id:
+                pieces.append(f"账本 {session.book_id}")
+            detail.setText(" · ".join(pieces))
+            return
+        value.setText("-")
+        self._set_value_color(value, tokens.TEXT)
+        try:
+            from src.domain.accounts import load_active_id, profile_of
+
+            info = profile_of(load_active_id(self.context.root_dir), root=self.context.root_dir)
+            label = str(info.get("label") or "").strip()
+            value.setText(label or "旧账本")
+            detail.setText("未绑定交易账号 · 按旧配置执行")
+        except Exception:  # noqa: BLE001
+            detail.setText("还没选择账号，启动时按旧配置执行")
+
+    @staticmethod
+    def _legs_changed_after_start(cfg: dict[str, Any], status: dict[str, Any]) -> bool:
         running_legs = status.get("legs") or []
         configured = [
-            str(item.get("timeframe") or "")
+            (str(item.get("symbol") or ""), str(item.get("timeframe") or ""))
             for item in ((cfg.get("strategy") or {}).get("legs") or [])
             if isinstance(item, dict)
         ]
-        if running_legs and configured:
-            running = [str(item.get("timeframe") or "") for item in running_legs]
-            if running != configured:
-                detail.setText("常驻仍用启动时的周期；停止后重新启动才会用新配置")
-                return
-        detail.setText("按策略腿去重")
+        if not running_legs or not configured:
+            return False
+        running = [
+            (str(item.get("symbol") or ""), str(item.get("timeframe") or ""))
+            for item in running_legs
+            if isinstance(item, dict)
+        ]
+        return running != configured
 
-    def _refresh_symbols_card(self, cfg: dict[str, Any], status: dict[str, Any]) -> None:
-        value, detail = self._cards["symbols"]
-        symbols = [str(item).strip() for item in (status.get("scan_symbols") or []) if str(item).strip()]
-        if not symbols:
-            symbols = [str(item).strip() for item in (status.get("symbols") or []) if str(item).strip()]
-        if not symbols:
-            symbols = [
-                str(item).strip()
-                for item in ((cfg.get("strategy") or {}).get("symbols") or [])
-                if str(item).strip()
-            ]
-        if not symbols:
-            value.setText("-")
-            detail.setText("未配置关注品种")
-            return
-        if len(symbols) == 1:
-            value.setText(symbols[0])
+    @staticmethod
+    def _engine_label(value: str) -> str:
+        raw = str(value or "").strip()
+        if not raw:
+            return "-"
+        try:
+            return engine_label(raw, short=True)
+        except Exception:  # noqa: BLE001 - 未知插件名原样显示
+            return ENGINE_LABELS.get(raw, raw)
+
+    def _refresh_risk_card(
+        self, cfg: dict[str, Any], status: dict[str, Any], running: bool
+    ) -> None:
+        """当日盈亏占主位大字；资金配额与风控上限收进下方小字。"""
+        value, detail = self._cards["risk"]
+        risk = cfg.get("risk") or {}
+        capital = float(risk.get("capital") or 0)
+        loss_limit = float(risk.get("max_daily_loss") or 0)
+        risk_pct = risk.get("risk_per_trade_pct")
+        margin_pct = risk.get("margin_usage_pct")
+        max_orders = int(float(risk.get("max_orders_per_day") or 0))
+
+        if running and status.get("daily_pnl") is not None:
+            pnl = float(status.get("daily_pnl") or 0)
+            # 口径跟账本：CTP 账是柜台动态权益（含浮盈），其余账是当日已实现累计。
+            label = "当日动态盈亏" if self._account_funded_by_ctp() else "当日累计盈亏"
+            value.setText(f"{label} {pnl:+,.0f}")
+            # 国内交易习惯：盈利红、亏损绿；与多空方向一致，故障色仍用 DANGER。
+            tone = (
+                tokens.PNL_PROFIT
+                if pnl > 0
+                else (tokens.PNL_LOSS if pnl < 0 else tokens.TEXT)
+            )
+            self._set_value_color(value, tone)
+        elif running:
+            value.setText("当日盈亏 -")
+            self._set_value_color(value, tokens.TEXT_MUTED)
         else:
-            head = " / ".join(symbols[:2])
-            value.setText(head + (f" 等{len(symbols)}个" if len(symbols) > 2 else ""))
-        detail.setText("、".join(symbols))
+            value.setText("待命")
+            self._set_value_color(value, tokens.TEXT_MUTED)
+
+        lines: list[str] = []
+        if running and status.get("halted"):
+            reason = str(status.get("halt_reason") or "").strip() or "达到风控上限"
+            lines.append(f"已熔断：{reason}")
+        lines.append(f"资金 {self._money_short(capital)}")
+        lines.append(
+            f"单日最大亏损 {loss_limit:,.0f}" if loss_limit > 0 else "单日最大亏损 不限"
+        )
+
+        parts: list[str] = []
+        if risk_pct is not None:
+            parts.append(f"单笔风险 {float(risk_pct):g}%")
+        if margin_pct is not None:
+            parts.append(f"保证金 {float(margin_pct):g}%")
+        if max_orders > 0:
+            parts.append(f"每日 ≤{max_orders} 单")
+        if parts:
+            lines.append(" · ".join(parts))
+
+        custom_legs = sum(
+            1
+            for leg in ((cfg.get("strategy") or {}).get("legs") or [])
+            if isinstance(leg, dict) and ((leg.get("modules") or {}).get("risk"))
+        )
+        if custom_legs:
+            lines.append(f"另有 {custom_legs} 条腿使用专属手数/风控")
+        frozen = [str(item) for item in (status.get("frozen_symbols") or []) if str(item)]
+        if running and frozen:
+            shown = "、".join(frozen[:3]) + ("…" if len(frozen) > 3 else "")
+            lines.append(f"冻结品种 {shown}")
+        detail.setText("\n".join(lines))
+
+    def _account_funded_by_ctp(self) -> bool:
+        """当前账本是否以柜台资金为准；决定当日盈亏叫「动态」还是「累计」。"""
+        try:
+            from src.account.workspace import is_ctp_book, load_active_id
+
+            return is_ctp_book(
+                load_active_id(self.context.root_dir), root=self.context.root_dir
+            )
+        except Exception:  # noqa: BLE001 - 读不到账本时按已实现累计处理
+            return False
+
+    @staticmethod
+    def _money_short(value: float) -> str:
+        # 10 万以下直接给实际金额；上了规模才用万/亿，避免「4.0 万」看不出零头。
+        if value >= 1e8:
+            return f"{value / 1e8:.2f} 亿"
+        if value >= 1e5:
+            return f"{value / 1e4:.1f} 万"
+        return f"{value:,.2f} 元"
+
+    def _refresh_notices(self, status: dict[str, Any], running: bool) -> None:
+        """把运行中的异常收在一张卡里；没有内容就整卡隐藏。"""
+        if not running:
+            self.notice_card.hide()
+            return
+        from html import escape
+
+        lines: list[tuple[str, str]] = []
+
+        def add(text: str, color: str) -> None:
+            text = str(text or "").strip()
+            if text and all(text != item[0] for item in lines):
+                lines.append((text, color))
+
+        if status.get("unprotected_resume"):
+            add(
+                "上次退出时仍有持仓/挂单：本轮先对账评估止损，恢复前不报单",
+                tokens.DANGER,
+            )
+        if status.get("halted"):
+            reason = str(status.get("halt_reason") or "").strip() or "达到风控上限"
+            add(f"已熔断：{reason}", tokens.DANGER)
+
+        health = status.get("health") if isinstance(status.get("health"), dict) else {}
+        if health.get("entry_blocked"):
+            reason = str(health.get("message") or "").strip() or "见日志"
+            add(f"策略健康检查拦下开仓：{reason}", tokens.WARN)
+
+        reconcile = (
+            status.get("reconcile") if isinstance(status.get("reconcile"), dict) else {}
+        )
+        if reconcile:
+            if not reconcile.get("queried", True):
+                add("柜台对账暂不可用：本轮不修复持仓", tokens.WARN)
+            elif reconcile.get("ok") is False:
+                diffs = [str(item) for item in (reconcile.get("diffs") or []) if str(item)]
+                shown = "；".join(diffs[:2]) + ("…" if len(diffs) > 2 else "")
+                add("柜台对账不一致：" + (shown or "见日志"), tokens.WARN)
+
+        manual = [
+            str(key) for key in (status.get("manual_holdings") or {}) if str(key)
+        ]
+        if manual:
+            add(f"有 {len(manual)} 个手工持仓未被策略接管，自动交易已避开", tokens.WARN)
+
+        frozen = [str(item) for item in (status.get("frozen_symbols") or []) if str(item)]
+        if frozen:
+            shown = "、".join(frozen[:3]) + ("…" if len(frozen) > 3 else "")
+            add(f"冻结品种：{shown}", tokens.WARN)
+
+        dynamic = str(status.get("dynamic") or "").strip()
+        if dynamic and "正常" not in dynamic:
+            add(dynamic, tokens.WARN)
+
+        alert = status.get("last_alert") if isinstance(status.get("last_alert"), dict) else {}
+        message = str(alert.get("message") or "").strip()
+        if message:
+            if alert.get("recovered"):
+                add(f"（已恢复）{message}", tokens.TEXT_MUTED)
+            else:
+                color = tokens.DANGER if str(alert.get("level")) == "error" else tokens.WARN
+                add(f"最近告警：{message}", color)
+
+        if not lines:
+            self.notice_card.hide()
+            return
+        self.notice_label.setText(
+            "<br>".join(
+                f'<span style="color:{color}">{escape(text)}</span>'
+                for text, color in lines
+            )
+        )
+        self.notice_label.setToolTip("\n".join(text for text, _color in lines))
+        self.notice_card.show()
 
     def _refresh_positions_card(self) -> None:
         value, detail = self._cards["positions"]
@@ -380,28 +739,39 @@ class RunPage(QWidget):
         ]
 
     # ---------- 动作 ----------
+    def _on_dry_run_toggled(self, checked: bool) -> None:
+        """运行页是模拟开关的唯一入口；改完立即写回配置，启动时再以开关为准。"""
+        if self.context.running:
+            return
+        cfg = self.context.clone_cfg()
+        cfg["dry_run"] = bool(checked)
+        try:
+            self.context.save(cfg)
+        except Exception as exc:  # noqa: BLE001
+            error(self, "保存模拟开关失败", str(exc))
+            self.dry_run_check.blockSignals(True)
+            self.dry_run_check.setChecked(not checked)
+            self.dry_run_check.blockSignals(False)
+            return
+        self._append_log("已切换为模拟模式（不连柜台、不发真单）" if checked else "已关闭模拟模式（实盘会真发单）")
+        self.refresh()
+
     def _on_toggle(self) -> None:
         if self.context.running:
             self.stop()
         else:
             self.start()
 
-    def start(self) -> None:
+    def start(self, *, auto: bool = False) -> None:
         if self.context.running:
             return
         cfg = self.context.clone_cfg()
+        cfg["dry_run"] = self.dry_run_check.isChecked()
         if not self._has_legs(cfg):
-            warn(self, "无法启动", "配置里至少需要一条策略腿。请先在交易配置页填写合约与策略。")
+            self._notify(auto, "无法启动", "配置里至少需要一条策略腿。请先在交易配置页填写合约与策略。")
             return
-        if not cfg.get("dry_run", True):
-            if not confirm(
-                self,
-                "真实下单确认",
-                "当前配置不是模拟模式，启动后会向真实账户发单。确定启动？",
-                ok_text="确认启动",
-                cancel_text="取消",
-            ):
-                return
+        if not self._preflight(cfg, auto=auto):
+            return
         try:
             self.context.save(cfg)
         except Exception as exc:  # noqa: BLE001
@@ -411,6 +781,112 @@ class RunPage(QWidget):
         self._append_log("已请求启动常驻扫描")
         self.refresh()
 
+    def _notify(self, auto: bool, title: str, text: str, *, level: str = "warn") -> None:
+        """定时启动不弹窗，只写运行日志。"""
+        if auto:
+            self._append_log(f"{title}：{text}")
+            return
+        if level == "error":
+            error(self, title, text)
+        else:
+            warn(self, title, text)
+
+    def _preflight(self, cfg: dict[str, Any], *, auto: bool = False) -> bool:
+        """启动前只提示上线阶段与账本，不再拦截策略开仓。"""
+        from src.trader.base import capabilities_for
+        from src.trader.go_live import (
+            STAGE_AUTO_LIVE,
+            allows_strategy_orders,
+            current_stage_from_cfg,
+            load_state,
+            strategy_order_block_reason,
+            why_cannot_enter,
+        )
+
+        notes: list[str] = []
+        reason = strategy_order_block_reason(cfg)
+        if reason:
+            notes.append(reason)
+        stage = current_stage_from_cfg(cfg)
+        if allows_strategy_orders(stage):
+            blocked = why_cannot_enter(load_state(self.context.root_dir), stage)
+            if blocked:
+                notes.append("上线进度提示：" + blocked)
+
+        executor = str(((cfg.get("trade") or {}).get("executor") or "sim")).strip() or "sim"
+        if capabilities_for(executor).orders_via_broker:
+            from src.account.ctp_sync import align_active_book_to_ctp, resident_book_guard
+
+            aligned = align_active_book_to_ctp(self.context.root_dir, cfg, running=False)
+            if aligned:
+                self._append_log(aligned)
+            book_block = resident_book_guard(self.context.root_dir, cfg)
+            if book_block:
+                notes.append(
+                    "账户提示：" + book_block + "\n本次仍按当前配置启动，请自行核对。"
+                )
+
+        if notes:
+            text = "\n\n".join(notes)
+            if auto:
+                self._append_log("启动提示：" + text.replace("\n\n", " "))
+            else:
+                warn(
+                    self,
+                    "启动前提示",
+                    text + "\n\n以上只是上线流程提示，不会拦截本次启动。",
+                )
+
+        if bool(cfg.get("dry_run", True)):
+            return True
+        extra = ""
+        if stage == STAGE_AUTO_LIVE:
+            from src.trader.protective import overnight_unprotected_notice
+
+            notice = overnight_unprotected_notice(live=True, dry_run=False)
+            if notice:
+                extra = "\n\n" + notice
+        message = (
+            "策略将用和交易台同一套接口，向真实资金账户报单。\n"
+            "确认前置、资金账号都填对了吗？" + extra
+        )
+        if auto:
+            self._append_log("定时启动：真实资金自动下单。")
+            return True
+        return confirm(
+            self,
+            "真实下单确认",
+            message,
+            ok_text="确认启动",
+            cancel_text="取消",
+        )
+
+    def maybe_start_at_login_time(self) -> None:
+        """到 schedule.login_times 的分钟且今天没触发过，就自动启动常驻。"""
+        if self.context.running:
+            return
+        cfg = self.context.cfg or {}
+        times = [
+            str(item).strip()
+            for item in ((cfg.get("schedule") or {}).get("login_times") or [])
+        ]
+        now = datetime.now()
+        current = now.strftime("%H:%M")
+        if current not in times:
+            return
+        key = now.strftime("%Y-%m-%d ") + current
+        if key in self._login_fired:
+            return
+        self._login_fired.add(key)
+        from src.trader.base import capabilities_for
+
+        executor = str(((cfg.get("trade") or {}).get("executor") or "sim")).strip() or "sim"
+        if capabilities_for(executor).window_driven:
+            self._append_log(f"到点 {current}：同花顺通道需人工打开并登录，未自动启动。")
+            return
+        self._append_log(f"到点 {current}：自动启动常驻。")
+        self.start(auto=True)
+
     def stop(self) -> None:
         if not self.context.running:
             return
@@ -418,20 +894,16 @@ class RunPage(QWidget):
         self._append_log("已请求停止常驻")
         QTimer.singleShot(800, self.refresh)
 
-    def scan_once(self) -> None:
-        if self.context.running:
+    def _on_pause_orders(self) -> None:
+        """只停开新仓；扫描、止损和收盘清仓继续。与旧版「暂停报单」一致。"""
+        if not self.context.running:
             return
-        cfg = self.context.clone_cfg()
-        if not self._has_legs(cfg):
-            warn(self, "无法扫描", "配置里至少需要一条策略腿。")
-            return
-        if self.context.worker.run_once(cfg):
-            self._append_log("已发起单次扫描")
-            QTimer.singleShot(1500, self.refresh)
-
-    def _on_pause(self, paused: bool) -> None:
+        paused = not self.context.worker.orders_paused()
         self.context.worker.set_orders_paused(paused)
-        self._append_log("已暂停发单" if paused else "已恢复发单")
+        self._append_log(
+            "已暂停开新仓，止损和清仓仍会发。" if paused else "已恢复报单。"
+        )
+        self.refresh()
 
     @staticmethod
     def _has_legs(cfg: dict[str, Any]) -> bool:

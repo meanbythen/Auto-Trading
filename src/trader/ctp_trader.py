@@ -448,10 +448,14 @@ class CtpTrader(TraderBase):
             return self._reject_order(req, started_at, "config", "CTP 还缺：" + "、".join(missing))
         if req.price is None or float(req.price) <= 0:
             return self._reject_order(req, started_at, "price", "CTP 限价单需要价格")
-        limit = self.settings.max_order_volume
-        if max_volume is not None and int(max_volume) > 0:
-            current = int(max_volume)
-            limit = min(limit, current) if limit > 0 else current
+        # 策略手数已经在仓位计算和风控里定好，发单层不再另按本机上限拦截；
+        # 交易台手工下单仍保留本机上限，防止手滑点成超大单。
+        limit = 0
+        if self.settings.desk_session:
+            limit = self.settings.max_order_volume
+            if max_volume is not None and int(max_volume) > 0:
+                current = int(max_volume)
+                limit = min(limit, current) if limit > 0 else current
         blocked = check_order_instruction(
             req.symbol,
             float(req.price),

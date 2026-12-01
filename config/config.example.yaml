@@ -890,3 +890,6 @@ runtime:
 logging:
   level: "INFO"
   dir: "logs"
+ui:
+  # 交易配置页左右分栏宽度，保存配置时记下，重开按这个比例恢复。
+  config_splitter: [900, 460]

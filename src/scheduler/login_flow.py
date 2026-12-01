@@ -236,9 +236,11 @@ class LoginFlowMixin:
         if self.cfg.get("dry_run", True):
             logger.warning("模拟开关开着，CTP 不会连接柜台，也不会发单")
             self.logged_in = True
+            self._ctp_last_error = ""
             return True
         if not hasattr(self.trader, "connect"):
             self.logged_in = True
+            self._ctp_last_error = ""
             return True
 
         now = datetime.now()
@@ -250,14 +252,15 @@ class LoginFlowMixin:
 
         blocked_stage = strategy_order_block_reason(self.cfg)
         if blocked_stage:
-            # 上线阶段只拦新开仓，平仓和定时清仓必须照常，所以这里照样连柜台。
-            logger.warning("{}（只拦新开仓，平仓与清仓照常）", blocked_stage)
+            # 上线阶段只作提示：策略开仓不再被阶段拦截，平仓和清仓照常。
+            logger.info("上线提示：{}（仅提示，不拦截）", blocked_stage)
 
         from src.account.ctp_sync import resident_book_guard
 
         book_block = resident_book_guard(self.root, self.cfg)
         if book_block:
             self.logged_in = False
+            self._ctp_last_error = book_block
             self._ctp_retry_at = now + timedelta(seconds=self._ctp_retry_sec)
             logger.error("CTP 常驻未连接：{}", book_block)
             try:
@@ -271,6 +274,7 @@ class LoginFlowMixin:
         ok, message = self.trader.connect()
         if ok:
             self.logged_in = True
+            self._ctp_last_error = ""
             self._ctp_retry_at = None
             logger.info("CTP {}", message)
             try:
@@ -284,6 +288,7 @@ class LoginFlowMixin:
             return True
 
         self.logged_in = False
+        self._ctp_last_error = message
         self._ctp_retry_at = now + timedelta(seconds=self._ctp_retry_sec)
         logger.error(
             "CTP 没有连上：{}。扫描会继续，但开新仓会停，{} 秒后重试登录和对账。",

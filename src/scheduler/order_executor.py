@@ -951,7 +951,6 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
         detail: str = "",
     ) -> TradeIntent:
         """把当前准备发的这一笔收成只读意图，交给风控链，不把整个机器人传出去。"""
-        cfg = getattr(self, "cfg", None) or {}
         caps = self.trader_capabilities
         bar_key = str((decision.meta or {}).get("bar_id", "") or "")
         last_bar = ""
@@ -973,11 +972,6 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             except Exception:  # noqa: BLE001
                 bar_key = last_bar
         bar_consumed = same_signal_bar(last_bar, bar_key)
-        stage = ""
-        if caps.can_query_orders:
-            from src.trader.go_live import strategy_order_block_reason
-
-            stage = str(strategy_order_block_reason(cfg) or "")
         working = False
         trader = getattr(self, "trader", None)
         if caps.can_query_orders and trader is not None:
@@ -997,7 +991,6 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             can_query_positions=caps.can_query_positions,
             can_query_orders=caps.can_query_orders,
             confirms_fill=caps.confirms_fill,
-            stage_block=stage,
             has_working_order=working,
             blocks_new_opens=bool(getattr(trader, "blocks_new_opens", lambda: False)()) if trader is not None else False,
             books_note=str(getattr(trader, "_last_note", "") or "") if trader is not None else "",

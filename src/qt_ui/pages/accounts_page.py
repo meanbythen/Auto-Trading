@@ -9,6 +9,7 @@ from typing import Any
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QComboBox,
+    QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -29,7 +30,7 @@ from src.account.signal_book import describe_ctp_funds, load_named_book, matched
 from src.account.workspace import labels, load_active_id, resolve_choice
 from src.qt_ui.context import AppContext
 from src.qt_ui.widgets.card import Card
-from src.qt_ui.widgets.dialogs import confirm, error, warn
+from src.qt_ui.widgets.dialogs import confirm, error, info, warn
 from src.trader.ctp_display import (
     account_pairs,
     cancelled_volume,
@@ -156,6 +157,10 @@ class AccountsPage(QWidget):
         self.counter_btn.setObjectName("Primary")
         self.counter_btn.clicked.connect(lambda: self._pull_counter(silent=False))
         row.addWidget(self.counter_btn)
+        self.export_btn = QPushButton("一键导出全部")
+        self.export_btn.setObjectName("Ghost")
+        self.export_btn.clicked.connect(self._on_export_all)
+        row.addWidget(self.export_btn)
         row.addStretch(1)
         bar.body().addLayout(row)
         self.counter_hint = QLabel("常驻运行时可每 10 秒自动从柜台同步")
@@ -293,6 +298,37 @@ class AccountsPage(QWidget):
             return None
         bot = getattr(self.context.worker, "bot", None)
         return getattr(bot, "trader", None)
+
+    def _on_export_all(self) -> None:
+        """把交易记录、资金变动、复盘、回测等写进同一个 Excel 的不同表。"""
+        from src.export.book import default_workbook_path
+        from src.export.bundle import export_all
+
+        default_path = default_workbook_path(self.context.root_dir)
+        path, _selected = QFileDialog.getSaveFileName(
+            self,
+            "导出全部到一个 Excel",
+            str(default_path),
+            "Excel 文件 (*.xlsx)",
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        try:
+            out, counts = export_all(self.context.root_dir, path)
+        except Exception as exc:  # noqa: BLE001
+            error(self, "导出失败", str(exc))
+            return
+        lines = [f"{name}：{count} 行" for name, count in counts.items()]
+        info(
+            self,
+            "已导出",
+            "各功能已写入不同的工作表：\n\n"
+            + "\n".join(lines)
+            + "\n\n某一表只有一句「还没有…」，表示这项还没做过。\n\n"
+            + f"文件：\n{out}",
+        )
 
     def _pull_counter(self, *, silent: bool) -> None:
         """从常驻已登录的柜台刷新资金、持仓、委托与成交。"""

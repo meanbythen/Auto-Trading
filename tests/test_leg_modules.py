@@ -132,8 +132,6 @@ def test_build_cfg_applies_combo_and_legs() -> None:
     combo = {
         "source": "tq",
         "scan_interval": 45,
-        "capital": 200_000,
-        "max_daily_loss": 8_000,
         "sessions": "09:00-11:30, 13:30-15:00",
         "allow_live": True,
         "stop_mode": "close",
@@ -159,8 +157,9 @@ def test_build_cfg_applies_combo_and_legs() -> None:
     assert out["data"]["source"] == "tq"
     assert out["schedule"]["scan_interval_sec"] == 45
     assert out["schedule"]["trading_sessions"] == [["09:00", "11:30"], ["13:30", "15:00"]]
-    assert out["risk"]["capital"] == 200_000
-    assert out["risk"]["max_daily_loss"] == 8_000
+    # 资金和日亏归「风控管理」页，组合表单不再覆盖。
+    assert out["risk"]["capital"] == 100_000
+    assert out["risk"]["max_daily_loss"] == 5_000
     assert out["live"]["multi_symbol"]["allow_live"] is True
     assert out["strategy"]["stop_mode"] == "close"
     assert out["strategy"]["generic_stop"]["lookback"] == 25

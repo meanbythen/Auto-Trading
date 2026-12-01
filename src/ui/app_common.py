@@ -173,8 +173,12 @@ def format_exec_card(
         if pnl_txt:
             lines.append(pnl_txt)
         return "\n".join(lines)
-    err = _short_ctp_error(ctp_error) or "未登录"
-    return f"CTP 未连接\n{err}"
+    err = _short_ctp_error(ctp_error)
+    if err:
+        return f"CTP 未连接\n{err}"
+    # 刚点启动时柜台还在连接/认证，先把这段显示成「连接中」，
+    # 别让正常的启动过程看起来像连不上。
+    return "CTP 连接中\n正在登录柜台"
 
 
 def _clock_text(value: object, default: str) -> str:

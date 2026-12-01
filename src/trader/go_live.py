@@ -32,8 +32,8 @@ STAGE_LABELS = {
 }
 
 STAGE_HINTS = {
-    STAGE_DESK_SIM: "交易台只给人手工测开、平、撤、反手。这一步点「启动常驻」也不会让策略向柜台下单。",
-    STAGE_DESK_LIVE: "同一套交易台连真实资金，再手工开平撤一笔。策略仍不会自动下单。",
+    STAGE_DESK_SIM: "交易台先给人手工测开、平、撤、反手。阶段只作提示，不会拦截策略开仓；确认流程后可照常启动。",
+    STAGE_DESK_LIVE: "同一套交易台连真实资金，再手工开平撤一笔。阶段只作提示，策略仍可照常启动。",
     STAGE_AUTO_SIM: "测完后点「启动常驻」：策略自动出信号，下单走和交易台同一套 CTP（仿真）。挂机时请先关掉交易台登录，避免同一账号被踢。",
     STAGE_AUTO_LIVE: "点「启动常驻」后策略对真实资金自动下单。接口与交易台相同。挂机时不要再开交易台登录。仓上没有交易所止损单，不要无人值守过夜。",
 }
@@ -272,7 +272,7 @@ def next_stage(stage: Any) -> str | None:
 
 
 def strategy_order_block_reason(cfg: dict[str, Any] | None) -> str:
-    """策略准备向 CTP 发单时，若还在手工阶段，返回拦下的原因。同花顺通道不拦。"""
+    """策略准备向 CTP 发单时，若还在手工阶段，返回上线提示。同花顺通道不提示，也不拦截。"""
     executor = str(((cfg or {}).get("trade") or {}).get("executor") or "").strip().lower()
     if executor and executor != "ctp":
         return ""
@@ -281,6 +281,6 @@ def strategy_order_block_reason(cfg: dict[str, Any] | None) -> str:
         return ""
     return (
         f"当前上线阶段是{stage_label(stage)}。"
-        "这一步只用交易台手工下单，策略不会向柜台发单。"
-        "要让策略自动下单，请把上线阶段改到③或④；要用同花顺点单，请把执行通道改成 gui。"
+        "按华泰上线流程，建议先用交易台手工完成开、平、撤；"
+        "确认流程后仍可照常启动策略，程序不再按阶段拦截开仓。"
     )

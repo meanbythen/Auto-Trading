@@ -227,6 +227,12 @@ QPushButton#Ghost:hover {
     border-color: {{accent}};
 }
 
+QPushButton#Ghost:disabled {
+    background: transparent;
+    border-color: {{edge_soft}};
+    color: {{text_muted}};
+}
+
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QTimeEdit {
     background-color: {{surface_2}};
     border: 1px solid {{edge}};

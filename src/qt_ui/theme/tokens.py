@@ -30,6 +30,10 @@ WARN = "#FF9F0A"
 DANGER = "#FF453A"
 DANGER_BG = "#3A1417"
 
+# 盈亏配色跟国内交易习惯：盈利红、亏损绿；通道正常/故障仍用 OK 绿 / DANGER 红。
+PNL_PROFIT = DANGER
+PNL_LOSS = OK
+
 # 圆角
 RADIUS_CARD = 12
 RADIUS_CONTROL = 6

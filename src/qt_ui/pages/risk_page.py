@@ -1,0 +1,522 @@
+"""交易 -> 风控管理：全局资金配额、日亏、凯利、动态减仓与下单频率。
+
+只改组合级风控，策略腿自己的风控模块仍归「交易配置」管。
+"""
+
+from __future__ import annotations
+
+import copy
+import time
+from typing import Any
+
+from PySide6.QtGui import QDoubleValidator
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.qt_ui.context import AppContext
+from src.qt_ui.widgets.card import Card, FormGrid
+from src.risk import dynamic as dynamic_mod
+from src.risk.kelly import (
+    FRACTION_LABELS,
+    SOURCE_AUTO,
+    SOURCE_MANUAL,
+    fraction_from_label,
+    label_from_fraction,
+    parse_payoff,
+    parse_win_rate,
+    read_manual_factors,
+    status_text,
+    win_rate_pct_display,
+)
+from src.risk.sizing import DEFAULT_MARGIN_USAGE_PCT
+
+
+class RiskPage(QWidget):
+    """全局风控设置页。"""
+
+    def __init__(self, context: AppContext, window: QWidget | None = None) -> None:
+        super().__init__()
+        self.context = context
+        self.window = window
+        self._dirty = False
+        self._loading = False
+        self._kelly_live_cache: tuple[float, str] | None = None
+        self._build_ui()
+        self.reload()
+
+    # ---------- 界面 ----------
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 14, 22, 14)
+        root.setSpacing(10)
+
+        bar = QHBoxLayout()
+        self.status = QLabel("全局风控只在这里改；策略腿自己的「风控」模块仍在交易配置里")
+        self.status.setObjectName("CardNote")
+        bar.addWidget(self.status, 1)
+        reload_btn = QPushButton("重新载入")
+        reload_btn.setObjectName("Ghost")
+        reload_btn.clicked.connect(self.reload)
+        bar.addWidget(reload_btn)
+        save_btn = QPushButton("保存风控配置")
+        save_btn.setObjectName("Primary")
+        save_btn.clicked.connect(lambda: self.save())
+        bar.addWidget(save_btn)
+        root.addLayout(bar)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(0, 0, 8, 0)
+        layout.setSpacing(10)
+        layout.addWidget(self._build_sizing_card())
+        layout.addWidget(self._build_kelly_card())
+        layout.addWidget(self._build_dynamic_card())
+        layout.addWidget(self._build_orders_card())
+        layout.addStretch(1)
+        scroll.setWidget(body)
+        root.addWidget(scroll, 1)
+
+    def _build_sizing_card(self) -> Card:
+        card = Card("资金与仓位", "对所有未单独设置风控的策略腿生效")
+        form = FormGrid()
+        self.capital = QDoubleSpinBox()
+        self.capital.setRange(0, 1e12)
+        self.capital.setDecimals(2)
+        self.capital.setGroupSeparatorShown(True)
+        self.capital.setSuffix(" 元")
+        self.capital.valueChanged.connect(self.mark_dirty)
+        form.add(
+            "资金配额",
+            self.capital,
+            "账户权益没同步时用它算手数；有账户余额时以余额为准",
+        )
+
+        self.max_loss = QDoubleSpinBox()
+        self.max_loss.setRange(0, 1e12)
+        self.max_loss.setDecimals(2)
+        self.max_loss.setGroupSeparatorShown(True)
+        self.max_loss.setSuffix(" 元")
+        self.max_loss.valueChanged.connect(self.mark_dirty)
+        form.add("单日最大亏损", self.max_loss, "当日亏损达到该数就停止开新仓；0=不限")
+
+        self.risk_pct = QDoubleSpinBox()
+        self.risk_pct.setRange(0, 100)
+        self.risk_pct.setDecimals(2)
+        self.risk_pct.setSingleStep(0.1)
+        self.risk_pct.setSuffix(" %")
+        self.risk_pct.valueChanged.connect(self._on_kelly_changed)
+        form.add("单笔风险", self.risk_pct, "每笔最多亏资金配额的百分比；止损越远开得越少")
+
+        self.margin_pct = QDoubleSpinBox()
+        self.margin_pct.setRange(0, 100)
+        self.margin_pct.setDecimals(0)
+        self.margin_pct.setSuffix(" %")
+        self.margin_pct.valueChanged.connect(self.mark_dirty)
+        form.add("保证金占用", self.margin_pct, "新仓最多占用资金配额的比例；0=按全部权益")
+        card.body().addWidget(form)
+        return card
+
+    def _build_kelly_card(self) -> Card:
+        card = Card("凯利公式", "可选；打开后由凯利给目标，固定风险仍封顶")
+        form = FormGrid()
+        self.kelly_enabled = QCheckBox("启用凯利公式")
+        self.kelly_enabled.toggled.connect(self._on_kelly_changed)
+        form.add("开关", self.kelly_enabled)
+
+        self.kelly_fraction = QComboBox()
+        for label in FRACTION_LABELS:
+            self.kelly_fraction.addItem(label)
+        self.kelly_fraction.currentIndexChanged.connect(self._on_kelly_changed)
+        form.add("凯利占用", self.kelly_fraction, "推荐四分之一；全凯利波动很大")
+
+        self.kelly_max = QDoubleSpinBox()
+        self.kelly_max.setRange(0.05, 10)
+        self.kelly_max.setDecimals(2)
+        self.kelly_max.setSingleStep(0.05)
+        self.kelly_max.setSuffix(" %")
+        self.kelly_max.valueChanged.connect(self._on_kelly_changed)
+        form.add("凯利每笔最多", self.kelly_max, "与「单笔风险」取更小值，不能突破固定风险")
+
+        self.kelly_source = QComboBox()
+        self.kelly_source.addItems([SOURCE_AUTO, SOURCE_MANUAL])
+        self.kelly_source.currentIndexChanged.connect(self._on_kelly_changed)
+        form.add("参数来源", self.kelly_source, "自动按每条腿最近净平仓算")
+
+        self.kelly_win = QLineEdit()
+        self.kelly_win.setPlaceholderText("如 46")
+        self.kelly_win.setValidator(QDoubleValidator(0.0, 100.0, 2, self.kelly_win))
+        self.kelly_win.textChanged.connect(self._on_kelly_changed)
+        form.add("凯利胜率 %", self.kelly_win, "只在「手填」时生效")
+
+        self.kelly_payoff = QLineEdit()
+        self.kelly_payoff.setPlaceholderText("如 1.2")
+        self.kelly_payoff.setValidator(QDoubleValidator(0.01, 100.0, 2, self.kelly_payoff))
+        self.kelly_payoff.textChanged.connect(self._on_kelly_changed)
+        form.add("凯利盈亏比", self.kelly_payoff, "平均盈利 ÷ 平均亏损，不是盈利因子")
+        card.body().addWidget(form)
+
+        self.kelly_status = QLabel("")
+        self.kelly_status.setObjectName("CardNote")
+        self.kelly_status.setWordWrap(True)
+        card.body().addWidget(self.kelly_status)
+        return card
+
+    def _build_dynamic_card(self) -> Card:
+        card = Card("动态减仓", "账户回撤或波动放大时自动少开")
+        form = FormGrid()
+        self.dyn_enabled = QCheckBox("启用动态减仓")
+        self.dyn_enabled.toggled.connect(self.mark_dirty)
+        form.add("开关", self.dyn_enabled)
+
+        self.dyn_dd_half = QDoubleSpinBox()
+        self.dyn_dd_half.setRange(0.5, 50)
+        self.dyn_dd_half.setDecimals(2)
+        self.dyn_dd_half.setSuffix(" %")
+        self.dyn_dd_half.valueChanged.connect(self.mark_dirty)
+        form.add("回撤减半", self.dyn_dd_half, "从账户最高点回落到这里，下一笔手数减半")
+
+        self.dyn_dd_pause = QDoubleSpinBox()
+        self.dyn_dd_pause.setRange(0.5, 50)
+        self.dyn_dd_pause.setDecimals(2)
+        self.dyn_dd_pause.setSuffix(" %")
+        self.dyn_dd_pause.valueChanged.connect(self.mark_dirty)
+        form.add("回撤停手", self.dyn_dd_pause, "再往下就暂停开新仓；回撤收回来会恢复")
+
+        self.dyn_atr_half = QDoubleSpinBox()
+        self.dyn_atr_half.setRange(1.01, 10)
+        self.dyn_atr_half.setDecimals(2)
+        self.dyn_atr_half.setSuffix(" 倍")
+        self.dyn_atr_half.valueChanged.connect(self.mark_dirty)
+        form.add(
+            "波动几倍减半",
+            self.dyn_atr_half,
+            "当前波动相对近 20 根中位，默认 1.8 倍；只减半，不暂停",
+        )
+        card.body().addWidget(form)
+        return card
+
+    def _build_orders_card(self) -> Card:
+        card = Card("下单频率与保护", "频率和单笔手数上限，所有策略腿共用")
+        form = FormGrid()
+        self.min_interval = QSpinBox()
+        self.min_interval.setRange(0, 86400)
+        self.min_interval.setSuffix(" 秒")
+        self.min_interval.valueChanged.connect(self.mark_dirty)
+        form.add(
+            "下单最小间隔",
+            self.min_interval,
+            "平仓后再开新仓也要等够；止损和收盘清仓不耽误",
+        )
+
+        self.max_orders = QSpinBox()
+        self.max_orders.setRange(0, 10000)
+        self.max_orders.setSuffix(" 单")
+        self.max_orders.valueChanged.connect(self.mark_dirty)
+        form.add("每日最多下单", self.max_orders, "每日开仓次数上限；0=不限")
+
+        self.max_volume = QSpinBox()
+        self.max_volume.setRange(1, 1000)
+        self.max_volume.setSuffix(" 手")
+        self.max_volume.valueChanged.connect(self.mark_dirty)
+        form.add(
+            "单笔最大手数",
+            self.max_volume,
+            "仓位计算时的单笔上限，和风控一起决定手数；不是发单前的额外拦截，默认 20",
+        )
+        card.body().addWidget(form)
+        return card
+
+    # ---------- 读写 ----------
+    def reload(self) -> None:
+        cfg = self.context.cfg or {}
+        risk = cfg.get("risk") or {}
+        kelly = risk.get("kelly") if isinstance(risk.get("kelly"), dict) else {}
+        dyn = dynamic_mod.DynamicExposure.from_config(cfg)
+
+        self._loading = True
+        try:
+            self.capital.setValue(float(risk.get("capital") or 0))
+            self.max_loss.setValue(float(risk.get("max_daily_loss") or 0))
+            self.risk_pct.setValue(float(risk.get("risk_per_trade_pct", 0.5)))
+            self.margin_pct.setValue(
+                float(risk.get("margin_usage_pct", DEFAULT_MARGIN_USAGE_PCT))
+            )
+
+            self.kelly_enabled.setChecked(bool(kelly.get("enabled")))
+            self.kelly_fraction.setCurrentText(
+                label_from_fraction(kelly.get("fraction", 0.25))
+            )
+            self.kelly_max.setValue(float(kelly.get("max_f_pct", 1.0)))
+            self.kelly_source.setCurrentText(
+                SOURCE_AUTO if kelly.get("auto_from_ledger", True) else SOURCE_MANUAL
+            )
+            win, payoff = read_manual_factors(kelly)
+            self.kelly_win.setText(win_rate_pct_display(win))
+            self.kelly_payoff.setText("" if payoff is None else f"{payoff:g}")
+
+            self.dyn_enabled.setChecked(bool(dyn.enabled))
+            self.dyn_dd_half.setValue(float(dyn.dd_half_pct))
+            self.dyn_dd_pause.setValue(float(dyn.dd_pause_pct))
+            self.dyn_atr_half.setValue(float(dyn.atr_half_mult))
+
+            self.min_interval.setValue(int(risk.get("min_order_interval_sec", 60)))
+            self.max_orders.setValue(int(risk.get("max_orders_per_day", 20)))
+            self.max_volume.setValue(self._effective_max_volume(cfg))
+        finally:
+            self._loading = False
+        self._sync_kelly_enabled()
+        self._refresh_kelly_status()
+        self._dirty = False
+        self.status.setText("已载入当前全局风控；修改后点保存，切页也会自动保存")
+        self.status.setStyleSheet("color: #8A94A6;")
+
+    def _effective_max_volume(self, cfg: dict[str, Any]) -> int:
+        ctp = (cfg.get("trade") or {}).get("ctp") or {}
+        try:
+            from src.trader.ctp_limits import effective_max_order_volume
+            from src.trader.ctp_profile import resolve_ctp_profile
+
+            resolved = resolve_ctp_profile(
+                ctp,
+                account=cfg.get("account") or {},
+                kind=ctp.get("account_kind"),
+            )
+            return int(
+                effective_max_order_volume(
+                    ctp.get("max_order_volume"), resolved.get("max_order_volume")
+                )
+            )
+        except Exception:  # noqa: BLE001 - 档案缺失时退回公共值
+            try:
+                return max(1, int(ctp.get("max_order_volume") or 20))
+            except (TypeError, ValueError):
+                return 20
+
+    def _kelly_cfg_from_form(self) -> dict[str, Any]:
+        risk = self.context.cfg.get("risk") or {}
+        old = risk.get("kelly") if isinstance(risk.get("kelly"), dict) else {}
+        box = dict(old) if isinstance(old, dict) else {}
+        box["enabled"] = bool(self.kelly_enabled.isChecked())
+        box["fraction"] = fraction_from_label(self.kelly_fraction.currentText())
+        box["max_f_pct"] = max(0.05, min(10.0, float(self.kelly_max.value())))
+        box["auto_from_ledger"] = self.kelly_source.currentText() != SOURCE_MANUAL
+
+        rate = parse_win_rate(self.kelly_win.text())
+        if rate is None:
+            box.pop("win_rate_pct", None)
+            box.pop("win_rate", None)
+        else:
+            box["win_rate_pct"] = round(rate * 100.0, 4)
+        payoff = parse_payoff(self.kelly_payoff.text())
+        if payoff is None:
+            box.pop("payoff", None)
+        else:
+            box["payoff"] = payoff
+        box.pop("snapshot", None)
+        box.pop("min_trades", None)
+        return box
+
+    def _collect(self) -> dict[str, Any]:
+        cfg = copy.deepcopy(self.context.cfg)
+        risk = cfg.setdefault("risk", {})
+        risk["capital"] = float(self.capital.value())
+        risk["max_daily_loss"] = float(self.max_loss.value())
+        risk["risk_per_trade_pct"] = float(self.risk_pct.value())
+        risk["margin_usage_pct"] = float(self.margin_pct.value())
+        risk["min_order_interval_sec"] = int(self.min_interval.value())
+        risk["max_orders_per_day"] = int(self.max_orders.value())
+        risk["kelly"] = self._kelly_cfg_from_form()
+        risk.pop("max_position", None)
+
+        old_dyn = risk.get("dynamic") if isinstance(risk.get("dynamic"), dict) else {}
+        dyn = dict(old_dyn) if isinstance(old_dyn, dict) else {}
+        fallback = dynamic_mod.DynamicExposure()
+        dyn["enabled"] = bool(self.dyn_enabled.isChecked())
+        dyn["dd_half_pct"] = float(self.dyn_dd_half.value())
+        dyn["dd_pause_pct"] = float(self.dyn_dd_pause.value())
+        dyn["atr_half_mult"] = max(1.01, float(self.dyn_atr_half.value()))
+        dyn.setdefault("atr_period", fallback.atr_period)
+        dyn.setdefault("atr_lookback", fallback.atr_lookback)
+        dyn.setdefault("reduce_held", fallback.reduce_held)
+        risk["dynamic"] = dyn
+
+        self._apply_max_volume(cfg, int(self.max_volume.value()))
+        return cfg
+
+    @staticmethod
+    def _apply_max_volume(cfg: dict[str, Any], volume: int) -> None:
+        trade = cfg.setdefault("trade", {})
+        ctp = trade.get("ctp") if isinstance(trade.get("ctp"), dict) else {}
+        if not isinstance(ctp, dict):
+            ctp = {}
+            trade["ctp"] = ctp
+        value = max(1, min(1000, int(volume)))
+        ctp["max_order_volume"] = value
+        profiles = ctp.get("ctp_profiles")
+        if not isinstance(profiles, dict) or not profiles:
+            return
+        from src.trader.ctp_profile import profile_name_for_kind
+
+        selected = str(ctp.get("ctp_profile") or "").strip()
+        name = (
+            selected
+            if selected in profiles
+            else profile_name_for_kind(ctp, ctp.get("account_kind"))
+        )
+        item = profiles.get(name)
+        if isinstance(item, dict):
+            item["max_order_volume"] = value
+
+    # ---------- 保存 ----------
+    def mark_dirty(self) -> None:
+        if self._loading or self._dirty:
+            return
+        self._dirty = True
+        self.status.setText("有未保存修改：点「保存风控配置」写回；切页会自动保存")
+        self.status.setStyleSheet("color: #FF9F0A;")
+
+    def save(self, *, auto: bool = False) -> None:
+        try:
+            cfg = self._collect()
+            self.context.save(cfg)
+        except Exception as exc:  # noqa: BLE001
+            self.status.setText(f"保存失败：{exc}")
+            self.status.setStyleSheet("color: #FF453A;")
+            return
+        self._dirty = False
+        running = self.context.running
+        if running:
+            try:
+                self.context.worker.apply_runtime_config(cfg)
+            except Exception as exc:  # noqa: BLE001
+                self.status.setText(f"已写入文件，但同步给常驻失败：{exc}")
+                self.status.setStyleSheet("color: #FF453A;")
+                return
+        if auto:
+            self.status.setText("离开页面已自动保存到 config/config.yaml")
+        elif running:
+            self.status.setText("已保存；运行中的常驻已同步手数与频率，下一轮生效")
+        else:
+            self.status.setText("已保存到 config/config.yaml")
+        self.status.setStyleSheet("color: #30D158;")
+
+    def save_if_dirty(self) -> None:
+        if self._dirty:
+            self.save(auto=True)
+
+    def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        self.save_if_dirty()
+        super().hideEvent(event)
+
+    def on_show(self) -> None:
+        if not self._dirty:
+            self.reload()
+
+    # ---------- 凯利状态 ----------
+    def _on_kelly_changed(self, *_args: object) -> None:
+        if self._loading:
+            return
+        self._kelly_live_cache = None
+        self._sync_kelly_enabled()
+        self._refresh_kelly_status()
+        self.mark_dirty()
+
+    def _sync_kelly_enabled(self) -> None:
+        manual = self.kelly_source.currentText() == SOURCE_MANUAL
+        for widget in (self.kelly_win, self.kelly_payoff):
+            widget.setEnabled(manual)
+
+    def _refresh_kelly_status(self) -> None:
+        cfg = {"risk": {"risk_per_trade_pct": float(self.risk_pct.value())}}
+        cfg["risk"]["kelly"] = self._kelly_cfg_from_form()
+        text = status_text(cfg)
+        if cfg["risk"]["kelly"].get("enabled") and cfg["risk"]["kelly"].get(
+            "auto_from_ledger", True
+        ):
+            text += self._kelly_live_text(cfg)
+        self.kelly_status.setText(text)
+
+    def _kelly_symbol(self) -> str:
+        strategy = self.context.cfg.get("strategy") or {}
+        for leg in strategy.get("legs") or []:
+            if not isinstance(leg, dict):
+                continue
+            symbol = str(leg.get("symbol") or "").strip()
+            if symbol:
+                return symbol
+        for item in strategy.get("symbols") or []:
+            text = str(item or "").strip()
+            if text:
+                return text
+        trade = self.context.cfg.get("trade") or {}
+        return str(trade.get("symbol") or "").strip()
+
+    def _kelly_live_text(self, cfg: dict[str, Any]) -> str:
+        now = time.monotonic()
+        if self._kelly_live_cache and now - self._kelly_live_cache[0] < 5.0:
+            return self._kelly_live_cache[1]
+        try:
+            text = self._kelly_live_text_now(cfg)
+        except Exception:  # noqa: BLE001 - 账本异常不能拖垮风控页
+            text = ""
+        self._kelly_live_cache = (now, text)
+        return text
+
+    def _kelly_live_text_now(self, cfg: dict[str, Any]) -> str:
+        from src.account.signal_book import load_book, matched_closes
+        from src.risk.kelly import (
+            DEFAULT_MIN_SAMPLES,
+            DEFAULT_WINDOW,
+            full_kelly_f,
+            kelly_box,
+            summarize_closed_rows,
+        )
+
+        box = kelly_box(cfg)
+        window = int(box.get("window", DEFAULT_WINDOW) or DEFAULT_WINDOW)
+        min_samples = int(box.get("min_samples", DEFAULT_MIN_SAMPLES) or DEFAULT_MIN_SAMPLES)
+        symbol = self._kelly_symbol()
+        book = load_book(self.context.root_dir)
+        rows = matched_closes(book) if book is not None else []
+        stats = summarize_closed_rows(rows, symbol, window=window)
+        count = int(stats["sample_count"])
+        flat = int(stats.get("flat_count", 0) or 0)
+        shown = symbol or "本腿"
+        note = f"，另有 {flat} 笔打平未计" if flat else ""
+        if count < min_samples:
+            fixed = float(cfg["risk"].get("risk_per_trade_pct", 1.0) or 0.0)
+            max_f = float(box.get("max_f_pct", 10.0) or 10.0)
+            return (
+                f" ｜ 当前 {shown}：净样本 {count}/{min_samples} 笔{note}，"
+                f"暂按固定风险 {min(fixed, max_f):g}%。"
+            )
+        rate = float(stats["win_rate"])
+        payoff = float(stats["payoff"])
+        if full_kelly_f(rate, payoff) <= 1e-12:
+            fixed = float(cfg["risk"].get("risk_per_trade_pct", 1.0) or 0.0)
+            max_f = float(box.get("max_f_pct", 10.0) or 10.0)
+            tail = f"负期望，回退固定风险 {min(fixed, max_f):g}%"
+        else:
+            tail = "正期望"
+        return (
+            f" ｜ 当前 {shown}：最近 {count} 笔{note}，"
+            f"胜率 {rate:.0%}、盈亏比 {payoff:.2f}（{tail}）。"
+        )
+
+
+__all__ = ["RiskPage"]

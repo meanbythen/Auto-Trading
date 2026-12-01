@@ -152,6 +152,21 @@ class RiskGuardian:
             return
         self._check_daily_loss()
 
+    def set_order_limits(
+        self, min_order_interval_sec: int | None = None, max_orders_per_day: int | None = None
+    ) -> None:
+        """运行中更新开仓间隔和每日次数上限（风控管理页保存后调用）。"""
+        if min_order_interval_sec is not None:
+            try:
+                self.min_order_interval_sec = max(0, int(min_order_interval_sec))
+            except (TypeError, ValueError):
+                pass
+        if max_orders_per_day is not None:
+            try:
+                self.max_orders_per_day = max(0, int(max_orders_per_day))
+            except (TypeError, ValueError):
+                pass
+
     def set_halt(self, kind: str, reason: str) -> None:
         """按原因分类熔断。日切只自动解除 daily_loss，其余等人工处理。"""
         if self.halted and self.halt_kind and self.halt_kind != kind:
