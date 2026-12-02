@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from datetime import datetime
 from pathlib import Path
 
 from src.utils import log_center
@@ -93,3 +95,65 @@ def test_read_recent_falls_back_to_legacy_log(tmp_path: Path) -> None:
     assert len(rows) == 1
     assert rows[0][0] == log_center.CHANNEL_SYSTEM
     assert rows[0][2].endswith("旧格式启动")
+
+
+def test_inject_trace_fills_channel_and_keeps_binding() -> None:
+    from src.utils.logger import _inject_trace
+
+    record: dict = {"name": "src.main", "message": "启动", "extra": {}}
+    _inject_trace(record)
+    assert record["extra"]["channel"] == log_center.CHANNEL_SYSTEM
+    assert record["extra"]["trace_id"]
+
+    bound: dict = {
+        "name": "src.main",
+        "message": "启动",
+        "extra": {"channel": log_center.CHANNEL_ACTION, "trace_id": "OT-test"},
+    }
+    _inject_trace(bound)
+    assert bound["extra"]["channel"] == log_center.CHANNEL_ACTION
+    assert bound["extra"]["trace_id"] == "OT-test"
+
+
+def test_setup_logger_routes_records_to_channel_files(tmp_path: Path) -> None:
+    from loguru import logger
+
+    from src.utils.logger import setup_logger
+
+    setup_logger(str(tmp_path), level="INFO")
+    try:
+        logger.bind(channel=log_center.CHANNEL_SYSTEM).info("系统启动")
+        logger.bind(channel=log_center.CHANNEL_RUN).info("行情刷新")
+        logger.bind(channel=log_center.CHANNEL_ACTION).success("下单成功")
+        logger.bind(channel=log_center.CHANNEL_RUN).warning("行情延迟")
+        logger.bind(channel=log_center.CHANNEL_RUN).error("扫描失败")
+        logger.info("未绑定类别")  # 测试模块不属于系统/交易，应落到运行日志
+        logger.complete()
+    finally:
+        logger.remove()
+        setup_logger("logs", level="INFO")
+
+    day = datetime.now().strftime("%Y-%m-%d")
+
+    def read(channel: str) -> str:
+        path = tmp_path / f"{channel}_{day}.log"
+        assert path.exists(), f"没有生成 {channel} 日志文件"
+        return path.read_text(encoding="utf-8")
+
+    system = read(log_center.CHANNEL_SYSTEM)
+    run = read(log_center.CHANNEL_RUN)
+    action = read(log_center.CHANNEL_ACTION)
+    error = read(log_center.CHANNEL_ERROR)
+
+    assert "系统启动" in system
+    assert "下单成功" not in system and "扫描失败" not in system
+    assert "行情刷新" in run and "行情延迟" in run and "扫描失败" in run and "未绑定类别" in run
+    assert "下单成功" in action and "扫描失败" not in action
+    assert "扫描失败" in error
+    assert "行情延迟" not in error and "系统启动" not in error
+
+    first = next(line for line in system.splitlines() if "系统启动" in line)
+    assert re.match(
+        r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} \| INFO\s+\| system \| - \| ",
+        first,
+    )

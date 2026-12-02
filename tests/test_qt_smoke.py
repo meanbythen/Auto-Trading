@@ -1099,6 +1099,84 @@ def test_log_window_filters_and_searches(qapp, tmp_path) -> None:
     window.close()
 
 
+def test_log_center_category_filters_and_history(qapp, tmp_path) -> None:
+    """日志中心：四类筛选、错误联动、清空，以及从日志文件回读历史。"""
+    from datetime import datetime
+
+    from src.qt_ui.app import MainWindow
+    from src.qt_ui.context import AppContext
+    from src.utils.log_center import (
+        CHANNEL_ACTION,
+        CHANNEL_ERROR,
+        CHANNEL_RUN,
+        CHANNEL_SYSTEM,
+    )
+
+    window = MainWindow(AppContext(root=tmp_path, cfg=MIN_CFG))
+    window.show()
+    qapp.processEvents()
+    window._clear_log()
+
+    seen: list[tuple[str, str]] = []
+    window.context.bridge.log_record.connect(lambda text, channel: seen.append((text, channel)))
+    window.context.emit_log("切换账户资料", CHANNEL_SYSTEM)
+    assert seen and seen[-1] == ("切换账户资料", CHANNEL_SYSTEM)
+
+    window._append_log_record("21:00:00 | INFO    | 系统就绪", CHANNEL_SYSTEM)
+    window._append_log_record("21:00:01 | INFO    | 扫描完成", CHANNEL_RUN)
+    window._append_log_record("21:00:02 | SUCCESS | 下单成功", CHANNEL_ACTION)
+    window._append_log_record("21:00:03 | ERROR   | 扫描失败", CHANNEL_RUN)
+    window._append_log_record("Traceback (most recent call last):", CHANNEL_RUN)
+
+    def view_text() -> str:
+        return window.log_view.toPlainText()
+
+    window.log_channel.setCurrentIndex(window.log_channel.findData(CHANNEL_SYSTEM))
+    assert "系统就绪" in view_text() and "切换账户资料" in view_text()
+    assert "扫描完成" not in view_text() and "下单成功" not in view_text()
+
+    window.log_channel.setCurrentIndex(window.log_channel.findData(CHANNEL_ACTION))
+    assert "下单成功" in view_text()
+    assert "扫描完成" not in view_text() and "系统就绪" not in view_text()
+
+    window.log_channel.setCurrentIndex(window.log_channel.findData(CHANNEL_RUN))
+    assert "扫描完成" in view_text() and "扫描失败" in view_text()
+    assert "Traceback (most recent call last)" in view_text()
+
+    window.log_channel.setCurrentIndex(window.log_channel.findData(CHANNEL_ERROR))
+    assert "扫描失败" in view_text() and "Traceback (most recent call last)" in view_text()
+    assert "扫描完成" not in view_text() and "系统就绪" not in view_text()
+
+    # 类别与级别、关键字仍可叠加：全部类别 + 警告及以上只剩错误相关行。
+    window.log_channel.setCurrentIndex(0)
+    window.log_level.setCurrentIndex(window.log_level.findData("WARNING"))
+    assert "扫描失败" in view_text() and "下单成功" not in view_text()
+    window.log_level.setCurrentIndex(window.log_level.findData("ALL"))
+    window.log_filter.setText("下单")
+    assert view_text().strip() == "21:00:02 | SUCCESS | 下单成功"
+    window.log_filter.clear()
+
+    # 清空只清窗口缓冲，随后仍能实时追加。
+    window._clear_log()
+    assert window.log_view.toPlainText() == ""
+    assert "0 / 0" in window.log_count.text()
+    window._append_log_record("21:00:04 | INFO    | 清空后追加", CHANNEL_RUN)
+    assert "清空后追加" in view_text()
+
+    # 从文件回读历史：写入一条操作日志后刷新，应出现在视图里。
+    day = datetime.now().strftime("%Y-%m-%d")
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    with (logs_dir / f"action_{day}.log").open("a", encoding="utf-8") as handle:
+        handle.write(
+            f"{day} 21:30:00.000 | SUCCESS  | action | - | tests.manual:run - 手动下单历史\n"
+        )
+    window._refresh_log()
+    assert "手动下单历史" in view_text()
+
+    window.close()
+
+
 def test_run_page_notice_card(qapp, tmp_path) -> None:
     """运行提示卡：有异常才显示，空快照隐藏。"""
     from src.qt_ui.context import AppContext
