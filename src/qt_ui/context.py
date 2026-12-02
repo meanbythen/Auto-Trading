@@ -14,6 +14,7 @@ from PySide6.QtCore import QObject, Signal
 from src.kernel.events import Event, EventBus
 from src.ui.bot_worker import BotWorker
 from src.utils import load_config, save_config, setup_logger
+from src.utils.log_center import CHANNEL_ACTION, CHANNEL_RUN, CHANNEL_SYSTEM, channel_of
 from src.utils.paths import project_root
 
 # 同一条日志在窗口内重复出现就只留第一条，避免 10 秒一次的柜台刷新把日志刷满。
@@ -25,6 +26,8 @@ class QtBridge(QObject):
     """后台线程 -> 主线程的唯一通道。绝不让后台直接碰控件。"""
 
     log_line = Signal(str)
+    # 第二条参数是日志类别（system/run/action），给日志中心的分类筛选用。
+    log_record = Signal(str, str)
     event = Signal(str, object)
     task_done = Signal(str, object)
     call_requested = Signal(object)
@@ -74,17 +77,19 @@ class AppContext:
                 record = getattr(message, "record", None)
                 raw = str(record["message"]) if record is not None else text
                 level = str(record["level"].name) if record is not None else ""
+                channel = channel_of(record) if record is not None else CHANNEL_ACTION
                 if level in {"WARNING", "ERROR", "CRITICAL"}:
                     # 警告和错误每次都保留，避免合并后漏掉反复出现的问题。
                     self.bridge.log_line.emit(text)
+                    self.bridge.log_record.emit(text, channel)
                 else:
-                    self._emit_log_line(text, f"{level}|{raw}")
+                    self._emit_log_line(text, f"{level}|{raw}", channel)
             except Exception:  # noqa: BLE001 - 窗口销毁后丢弃
                 pass
 
         self._log_sink_id = logger.add(_sink, level="INFO", format="{time:HH:mm:ss} | {level:<7} | {message}")
 
-    def _emit_log_line(self, line: str, key: str) -> None:
+    def _emit_log_line(self, line: str, key: str, channel: str = CHANNEL_ACTION) -> None:
         """同一条内容短时间内重复出现只保留第一次；被省略的次数会标在再次出现的行尾。"""
         now = time.monotonic()
         with self._log_lock:
@@ -105,6 +110,7 @@ class AppContext:
         if skipped:
             line = f"{line}（此前相同内容已省略 {skipped} 次）"
         self.bridge.log_line.emit(line)
+        self.bridge.log_record.emit(line, channel)
 
     def detach_log_sink(self) -> None:
         if self._log_sink_id is not None:
@@ -125,9 +131,9 @@ class AppContext:
         """后台线程安全地排一个主线程回调。"""
         self.bridge.call_requested.emit(func)
 
-    def emit_log(self, text: str) -> None:
+    def emit_log(self, text: str, channel: str = CHANNEL_RUN) -> None:
         line = str(text)
-        self._emit_log_line(line, line)
+        self._emit_log_line(line, line, channel)
 
     def subscribe_event(self, name: str, handler: Callable[[Event], None]) -> None:
         def _forward(event: Event) -> None:
@@ -148,7 +154,7 @@ class AppContext:
         target = copy.deepcopy(cfg if cfg is not None else self.cfg)
         path = save_config(target, self.config_path)
         self.cfg = target
-        self.emit_log(f"配置已保存: {path}")
+        self.emit_log(f"配置已保存: {path}", CHANNEL_SYSTEM)
         return path
 
     def start_bot(self, cfg: dict[str, Any], on_stopped: Callable[[], None] | None = None) -> None:

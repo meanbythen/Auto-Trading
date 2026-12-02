@@ -39,6 +39,7 @@ from src.domain.trading_account import (
 from src.qt_ui.context import AppContext
 from src.qt_ui.widgets.card import Card, FormGrid
 from src.qt_ui.widgets.dialogs import error, warn
+from src.utils.log_center import CHANNEL_ACTION
 from src.trader.ctp_fronts import split_fronts
 
 
@@ -550,7 +551,7 @@ class CredentialsPage(QWidget):
             )
         except Exception:  # noqa: BLE001 - 投影失败不影响账号与交易
             pass
-        self.context.emit_log(f"账号注册表已更新：{action} {account_id}")
+        self.context.emit_log(f"账号注册表已更新：{action} {account_id}", CHANNEL_ACTION)
         self.reload()
         return True
 

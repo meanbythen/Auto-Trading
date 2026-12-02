@@ -9,17 +9,33 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from loguru import logger
 
 from src.kernel.trace import get_trace_id
+from src.utils.log_center import CHANNEL_ORDER, channel_of, classify_record
+
+_FILE_FORMAT = (
+    "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {extra[channel]} | "
+    "{extra[trace_id]} | {name}:{function} - {message}"
+)
 
 
 def _inject_trace(record: Any) -> None:
-    """给每条日志补 trace_id；没有上下文时写 -，避免格式缺字段。"""
+    """给每条日志补 trace_id 和日志类别；显式 logger.bind(channel=...) 时以绑定值为准。"""
     extra = record.setdefault("extra", {})
     extra.setdefault("trace_id", get_trace_id() or "-")
+    extra.setdefault("channel", classify_record(record))
+
+
+def _channel_filter(channel: str) -> Callable[[Any], bool]:
+    """每个日志文件只收本类别的记录；用闭包而不是带默认参数的 lambda，便于类型检查。"""
+
+    def _match(record: Any) -> bool:
+        return channel_of(record) == channel
+
+    return _match
 
 
 def setup_logger(log_dir: str = "logs", level: str = "INFO") -> None:
@@ -70,4 +86,26 @@ def setup_logger(log_dir: str = "logs", level: str = "INFO") -> None:
         encoding="utf-8",
         enqueue=True,
         serialize=True,
+    )
+
+    # 日志中心：系统 / 运行 / 操作三类分开落盘，错误日志额外再抄一份。
+    for channel in CHANNEL_ORDER:
+        logger.add(
+            Path(log_dir) / f"{channel}_{{time:YYYY-MM-DD}}.log",
+            level=level,
+            filter=_channel_filter(channel),
+            format=_FILE_FORMAT,
+            rotation="00:00",
+            retention="30 days",
+            encoding="utf-8",
+            enqueue=True,
+        )
+    logger.add(
+        Path(log_dir) / "error_{time:YYYY-MM-DD}.log",
+        level="ERROR",
+        format=_FILE_FORMAT,
+        rotation="00:00",
+        retention="90 days",
+        encoding="utf-8",
+        enqueue=True,
     )

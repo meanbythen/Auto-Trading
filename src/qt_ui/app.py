@@ -30,6 +30,15 @@ from src.qt_ui.context import AppContext
 from src.qt_ui.pages.placeholder import PlaceholderPage
 from src.qt_ui.theme.qss import apply_theme
 from src.qt_ui.widgets.sidebar import NavGroups, Sidebar
+from src.utils.log_center import (
+    CHANNEL_ACTION,
+    CHANNEL_ERROR,
+    CHANNEL_LABELS,
+    CHANNEL_RUN,
+    CHANNEL_SYSTEM,
+    level_rank,
+    read_recent,
+)
 from src.version import __version__
 
 NAV_GROUPS: NavGroups = [
@@ -86,9 +95,20 @@ PAGE_META: dict[str, tuple[str, str]] = {
     "test_full": ("完整自检", "假K线跑通开平仓、止损、清仓与风控"),
 }
 
-LOG_MAX_BLOCKS = 4000
+LOG_MAX_BLOCKS = 10000
+# 打开日志中心时从文件尾部回读的行数。
+LOG_PAGE_SIZES: tuple[int, ...] = (200, 500, 1000, 2000, 5000)
 
-# 日志级别过滤；dock 里只做「按已收到的行筛」，级别从 loguru 的格式化行里解析。
+# 日志类别过滤：错误日志是交叉维度，按级别 >= ERROR 汇总，不单独占一个通道。
+LOG_CHANNEL_FILTERS: tuple[tuple[str, str], ...] = (
+    ("全部日志", ""),
+    (CHANNEL_LABELS[CHANNEL_SYSTEM], CHANNEL_SYSTEM),
+    (CHANNEL_LABELS[CHANNEL_RUN], CHANNEL_RUN),
+    (CHANNEL_LABELS[CHANNEL_ACTION], CHANNEL_ACTION),
+    (CHANNEL_LABELS[CHANNEL_ERROR], CHANNEL_ERROR),
+)
+
+# 日志级别过滤；日志中心只做「按已收到的行筛」，级别从 loguru 的格式化行里解析。
 LOG_LEVEL_FILTERS: tuple[tuple[str, str], ...] = (
     ("全部", "ALL"),
     ("警告及以上", "WARNING"),
@@ -115,6 +135,16 @@ def log_level_of(line: str) -> str:
     return token.upper() if token.isalpha() else ""
 
 
+def log_key_of(line: str) -> tuple[str, str]:
+    """去重键：级别 + 消息本体，兼容历史行「时间|级别|类别|消息」和实时行「时间|级别|消息」。"""
+    parts = line.split(" | ")
+    if len(parts) >= 2 and parts[1].strip().isalpha():
+        level = parts[1].strip().upper()
+        offset = 3 if len(parts) > 3 and parts[2].strip() in CHANNEL_LABELS.values() else 2
+        return level, " | ".join(parts[offset:])
+    return "", line
+
+
 class MainWindow(QMainWindow):
     def __init__(self, context: AppContext | None = None) -> None:
         super().__init__()
@@ -132,8 +162,9 @@ class MainWindow(QMainWindow):
 
         self._pages: dict[str, QWidget] = {}
         self._nav_actions: dict[str, QAction] = {}
-        # 日志 dock 的原始行缓冲：筛选时从这里重建视图，不清空已经有内容的日志。
-        self._log_entries: deque[tuple[str, str]] = deque(maxlen=LOG_MAX_BLOCKS)
+        # 日志中心的原始行缓冲：(类别, 级别, 展示行)；筛选时从这里重建视图。
+        self._log_entries: deque[tuple[str, str, str]] = deque(maxlen=LOG_MAX_BLOCKS)
+        self._log_loaded = False
 
         self._build_ui()
         self._build_menus()
@@ -275,7 +306,7 @@ class MainWindow(QMainWindow):
             bar.addPermanentWidget(label)
         self.log_button = QPushButton("日志")
         self.log_button.setObjectName("Ghost")
-        self.log_button.setToolTip("打开完整运行日志窗口：可按级别筛选、按关键字搜索")
+        self.log_button.setToolTip("打开日志中心：按类别/级别筛选、按关键字搜索")
         self.log_button.clicked.connect(self._toggle_log_window)
         bar.addPermanentWidget(self.log_button)
 
@@ -284,7 +315,7 @@ class MainWindow(QMainWindow):
         # 只能露出一小条；独立窗口才能铺满，也方便挪到第二块屏幕看日志。
         self.log_window = QDialog(self)
         self.log_window.setObjectName("LogWindow")
-        self.log_window.setWindowTitle("运行日志")
+        self.log_window.setWindowTitle("日志中心")
         self.log_window.setWindowFlag(Qt.Window)
         self.log_window.setModal(False)
         self.log_window.resize(1180, 780)
@@ -296,6 +327,14 @@ class MainWindow(QMainWindow):
 
         bar = QHBoxLayout()
         bar.setSpacing(8)
+        bar.addWidget(QLabel("类别"))
+        self.log_channel = QComboBox()
+        for label, value in LOG_CHANNEL_FILTERS:
+            self.log_channel.addItem(label, value)
+        self.log_channel.setToolTip("系统 / 运行 / 操作按功能通道分；错误日志汇总所有 ERROR 及以上记录")
+        self.log_channel.currentIndexChanged.connect(self._rebuild_log_view)
+        bar.addWidget(self.log_channel)
+
         bar.addWidget(QLabel("级别"))
         self.log_level = QComboBox()
         for label, value in LOG_LEVEL_FILTERS:
@@ -303,11 +342,35 @@ class MainWindow(QMainWindow):
         self.log_level.setToolTip("按日志级别筛选；异常与 traceback 续行会跟着它上一条日志一起显示")
         self.log_level.currentIndexChanged.connect(self._rebuild_log_view)
         bar.addWidget(self.log_level)
+
         self.log_filter = QLineEdit()
         self.log_filter.setPlaceholderText("搜索关键字：合约、策略、错误信息…")
         self.log_filter.setClearButtonEnabled(True)
         self.log_filter.textChanged.connect(self._rebuild_log_view)
         bar.addWidget(self.log_filter, 1)
+
+        bar.addWidget(QLabel("行数"))
+        self.log_size = QComboBox()
+        for size in LOG_PAGE_SIZES:
+            self.log_size.addItem(str(size), size)
+        self.log_size.setCurrentIndex(1)  # 默认 500 行
+        self.log_size.setToolTip("从日志文件尾部回读的行数")
+        self.log_size.currentIndexChanged.connect(self._refresh_log)
+        bar.addWidget(self.log_size)
+
+        refresh = QPushButton("刷新")
+        refresh.setObjectName("Ghost")
+        refresh.setToolTip("重新从日志文件读取（Ctrl+R）")
+        refresh.setShortcut("Ctrl+R")
+        refresh.clicked.connect(self._refresh_log)
+        bar.addWidget(refresh)
+
+        open_dir = QPushButton("打开目录")
+        open_dir.setObjectName("Ghost")
+        open_dir.setToolTip("在文件管理器里打开 logs 目录")
+        open_dir.clicked.connect(lambda: self._open_dir(self._log_dir()))
+        bar.addWidget(open_dir)
+
         self.log_count = QLabel("")
         self.log_count.setObjectName("CardNote")
         bar.addWidget(self.log_count)
@@ -320,14 +383,23 @@ class MainWindow(QMainWindow):
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(LOG_MAX_BLOCKS)
-        self.log_view.setPlaceholderText("启动后这里显示日志；可按级别筛选、按关键字搜索")
+        self.log_view.setPlaceholderText("这里显示日志；可按类别、级别筛选，按关键字搜索")
         box.addWidget(self.log_view, 1)
 
     # ---------- 日志窗口 ----------
-    def _log_matches(self, level: str, line: str) -> bool:
+    def _log_dir(self) -> Path:
+        return self.context.root_dir / str(self.context.cfg.get("logging", {}).get("dir", "logs"))
+
+    def _log_matches(self, channel: str, level: str, line: str) -> bool:
+        channel_mode = self.log_channel.currentData() or ""
+        if channel_mode == CHANNEL_ERROR:
+            if level_rank(level) < level_rank("ERROR"):
+                return False
+        elif channel_mode and channel != channel_mode:
+            return False
         mode = self.log_level.currentData() or "ALL"
         if mode != "ALL":
-            rank = LOG_LEVEL_RANK.get(level, LOG_LEVEL_RANK["INFO"])
+            rank = level_rank(level)
             if mode == "INFO":
                 if rank >= LOG_LEVEL_RANK["WARNING"]:
                     return False
@@ -336,17 +408,36 @@ class MainWindow(QMainWindow):
         keyword = self.log_filter.text().strip().lower()
         return keyword in line.lower() if keyword else True
 
-    def _append_log(self, text: str) -> None:
-        line = str(text)
-        # traceback、事件这类没有时间戳前缀的行，沿用上一条的级别。
-        level = log_level_of(line) or (self._log_entries[-1][0] if self._log_entries else "INFO")
-        self._log_entries.append((level, line))
-        if self._log_matches(level, line):
+    def _append_entry(self, channel: str, level: str, line: str) -> None:
+        self._log_entries.append((channel, level, line))
+        if self._log_matches(channel, level, line):
             self.log_view.appendPlainText(line)
+            self.log_view.moveCursor(QTextCursor.End)
         self._update_log_count()
 
+    def _append_log(self, text: str, channel: str | None = None, level: str | None = None) -> None:
+        """界面自身产生的日志（配置保存、事件等）；续行沿用上一条的级别与类别。"""
+        line = str(text)
+        prefixed = log_level_of(line)
+        prev = self._log_entries[-1] if self._log_entries else None
+        if level is None:
+            level = prefixed or (prev[1] if prev else "INFO")
+        if channel is None:
+            channel = CHANNEL_ACTION if prefixed or prev is None else prev[0]
+        self._append_entry(channel, level, line)
+
+    def _append_log_record(self, text: str, channel: str) -> None:
+        """loguru 实时日志：级别从格式化行里取，续行沿用上一条的级别。"""
+        line = str(text)
+        level = log_level_of(line) or (self._log_entries[-1][1] if self._log_entries else "INFO")
+        self._append_entry(channel, level, line)
+
     def _rebuild_log_view(self) -> None:
-        lines = [line for level, line in self._log_entries if self._log_matches(level, line)]
+        lines = [
+            line
+            for channel, level, line in self._log_entries
+            if self._log_matches(channel, level, line)
+        ]
         self.log_view.setPlainText("\n".join(lines))
         self.log_view.moveCursor(QTextCursor.End)
         self._update_log_count(len(lines))
@@ -356,6 +447,26 @@ class MainWindow(QMainWindow):
         if shown is None:
             shown = self.log_view.blockCount() if self.log_view.toPlainText() else 0
         self.log_count.setText(f"显示 {shown} / {total} 行")
+
+    def _load_history(self) -> None:
+        """从各通道日志文件尾部回读；文件里没有的实时行保留在缓冲区。"""
+        try:
+            rows = read_recent(self._log_dir(), limit=int(self.log_size.currentData() or 500))
+        except Exception as exc:  # noqa: BLE001 - 读日志失败不能影响界面
+            logger.warning("读取日志文件失败: {}", exc)
+            return
+        seen = {log_key_of(display) for _channel, _level, display in rows}
+        live = [item for item in self._log_entries if log_key_of(item[2]) not in seen]
+        self._log_entries.clear()
+        for item in rows:
+            self._log_entries.append(item)
+        for item in live:
+            self._log_entries.append(item)
+        self._rebuild_log_view()
+
+    def _refresh_log(self) -> None:
+        self._log_loaded = True
+        self._load_history()
 
     def _clear_log(self) -> None:
         self._log_entries.clear()
@@ -369,6 +480,9 @@ class MainWindow(QMainWindow):
         self._show_log_window()
 
     def _show_log_window(self) -> None:
+        if not self._log_loaded:
+            self._log_loaded = True
+            self._load_history()
         self.log_window.showMaximized()
         self.log_window.raise_()
         self.log_window.activateWindow()
@@ -413,8 +527,9 @@ class MainWindow(QMainWindow):
             view_menu.addAction(action)
             self._nav_actions[key] = action
         view_menu.addSeparator()
-        log_action = QAction("运行日志", self)
+        log_action = QAction("日志中心", self)
         log_action.setCheckable(True)
+        log_action.setToolTip("系统 / 运行 / 操作 / 错误四类日志，可分级筛选与关键字搜索")
         log_action.toggled.connect(self._on_log_action)
         self._log_action = log_action
         view_menu.addAction(log_action)
@@ -429,13 +544,12 @@ class MainWindow(QMainWindow):
         open_config.triggered.connect(lambda: self._open_dir(self.context.root_dir / "config"))
         system_menu.addAction(open_config)
         open_logs = QAction("打开日志目录", self)
-        open_logs.triggered.connect(
-            lambda: self._open_dir(self.context.root_dir / str(self.context.cfg.get("logging", {}).get("dir", "logs")))
-        )
+        open_logs.triggered.connect(lambda: self._open_dir(self._log_dir()))
         system_menu.addAction(open_logs)
 
     def _wire_context(self) -> None:
-        self.context.bridge.log_line.connect(self._append_log)
+        # 日志中心用带类别的信号；log_line 留给运行页等只关心文本的页面。
+        self.context.bridge.log_record.connect(self._append_log_record)
         self.context.bridge.event.connect(self._on_event)
 
     # ---------- 导航 ----------
@@ -479,20 +593,20 @@ class MainWindow(QMainWindow):
         try:
             self.context.save()
         except Exception as exc:  # noqa: BLE001
-            self._append_log(f"保存配置失败: {exc}")
+            self._append_log(f"保存配置失败: {exc}", CHANNEL_SYSTEM, "ERROR")
 
     def _reload_config(self) -> None:
         try:
             self.context.reload()
         except Exception as exc:  # noqa: BLE001
-            self._append_log(f"重新载入配置失败: {exc}")
+            self._append_log(f"重新载入配置失败: {exc}", CHANNEL_SYSTEM, "ERROR")
             return
         page = self.current_page()
         reload_page = getattr(page, "reload", None)
         if callable(reload_page):
             reload_page()
         self._tick_status()
-        self._append_log("配置已重新载入")
+        self._append_log("配置已重新载入", CHANNEL_SYSTEM)
 
     def _show_about(self) -> None:
         from PySide6.QtWidgets import QMessageBox
@@ -511,7 +625,7 @@ class MainWindow(QMainWindow):
 
     # ---------- 日志与状态 ----------
     def _on_event(self, name: str, data: object) -> None:
-        self._append_log(f"[事件] {name}: {data}")
+        self._append_log(f"[事件] {name}: {data}", CHANNEL_RUN)
 
     def _tick_status(self) -> None:
         cfg = self.context.cfg or {}

@@ -36,6 +36,7 @@ from src.qt_ui.context import AppContext
 from src.qt_ui.models.config_model import STOP_MODE_LABELS, apply_combo, read_combo, text_to_clocks
 from src.qt_ui.widgets.card import Card, FormGrid
 from src.qt_ui.widgets.dialogs import confirm, error, info, warn
+from src.utils.log_center import CHANNEL_SYSTEM
 from src.strategy.generic_stop import GENERIC_STOP_LABELS
 from src.strategy.session_scope import SCOPE_LABELS
 from src.strategy.types import ENTRY_MODE_LABELS
@@ -636,7 +637,7 @@ class ConfigPage(QWidget):
         blocked = sync_after_config_write(self.window)
         self.status.setText(f"已一键应用配置：{label}")
         self.status.setStyleSheet("color: #30D158;")
-        self.context.emit_log(f"已一键应用配置: {label}")
+        self.context.emit_log(f"已一键应用配置: {label}", CHANNEL_SYSTEM)
         if blocked:
             note = f"（{blocked} 有未保存修改，没有自动刷新）"
         else:
@@ -665,7 +666,7 @@ class ConfigPage(QWidget):
         self._refresh_presets()
         self.status.setText(f"已删除配置存档：{removed}")
         self.status.setStyleSheet("color: #30D158;")
-        self.context.emit_log(f"已删除配置存档: {removed}")
+        self.context.emit_log(f"已删除配置存档: {removed}", CHANNEL_SYSTEM)
 
     # ---------- 品种表 ----------
     def _universe_path(self, cfg: dict[str, Any] | None = None) -> Path:
@@ -787,7 +788,7 @@ class ConfigPage(QWidget):
         self.reload()
         self.status.setText("已恢复出厂设置；常驻运行中请停止后重新启动")
         self.status.setStyleSheet("color: #30D158;")
-        self.context.emit_log(f"已恢复出厂设置，原配置备份在 {backup.name}")
+        self.context.emit_log(f"已恢复出厂设置，原配置备份在 {backup.name}", CHANNEL_SYSTEM)
 
     def mark_dirty(self) -> None:
         if self._loading or self._dirty:
@@ -826,9 +827,9 @@ class ConfigPage(QWidget):
                 from src.ui.config_presets import add_preset
 
                 entry = add_preset(self.context.root_dir, cfg)
-                self.context.emit_log(f"配置存档已留下: {entry.get('name')}")
+                self.context.emit_log(f"配置存档已留下: {entry.get('name')}", CHANNEL_SYSTEM)
             except Exception as exc:  # noqa: BLE001 - 存档失败不影响配置已保存
-                self.context.emit_log(f"配置文件已保存，但存档没有留下: {exc}")
+                self.context.emit_log(f"配置文件已保存，但存档没有留下: {exc}", CHANNEL_SYSTEM)
         self.status.setStyleSheet("color: #30D158;")
         if not auto:
             self.reload()

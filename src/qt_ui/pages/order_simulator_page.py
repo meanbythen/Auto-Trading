@@ -24,6 +24,7 @@ from src.qt_ui.context import AppContext
 from src.qt_ui.models.catalog import symbol_combo
 from src.qt_ui.widgets.card import Card, FormGrid
 from src.qt_ui.widgets.dialogs import confirm, error, warn
+from src.utils.log_center import CHANNEL_ACTION
 
 LOG_MAX_BLOCKS = 1000
 
@@ -166,7 +167,7 @@ class OrderSimulatorPage(QWidget):
             return
         text = "已打开坐标标定窗口；标定只改点击坐标，不启动常驻、不下单。"
         self._append_log(text)
-        self.context.emit_log(text)
+        self.context.emit_log(text, CHANNEL_ACTION)
 
     def _on_click(self) -> None:
         if self._busy:
@@ -199,7 +200,7 @@ class OrderSimulatorPage(QWidget):
             "走常驻的点击代码，不记入账户。"
         )
         self._append_log(line)
-        self.context.emit_log(line)
+        self.context.emit_log(line, CHANNEL_ACTION)
         cfg = self.context.cfg or {}
 
         def job() -> None:
@@ -225,7 +226,7 @@ class OrderSimulatorPage(QWidget):
         self.state_label.style().polish(self.state_label)
         self.hint_label.setText(text)
         self._append_log(text)
-        self.context.emit_log(text)
+        self.context.emit_log(text, CHANNEL_ACTION)
         if not ok:
             error(self, "没有点成", text)
 

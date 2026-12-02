@@ -46,6 +46,7 @@ from src.qt_ui.theme import tokens
 from src.qt_ui.widgets.account_stats import AccountStatsPanel
 from src.qt_ui.widgets.card import Card
 from src.qt_ui.widgets.dialogs import confirm, error, info, warn
+from src.utils.log_center import CHANNEL_ACTION
 from src.trader.ctp_display import (
     account_pairs,
     cancelled_volume,
@@ -718,7 +719,7 @@ class AccountsPage(QWidget):
         self.context.post_to_main(lambda: self._after_position_action(symbol, action, ok, message))
 
     def _after_position_action(self, symbol: str, action: str, ok: bool, message: str) -> None:
-        self.context.emit_log(f"{action}持仓 {symbol}：{'成功' if ok else '失败'} {message}")
+        self.context.emit_log(f"{action}持仓 {symbol}：{'成功' if ok else '失败'} {message}", CHANNEL_ACTION)
         if ok:
             self.counter_hint.setText(f"{action}持仓 {symbol}：{message[:80]}")
         else:
@@ -980,7 +981,7 @@ class AccountsPage(QWidget):
 
     def _after_cancel(self, messages: list[str]) -> None:
         text = "；".join(messages)
-        self.context.emit_log(f"撤单结果：{text}")
+        self.context.emit_log(f"撤单结果：{text}", CHANNEL_ACTION)
         warn(self, "撤单结果", text)
         self._pull_counter(silent=True)
 
@@ -1189,7 +1190,7 @@ class AccountsPage(QWidget):
             error(self, "记出入金失败", str(exc))
             return
         name = "入金" if kind == "deposit" else "出金"
-        self.context.emit_log(f"已补记{name} {amount:,.2f} 元")
+        self.context.emit_log(f"已补记{name} {amount:,.2f} 元", CHANNEL_ACTION)
         self._load_selected()
 
     def _ask_cash(self, kind: str) -> tuple[float, str, str] | None:
