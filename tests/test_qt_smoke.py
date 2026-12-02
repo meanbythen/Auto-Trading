@@ -1468,6 +1468,77 @@ def test_cross_page_dates_are_pickers(qapp, tmp_path) -> None:
     assert len(start) == 10 and len(end) == 10
 
 
+def test_cross_page_keeps_old_page_tools(qapp, tmp_path, monkeypatch) -> None:
+    """旧版交叉测试页的五个入口要保留：全选/全不选、多品种验收、组合回测、导出、双击看K线。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.research_cross_page import CrossTestPage
+
+    page = CrossTestPage(AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG)))
+    page.on_show()
+    assert page.check_all_btn.text() == "全选"
+    assert page.check_none_btn.text() == "全不选"
+    assert page.opt_cross_btn.text() == "用最近优化参数做多品种验收"
+    assert page.portfolio_btn.text() == "组合回测（勾选的品种）"
+    assert page.export_btn.text() == "导出本次交叉测试"
+    assert page.weight.count() == 4
+    assert page.use_legs.isChecked() is False
+
+    page._check_all(False)
+    assert page.symbol_list.count() >= 1
+    for widget in (page.symbol_list, page.engine_list, page.period_list):
+        for row in range(widget.count()):
+            assert widget.item(row).checkState() == page.period_list.item(0).checkState()
+    page._check_all(True)
+    assert page.symbol_list.item(0).checkState().value == 2
+
+    warned: list[str] = []
+    monkeypatch.setattr(
+        "src.qt_ui.pages.research_cross_page.warn",
+        lambda _parent, title, _text="": warned.append(title),
+    )
+    page.opt_cross_validate()
+    page.portfolio_backtest()
+    assert "还没有优化结果" in warned
+    assert "品种不够" in warned
+
+    # 双击结果行时，能从文字里认出勾选的合约，交给K线弹窗。
+    opened: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        "src.qt_ui.widgets.kline_dialog.open_kline_dialog",
+        lambda _parent, _cfg, symbol, period, _post: opened.append((symbol, period)),
+    )
+    page.output.setPlainText("fu2701 | ema_swing | 15 | 较好")
+    page._on_result_double_clicked(0)
+    assert opened and opened[0][0] == "fu2701"
+
+
+def test_config_page_preset_apply_and_delete(qapp, tmp_path, monkeypatch) -> None:
+    """配置页要有整页存档下拉、一键应用与删除；应用结果写回 context。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.config_page import ConfigPage
+    from src.ui.config_presets import add_preset, load_presets
+
+    ctx = AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG))
+    saved_cfg = copy.deepcopy(MIN_CFG)
+    saved_cfg["risk"]["capital"] = 234567
+    add_preset(tmp_path, saved_cfg, name="冒烟存档")
+    page = ConfigPage(ctx, None)
+    assert page.apply_preset_btn.text() == "一键应用选中的配置"
+    assert page.delete_preset_btn.text() == "删除选中的存档"
+    assert page.preset_combo.currentText() == "冒烟存档"
+
+    written: list[dict] = []
+    monkeypatch.setattr(ctx, "save", lambda cfg=None: written.append(copy.deepcopy(cfg)))
+    monkeypatch.setattr("src.qt_ui.pages.config_page.confirm", lambda *a, **k: True)
+    monkeypatch.setattr("src.qt_ui.pages.config_page.info", lambda *a, **k: None)
+    page.apply_preset()
+    assert written and written[-1]["risk"]["capital"] == 234567
+
+    page.delete_preset()
+    assert load_presets(tmp_path) == []
+    assert page.preset_combo.currentText() == "（还没有保存过配置）"
+
+
 def test_backtest_panel_keeps_old_page_features(qapp, tmp_path) -> None:
     """旧版回测页的条件、成交模拟、开仓限制、评估与辅助按钮都要在新版保留。"""
     from src.qt_ui.context import AppContext
@@ -1598,6 +1669,29 @@ def test_cross_and_review_fill_from_config_are_leg_aware(qapp, tmp_path) -> None
     assert read_period(review.tf) == "60"
     assert read_period(review.trail) == "30"
     assert review.engine.currentText() == "双均线趋势"
+
+
+def test_governance_defaults_follow_strategy_legs_and_placeholder(qapp, tmp_path) -> None:
+    """研究治理的默认策略/周期按策略腿；没有关注品种时用占位项，登记时空品种。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.research_governance_page import PLACEHOLDER_SYMBOL, GovernancePage
+
+    ctx = AppContext(root=tmp_path, cfg=_legs_cfg(tmp_path))
+    page = GovernancePage(ctx)
+    assert page._default_period() == "15"
+    assert page._default_strategy() == "ema_swing"
+    assert page._clean_symbol(PLACEHOLDER_SYMBOL) == ""
+    assert page.hyp_symbol.currentText() == "fu2701"
+
+    empty_ctx = AppContext(root=tmp_path / "empty", cfg={"strategy": {}, "risk": {}})
+    empty_page = GovernancePage(empty_ctx)
+    assert empty_page.hyp_symbol.currentText() == PLACEHOLDER_SYMBOL
+    empty_page.hyp_title.setText("空关注品种假设")
+    empty_page._register_hypothesis()
+    from src.research import governance as gov
+
+    rows = gov.list_hypotheses(empty_ctx.root_dir)
+    assert rows and rows[-1]["symbol"] == ""
 
 
 def test_optimize_panel_receives_period_night_from_backtest(qapp, tmp_path, monkeypatch) -> None:

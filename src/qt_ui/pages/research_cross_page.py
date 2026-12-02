@@ -9,11 +9,12 @@ import threading
 from datetime import timedelta
 from typing import Any
 
-from PySide6.QtCore import QDate, Qt
+from PySide6.QtCore import QDate, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -32,7 +33,9 @@ from src.qt_ui.pages.backtest_page import date_edit as _date_edit, date_text as 
 from src.qt_ui.pages.research_factor_page import CROSS_PREFILL_EVENT
 from src.qt_ui.pages.research_page import _symbols_from_cfg
 from src.qt_ui.widgets.card import Card, FormGrid
-from src.qt_ui.widgets.dialogs import error, warn
+from src.qt_ui.widgets.dialogs import error, info, warn
+
+PORTFOLIO_WEIGHTS = ("等权", "波动率倒数", "风险预算", "固定上限")
 
 DATE_PRESETS = ("全部可用", "最近3天", "最近7天", "最近14天", "自定义")
 RECENT_DAYS = {"最近3天": 3, "最近7天": 7, "最近14天": 14}
@@ -74,6 +77,17 @@ def _checked_codes(widget: QListWidget) -> list[str]:
     return codes
 
 
+class _ResultView(QPlainTextEdit):
+    """结果框：双击某一行时把行号发出去，用来打开这一行的K线。"""
+
+    lineDoubleClicked = Signal(int)
+
+    def mouseDoubleClickEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        super().mouseDoubleClickEvent(event)
+        cursor = self.cursorForPosition(event.position().toPoint())
+        self.lineDoubleClicked.emit(cursor.blockNumber())
+
+
 class CrossTestPage(QWidget):
     """交叉测试页：左侧勾选条件，右侧显示报告。"""
 
@@ -82,6 +96,7 @@ class CrossTestPage(QWidget):
         self.context = context
         self._running = False
         self._cancel = threading.Event()
+        self._last_rows: list[dict[str, Any]] = []
         self._build_ui()
         # 因子挖掘页识别完市场状态后，把可用引擎勾进这里；只勾选，不自动开始。
         self.context.events.subscribe(CROSS_PREFILL_EVENT, self._on_prefill_engines)
@@ -180,6 +195,22 @@ class CrossTestPage(QWidget):
         self.flatten.setChecked(bool(strategy.get("flatten_at_close")))
         form.add("收盘清仓", self.flatten)
 
+        self.weight = QComboBox()
+        for label in PORTFOLIO_WEIGHTS:
+            self.weight.addItem(label)
+        form.add("组合权重", self.weight, "「组合回测」用；固定上限时还要填下一行的单品种上限")
+
+        self.cap_pct = QDoubleSpinBox()
+        self.cap_pct.setRange(0.0, 100.0)
+        self.cap_pct.setDecimals(1)
+        self.cap_pct.setSuffix(" %")
+        self.cap_pct.setValue(20.0)
+        form.add("单品种上限", self.cap_pct, "「固定上限」权重用；每个品种最多占初始资金的比例")
+
+        self.use_legs = QCheckBox("按策略腿配置（不同策略/周期）")
+        self.use_legs.setToolTip("勾上=用「策略腿」页的合约/策略/周期跑组合回测，不再看上面的品种勾选")
+        form.add("组合腿", self.use_legs, "勾上=用「策略腿」页的合约/策略/周期跑组合回测")
+
         from src.data.quote_check import SOURCE_LABELS, normalize_source
 
         self.source = QComboBox()
@@ -210,6 +241,31 @@ class CrossTestPage(QWidget):
         row.addStretch(1)
         card.body().addLayout(row)
 
+        tools = QHBoxLayout()
+        self.check_all_btn = QPushButton("全选")
+        self.check_all_btn.setObjectName("Ghost")
+        self.check_all_btn.clicked.connect(lambda: self._check_all(True))
+        tools.addWidget(self.check_all_btn)
+        self.check_none_btn = QPushButton("全不选")
+        self.check_none_btn.setObjectName("Ghost")
+        self.check_none_btn.clicked.connect(lambda: self._check_all(False))
+        tools.addWidget(self.check_none_btn)
+        self.opt_cross_btn = QPushButton("用最近优化参数做多品种验收")
+        self.opt_cross_btn.setObjectName("Ghost")
+        self.opt_cross_btn.setToolTip("先在策略优化页跑完一轮；这里把当时挑出的参数，原样拿到勾选品种上再跑一遍，不再重新搜参数")
+        self.opt_cross_btn.clicked.connect(self.opt_cross_validate)
+        tools.addWidget(self.opt_cross_btn)
+        self.portfolio_btn = QPushButton("组合回测（勾选的品种）")
+        self.portfolio_btn.setObjectName("Ghost")
+        self.portfolio_btn.clicked.connect(self.portfolio_backtest)
+        tools.addWidget(self.portfolio_btn)
+        self.export_btn = QPushButton("导出本次交叉测试")
+        self.export_btn.setObjectName("Ghost")
+        self.export_btn.clicked.connect(self.export_cross)
+        tools.addWidget(self.export_btn)
+        tools.addStretch(1)
+        card.body().addLayout(tools)
+
         self.status = QLabel("勾选条件后点「开始交叉测试」。")
         self.status.setObjectName("CardNote")
         self.status.setWordWrap(True)
@@ -218,12 +274,20 @@ class CrossTestPage(QWidget):
         return card
 
     def _build_result_card(self) -> Card:
-        card = Card("测试结果", "报告同时保存在 data/symbol_picks.json")
-        self.output = QPlainTextEdit()
+        card = Card("测试结果", "报告同时保存在 data/symbol_picks.json；双击结果行可看K线")
+        self.output = _ResultView()
         self.output.setReadOnly(True)
         self.output.setPlaceholderText("点「开始交叉测试」后，这里显示每个策略、合约、周期组合的成绩")
+        self.output.lineDoubleClicked.connect(self._on_result_double_clicked)
         card.body().addWidget(self.output, 1)
         return card
+
+    def _check_all(self, value: bool) -> None:
+        """把三份勾选名单全部勾上或全部去掉。"""
+        for widget in (self.symbol_list, self.engine_list, self.period_list):
+            for row in range(widget.count()):
+                item = widget.item(row)
+                item.setCheckState(Qt.CheckState.Checked if value else Qt.CheckState.Unchecked)
 
     def _fill_engines(self) -> None:
         from src.strategy.factory import cross_engine_choices
@@ -422,6 +486,7 @@ class CrossTestPage(QWidget):
         self.stop_btn.setEnabled(False)
         self.output.setPlainText(text)
         rows = result.get("rows") or []
+        self._last_rows = [dict(row) for row in rows]
         better = sum(1 for row in rows if str(row.get("picked") or "") == "较好")
         suffix = "（已停止）" if result.get("stopped") else ""
         self.status.setText(f"完成{suffix}：{len(rows)} 组，较好 {better} 组。")
@@ -431,10 +496,10 @@ class CrossTestPage(QWidget):
         self._running = False
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        self.status.setText("交叉测试失败")
-        self.output.setPlainText(f"交叉测试失败：\n{message}")
-        self.context.emit_log(f"交叉测试失败: {message}")
-        error(self, "交叉测试失败", message)
+        self.status.setText("测试失败")
+        self.output.setPlainText(f"测试失败：\n{message}")
+        self.context.emit_log(f"测试失败: {message}")
+        error(self, "测试失败", message)
 
     def stop(self) -> None:
         if not self._running:
@@ -444,6 +509,272 @@ class CrossTestPage(QWidget):
         self.stop_btn.setEnabled(False)
         self.status.setText("已请求停止，当前组合跑完就停。")
         self.context.emit_log("已请求停止交叉测试")
+
+    # ---------- 最近优化参数验收 / 组合回测 / 导出 ----------
+    def _begin_run(self, label: str) -> None:
+        self._running = True
+        self._cancel.clear()
+        self.start_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.status.setText(label)
+
+    def _end_run(self) -> None:
+        self._running = False
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+
+    def _recent_optimization(self) -> dict[str, Any] | None:
+        """读 data/optimize_last.json 的最近一次优化结果；没有就提示先跑优化页。"""
+        import json
+
+        path = self.context.root_dir / "data" / "optimize_last.json"
+        if not path.exists():
+            warn(self, "还没有优化结果", "请先到「策略优化」页跑完一轮，再回来做多品种验收。")
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            error(self, "优化结果读不出来", str(exc))
+            return None
+        params = dict(payload.get("best_params") or {})
+        engine = str(payload.get("engine") or "").strip()
+        if not params or not engine:
+            warn(self, "优化结果不完整", "最近一次优化没有留下参数或策略，请重跑一轮。")
+            return None
+        return payload
+
+    def opt_cross_validate(self) -> None:
+        """用最近优化参数在勾选品种上做样本外验收，不重新搜参数。"""
+        if self._running:
+            info(self, "正在测试", "上一轮还没结束。可以点「停止」。")
+            return
+        payload = self._recent_optimization()
+        if payload is None:
+            return
+        symbols = _checked_codes(self.symbol_list)
+        if not symbols:
+            warn(self, "还没有合约", "请先在「品种」里勾选至少一个合约。")
+            return
+        params = dict(payload.get("best_params") or {})
+        engine = str(payload.get("engine") or "")
+        start = str(payload.get("start_date") or "")
+        end = str(payload.get("end_date") or "")
+        cfg = self.context.clone_cfg()
+        from src.data.quote_check import normalize_source
+
+        cfg.setdefault("data", {})["source"] = normalize_source(self.source.currentText())
+        self._begin_run(f"正在用最近优化参数验收 {len(symbols)} 个合约…")
+        self.context.emit_log(f"开始多品种验收：参数来自最近一次策略优化（{engine}），共 {len(symbols)} 个合约")
+
+        def _work() -> None:
+            try:
+                from src.backtest.optimizer import validate_params_on_symbols
+
+                rows = validate_params_on_symbols(
+                    cfg,
+                    params=params,
+                    engine=engine,
+                    symbols=symbols,
+                    start_date=start or None,
+                    end_date=end or None,
+                )
+                text = self._format_accept(rows, engine, str(payload.get("start_date") or ""), end)
+                self.context.post_to_main(lambda: self._finish_accept(text, rows))
+            except Exception as exc:  # noqa: BLE001 - 后台异常统一回主线程提示
+                message = str(exc)
+                self.context.post_to_main(lambda m=message: self._fail(m))
+
+        threading.Thread(target=_work, name="QtCrossAccept", daemon=True).start()
+
+    def _format_accept(
+        self,
+        rows: list[dict[str, Any]],
+        engine: str,
+        start: str,
+        end: str,
+    ) -> str:
+        span = f"{start or '不限'} ~ {end or '不限'}"
+        lines = [
+            f"多品种验收  参数来自最近一次策略优化（{engine}）· 区间 {span}",
+            "品种 | 笔数 | 胜率 | 盈利因子 | 平均R | 累计R | 净盈亏 | 最大回撤 | 说明",
+        ]
+        for row in rows:
+            err = str(row.get("error") or "")
+            trades = int(row.get("trades") or 0)
+            lines.append(
+                " | ".join(
+                    [
+                        str(row.get("symbol") or ""),
+                        "—" if err else str(trades),
+                        "—" if err else f"{_as_float(row.get('win_rate'), 0.0):.0%}",
+                        "—" if err else f"{_as_float(row.get('profit_factor'), 0.0):.2f}",
+                        "—" if err else f"{_as_float(row.get('avg_r'), 0.0):+.2f}",
+                        "—" if err else f"{_as_float(row.get('total_r'), 0.0):+.2f}",
+                        "—" if err else f"{_as_float(row.get('net_pnl'), 0.0):,.0f}",
+                        "—" if err else f"{_as_float(row.get('max_drawdown'), 0.0):,.0f}",
+                        err or "已测",
+                    ]
+                )
+            )
+        lines.append("")
+        lines.append("各品种成绩已列出。要不要写入配置，仍以策略优化页的检验结论为准。")
+        return "\n".join(lines)
+
+    def _finish_accept(self, text: str, rows: list[dict[str, Any]]) -> None:
+        self._end_run()
+        self._last_rows = [dict(row) for row in rows]
+        self.output.setPlainText(text)
+        self.status.setText(f"多品种验收完成：{len(rows)} 个合约。")
+        self.context.emit_log(f"多品种验收完成：{len(rows)} 个合约")
+
+    def portfolio_backtest(self) -> None:
+        """按勾选的品种（或策略腿）跑组合回测：共享资金、按权重汇总保证金和回撤。只读，不改配置。"""
+        if self._running:
+            info(self, "正在测试", "上一轮还没结束。可以点「停止」。")
+            return
+        use_legs = self.use_legs.isChecked()
+        legs = None
+        if use_legs:
+            from src.strategy.leg_config import parse_legs
+
+            legs = parse_legs(self.context.cfg)
+            if len(legs) < 2:
+                warn(
+                    self,
+                    "策略腿不够",
+                    "配置里的 strategy.legs 至少要有 2 条腿（合约 + 策略 + 周期各不相同）。\n"
+                    "没写 legs 时，会按关注品种各生成一条腿。",
+                )
+                return
+            symbols = [str(item["symbol"]) for item in legs]
+        else:
+            symbols = _checked_codes(self.symbol_list)
+            if len(symbols) < 2:
+                warn(self, "品种不够", "组合回测至少勾 2 个品种，才能看同时持仓和相关性。")
+                return
+        try:
+            start, end = self._date_range()
+        except ValueError as exc:
+            error(self, "日期不对", str(exc))
+            return
+        cap_pct = float(self.cap_pct.value())
+        if cap_pct <= 0 or cap_pct > 100:
+            error(self, "数字不对", "单品种上限要在 0～100 之间。")
+            return
+
+        from src.backtest.portfolio import MODE_LABELS
+
+        label = self.weight.currentText() or "等权"
+        mode = {text: key for key, text in MODE_LABELS.items()}.get(label, "equal")
+        caps = {code: cap_pct / 100.0 for code in symbols} if mode == "fixed" else None
+
+        cfg = self.context.clone_cfg()
+        from src.data.quote_check import normalize_source
+
+        cfg.setdefault("data", {})["source"] = normalize_source(self.source.currentText())
+        capital = float(self.capital.value()) or None
+
+        self._begin_run(f"正在跑组合回测（{len(symbols)} 条腿 · {label}）…")
+        self.context.emit_log(f"开始组合回测：{len(symbols)} 条腿 · {label}")
+
+        def _work() -> None:
+            try:
+                from src.backtest.portfolio import format_portfolio_lines, run_portfolio_backtest
+
+                out = run_portfolio_backtest(
+                    cfg,
+                    symbols,
+                    legs=legs,
+                    mode=mode,
+                    caps=caps,
+                    initial_capital=capital,
+                    start_date=start or None,
+                    end_date=end or None,
+                    on_progress=self._progress,
+                    cancel=self._cancel.is_set,
+                )
+                text = "\n".join(format_portfolio_lines(out))
+                self.context.post_to_main(lambda: self._finish_portfolio(text))
+            except Exception as exc:  # noqa: BLE001 - 后台异常统一回主线程提示
+                message = str(exc)
+                self.context.post_to_main(lambda m=message: self._fail(m))
+
+        threading.Thread(target=_work, name="QtCrossPortfolio", daemon=True).start()
+
+    def _finish_portfolio(self, text: str) -> None:
+        self._end_run()
+        self._last_rows = []
+        self.output.setPlainText(text)
+        self.status.setText("组合回测完成。")
+        self.context.emit_log("组合回测完成")
+
+    def export_cross(self) -> None:
+        """把最近一轮交叉测试追加到统一 Excel 的「交叉测试」表，不盖掉以前的轮次。"""
+        report = self.context.root_dir / "data" / "symbol_picks.json"
+        if not report.exists():
+            warn(self, "还不能导出", "请先点「开始交叉测试」，跑完后再导出。")
+            return
+        from src.export.book import default_workbook_path
+
+        default_path = default_workbook_path(self.context.root_dir)
+        path, _picked = QFileDialog.getSaveFileName(
+            self,
+            "导出交叉测试到统一 Excel",
+            str(default_path),
+            "Excel 文件 (*.xlsx)",
+        )
+        if not path:
+            return
+        try:
+            from src.export.bundle import export_cross as export_cross_book
+
+            out, added, total = export_cross_book(self.context.root_dir, path)
+        except ValueError as exc:
+            warn(self, "还不能导出", str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - 导出失败只提示
+            error(self, "导出失败", str(exc))
+            return
+        from src.screen.picker import clear_saved_picks
+
+        try:
+            clear_saved_picks(report)
+        except OSError:
+            pass
+        self.output.setPlainText("结果已导出，界面上的表已清空。要再看，打开导出的 Excel。")
+        self.status.setText(f"已导出：新增 {added} 行，表里共 {total} 行。")
+        self.context.emit_log(f"交叉测试已导出到 {out}，新增 {added} 行，共 {total} 行")
+        info(
+            self,
+            "已导出",
+            f"已追加到工作表「交叉测试」。\n这次新增 {added} 行，表里共 {total} 行。\n\n文件：\n{out}",
+        )
+
+    # ---------- 双击看K线 ----------
+    def _on_result_double_clicked(self, line_no: int) -> None:
+        block = self.output.document().findBlockByNumber(line_no)
+        text = block.text() if block.isValid() else ""
+        if not text.strip():
+            return
+        rows = [row for row in self._last_rows if str(row.get("symbol") or "") and str(row.get("symbol")) in text]
+        symbol = str(rows[0].get("symbol")) if rows else ""
+        period = str(rows[0].get("timeframe") or "") if rows else ""
+        if not symbol:
+            for code in _checked_codes(self.symbol_list):
+                if code and code.lower() in text.lower():
+                    symbol = code
+                    break
+        if not period:
+            periods = _checked_codes(self.period_list)
+            period = periods[0] if periods else self._default_period()
+        if not symbol:
+            self.status.setText("这一行没有识别出合约，双击带合约代码的行试试。")
+            return
+        from src.qt_ui.widgets.kline_dialog import open_kline_dialog
+
+        cfg = self.context.clone_cfg()
+        cfg.setdefault("_project_root", str(self.context.root_dir))
+        open_kline_dialog(self, cfg, symbol, period, self.context.post_to_main)
 
     # ---------- 工具 ----------
     def _date_range(self) -> tuple[str, str]:

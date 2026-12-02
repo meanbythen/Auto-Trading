@@ -29,7 +29,6 @@ from src.qt_ui.context import AppContext
 from src.qt_ui.pages.research_page import _symbols_from_cfg
 from src.qt_ui.theme import tokens as T
 from src.qt_ui.widgets.card import Card, FormGrid
-from src.qt_ui.widgets.dialogs import warn
 
 MISSING = "—"
 PLACEHOLDER_SYMBOL = "（还没有）"
@@ -38,9 +37,15 @@ PLACEHOLDER_SYMBOL = "（还没有）"
 class GovernancePage(QWidget):
     """研究治理页：登记、查询与体检，不直接改交易配置。"""
 
-    def __init__(self, context: AppContext, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        context: AppContext,
+        window: QWidget | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.context = context
+        self.window = window
         self._cap_running = False
         self._build_ui()
         self._refresh_symbols()
@@ -145,8 +150,7 @@ class GovernancePage(QWidget):
 
         self.trace_strategy = QLineEdit()
         self.trace_strategy.setPlaceholderText("策略引擎代码")
-        engine = str((self.context.cfg.get("strategy") or {}).get("engine") or "")
-        self.trace_strategy.setText(engine)
+        self.trace_strategy.setText(self._default_strategy())
         form.add("策略", self.trace_strategy)
 
         self.trace_symbol = QComboBox()
@@ -168,7 +172,7 @@ class GovernancePage(QWidget):
 
         self.trace_output = QPlainTextEdit()
         self.trace_output.setReadOnly(True)
-        self.trace_output.setMinimumHeight(160)
+        self.trace_output.setMinimumHeight(180)
         self.trace_output.setPlaceholderText("查询结果会显示在这里")
         card.body().addWidget(self.trace_output)
         return card
@@ -294,17 +298,42 @@ class GovernancePage(QWidget):
 
     def _refresh_symbols(self) -> None:
         symbols = [item for item in _symbols_from_cfg(self.context.cfg) if item]
+        # 和旧版一致：没有关注品种时放占位项，登记/查询时按空品种处理。
+        values = symbols or [PLACEHOLDER_SYMBOL]
         for combo in (self.hyp_symbol, self.trace_symbol):
             current = combo.currentText()
             combo.clear()
-            combo.addItems(symbols)
+            combo.addItems(values)
             if current and combo.findText(current) >= 0:
                 combo.setCurrentText(current)
             elif symbols:
                 combo.setCurrentIndex(0)
         if not self.trace_strategy.text().strip():
-            engine = str((self.context.cfg.get("strategy") or {}).get("engine") or "")
-            self.trace_strategy.setText(engine)
+            self.trace_strategy.setText(self._default_strategy())
+
+    def _default_strategy(self) -> str:
+        """追踪链默认策略：旧版抄历史回测页当前引擎；这里同样优先，再退回策略腿。"""
+        try:
+            panel = self.window._pages["research_backtest"].panel  # type: ignore[attr-defined]
+            engine = str(panel.engine.currentData() or "").strip()
+            if engine:
+                return engine
+        except Exception:  # noqa: BLE001 - 回测页还没建好时退回配置
+            pass
+        from src.qt_ui.pages.backtest_page import _leg_scope
+
+        return _leg_scope(self.context.cfg, "")["engine"]
+
+    def _default_period(self) -> str:
+        """容量估算的 K 线周期：和配置页一致，按第一条策略腿，再退回全局模板。"""
+        from src.qt_ui.pages.backtest_page import _leg_scope
+
+        return _leg_scope(self.context.cfg, "")["timeframe"]
+
+    @staticmethod
+    def _clean_symbol(text: str) -> str:
+        value = str(text or "").strip()
+        return "" if value == PLACEHOLDER_SYMBOL else value
 
     def _refresh_hypotheses(self) -> None:
         try:
@@ -406,11 +435,28 @@ class GovernancePage(QWidget):
 
     # ------------------------------ 动作 ------------------------------
 
+    @staticmethod
+    def _set_status(label: QLabel, text: str, *, warn: bool = False) -> None:
+        label.setText(text)
+        label.setStyleSheet(f"color: {T.DANGER if warn else T.OK};")
+
+    def _clone_cfg(self) -> dict[str, Any]:
+        """拿一份配置副本；界面当前填的内容优先，取不到就用启动时加载的配置。"""
+        try:
+            cfg = self.context.clone_cfg()
+            if isinstance(cfg, dict) and cfg:
+                return cfg
+        except Exception:  # noqa: BLE001 - 克隆失败只影响体检/估算，不能拖垮页面
+            pass
+        import copy
+
+        base = self.context.cfg
+        return copy.deepcopy(base) if isinstance(base, dict) else {}
+
     def _register_hypothesis(self) -> None:
         title = self.hyp_title.text().strip()
         if not title:
-            warn(self, "标题不能为空", "请先填写假设标题。")
-            self.hyp_status.setText("标题不能为空")
+            self._set_status(self.hyp_status, "标题不能为空", warn=True)
             return
 
         raw = self.hyp_params.text().strip()
@@ -431,13 +477,13 @@ class GovernancePage(QWidget):
                 self.context.root_dir,
                 title=title,
                 statement=self.hyp_statement.text().strip(),
-                symbol=self.hyp_symbol.currentText().strip(),
+                symbol=self._clean_symbol(self.hyp_symbol.currentText()),
                 period=self.hyp_period.text().strip(),
                 param_ranges=param_ranges,
                 acceptance=self.hyp_accept.text().strip(),
             )
         except Exception as exc:  # noqa: BLE001
-            self.hyp_status.setText(f"登记失败：{exc}")
+            self._set_status(self.hyp_status, f"登记失败：{exc}", warn=True)
             self.hyp_output.setPlainText(f"登记失败：{exc}")
             return
 
@@ -447,7 +493,7 @@ class GovernancePage(QWidget):
         self.hyp_params.clear()
         self.hyp_accept.clear()
         self._refresh_hypotheses()
-        self.hyp_status.setText(f"已登记 {hyp.get('id') or ''}")
+        self._set_status(self.hyp_status, f"已登记 {hyp.get('id') or ''}")
         self.context.emit_log(f"研究治理：已登记假设 {hyp.get('id') or ''} {title}")
 
     def _query_trace(self) -> None:
@@ -457,7 +503,7 @@ class GovernancePage(QWidget):
             self._set_frozen("缺策略", color=T.WARN)
             return
 
-        symbol = self.trace_symbol.currentText().strip()
+        symbol = self._clean_symbol(self.trace_symbol.currentText())
         try:
             from src.research import governance as gov
 
@@ -495,19 +541,21 @@ class GovernancePage(QWidget):
             )
 
             report = run_certification(
-                self.context.clone_cfg(), root=self.context.root_dir, write=write
+                self._clone_cfg(), root=self.context.root_dir, write=write
             )
             lines = format_certification_lines(report)
         except Exception as exc:  # noqa: BLE001
             self.cert_output.setPlainText(f"再认证失败：{exc}")
-            self.cert_status.setText(f"再认证失败：{exc}")
+            self._set_status(self.cert_status, f"再认证失败：{exc}", warn=True)
             return
 
         self.cert_output.setPlainText("\n".join(lines))
         state = str(report.get("status") or "已体检")
         errors = int(report.get("errors") or 0)
-        self.cert_status.setText(
-            f"{state} · {errors} 项错误，先补参数" if errors else state
+        self._set_status(
+            self.cert_status,
+            f"{state} · {errors} 项错误，先补参数" if errors else state,
+            warn=bool(errors),
         )
         self.context.emit_log(
             f"研究治理：再认证 {state}，错误 {errors} 项，"
@@ -523,7 +571,7 @@ class GovernancePage(QWidget):
         participation = float(self.cap_participation.value()) / 100.0
         lookback = int(self.cap_lookback.value())
 
-        cfg = self.context.clone_cfg()
+        cfg = self._clone_cfg()
         try:
             from src.review.certification import watch_symbols
 
@@ -533,7 +581,7 @@ class GovernancePage(QWidget):
         symbols = [str(item).strip() for item in symbols if str(item).strip()]
         if not symbols:
             self.cap_output.setPlainText("关注列表为空，先在配置页加合约。")
-            self.cap_status.setText("没有关注品种")
+            self._set_status(self.cap_status, "没有关注品种", warn=True)
             return
 
         self._cap_running = True
@@ -541,10 +589,13 @@ class GovernancePage(QWidget):
         self.cap_status.setText("正在取 K 线…")
         self.cap_output.setPlainText(f"正在按 {len(symbols)} 个关注品种取最近 K 线估算容量…")
         self.context.emit_log(f"研究治理：开始容量估算 {len(symbols)} 个品种")
+        period = self._default_period()
 
         def _work() -> None:
             try:
-                lines, ok, total = self._collect_capacity(cfg, symbols, participation, lookback)
+                lines, ok, total = self._collect_capacity(
+                    cfg, symbols, participation, lookback, period
+                )
             except Exception as exc:  # noqa: BLE001
                 message = str(exc)
                 self.context.post_to_main(lambda m=message: self._capacity_failed(m))
@@ -559,6 +610,7 @@ class GovernancePage(QWidget):
         symbols: list[str],
         participation: float,
         lookback: int,
+        period: str,
     ) -> tuple[list[str], int, int]:
         """逐个关注品种取 K 线并估算容量。阻塞调用，只在后台线程里用。"""
         from src.backtest.capacity import estimate_capacity, format_capacity_lines
@@ -566,11 +618,8 @@ class GovernancePage(QWidget):
         from src.domain.contracts import MARGIN_RATE
         from src.risk.universe_table import product_key
 
-        st = cfg.get("strategy") if isinstance(cfg, dict) else None
-        st = st if isinstance(st, dict) else {}
         contracts = (cfg.get("risk") or {}).get("contracts") if isinstance(cfg, dict) else None
         contracts = contracts if isinstance(contracts, dict) else {}
-        period = str(st.get("timeframe") or "15")
         provider = KlineProvider(cfg)
         lines: list[str] = []
         ok = 0
@@ -598,14 +647,14 @@ class GovernancePage(QWidget):
         self.cap_btn.setEnabled(True)
         self.cap_output.setPlainText("\n".join(lines) if lines else "没有可估算的品种。")
         if ok > 0:
-            self.cap_status.setText(f"{ok}/{total} 个品种已估算")
+            self._set_status(self.cap_status, f"{ok}/{total} 个品种已估算")
         else:
-            self.cap_status.setText("全部取数失败")
+            self._set_status(self.cap_status, "全部取数失败", warn=True)
         self.context.emit_log(f"研究治理：容量估算 {ok}/{total} 个品种完成")
 
     def _capacity_failed(self, message: str) -> None:
         self._cap_running = False
         self.cap_btn.setEnabled(True)
         self.cap_output.setPlainText(f"容量估算失败：{message}")
-        self.cap_status.setText(f"容量估算失败：{message}")
+        self._set_status(self.cap_status, f"容量估算失败：{message}", warn=True)
         self.context.emit_log(f"研究治理：容量估算失败 {message}")

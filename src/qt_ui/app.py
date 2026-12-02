@@ -250,7 +250,7 @@ class MainWindow(QMainWindow):
         _add("research_optimize", lambda: ResearchOptimizePage(self.context, self), "策略优化")
         _add("research_review", lambda: ReviewPage(self.context), "复盘")
         _add("research_factor", lambda: FactorMiningPage(self.context), "因子挖掘")
-        _add("research_governance", lambda: GovernancePage(self.context), "研究治理")
+        _add("research_governance", lambda: GovernancePage(self.context, self), "研究治理")
         _add("data", lambda: DataPage(self.context), "数据管理")
         _add("sim_counter", lambda: SimCounterPage(self.context), "仿真柜台")
         _add("test_once", lambda: RunOncePage(self.context), "试跑一轮信号")

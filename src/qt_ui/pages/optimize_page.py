@@ -383,7 +383,7 @@ class OptimizePanel(QWidget):
         card.body().addWidget(self.save_preset)
         card.body().addWidget(
             self._note(
-                "整页存档在配置页「配置存档」里，可一键换回策略、品种、模拟开关。"
+                "整页存档在「交易配置 → 配置存档」里，可一键换回策略、品种、模拟开关。"
                 "对照全面更好时，按钮会写成「写入并切实盘」，并且一定会留这份存档。"
                 "没更好仍可写入，会多问一次。常驻在跑时不能写。"
             )
@@ -1273,7 +1273,7 @@ class OptimizePanel(QWidget):
             )
         title = "写入并切实盘" if live_switch else "写入配置"
         archive_line = (
-            "切之前会留下整页配置存档（配置页可一键应用），并备份这一套策略的参数版本。\n"
+            "切之前会留下整页配置存档（交易配置 → 配置存档，可一键应用），并备份这一套策略的参数版本。\n"
             if save_page_preset
             else "写入前会备份这一套策略的参数版本（下面「参数版本历史」）。这次不留整页配置存档。\n"
         )
@@ -1299,7 +1299,7 @@ class OptimizePanel(QWidget):
             f"即将写入的参数：\n{describe_params(use)}\n\n确定？"
             + (
                 "\n\n切坏了：下面选旧版本点「回溯」（只还原这一套旋钮）；"
-                "配置页可一键应用整页存档；要出厂点「重置当前策略为出厂默认」。"
+                "交易配置 → 配置存档可一键应用整页存档；要出厂点「重置当前策略为出厂默认」。"
                 if save_page_preset or live_switch
                 else "\n\n若效果不好：下面选旧版本点「回溯」，或重置为出厂默认。"
             ),

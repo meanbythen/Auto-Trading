@@ -115,6 +115,7 @@ class ConfigPage(QWidget):
         self.context = context
         self.window = window
         self._combo_widgets: dict[str, QWidget] = {}
+        self._preset_ids: dict[str, str] = {}
         self._dirty = False
         self._loading = False
         self._build_ui()
@@ -143,6 +144,29 @@ class ConfigPage(QWidget):
         save_btn.clicked.connect(lambda: self.save())
         bar.addWidget(save_btn)
         root.addLayout(bar)
+
+        preset_row = QHBoxLayout()
+        preset_label = QLabel("配置存档")
+        preset_label.setStyleSheet("color: #8A94A6;")
+        preset_label.setMinimumWidth(60)
+        preset_row.addWidget(preset_label)
+        self.preset_combo = QComboBox()
+        self.preset_combo.setMinimumWidth(320)
+        preset_row.addWidget(self.preset_combo, 1)
+        self.apply_preset_btn = QPushButton("一键应用选中的配置")
+        self.apply_preset_btn.setObjectName("Ghost")
+        self.apply_preset_btn.clicked.connect(self.apply_preset)
+        preset_row.addWidget(self.apply_preset_btn)
+        self.delete_preset_btn = QPushButton("删除选中的存档")
+        self.delete_preset_btn.setObjectName("Ghost")
+        self.delete_preset_btn.clicked.connect(self.delete_preset)
+        preset_row.addWidget(self.delete_preset_btn)
+        root.addLayout(preset_row)
+
+        self.preset_note = QLabel("整页存档：策略、品种、开关和开仓设置一起留下，可一键换回。")
+        self.preset_note.setObjectName("CardNote")
+        self.preset_note.setWordWrap(True)
+        root.addWidget(self.preset_note)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -435,6 +459,7 @@ class ConfigPage(QWidget):
         finally:
             self._loading = False
         self._refresh_universe_summary()
+        self._refresh_presets()
 
     def _fill_combo(self, values: dict[str, Any]) -> None:
         source = self._combo_widgets["source"]
@@ -537,6 +562,109 @@ class ConfigPage(QWidget):
             f"当前表：{path}；已载入 {len(contracts)} 个品种的保证金/乘数/时段/清仓时刻。"
             "填了「清仓时刻」列就以表为准，路径和按钮只影响下次读取。"
         )
+
+    # ---------- 配置存档 ----------
+    def _refresh_presets(self, select_id: str | None = None) -> None:
+        """刷新存档下拉；select_id 有值时停在那一份。"""
+        from src.ui.config_presets import load_presets
+
+        items = load_presets(self.context.root_dir)
+        self._preset_ids = {}
+        labels: list[str] = []
+        chosen = ""
+        for item in items:
+            label = str(item.get("name") or item.get("id") or "")
+            vid = str(item.get("id") or "")
+            if not label or not vid:
+                continue
+            if label in self._preset_ids:
+                label = f"{label} ({vid})"
+            self._preset_ids[label] = vid
+            labels.append(label)
+            if select_id and vid == select_id:
+                chosen = label
+        if not labels:
+            labels = ["（还没有保存过配置）"]
+        elif not chosen:
+            chosen = labels[0]
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.clear()
+        self.preset_combo.addItems(labels)
+        if chosen in labels:
+            self.preset_combo.setCurrentText(chosen)
+        self.preset_combo.blockSignals(False)
+
+    def apply_preset(self) -> None:
+        """把选中的整页存档写回配置页和 config.yaml；常驻正在跑时不应用。"""
+        from src.ui.config_presets import apply_preset_to_config, get_preset, switch_summary
+
+        vid = self._preset_ids.get(self.preset_combo.currentText())
+        if not vid:
+            warn(self, "还没有存档", "请先点「保存配置」，再来一键应用。")
+            return
+        if self.context.running:
+            warn(
+                self,
+                "请先停止常驻",
+                "程序正在跑，不会自己换成新开关。\n请先点「停止常驻」，再一键应用，然后重新启动。",
+            )
+            return
+        entry = get_preset(self.context.root_dir, vid)
+        saved = (entry or {}).get("config")
+        if not isinstance(saved, dict):
+            error(self, "找不到存档", "这一份配置读不出来，请重新保存一次。")
+            return
+        label = self.preset_combo.currentText()
+        if not confirm(
+            self,
+            "一键应用配置",
+            f"将用这一份盖住当前配置页，并写入配置文件：\n\n{label}\n\n{switch_summary(saved)}\n\n确定？",
+        ):
+            return
+        merged = apply_preset_to_config(self.context.cfg, saved)
+        try:
+            self.context.save(merged)
+        except Exception as exc:  # noqa: BLE001 - 写盘失败只提示
+            error(self, "一键应用配置", f"写配置文件失败：{exc}")
+            return
+        self._dirty = False
+        self.reload()
+        self._refresh_presets(vid)
+        from src.qt_ui.pages.backtest_page import sync_after_config_write
+
+        blocked = sync_after_config_write(self.window)
+        self.status.setText(f"已一键应用配置：{label}")
+        self.status.setStyleSheet("color: #30D158;")
+        self.context.emit_log(f"已一键应用配置: {label}")
+        if blocked:
+            note = f"（{blocked} 有未保存修改，没有自动刷新）"
+        else:
+            note = ""
+        info(self, "已应用", f"配置页已经换成这一份{note}。请再看一眼开关，然后启动常驻。")
+
+    def delete_preset(self) -> None:
+        """删掉下拉里选中的那一份整页存档；不改当前正在用的配置。"""
+        from src.ui.config_presets import delete_preset as remove_preset
+
+        vid = self._preset_ids.get(self.preset_combo.currentText())
+        if not vid:
+            warn(self, "没有可删的存档", "请先在下拉框里选一份已经保存的配置。")
+            return
+        label = self.preset_combo.currentText()
+        if not confirm(self, "删除配置存档", f"只删除这一份备份，当前配置不会变：\n\n{label}\n\n确定删除？"):
+            return
+        try:
+            removed = remove_preset(self.context.root_dir, vid)
+        except ValueError as exc:
+            warn(self, "没有删掉", str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - 删除失败只提示
+            error(self, "删除失败", str(exc))
+            return
+        self._refresh_presets()
+        self.status.setText(f"已删除配置存档：{removed}")
+        self.status.setStyleSheet("color: #30D158;")
+        self.context.emit_log(f"已删除配置存档: {removed}")
 
     # ---------- 品种表 ----------
     def _universe_path(self, cfg: dict[str, Any] | None = None) -> Path:
@@ -692,6 +820,14 @@ class ConfigPage(QWidget):
         else:
             suffix = "；常驻运行中，停止后重新启动才会用新配置" if self.context.running else ""
             self.status.setText(f"已保存到 config/config.yaml{suffix}")
+            # 与旧版一致：手动保存时顺带留一份整页存档，之后可在上面下拉里一键换回。
+            try:
+                from src.ui.config_presets import add_preset
+
+                entry = add_preset(self.context.root_dir, cfg)
+                self.context.emit_log(f"配置存档已留下: {entry.get('name')}")
+            except Exception as exc:  # noqa: BLE001 - 存档失败不影响配置已保存
+                self.context.emit_log(f"配置文件已保存，但存档没有留下: {exc}")
         self.status.setStyleSheet("color: #30D158;")
         if not auto:
             self.reload()

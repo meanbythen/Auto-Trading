@@ -772,10 +772,10 @@ class FactorMiningPage(QWidget):
                 self.context.post_to_main(lambda text=message: self._finish_error(text))
                 return
 
+            _count = len(items)
+            _ids = sorted(engine_ids)
             self.context.post_to_main(
-                lambda text=text, count=len(items), ids=sorted(engine_ids): self._finish(
-                    text, count, ids
-                )
+                lambda text=text, count=_count, ids=_ids: self._finish(text, count, ids)
             )
 
         threading.Thread(target=_work, name="QtFactorMining", daemon=True).start()

@@ -941,7 +941,7 @@ class DeskPage(QWidget):
         current = self.order_combo.currentData()
         self.order_combo.blockSignals(True)
         self.order_combo.clear()
-        for label, ref in zip(labels, refs):
+        for label, ref in zip(labels, refs, strict=False):
             self.order_combo.addItem(label, ref)
         if current:
             index = self.order_combo.findData(current)
