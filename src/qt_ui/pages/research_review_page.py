@@ -575,21 +575,37 @@ class ReviewPage(QWidget):
 
     # ---------- 按配置页回填 ----------
     def fill_from_config(self) -> None:
-        """把配置页当前品种和周期抄到复盘页。不改复盘日期，也不写文件。"""
+        """把配置页当前策略腿的品种、周期和策略抄到复盘页。不改复盘日期，也不写文件。"""
+        from src.qt_ui.pages.backtest_page import _leg_scope
+        from src.strategy.leg_config import legs_for_symbol, parse_legs
+
         cfg = self.context.cfg
-        strategy = cfg.get("strategy") or {}
         symbols = list(dict.fromkeys(_symbols_from_cfg(cfg)))
-        if symbols:
-            index = self.symbol.findText(symbols[0])
+        current = self._current_symbol()
+        leg = legs_for_symbol(cfg, current) if current else None
+        if leg is None:
+            legs = parse_legs(cfg)
+            leg = legs[0] if legs else None
+        target = str((leg or {}).get("symbol") or current or (symbols[0] if symbols else ""))
+        if target:
+            index = self.symbol.findText(target)
             if index < 0:
-                self.symbol.addItem(symbols[0])
+                self.symbol.addItem(target)
                 index = self.symbol.count() - 1
             self.symbol.setCurrentIndex(index)
-        self._set_period(self.tf, str(strategy.get("timeframe") or "15"))
-        self._set_period(self.trail, str(strategy.get("trail_timeframe") or "15"))
+        scope = _leg_scope(cfg, target)
+        self._set_period(self.tf, scope["timeframe"])
+        self._set_period(self.trail, scope["trail_timeframe"])
+        label = next(
+            (text for text, code in ENGINE_BY_LABEL.items() if code == scope["engine"]),
+            "",
+        )
+        if label and self.engine.findText(label) >= 0:
+            self.engine.setCurrentText(label)
         self._refresh_sources_hint()
         shown = self.symbol.currentText().strip() or EMPTY_SYMBOL
-        self.context.emit_log(f"已按配置页填好复盘的品种和周期，品种 {shown}")
+        engine_note = f"，策略 {label}" if label else ""
+        self.context.emit_log(f"已按配置页填好复盘的品种、周期{engine_note}，品种 {shown}")
 
     def _set_period(self, combo: QComboBox, code: str) -> None:
         label = period_label(code)

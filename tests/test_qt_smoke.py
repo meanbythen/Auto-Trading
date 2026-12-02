@@ -1497,6 +1497,109 @@ def test_backtest_panel_keeps_old_page_features(qapp, tmp_path) -> None:
     assert panel.range.count() == 5
 
 
+def _legs_cfg(tmp_path) -> dict:
+    cfg = copy.deepcopy(MIN_CFG)
+    cfg["strategy"]["symbols"] = ["fu2701", "rb2701"]
+    cfg["strategy"]["legs"] = [
+        {
+            "symbol": "fu2701",
+            "engine": "ema_swing",
+            "timeframe": "15",
+            "trail_timeframe": "15",
+            "params": {},
+            "params_version": 1,
+            "modules": {},
+        },
+        {
+            "symbol": "rb2701",
+            "engine": "dual_ma",
+            "timeframe": "60",
+            "trail_timeframe": "30",
+            "params": {},
+            "params_version": 1,
+            "modules": {},
+        },
+    ]
+    cfg["trade"]["volume"] = 3
+    cfg["risk"]["capital"] = 123456
+    return cfg
+
+
+def test_backtest_config_roundtrip_respects_strategy_legs(qapp, tmp_path, monkeypatch) -> None:
+    """配置页拆成交易配置和策略腿后，回测页回填与写回都要按合约命中策略腿。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.models.catalog import read_period
+    from src.qt_ui.pages import backtest_page as module
+    from src.qt_ui.pages.backtest_page import BacktestPanel
+
+    ctx = AppContext(root=tmp_path, cfg=_legs_cfg(tmp_path))
+    panel = BacktestPanel(ctx)
+    panel.on_show()
+
+    # 按配置页重新填入：换成第二条腿的合约，要读到它自己的引擎和周期。
+    panel.symbol.setCurrentText("rb2701")
+    panel._copy_from_config()
+    assert panel.engine.currentData() == "dual_ma"
+    assert read_period(panel.timeframe) == "60"
+    assert read_period(panel.trail) == "30"
+
+    # 把本页参数写入配置页：只改这条腿，别的腿不动，账户权益不写。
+    panel.timeframe.setCurrentText("30分")
+    monkeypatch.setattr(module, "confirm", lambda *a, **k: True)
+    monkeypatch.setattr(module, "info", lambda *a, **k: None)
+    panel._write_to_config()
+    legs = {leg["symbol"]: leg for leg in ctx.cfg["strategy"]["legs"]}
+    assert legs["rb2701"]["engine"] == "dual_ma"
+    assert legs["rb2701"]["timeframe"] == "30"
+    assert legs["rb2701"]["trail_timeframe"] == "30"
+    assert legs["fu2701"]["timeframe"] == "15"
+    assert ctx.cfg["risk"]["capital"] == 123456
+    assert ctx.cfg["trade"]["volume"] == 3
+
+    # 页面上填了一个不在腿里的合约：写回时新增一条腿，不改别的腿。
+    panel.symbol.setCurrentText("ag2701")
+    panel._write_to_config()
+    legs = {leg["symbol"]: leg for leg in ctx.cfg["strategy"]["legs"]}
+    assert "ag2701" in legs
+    assert legs["ag2701"]["engine"] == "dual_ma"
+    assert legs["fu2701"]["timeframe"] == "15"
+
+
+def test_cross_and_review_fill_from_config_are_leg_aware(qapp, tmp_path) -> None:
+    """交叉测试与复盘的「按配置页重新填入」要读策略腿，而不是只读全局模板。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.models.catalog import read_period
+    from src.qt_ui.pages.research_cross_page import CrossTestPage
+    from src.qt_ui.pages.research_review_page import ReviewPage
+    from PySide6.QtCore import Qt
+
+    ctx = AppContext(root=tmp_path, cfg=_legs_cfg(tmp_path))
+    cross = CrossTestPage(ctx)
+    assert cross.fill_btn.text() == "按配置页重新填入"
+    # 手数取交易手数，不是最小手数。
+    assert cross.volume.value() == 3
+    cross.capital.setValue(1)
+    cross.volume.setValue(1)
+    ctx.cfg["risk"]["capital"] = 200000
+    ctx.cfg["trade"]["volume"] = 5
+    cross.fill_from_config()
+    assert cross.capital.value() == 200000
+    assert cross.volume.value() == 5
+    checked = [
+        str(cross.period_list.item(i).data(Qt.ItemDataRole.UserRole))
+        for i in range(cross.period_list.count())
+        if cross.period_list.item(i).checkState() == Qt.CheckState.Checked
+    ]
+    assert "15" in checked
+
+    review = ReviewPage(ctx)
+    review.symbol.setCurrentText("rb2701")
+    review.fill_from_config()
+    assert read_period(review.tf) == "60"
+    assert read_period(review.trail) == "30"
+    assert review.engine.currentText() == "双均线趋势"
+
+
 def test_optimize_panel_receives_period_night_from_backtest(qapp, tmp_path, monkeypatch) -> None:
     """旧版优化页的信号周期/止损周期/含当晚夜盘要能从历史回测页同步过来。"""
     from src.qt_ui.context import AppContext
@@ -1760,4 +1863,76 @@ def test_rule_editor_backtest_uses_engine_override(qapp, tmp_path, monkeypatch) 
     assert recorded["engine"] == "rule_dsl:bt_smoke_rule"
     assert recorded["header"] == "规则回测"
     assert "规则回测完成" in page.bt_result.toPlainText()
+
+
+def test_data_page_keeps_old_features(qapp, tmp_path) -> None:
+    """旧版数据管理页的读图、tick、库存与质检入口都要在新版保留。"""
+    from PySide6.QtCore import QDate
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.data_page import DataPage
+
+    cfg = copy.deepcopy(MIN_CFG)
+    cfg["data"] = {"source": "akshare", "tick": {}, "_project_root": str(tmp_path)}
+    cfg["_project_root"] = str(tmp_path)
+    page = DataPage(AppContext(root=tmp_path, cfg=cfg))
+    page.on_show()
+    qapp.processEvents()
+
+    # 读图区：合约、周期、开始/结束、预计根数、读图/停止、进度。
+    assert page.symbol_combo.count() >= 1
+    assert page.symbol_combo.currentText() == "fu2701"
+    assert page.period_combo.currentText() != ""
+    assert page.estimate_label.text() != ""
+    assert page.stop_btn.isEnabled() is False
+    assert page.progress.value() == 0
+
+    # tick 区：自动采集开关、启动/停止、合成、下载、补齐、库存摘要。
+    for name in (
+        "tick_auto",
+        "tick_status_label",
+        "tick_toggle_btn",
+        "tick_backfill_label",
+        "tick_inventory_label",
+        "tq_user",
+        "tq_password",
+    ):
+        assert hasattr(page, name), f"缺少旧版控件 {name}"
+    assert page.tick_auto.isChecked() is False
+
+    # 库存与质检按钮都挂上了。
+    labels: list[str] = []
+    from PySide6.QtWidgets import QPushButton
+
+    for button in page.findChildren(QPushButton):
+        labels.append(button.text())
+    for text in (
+        "查看本地K线库存",
+        "删除本地K线",
+        "清除拼合K线（保留1分钟/tick）",
+        "查看这根K线",
+        "检查行情质量",
+        "持仓量覆盖审计",
+        "查看本地tick库存",
+        "查看这段tick",
+        "删除本地tick",
+        "下载历史 tick",
+        "补齐历史 tick（按回看天数）",
+        "保存行情源",
+    ):
+        assert text in labels, f"缺少旧版按钮 {text}"
+
+    # 时间段校验与旧版一致：开始必须早于结束。
+    page.start_date.setDate(QDate.currentDate())
+    page.end_date.setDate(QDate.currentDate().addDays(-1))
+    import pytest
+
+    with pytest.raises(ValueError, match="开始时间必须早于结束时间"):
+        page._dm_range()
+    page.end_date.setDate(QDate.currentDate())
+    page.end_time.setTime(page.start_time.time().addSecs(3600))
+    start, end = page._dm_range()
+    assert start < end
+    page.shutdown()
+
 

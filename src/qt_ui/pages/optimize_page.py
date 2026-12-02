@@ -99,9 +99,15 @@ def _export_saved_note(chosen: str, written: Any) -> str:
 class OptimizePanel(QWidget):
     """网格优化：训练段打分、检验段验收，只出报告不自动写配置。"""
 
-    def __init__(self, context: AppContext, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        context: AppContext,
+        window: QWidget | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.context = context
+        self.window = window
         self._running = False
         self._loaded = False
         self._opt_started_at: float | None = None
@@ -510,24 +516,28 @@ class OptimizePanel(QWidget):
         self._refresh_opt_history()
 
     def _load_from_cfg(self) -> None:
-        """第一次打开时把配置里的策略、周期与限制带进来，之后保持页面上的选择。"""
+        """第一次打开时把配置里的策略、周期与限制带进来，之后保持页面上的选择。
+
+        交易配置已拆成「交易配置 + 策略腿」：引擎和周期按当前合约的腿读。
+        """
         cfg = self.context.cfg
         strategy = cfg.get("strategy") or {}
         backtest = cfg.get("backtest") or {}
         risk = cfg.get("risk") or {}
         trade = cfg.get("trade") or {}
+        from src.qt_ui.pages.backtest_page import _leg_scope
 
-        index = self.engine.findData(str(strategy.get("engine") or ""))
+        scope = _leg_scope(cfg, self.symbol.currentText().strip())
+
+        index = self.engine.findData(scope["engine"])
         if index >= 0:
             self.engine.setCurrentIndex(index)
         self._select_source(str((cfg.get("data") or {}).get("source") or ""))
 
         from src.data.periods import period_label
 
-        if strategy.get("timeframe"):
-            self.timeframe.setCurrentText(period_label(str(strategy["timeframe"])))
-        if strategy.get("trail_timeframe"):
-            self.trail.setCurrentText(period_label(str(strategy["trail_timeframe"])))
+        self.timeframe.setCurrentText(period_label(scope["timeframe"]))
+        self.trail.setCurrentText(period_label(scope["trail_timeframe"]))
         self.include_night.setChecked(bool(backtest.get("include_end_night", False)))
         self.flatten.setChecked(bool(strategy.get("flatten_at_close", True)))
         self.chain.setChecked(bool(backtest.get("chain_capital", False)))
@@ -1325,6 +1335,9 @@ class OptimizePanel(QWidget):
             cfg = apply_run_switches(cfg, engine, flatten_at_close=self.flatten.isChecked())
             new_cfg = apply_params_to_config(cfg, use, engine=engine)
             self.context.save(new_cfg)
+            from src.qt_ui.pages.backtest_page import sync_after_config_write
+
+            sync_after_config_write(self.window)
 
             perf = dict(performance or {})
             if score is None:

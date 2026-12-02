@@ -17,12 +17,17 @@ __all__ = ["OptimizePanel", "ResearchBacktestPage", "ResearchOptimizePage", "_sy
 class ResearchBacktestPage(QWidget):
     """历史回测独立页；原「策略研究」二级页签拆开。"""
 
-    def __init__(self, context: AppContext, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        context: AppContext,
+        window: QWidget | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 14, 22, 14)
         layout.setSpacing(10)
-        self.panel = BacktestPanel(context)
+        self.panel = BacktestPanel(context, window)
         layout.addWidget(self.panel, 1)
 
     def on_show(self) -> None:
@@ -32,12 +37,17 @@ class ResearchBacktestPage(QWidget):
 class ResearchOptimizePage(QWidget):
     """策略优化独立页。"""
 
-    def __init__(self, context: AppContext, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        context: AppContext,
+        window: QWidget | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 14, 22, 14)
         layout.setSpacing(10)
-        self.panel = OptimizePanel(context)
+        self.panel = OptimizePanel(context, window)
         layout.addWidget(self.panel, 1)
 
     def on_show(self) -> None:

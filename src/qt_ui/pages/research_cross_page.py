@@ -122,7 +122,7 @@ class CrossTestPage(QWidget):
         self.period_list = QListWidget()
         self.period_list.setFixedHeight(130)
         form.add("周期", self.period_list)
-        self._fill_periods()
+        self._fill_periods(self._default_period())
 
         self.date_range = QComboBox()
         for preset in DATE_PRESETS:
@@ -143,6 +143,7 @@ class CrossTestPage(QWidget):
 
         risk = self.context.cfg.get("risk") or {}
         strategy = self.context.cfg.get("strategy") or {}
+        trade = self.context.cfg.get("trade") or {}
 
         self.capital = QDoubleSpinBox()
         self.capital.setRange(0.0, 1e9)
@@ -154,7 +155,7 @@ class CrossTestPage(QWidget):
 
         self.volume = QSpinBox()
         self.volume.setRange(1, 10000)
-        self.volume.setValue(max(1, _as_int(risk.get("min_volume"), 1)))
+        self.volume.setValue(max(1, _as_int(trade.get("volume"), 1)))
         form.add("手数", self.volume)
 
         self.risk_pct = QDoubleSpinBox()
@@ -202,6 +203,10 @@ class CrossTestPage(QWidget):
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop)
         row.addWidget(self.stop_btn)
+        self.fill_btn = QPushButton("按配置页重新填入")
+        self.fill_btn.setObjectName("Ghost")
+        self.fill_btn.clicked.connect(self.fill_from_config)
+        row.addWidget(self.fill_btn)
         row.addStretch(1)
         card.body().addLayout(row)
 
@@ -232,12 +237,48 @@ class CrossTestPage(QWidget):
             text = label if label == code else f"{label}    {code}"
             _add_check_item(self.engine_list, code, text, code in checked if checked else True)
 
-    def _fill_periods(self) -> None:
+    def _fill_periods(self, prefer: str = "15") -> None:
         from src.screen.picker import CROSS_PERIODS
 
         for code, label in CROSS_PERIODS:
             text = label if label == code else f"{label}    {code}"
-            _add_check_item(self.period_list, code, text, code == "15")
+            _add_check_item(self.period_list, code, text, code == prefer)
+
+    def _default_period(self) -> str:
+        """当前信号周期的代码；配置页拆成策略腿后按第一条腿读。"""
+        from src.qt_ui.pages.backtest_page import _leg_scope
+
+        return _leg_scope(self.context.cfg, "")["timeframe"]
+
+    def fill_from_config(self) -> None:
+        """把配置页的周期、行情、手数、风险和账户权益抄到交叉测试页，不改磁盘。"""
+        from src.data.quote_check import normalize_source
+
+        cfg = self.context.cfg
+        risk = cfg.get("risk") or {}
+        trade = cfg.get("trade") or {}
+        strategy = cfg.get("strategy") or {}
+        source = normalize_source(str((cfg.get("data") or {}).get("source") or ""))
+        for index in range(self.source.count()):
+            if normalize_source(self.source.itemText(index)) == source:
+                self.source.setCurrentIndex(index)
+                break
+        period = self._default_period()
+        self.period_list.clear()
+        self._fill_periods(period)
+        self.engine_list.clear()
+        self._fill_engines()
+        self.capital.setValue(_as_float(risk.get("capital"), 0.0))
+        self.volume.setValue(max(1, _as_int(trade.get("volume"), 1)))
+        self.risk_pct.setValue(_as_float(risk.get("risk_per_trade_pct"), 0.0))
+        self.interval.setValue(max(0, _as_int(risk.get("min_order_interval_sec"), 0)))
+        self.max_orders.setValue(max(1, _as_int(risk.get("max_orders_per_day"), 1)))
+        self.flatten.setChecked(bool(strategy.get("flatten_at_close")))
+        self._fill_symbols()
+        self.status.setText("已按配置页填入周期、行情、手数、风险、开仓次数与账户权益。")
+        self.context.emit_log(
+            f"已按配置页填好交叉测试条件，周期 {period}，行情 {self.source.currentText()}"
+        )
 
     def _fill_symbols(self) -> None:
         """重画品种名单：老条目保留勾选状态，新条目默认勾上。"""

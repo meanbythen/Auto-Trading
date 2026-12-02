@@ -109,12 +109,69 @@ def apply_run_switches(
 
 
 
+def _leg_scope(cfg: dict[str, Any], symbol: str) -> dict[str, str]:
+    """按合约取「策略腿」里的引擎与周期；没匹配到腿就用第一条腿，再退回全局模板。"""
+    strategy = cfg.get("strategy") or {}
+    leg = None
+    try:
+        from src.strategy.leg_config import legs_for_symbol, parse_legs
+
+        leg = legs_for_symbol(cfg, symbol)
+        if leg is None:
+            legs = parse_legs(cfg)
+            leg = legs[0] if legs else None
+    except Exception:  # noqa: BLE001 - 配置结构异常时退回全局，不拦回填
+        leg = None
+    if leg:
+        return {
+            "engine": str(leg.get("engine") or strategy.get("engine") or ""),
+            "timeframe": str(leg.get("timeframe") or strategy.get("timeframe") or "15"),
+            "trail_timeframe": str(
+                leg.get("trail_timeframe") or leg.get("timeframe") or "15"
+            ),
+        }
+    return {
+        "engine": str(strategy.get("engine") or ""),
+        "timeframe": str(strategy.get("timeframe") or "15"),
+        "trail_timeframe": str(strategy.get("trail_timeframe") or "15"),
+    }
+
+
+def sync_after_config_write(window: Any) -> str:
+    """配置落盘后，让没有未保存改动的「交易配置」「策略腿」页跟着重新读。
+
+    返回没能自动刷新的页名（有未保存改动时不动它们，避免把用户正在改的内容覆盖掉）。
+    """
+    if window is None:
+        return ""
+    blocked: list[str] = []
+    pages = getattr(window, "_pages", {})
+    for key, name in (("config", "交易配置"), ("strategy_legs", "策略腿")):
+        page = pages.get(key)
+        if page is None:
+            continue
+        if bool(getattr(page, "_dirty", False)):
+            blocked.append(name)
+            continue
+        try:
+            page.reload()
+        except Exception:  # noqa: BLE001 - 刷新失败只提示，不影响已经保存的配置
+            blocked.append(name)
+    return "、".join(blocked)
+
+
 class BacktestPanel(QWidget):
     """单品种/换月历史回测，条件与结果对齐旧版历史回测页。"""
 
-    def __init__(self, context: AppContext, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        context: AppContext,
+        window: QWidget | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.context = context
+        self.window = window
         self._running = False
         self._table_busy = False
         self._loaded = False
@@ -364,16 +421,19 @@ class BacktestPanel(QWidget):
         strategy = cfg.get("strategy") or {}
         backtest = cfg.get("backtest") or {}
         risk = cfg.get("risk") or {}
+        symbol = self.symbol.currentText().strip()
 
-        index = self.engine.findData(str(strategy.get("engine") or ""))
+        # 配置页已拆成「交易配置 + 策略腿」：引擎与周期按这条腿读，没腿才用全局模板。
+        scope = _leg_scope(cfg, symbol)
+        index = self.engine.findData(scope["engine"])
         if index >= 0:
             self.engine.setCurrentIndex(index)
         self._select_source(str((cfg.get("data") or {}).get("source") or ""))
 
         from src.data.periods import period_label
 
-        self.timeframe.setCurrentText(period_label(str(strategy.get("timeframe") or "15")))
-        self.trail.setCurrentText(period_label(str(strategy.get("trail_timeframe") or "15")))
+        self.timeframe.setCurrentText(period_label(scope["timeframe"]))
+        self.trail.setCurrentText(period_label(scope["trail_timeframe"]))
 
         self.include_night.setChecked(bool(backtest.get("include_end_night", False)))
         self.flatten.setChecked(bool(strategy.get("flatten_at_close", True)))
@@ -416,10 +476,15 @@ class BacktestPanel(QWidget):
         self.max_orders.setValue(int(_as_float(risk.get("max_orders_per_day"), 1)))
 
     def _copy_from_config(self) -> None:
-        """从当前配置抄一份到本页；不改磁盘。"""
-        self._load_from_cfg()
+        """从当前配置抄一份到本页；引擎与周期按所选合约的策略腿，不改磁盘。"""
         self._refresh_symbols()
-        self.context.emit_log("已按配置页重新填入历史回测条件。")
+        self._load_from_cfg()
+        scope = _leg_scope(self.context.cfg, self.symbol.currentText().strip())
+        self.context.emit_log(
+            "已按配置页重新填入历史回测条件："
+            f"{self.symbol.currentText().strip()} 用 {scope['engine']} "
+            f"{scope['timeframe']}/{scope['trail_timeframe']} 周期"
+        )
 
     def _select_source(self, code: str) -> None:
         from src.data.quote_check import normalize_source
@@ -1065,24 +1130,57 @@ class BacktestPanel(QWidget):
         strategy["timeframe"] = timeframe
         strategy["trail_timeframe"] = trail
         strategy["flatten_at_close"] = flatten
+        # 策略腿是唯一来源：命中这条合约的腿就改它；没有腿才退回全局。
         legs = strategy.get("legs")
-        if isinstance(legs, list):
-            for item in legs:
-                if isinstance(item, dict) and str(item.get("symbol") or "").lower() == symbol.lower():
-                    item["engine"] = engine
-                    item["timeframe"] = timeframe
-                    item["trail_timeframe"] = trail
-                    break
-        symbols = [str(x) for x in (strategy.get("symbols") or []) if str(x)]
-        if symbol.lower() not in {x.lower() for x in symbols}:
-            symbols.insert(0, symbol)
-        strategy["symbols"] = symbols
+        if isinstance(legs, list) and legs:
+            from src.strategy.leg_config import (
+                LEG_PARAMS_VERSION,
+                derive_from_legs,
+                normalize_strategy_legs,
+                snapshot_leg_params,
+            )
+
+            target = next(
+                (
+                    leg
+                    for leg in legs
+                    if isinstance(leg, dict)
+                    and str(leg.get("symbol") or "").lower() == symbol.lower()
+                ),
+                None,
+            )
+            if target is None:
+                target = {
+                    "symbol": symbol,
+                    "engine": engine,
+                    "timeframe": timeframe,
+                    "trail_timeframe": trail,
+                    "params": snapshot_leg_params(strategy),
+                    "params_version": LEG_PARAMS_VERSION,
+                    "modules": {},
+                }
+                legs.append(target)
+            else:
+                # 已有腿保留自己的参数，只换引擎、周期和止损周期。
+                target["engine"] = engine
+                target["timeframe"] = timeframe
+                target["trail_timeframe"] = trail
+                target.setdefault("params", snapshot_leg_params(strategy))
+                target.setdefault("params_version", LEG_PARAMS_VERSION)
+                target.setdefault("modules", {})
+            # 回写全局派生字段（engine/timeframe/symbols/多品种名单），和策略腿页保存一致。
+            derive_from_legs(cfg)
+            normalize_strategy_legs(cfg)
+        else:
+            symbols = [str(x) for x in (strategy.get("symbols") or []) if str(x)]
+            if symbol.lower() not in {x.lower() for x in symbols}:
+                symbols.insert(0, symbol)
+            strategy["symbols"] = symbols
         if not keep_source:
             cfg.setdefault("data", {})["source"] = normalize_source(source_label)
         source_risk = self.context.cfg.get("risk") or {}
         risk = cfg.setdefault("risk", {})
-        risk["apply_limits"] = self.limits_on.isChecked()
-        risk["capital"] = float(self.capital.value())
+        # 账户权益不写：配置页的权益仍是实盘余额，回测页手填的只影响这次回测。
         risk["sizing_mode"] = str(self.sizing.currentData() or source_risk.get("sizing_mode") or "risk_pct")
         risk["risk_per_trade_pct"] = float(self.risk_pct.value())
         risk["margin_usage_pct"] = float(self.margin_usage.value())
@@ -1094,11 +1192,18 @@ class BacktestPanel(QWidget):
         risk.pop("max_position", None)
         cfg.setdefault("trade", {})["volume"] = int(self.volume_ro.value())
         self.context.save(cfg)
+        blocked = sync_after_config_write(self.window)
+        tail = (
+            f"\n有未保存改动的页没有自动刷新：{blocked}。请自己确认后再保存。"
+            if blocked
+            else "\n「交易配置」与「策略腿」页已按新配置刷新。"
+        )
         info(
             self,
             "已写入",
             "交易配置已换成历史回测本页的策略、品种、周期、来源与收盘清仓，并保存。\n"
-            "如「策略腿」页正开着，请重新打开确认对应腿已更新。",
+            "账户权益没有改，仍是配置页的实盘余额。"
+            + tail,
         )
         self.context.emit_log(f"历史回测参数已写入配置并保存：{engine} {symbol}")
 
