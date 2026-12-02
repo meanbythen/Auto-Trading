@@ -1,23 +1,25 @@
 """因子挖掘页：从旧版「策略研究 / 因子挖掘」迁移。
 
-左侧填挖掘条件，右侧看研究报告。后台线程拉 K 线、扫因子、写候选池，
-结果只通过 context.post_to_main 回主线程；不下单、不改交易配置。
+左侧按旧版顺序放「因子数据需求」「挖掘条件」「过关条目」，右侧看研究报告。
+后台线程拉 K 线、扫因子、写候选池，结果只通过 context.post_to_main 回主线程；
+不下单、不改交易配置。红灯时「开始因子挖掘」保持禁用。
 """
 
 from __future__ import annotations
 
 import threading
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any
 
 from loguru import logger
+from PySide6.QtCore import QDate
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -27,16 +29,35 @@ from PySide6.QtWidgets import (
 
 from src.qt_ui.context import AppContext
 from src.qt_ui.models.catalog import period_combo, read_period
+from src.qt_ui.pages.backtest_page import date_edit, date_text
 from src.qt_ui.pages.research_page import _symbols_from_cfg
+from src.qt_ui.theme import tokens
 from src.qt_ui.widgets.card import Card, FormGrid
-from src.qt_ui.widgets.dialogs import error, warn
+from src.qt_ui.widgets.dialogs import error, info, warn
 
 SCOPE_CURRENT = "只扫当前这个"
 SCOPE_ALL = "扫关注名单全部"
-GOAL_FACTOR = "因子挖掘"
+GOAL_FACTOR = "因子筛选"
 GOAL_REGIME = "状态识别"
 GOAL_ALL = "全流程"
+GOALS = (GOAL_FACTOR, GOAL_REGIME, GOAL_ALL)
 RANGE_OPTIONS = ("全部可用", "最近3天", "最近7天", "最近14天", "自定义")
+LIGHT_KEYS = (
+    ("kline", "K线"),
+    ("oi", "持仓量"),
+    ("cross", "跨品种"),
+    ("fresh", "新鲜度"),
+    ("lock", "样本外"),
+)
+LIGHT_COLORS = {
+    "green": ("#14532D", "#BBF7D0"),
+    "yellow": ("#713F12", "#FDE68A"),
+    "red": ("#7F1D1D", "#FECACA"),
+    "off": ("#374151", "#D1D5DB"),
+}
+LIGHT_MARKS = {"green": "绿", "yellow": "黄", "red": "红", "off": "—"}
+SUMMARY_COLORS = {"green": "#4ADE80", "yellow": "#FBBF24", "red": "#F87171"}
+CROSS_PREFILL_EVENT = "cross_prefill_engines"
 
 
 def _clean_date(raw: str) -> str | None:
@@ -85,6 +106,11 @@ class FactorMiningPage(QWidget):
         super().__init__(parent)
         self.context = context
         self._running = False
+        self._backfill_busy = False
+        self._backfill_cancel: threading.Event | None = None
+        self._last_overall = ""
+        self.light_labels: dict[str, QLabel] = {}
+        self.pick_boxes: dict[str, QCheckBox] = {}
         self._build_ui()
 
     # ------------------------------ 构建 ------------------------------
@@ -102,10 +128,101 @@ class FactorMiningPage(QWidget):
         left_scroll.setFrameShape(QFrame.NoFrame)
         left_host = QWidget()
         left_layout = QVBoxLayout(left_host)
-        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setContentsMargins(0, 0, 8, 0)
         left_layout.setSpacing(10)
+        left_layout.addWidget(self._build_data_card())
+        left_layout.addWidget(self._build_condition_card())
+        left_layout.addWidget(self._build_picks_card())
+        left_layout.addWidget(self._build_actions())
+        left_layout.addStretch(1)
+        left_scroll.setWidget(left_host)
+        body.addWidget(left_scroll, 2)
 
-        left_card = Card(
+        right_card = Card(
+            "因子研究报告",
+            "每次运行都会在 data/factor_mining/runs/ 下留 report.md 与 results.json。",
+        )
+        self.output = QPlainTextEdit()
+        self.output.setReadOnly(True)
+        self.output.setPlaceholderText("点「开始因子挖掘」后在这里显示报告")
+        right_card.body().addWidget(self.output, 1)
+        body.addWidget(right_card, 3)
+
+        root.addLayout(body, 1)
+
+    def _build_data_card(self) -> Card:
+        """因子挖掘基础数据：五盏灯、模式、OI 开关、检查与补齐按钮。"""
+        from src.research.data_requirements import MODE_LABELS
+
+        card = Card("因子数据需求", "打开后自动检查当前品种和周期。红灯不能开始扫描。")
+        self.light_summary = QLabel("打开后自动检查当前品种和周期。红灯不能开始扫描。")
+        self.light_summary.setObjectName("CardNote")
+        self.light_summary.setWordWrap(True)
+        card.body().addWidget(self.light_summary)
+
+        lights = QHBoxLayout()
+        lights.setSpacing(5)
+        for key, label in LIGHT_KEYS:
+            chip = QLabel(f"{label} —")
+            chip.setStyleSheet(
+                "background-color: #374151; color: #D1D5DB;"
+                " border-radius: 8px; padding: 2px 8px;"
+            )
+            lights.addWidget(chip)
+            self.light_labels[key] = chip
+        lights.addStretch(1)
+        card.body().addLayout(lights)
+
+        form = FormGrid()
+
+        self.goal = QComboBox()
+        self.goal.addItems(list(GOALS))
+        form.add("研究目标", self.goal)
+
+        self.mode = QComboBox()
+        self.mode.addItems(list(MODE_LABELS.values()))
+        self._mode_by_label = {label: key for key, label in MODE_LABELS.items()}
+        self.mode.setCurrentText(MODE_LABELS.get("standard", self.mode.itemText(0)))
+        form.add("研究模式", self.mode)
+
+        self.require_oi = QCheckBox("把持仓量/成交量因子也算进去")
+        self.require_oi.setChecked(True)
+        form.add("研究持仓量", self.require_oi)
+
+        self.offhours = QCheckBox("交易时段先等待，不抢实盘连接")
+        self.offhours.setChecked(True)
+        form.add("补齐只在非交易时段", self.offhours)
+        card.body().addWidget(form)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(6)
+        self.check_btn = QPushButton("检查数据")
+        self.check_btn.setObjectName("Ghost")
+        self.check_btn.clicked.connect(self._on_check_factor_data)
+        buttons.addWidget(self.check_btn)
+        self.backfill_btn = QPushButton("补齐当前周期K线")
+        self.backfill_btn.setObjectName("Primary")
+        self.backfill_btn.clicked.connect(self._on_backfill_kline)
+        buttons.addWidget(self.backfill_btn, 1)
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.setObjectName("Ghost")
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self._on_cancel_backfill)
+        buttons.addWidget(self.cancel_btn)
+        card.body().addLayout(buttons)
+
+        self.data_progress = QLabel("")
+        self.data_progress.setObjectName("CardNote")
+        self.data_progress.setWordWrap(True)
+        card.body().addWidget(self.data_progress)
+
+        # 模式或 OI 一改，灯和「开始」按钮立刻跟着变，不用再点一次检查。
+        self.mode.currentTextChanged.connect(lambda *_: self._refresh_data_lights())
+        self.require_oi.toggled.connect(lambda *_: self._refresh_data_lights())
+        return card
+
+    def _build_condition_card(self) -> Card:
+        card = Card(
             "挖掘条件",
             "在历史 K 线上扫因子与后续涨跌的关系；只写研究报告和候选池，不下单。",
         )
@@ -132,12 +249,13 @@ class FactorMiningPage(QWidget):
         self.range.addItems(list(RANGE_OPTIONS))
         form.add("时间段", self.range)
 
-        self.start = QLineEdit()
-        self.start.setPlaceholderText("YYYY-MM-DD，自定义时使用；留空=最早")
+        today = QDate.currentDate()
+        self.start = date_edit(QDate(today.year(), 1, 1))
+        self.start.setToolTip("点日历选择，默认当年1月1日；只在「时间段=自定义」时使用")
         form.add("开始日期", self.start)
 
-        self.end = QLineEdit()
-        self.end.setPlaceholderText("YYYY-MM-DD，自定义时使用；留空=最新")
+        self.end = date_edit(today)
+        self.end.setToolTip("点日历选择，默认今天；只在「时间段=自定义」时使用")
         form.add("结束日期", self.end)
 
         self.night = QCheckBox("含当晚夜盘（只对本次结束日往后推一天）")
@@ -146,42 +264,48 @@ class FactorMiningPage(QWidget):
         self.cross = QCheckBox("多个品种时，至少两个合约都过关才进池")
         form.add("跨品种", self.cross)
 
-        self.goal = QComboBox()
-        self.goal.addItems([GOAL_FACTOR, GOAL_REGIME, GOAL_ALL])
-        form.add("目标", self.goal)
+        card.body().addWidget(form)
+        return card
 
-        left_card.body().addWidget(form)
+    def _build_picks_card(self) -> Card:
+        card = Card(
+            "过关条目",
+            "过关条目（勾选=我认可这条逻辑，还要另写成开平规则才能当策略）",
+        )
+        self.picks_scroll = QScrollArea()
+        self.picks_scroll.setWidgetResizable(True)
+        self.picks_scroll.setFrameShape(QFrame.NoFrame)
+        self.picks_scroll.setFixedHeight(220)
+        self.picks_host = QWidget()
+        self.picks_layout = QVBoxLayout(self.picks_host)
+        self.picks_layout.setContentsMargins(4, 4, 4, 4)
+        self.picks_layout.setSpacing(6)
+        self.picks_scroll.setWidget(self.picks_host)
+        card.body().addWidget(self.picks_scroll)
 
-        row = QHBoxLayout()
+        save_btn = QPushButton("保存勾选（仍不下单）")
+        save_btn.setObjectName("Ghost")
+        save_btn.clicked.connect(self._on_save_research_picks)
+        card.body().addWidget(save_btn)
+        self.save_picks_btn = save_btn
+        return card
+
+    def _build_actions(self) -> QWidget:
+        box = QWidget()
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
         self.run_btn = QPushButton("开始因子挖掘")
         self.run_btn.setObjectName("Primary")
         self.run_btn.clicked.connect(self.run)
-        row.addWidget(self.run_btn)
-        row.addStretch(1)
-        left_card.body().addLayout(row)
-
+        layout.addWidget(self.run_btn)
         self.status = QLabel("")
         self.status.setObjectName("CardNote")
         self.status.setWordWrap(True)
-        left_card.body().addWidget(self.status)
-        left_card.body().addStretch(1)
+        layout.addWidget(self.status)
+        return box
 
-        left_layout.addWidget(left_card)
-        left_layout.addStretch(1)
-        left_scroll.setWidget(left_host)
-        body.addWidget(left_scroll, 2)
-
-        right_card = Card(
-            "因子研究报告",
-            "每次运行都会在 data/factor_mining/runs/ 下留 report.md 与 results.json。",
-        )
-        self.output = QPlainTextEdit()
-        self.output.setReadOnly(True)
-        self.output.setPlaceholderText("点「开始因子挖掘」后在这里显示报告")
-        right_card.body().addWidget(self.output, 1)
-        body.addWidget(right_card, 3)
-
-        root.addLayout(body, 1)
+    # ------------------------------ 页面生命周期 ------------------------------
 
     def on_show(self) -> None:
         symbols = _symbols_from_cfg(self.context.cfg)
@@ -192,6 +316,260 @@ class FactorMiningPage(QWidget):
             self.symbol.setCurrentText(current)
         elif symbols:
             self.symbol.setCurrentIndex(0)
+        self._refresh_picks()
+        # 先把上次落盘的结果画出来，再按当前条件重新检查。
+        from src.research.data_requirements import load_status
+
+        saved = load_status(self.context.root_dir)
+        if saved:
+            self._paint_lights(saved)
+        self._refresh_data_lights()
+
+    # ------------------------------ 数据需求 ------------------------------
+
+    def _factor_period(self) -> str:
+        return read_period(self.period)
+
+    def _factor_readiness(self) -> dict[str, Any]:
+        """按当前品种、当前扫描周期和模式查本地库存。只读，不下载。"""
+        from src.data.bar_store import BarStore
+        from src.data.quote_check import normalize_source
+        from src.research.data_requirements import evaluate_readiness
+
+        data_cfg = self.context.cfg.get("data") or {}
+        store = BarStore(
+            Path(self.context.root_dir)
+            / data_cfg.get("cache_dir", "data/klines")
+            / "market.sqlite"
+        )
+        try:
+            start, end = _resolve_range(
+                self.range.currentText(), date_text(self.start), date_text(self.end)
+            )
+        except ValueError:
+            start, end = None, None
+        return evaluate_readiness(
+            store,
+            self._target_symbols(),
+            [self._factor_period()],
+            mode=self._mode_by_label.get(self.mode.currentText(), "standard"),
+            require_oi=bool(self.require_oi.isChecked()),
+            require_cross=bool(self.cross.isChecked()),
+            start=start,
+            end=end,
+            source=normalize_source(self.source.currentText()),
+        )
+
+    def _paint_lights(self, report: dict[str, Any]) -> None:
+        lights = report.get("lights") or {}
+        for key, chip in self.light_labels.items():
+            item = lights.get(key) or {}
+            status = str(item.get("status") or "")
+            fg, fg_text = LIGHT_COLORS.get(status, ("#374151", "#E5E7EB"))
+            chip.setText(f"{item.get('label', key)} {LIGHT_MARKS.get(status, '?')}")
+            chip.setStyleSheet(
+                f"background-color: {fg}; color: {fg_text};"
+                " border-radius: 8px; padding: 2px 8px;"
+            )
+        overall = str(report.get("overall") or "")
+        summary = str(report.get("summary") or "数据检查没有结果")
+        missing = [str(item) for item in (report.get("missing") or []) if str(item).strip()]
+        if missing:
+            summary = summary + "\n" + "；".join(missing[:3])
+        detail = " · ".join(
+            f"{item.get('label', key)}：{item.get('detail', '')}"
+            for key, item in lights.items()
+            if item.get("detail")
+        )
+        text = summary
+        if detail:
+            text += "\n" + detail
+        color = SUMMARY_COLORS.get(overall, tokens.TEXT_MUTED)
+        self.light_summary.setText(text)
+        self.light_summary.setStyleSheet(f"color: {color};")
+        self._last_overall = overall
+        self._set_factor_start_enabled(overall != "red")
+
+    def _set_factor_start_enabled(self, enabled: bool) -> None:
+        if not hasattr(self, "run_btn"):
+            return
+        self.run_btn.setEnabled(bool(enabled) and not self._running)
+
+    def _refresh_data_lights(self) -> dict[str, Any]:
+        """重新检查并点亮五盏灯；结果落盘，下次打开页面先看旧结果。"""
+        if not self.light_labels:
+            return {}
+        try:
+            report = self._factor_readiness()
+        except Exception as exc:  # noqa: BLE001 - 检查失败不拖垮整页
+            logger.warning("因子数据检查失败: {}", exc)
+            self.light_summary.setText(f"数据检查失败：{exc}")
+            self.light_summary.setStyleSheet(f"color: {SUMMARY_COLORS['red']};")
+            self._last_overall = "red"
+            self._set_factor_start_enabled(False)
+            return {}
+        self._paint_lights(report)
+        from src.research.data_requirements import save_status
+
+        try:
+            save_status(self.context.root_dir, report)
+        except OSError as exc:
+            logger.warning("因子数据状态没写上: {}", exc)
+        return report
+
+    def _on_check_factor_data(self) -> None:
+        report = self._refresh_data_lights()
+        if not report:
+            return
+        self.context.emit_log(
+            f"因子数据检查 {report.get('overall')} {report.get('summary', '')}"
+        )
+        self.data_progress.setText(str(report.get("summary") or ""))
+
+    # ------------------------------ 补齐 K 线 ------------------------------
+
+    def _on_backfill_kline(self) -> None:
+        """后台补齐当前周期的 K 线。默认交易时段直接等待，不抢实盘连接。"""
+        from src.data.quote_check import normalize_source
+
+        if self._backfill_busy:
+            info(self, "正在补齐", "上一轮 K 线补齐还没结束。")
+            return
+        symbols = self._target_symbols()
+        if not symbols:
+            warn(self, "还没有品种", "请先在配置页的关注品种里添加合约。")
+            return
+        period = self._factor_period()
+        mode = self._mode_by_label.get(self.mode.currentText(), "standard")
+        require_oi = bool(self.require_oi.isChecked())
+        pause = bool(self.offhours.isChecked())
+        cfg = self.context.clone_cfg()
+        source = normalize_source(self.source.currentText())
+        cfg.setdefault("data", {})["source"] = source
+
+        cancel = threading.Event()
+        self._backfill_cancel = cancel
+        self._backfill_busy = True
+        self.backfill_btn.setEnabled(False)
+        self.backfill_btn.setText("补齐中…")
+        self.cancel_btn.setEnabled(True)
+        self.data_progress.setText("准备补齐 K 线，先检查本地缺口。")
+        self.context.emit_log(
+            f"开始补齐K线 品种={','.join(symbols)} 周期={period}"
+        )
+        root_dir = self.context.root_dir
+
+        def _progress(payload: dict[str, Any]) -> None:
+            self.context.post_to_main(lambda item=payload: self._on_backfill_progress(item))
+
+        def _work() -> None:
+            from src.data.factor_backfill import run_kline_backfill
+
+            try:
+                report = run_kline_backfill(
+                    cfg,
+                    root_dir,
+                    symbols,
+                    [period],
+                    mode=mode,
+                    require_oi=require_oi,
+                    source=source,
+                    pause_when_trading=pause,
+                    progress=_progress,
+                    cancel=cancel,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("补齐K线失败")
+                message = str(exc)
+                self.context.post_to_main(lambda text=message: self._backfill_failed(text))
+                return
+
+            self.context.post_to_main(lambda result=report: self._show_backfill_report(result))
+
+        threading.Thread(target=_work, name="QtFactorBackfill", daemon=True).start()
+
+    def _on_backfill_progress(self, payload: dict[str, Any]) -> None:
+        event = str(payload.get("event") or "")
+        message = str(payload.get("message") or "")
+        if event == "task":
+            message = f"[{payload.get('index')}/{payload.get('total')}] {message}"
+        if message:
+            self.data_progress.setText(message)
+            self.data_progress.setStyleSheet(f"color: {tokens.TEXT_SECONDARY};")
+
+    def _finish_backfill(self) -> None:
+        self._backfill_busy = False
+        self._backfill_cancel = None
+        self.backfill_btn.setEnabled(True)
+        self.backfill_btn.setText("补齐当前周期K线")
+        self.cancel_btn.setEnabled(False)
+
+    def _on_cancel_backfill(self) -> None:
+        cancel = self._backfill_cancel
+        if cancel is not None:
+            cancel.set()
+            self.context.emit_log("已请求取消 K 线补齐")
+
+    def _backfill_failed(self, message: str) -> None:
+        self._finish_backfill()
+        self.data_progress.setText(f"补齐失败：{message}")
+        self.data_progress.setStyleSheet(f"color: {SUMMARY_COLORS['red']};")
+        self.context.emit_log(f"补齐K线失败: {message}")
+
+    def _show_backfill_report(self, report: dict[str, Any]) -> None:
+        status = str(report.get("status") or "")
+        message = str(report.get("message") or "")
+        if status in ("paused", "canceled"):
+            color = SUMMARY_COLORS["yellow"]
+        elif int(report.get("failed") or 0) > 0:
+            color = SUMMARY_COLORS["red"]
+        else:
+            color = SUMMARY_COLORS["green"]
+        self._finish_backfill()
+        self.data_progress.setText(message)
+        self.data_progress.setStyleSheet(f"color: {color};")
+        self.context.emit_log(f"补齐K线结束 {status} {message}")
+        self._refresh_data_lights()
+
+    # ------------------------------ 过关条目 ------------------------------
+
+    def _refresh_picks(self) -> None:
+        """按候选池文件画出勾选框。文件没有时给一句说明。"""
+        from src.research.pool import load_pool
+
+        while self.picks_layout.count():
+            item = self.picks_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self.pick_boxes = {}
+        pool = load_pool(self.context.root_dir)
+        items = pool.get("items") or []
+        if not items:
+            empty = QLabel("还没有过关的因子。点上面「开始因子挖掘」。")
+            empty.setObjectName("CardNote")
+            empty.setWordWrap(True)
+            self.picks_layout.addWidget(empty)
+            self.picks_layout.addStretch(1)
+            return
+        for item in items:
+            key = str(item.get("id") or "")
+            if not key:
+                continue
+            box = QCheckBox(f"{item.get('title') or key} · 往后{item.get('horizon')}根")
+            box.setChecked(bool(item.get("selected")))
+            self.picks_layout.addWidget(box)
+            self.pick_boxes[key] = box
+        self.picks_layout.addStretch(1)
+
+    def _on_save_research_picks(self) -> None:
+        """只把勾选写回候选池，不启动扫描，也不下单。"""
+        from src.research.pool import mark_selected
+
+        chosen = {key for key, box in self.pick_boxes.items() if box.isChecked()}
+        mark_selected(self.context.root_dir, chosen)
+        self.context.emit_log(f"已保存因子挖掘勾选 {len(chosen)} 条（仍不下单）")
+        info(self, "已保存勾选", "勾选已写入候选池。这不会改开平仓，也不会下单。")
 
     # ------------------------------ 运行 ------------------------------
 
@@ -199,7 +577,7 @@ class FactorMiningPage(QWidget):
         if self.scope.currentText() == SCOPE_CURRENT:
             one = self.symbol.currentText().strip()
             return [one] if one else []
-        return [item for item in _symbols_from_cfg(self.context.cfg) if item]
+        return [item for item in _symbols_from_cfg(self.context.cfg) if item and item != "（还没有）"]
 
     def run(self) -> None:
         if self._running:
@@ -213,7 +591,22 @@ class FactorMiningPage(QWidget):
             warn(self, "还没有品种", "请先在配置页的关注品种里添加合约。")
             return
 
-        start, end = _resolve_range(self.range.currentText(), self.start.text(), self.end.text())
+        # 旧版每次开始前再查一次；红灯弹警告并中止。
+        data_report = self._refresh_data_lights()
+        if data_report.get("overall") == "red":
+            detail = "\n".join(data_report.get("missing") or [])
+            warn(
+                self,
+                "数据还不够",
+                (data_report.get("summary") or "K 线数据不满足研究门槛。")
+                + ("\n" + detail if detail else "")
+                + "\n\n可以点「补齐当前周期K线」，或把研究模式改成快速。",
+            )
+            return
+
+        start, end = _resolve_range(
+            self.range.currentText(), date_text(self.start), date_text(self.end)
+        )
         for label, value in (("开始日期", start), ("结束日期", end)):
             if value and not _valid_date(value):
                 error(self, "日期不对", f"{label}要写成 YYYY-MM-DD，例如 2026-01-01。")
@@ -225,6 +618,7 @@ class FactorMiningPage(QWidget):
         period = read_period(self.period)
         source = normalize_source(self.source.currentText())
         require_cross = self.cross.isChecked()
+        require_oi = self.require_oi.isChecked()
         goal = self.goal.currentText()
 
         cfg = self.context.clone_cfg()
@@ -237,7 +631,9 @@ class FactorMiningPage(QWidget):
             self.output.setPlainText("正在识别市场状态，请稍候。这不会改策略。")
         else:
             self.output.setPlainText("正在做因子挖掘，请稍候。这不会下单。")
-        self.context.emit_log(f"开始因子挖掘 目标={goal} 品种={','.join(symbols)} 周期={period}")
+        self.context.emit_log(
+            f"开始因子挖掘 目标={goal} 品种={','.join(symbols)} 周期={period}"
+        )
 
         def _work() -> None:
             try:
@@ -268,7 +664,7 @@ class FactorMiningPage(QWidget):
                         if frame is None or len(frame) == 0:
                             skipped.append(f"{name}：没有 K 线")
                             continue
-                        if not is_specific_contract(name):
+                        if require_oi and not is_specific_contract(name):
                             # 主力连续换月时持仓量会跳变，宁可不算 OI，也不拿错数。
                             frame = frame.drop(columns=["oi"], errors="ignore")
                             notes.append(f"{name} 不是具体合约，本次不算持仓量因子")
@@ -285,7 +681,9 @@ class FactorMiningPage(QWidget):
                         logger.warning("因子挖掘拉行情失败 {}: {}", name, exc)
                         skipped.append(f"{name}：{exc}")
 
+                text = ""
                 items: list[Any] = []
+                engine_ids: set[str] = set()
                 diagnostics: dict[str, Any] = {}
                 if goal != GOAL_REGIME:
                     previous = load_pool(self.context.root_dir).get("items") or []
@@ -337,6 +735,11 @@ class FactorMiningPage(QWidget):
                             blocks.append(f"\n{name}：状态识别跳过（{exc}）")
                             continue
                         save_regimes(self.context.root_dir, regime, symbol=name)
+                        for entry in regime.engines:
+                            for engine in entry.get("engines") or []:
+                                engine_id = str(engine.get("id") or "")
+                                if engine_id:
+                                    engine_ids.add(engine_id)
                         blocks.append(f"\n【{name}】" + format_regime_report(regime))
                     text += "\n".join(blocks) if blocks else "\n状态识别没有可用的数据。"
 
@@ -349,7 +752,6 @@ class FactorMiningPage(QWidget):
                     / datetime.now().strftime("%Y%m%d_%H%M%S")
                 )
                 run_dir.mkdir(parents=True, exist_ok=True)
-                text += f"\n研究运行目录  {run_dir}"
                 (run_dir / "report.md").write_text(text, encoding="utf-8")
                 payload = {
                     "goal": goal,
@@ -357,31 +759,44 @@ class FactorMiningPage(QWidget):
                     "period": period,
                     "diagnostics": diagnostics,
                     "items": [item.to_dict() for item in items],
+                    "engines": sorted(engine_ids),
                 }
                 (run_dir / "results.json").write_text(
                     json.dumps(payload, ensure_ascii=False, indent=2, default=str),
                     encoding="utf-8",
                 )
+                text += f"\n研究运行目录  {run_dir}"
             except Exception as exc:  # noqa: BLE001
                 logger.exception("因子挖掘失败")
                 message = str(exc)
-                self.context.post_to_main(lambda: self._finish_error(message))
+                self.context.post_to_main(lambda text=message: self._finish_error(text))
                 return
 
-            self.context.post_to_main(lambda: self._finish(text, len(items)))
+            self.context.post_to_main(
+                lambda text=text, count=len(items), ids=sorted(engine_ids): self._finish(
+                    text, count, ids
+                )
+            )
 
         threading.Thread(target=_work, name="QtFactorMining", daemon=True).start()
 
-    def _finish(self, text: str, count: int) -> None:
+    def _finish(self, text: str, count: int, engine_ids: list[str]) -> None:
         self._running = False
-        self.run_btn.setEnabled(True)
         self.output.setPlainText(text)
         self.status.setText(f"研究完成，过关 {count} 条" if count else "研究完成")
+        self._refresh_picks()
+        self._set_factor_start_enabled(self._last_overall != "red")
+        if engine_ids:
+            self.context.emit_log(
+                f"已识别到可用于交叉测试的引擎 {len(engine_ids)} 个：{'、'.join(engine_ids)}"
+            )
+            # 只发事件给交叉测试页勾选，不自动开始；事件在主线程发出，页面直接改控件。
+            self.context.events.publish(CROSS_PREFILL_EVENT, {"engines": engine_ids})
         self.context.emit_log(f"因子挖掘完成 过关{count}条")
 
     def _finish_error(self, message: str) -> None:
         self._running = False
-        self.run_btn.setEnabled(True)
         self.output.setPlainText(f"因子挖掘失败：\n{message}")
         self.status.setText("因子挖掘失败")
+        self._set_factor_start_enabled(self._last_overall != "red")
         self.context.emit_log(f"因子挖掘失败: {message}")

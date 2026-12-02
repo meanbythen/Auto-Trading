@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from src.qt_ui.context import AppContext
 from src.qt_ui.pages.backtest_page import date_edit as _date_edit, date_text as _date_text
+from src.qt_ui.pages.research_factor_page import CROSS_PREFILL_EVENT
 from src.qt_ui.pages.research_page import _symbols_from_cfg
 from src.qt_ui.widgets.card import Card, FormGrid
 from src.qt_ui.widgets.dialogs import error, warn
@@ -82,6 +83,8 @@ class CrossTestPage(QWidget):
         self._running = False
         self._cancel = threading.Event()
         self._build_ui()
+        # 因子挖掘页识别完市场状态后，把可用引擎勾进这里；只勾选，不自动开始。
+        self.context.events.subscribe(CROSS_PREFILL_EVENT, self._on_prefill_engines)
 
     # ---------- 界面 ----------
     def _build_ui(self) -> None:
@@ -252,6 +255,21 @@ class CrossTestPage(QWidget):
     def on_show(self) -> None:
         """按配置刷新品种名单，保留已经勾选的项；不自动开跑。"""
         self._fill_symbols()
+
+    def _on_prefill_engines(self, event: Any) -> None:
+        """因子挖掘页发来状态识别到的引擎：勾上对应策略，不自动开始。"""
+        ids = {str(item) for item in (event.data.get("engines") or []) if str(item)}
+        if not ids:
+            return
+        hit = 0
+        for row in range(self.engine_list.count()):
+            item = self.engine_list.item(row)
+            code = str(item.data(Qt.ItemDataRole.UserRole) or "")
+            chosen = code in ids
+            item.setCheckState(Qt.CheckState.Checked if chosen else Qt.CheckState.Unchecked)
+            hit += int(chosen)
+        self.status.setText(f"已预填交叉测试引擎 {hit} 个（只勾选，不会自动开始）")
+        self.context.emit_log(f"已预填交叉测试引擎 {hit} 个（只勾选，不会自动开始）")
 
     def _on_date_edited(self, _value: Any) -> None:
         """手动改日期就说明要自定义区间，跟着切换预设。"""

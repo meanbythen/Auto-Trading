@@ -8,7 +8,7 @@ import sys
 import threading
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from loguru import logger
 from PySide6.QtCore import QDate
@@ -118,6 +118,8 @@ class BacktestPanel(QWidget):
         self._running = False
         self._table_busy = False
         self._loaded = False
+        # 策略编辑器借本页条件跑「规则回测」时，结果走回调，不写本页结果框。
+        self._done_hook: Callable[[str], None] | None = None
         self._build_ui()
         self.context.bridge.task_done.connect(self._on_task_done)
 
@@ -454,7 +456,9 @@ class BacktestPanel(QWidget):
             self.table_state.setText("还没有表，点「更新主力合约表」生成")
 
     # ---------- 组装本次回测 cfg ----------
-    def _prepare(self) -> tuple[dict[str, Any], str, str, str, str] | None:
+    def _prepare(
+        self, engine_override: str | None = None
+    ) -> tuple[dict[str, Any], str, str, str, str] | None:
         symbol = self.symbol.currentText().strip()
         if not symbol:
             warn(self, "还没有品种", "请先填写要回测的合约，例如 fu2701。")
@@ -462,6 +466,9 @@ class BacktestPanel(QWidget):
         cfg = self.context.clone_cfg()
         strategy = cfg.setdefault("strategy", {})
         engine = str(self.engine.currentData() or strategy.get("engine") or "")
+        if engine_override:
+            # 策略编辑器用：临时换成正在编辑的规则，不改页面下拉。
+            engine = engine_override
         if engine:
             strategy["engine"] = engine
         from src.data.quote_check import normalize_source
@@ -567,6 +574,7 @@ class BacktestPanel(QWidget):
         if self.context.running:
             self.status.setText("常驻扫描正在运行，请先停止再做回测。")
             return
+        self._done_hook = None
         prepared = self._prepare()
         if prepared is None:
             return
@@ -581,56 +589,18 @@ class BacktestPanel(QWidget):
 
         def _work() -> None:
             try:
-                from src.backtest.engine import run_backtest, save_backtest_report
-                from src.backtest.evaluation import EvaluationThresholds
-                from src.backtest.report_text import backtest_summary_text
-                from src.backtest.rollover import run_backtest_rollover
-                from src.backtest.stress import evaluate_with_stress
-                from src.research.kernel import record_run
-
-                if use_rollover:
-                    result = run_backtest_rollover(
-                        cfg, symbol=symbol, start_date=start, end_date=end,
-                        engine=engine, chain_capital=chain,
-                    )
-                else:
-                    result = run_backtest(
-                        cfg, symbol=symbol, start_date=start, end_date=end,
-                        engine=engine, chain_capital=chain, source="backtest",
-                    )
-                try:
-                    record_run(result.run, root=self.context.root_dir)
-                except Exception:  # noqa: BLE001 - 研究记录失败不影响报告
-                    pass
-
-                def _runner(local_cfg: dict[str, Any], **kwargs: Any) -> Any:
-                    if use_rollover:
-                        return run_backtest_rollover(local_cfg, **kwargs)
-                    return run_backtest(local_cfg, **kwargs)
-
-                result.evaluation, _slip, _pert, stress_note = evaluate_with_stress(
+                text = self._run_backtest_work(
                     cfg,
-                    result,
-                    symbol=symbol,
-                    engine=engine,
-                    start_date=start,
-                    end_date=end,
-                    chain_capital=chain,
-                    thresholds=EvaluationThresholds.from_cfg(cfg),
-                    runner=_runner,
+                    symbol,
+                    start,
+                    end,
+                    engine,
+                    use_rollover,
+                    chain,
+                    header="历史回测",
                     on_start=lambda: self.context.post_to_main(
                         lambda: self.context.emit_log("回测完成，开始滑点压力测试与参数扰动…")
                     ),
-                )
-                path = self.context.root_dir / "data" / "backtest_last.json"
-                save_backtest_report(result, path)
-                text = backtest_summary_text(
-                    result,
-                    cfg=cfg,
-                    root_dir=self.context.root_dir,
-                    report_path=path,
-                    stress_note=stress_note,
-                    engine_fallback=engine,
                 )
                 self.context.bridge.task_done.emit("backtest", text)
             except Exception as exc:  # noqa: BLE001
@@ -638,17 +608,149 @@ class BacktestPanel(QWidget):
 
         threading.Thread(target=_work, name="QtBacktest", daemon=True).start()
 
+    def run_with_engine(
+        self,
+        engine: str,
+        *,
+        header: str = "规则回测",
+        on_done: Callable[[str], None] | None = None,
+    ) -> bool:
+        """用指定引擎（如策略编辑器正在编辑的规则）跑一次回测。
+
+        条件、开关和限制仍取本页；结果通过 on_done 回调给调用方，不写本页结果框。
+        返回是否真的开始了（常驻扫描中或条件不全时不开始）。
+        """
+        if self._running:
+            return False
+        if self.context.running:
+            self.status.setText("常驻扫描正在运行，请先停止再做回测。")
+            return False
+        prepared = self._prepare(engine_override=engine)
+        if prepared is None:
+            return False
+        cfg, symbol, start, end, engine = prepared
+        use_rollover = self.rollover.isChecked()
+        chain = self.chain.isChecked()
+        self._done_hook = on_done
+        self._begin(f"{header}进行中，请稍候…")
+        self.context.emit_log(
+            f"开始{header} {symbol} engine={engine} 行情={self.source.currentText()} "
+            f"区间={start}~{end} 换月={'是' if use_rollover else '否'}"
+        )
+
+        def _work() -> None:
+            try:
+                text = self._run_backtest_work(
+                    cfg,
+                    symbol,
+                    start,
+                    end,
+                    engine,
+                    use_rollover,
+                    chain,
+                    header=header,
+                    on_start=lambda: self.context.post_to_main(
+                        lambda: self.context.emit_log(f"{header}完成，开始滑点压力测试与参数扰动…")
+                    ),
+                )
+                self.context.bridge.task_done.emit("backtest", text)
+            except Exception as exc:  # noqa: BLE001
+                self.context.bridge.task_done.emit("backtest_error", str(exc))
+
+        threading.Thread(target=_work, name="QtRuleBacktest", daemon=True).start()
+        return True
+
+    def _run_backtest_work(
+        self,
+        cfg: dict[str, Any],
+        symbol: str,
+        start: str,
+        end: str,
+        engine: str,
+        use_rollover: bool,
+        chain: bool,
+        *,
+        header: str,
+        on_start: Callable[[], None] | None = None,
+    ) -> str:
+        """跑回测、写报告、返回报告文本。阻塞调用，只在后台线程里用。"""
+        from src.backtest.engine import run_backtest, save_backtest_report
+        from src.backtest.evaluation import EvaluationThresholds
+        from src.backtest.report_text import backtest_summary_text
+        from src.backtest.rollover import run_backtest_rollover
+        from src.backtest.stress import evaluate_with_stress
+        from src.research.kernel import record_run
+
+        if use_rollover:
+            result = run_backtest_rollover(
+                cfg, symbol=symbol, start_date=start, end_date=end,
+                engine=engine, chain_capital=chain,
+            )
+        else:
+            result = run_backtest(
+                cfg, symbol=symbol, start_date=start, end_date=end,
+                engine=engine, chain_capital=chain, source="backtest",
+            )
+        try:
+            record_run(result.run, root=self.context.root_dir)
+        except Exception:  # noqa: BLE001 - 研究记录失败不影响报告
+            pass
+
+        def _runner(local_cfg: dict[str, Any], **kwargs: Any) -> Any:
+            if use_rollover:
+                return run_backtest_rollover(local_cfg, **kwargs)
+            return run_backtest(local_cfg, **kwargs)
+
+        result.evaluation, _slip, _pert, stress_note = evaluate_with_stress(
+            cfg,
+            result,
+            symbol=symbol,
+            engine=engine,
+            start_date=start,
+            end_date=end,
+            chain_capital=chain,
+            thresholds=EvaluationThresholds.from_cfg(cfg),
+            runner=_runner,
+            on_start=on_start,
+        )
+        path = self.context.root_dir / "data" / "backtest_last.json"
+        save_backtest_report(result, path)
+        return backtest_summary_text(
+            result,
+            cfg=cfg,
+            root_dir=self.context.root_dir,
+            report_path=path,
+            stress_note=stress_note,
+            engine_fallback=engine,
+            header=f"{header}完成",
+        )
+
     def _begin(self, message: str) -> None:
         self._running = True
         self.run_btn.setEnabled(False)
         self.status.setText(message)
-        self.output.setPlainText(message)
+        if self._done_hook is not None:
+            self._done_hook(message)
+        else:
+            self.output.setPlainText(message)
 
     def _finish(self) -> None:
         self._running = False
         self.run_btn.setEnabled(True)
 
     def _on_task_done(self, name: str, payload: object) -> None:
+        if name in ("backtest", "backtest_error"):
+            hook = self._done_hook
+            self._done_hook = None
+            if hook is not None:
+                # 策略编辑器的规则回测：结果写回它自己的报告框。
+                text = str(payload)
+                if name == "backtest_error":
+                    text = f"回测失败：\n{payload}"
+                hook(text)
+                self.status.setText("回测完成" if name == "backtest" else "回测失败")
+                self._finish()
+                return
         if name == "backtest":
             self.output.setPlainText(str(payload))
             self.status.setText("回测完成")

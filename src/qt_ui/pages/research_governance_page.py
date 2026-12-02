@@ -7,10 +7,12 @@
 from __future__ import annotations
 
 import json
+import threading
 from typing import Any
 
 from PySide6.QtWidgets import (
     QComboBox,
+    QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -18,6 +20,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -29,6 +32,7 @@ from src.qt_ui.widgets.card import Card, FormGrid
 from src.qt_ui.widgets.dialogs import warn
 
 MISSING = "—"
+PLACEHOLDER_SYMBOL = "（还没有）"
 
 
 class GovernancePage(QWidget):
@@ -37,6 +41,7 @@ class GovernancePage(QWidget):
     def __init__(self, context: AppContext, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.context = context
+        self._cap_running = False
         self._build_ui()
         self._refresh_symbols()
         self._refresh_hypotheses()
@@ -57,10 +62,22 @@ class GovernancePage(QWidget):
         inner.setContentsMargins(0, 0, 0, 0)
         inner.setSpacing(10)
 
+        intro = QLabel(
+            "把研究过程留痕：假设先登记、再用实验验证，上线走评审单与变更冻结期。"
+            "这里只做登记、体检和查询，不改交易配置、不启动回测、不下单；"
+            "容量估算会读取关注品种的 K 线，只做估算。"
+        )
+        intro.setObjectName("CardNote")
+        intro.setWordWrap(True)
+        inner.addWidget(intro)
+
         inner.addWidget(self._build_hypothesis_card())
         inner.addWidget(self._build_trace_card())
-        inner.addWidget(self._build_governance_card())
+        inner.addWidget(self._build_decisions_card())
+        inner.addWidget(self._build_changes_card())
+        inner.addWidget(self._build_failed_card())
         inner.addWidget(self._build_certification_card())
+        inner.addWidget(self._build_capacity_card())
         inner.addStretch(1)
 
         scroll.setWidget(content)
@@ -68,9 +85,16 @@ class GovernancePage(QWidget):
 
     def _build_hypothesis_card(self) -> Card:
         card = Card(
-            "假设登记",
+            "① 假设登记",
             "先登记假设，再用实验验证；只写治理记录，不改交易配置。",
         )
+
+        self.hyp_output = QPlainTextEdit()
+        self.hyp_output.setReadOnly(True)
+        self.hyp_output.setMinimumHeight(130)
+        self.hyp_output.setPlaceholderText("登记后的假设会显示在这里")
+        card.body().addWidget(self.hyp_output)
+
         form = FormGrid()
 
         self.hyp_title = QLineEdit()
@@ -113,16 +137,10 @@ class GovernancePage(QWidget):
         self.hyp_status.setObjectName("CardNote")
         self.hyp_status.setWordWrap(True)
         card.body().addWidget(self.hyp_status)
-
-        self.hyp_output = QPlainTextEdit()
-        self.hyp_output.setReadOnly(True)
-        self.hyp_output.setMinimumHeight(120)
-        self.hyp_output.setPlaceholderText("登记后的假设会显示在这里")
-        card.body().addWidget(self.hyp_output)
         return card
 
     def _build_trace_card(self) -> Card:
-        card = Card("追踪链查询", "按策略与品种查假设、实验、评审单、上线与变更记录。")
+        card = Card("② 追踪链查询", "按策略与品种查假设、实验、评审单、上线与变更记录。")
         form = FormGrid()
 
         self.trace_strategy = QLineEdit()
@@ -155,33 +173,69 @@ class GovernancePage(QWidget):
         card.body().addWidget(self.trace_output)
         return card
 
-    def _build_governance_card(self) -> Card:
-        card = Card("治理视图", "最近决策、最近变更与失败实验的汇总。")
+    def _build_decisions_card(self) -> Card:
+        card = Card("③ 最近决策", "最近 20 条决策记录；只读治理日志。")
         row = QHBoxLayout()
-        refresh = QPushButton("刷新")
+        refresh = QPushButton("刷新决策")
         refresh.setObjectName("Ghost")
-        refresh.clicked.connect(self._refresh_governance)
+        refresh.clicked.connect(self._refresh_decisions)
         row.addWidget(refresh)
         row.addStretch(1)
         card.body().addLayout(row)
+        self.decisions_output = QPlainTextEdit()
+        self.decisions_output.setReadOnly(True)
+        self.decisions_output.setMinimumHeight(120)
+        self.decisions_output.setPlaceholderText("点「刷新决策」后显示")
+        card.body().addWidget(self.decisions_output)
+        return card
 
-        self.governance_output = QPlainTextEdit()
-        self.governance_output.setReadOnly(True)
-        self.governance_output.setMinimumHeight(180)
-        self.governance_output.setPlaceholderText("点「刷新」后显示治理记录")
-        card.body().addWidget(self.governance_output)
+    def _build_changes_card(self) -> Card:
+        card = Card("④ 最近变更", "最近 20 条参数/策略变更；只读治理日志。")
+        row = QHBoxLayout()
+        refresh = QPushButton("刷新变更")
+        refresh.setObjectName("Ghost")
+        refresh.clicked.connect(self._refresh_changes)
+        row.addWidget(refresh)
+        row.addStretch(1)
+        card.body().addLayout(row)
+        self.changes_output = QPlainTextEdit()
+        self.changes_output.setReadOnly(True)
+        self.changes_output.setMinimumHeight(120)
+        self.changes_output.setPlaceholderText("点「刷新变更」后显示")
+        card.body().addWidget(self.changes_output)
+        return card
+
+    def _build_failed_card(self) -> Card:
+        card = Card("⑤ 失败实验", "失败次数与原因；提醒哪些假设还没走通。")
+        row = QHBoxLayout()
+        refresh = QPushButton("刷新失败实验")
+        refresh.setObjectName("Ghost")
+        refresh.clicked.connect(self._refresh_failed)
+        row.addWidget(refresh)
+        row.addStretch(1)
+        card.body().addLayout(row)
+        self.failed_output = QPlainTextEdit()
+        self.failed_output.setReadOnly(True)
+        self.failed_output.setMinimumHeight(120)
+        self.failed_output.setPlaceholderText("点「刷新失败实验」后显示")
+        card.body().addWidget(self.failed_output)
         return card
 
     def _build_certification_card(self) -> Card:
         card = Card(
-            "再认证体检",
-            "把策略、风控与关注合约参数收成指纹并和上次快照比对；只写快照文件，不改配置。",
+            "⑥ 再认证体检",
+            "把策略、风控和关注合约参数收成指纹，和上次体检比对。保证金比例、乘数缺失会直接标错；"
+            "手续费、每跳缺失只提示。只写 data/review/certification.json，不改配置。",
         )
         row = QHBoxLayout()
-        run = QPushButton("运行再认证")
+        run = QPushButton("体检并记快照")
         run.setObjectName("Primary")
-        run.clicked.connect(self._run_certification)
+        run.clicked.connect(lambda: self._run_certification(write=True))
         row.addWidget(run)
+        peek = QPushButton("只看不写")
+        peek.setObjectName("Ghost")
+        peek.clicked.connect(lambda: self._run_certification(write=False))
+        row.addWidget(peek)
         self.cert_status = QLabel("")
         self.cert_status.setObjectName("CardNote")
         self.cert_status.setWordWrap(True)
@@ -190,9 +244,45 @@ class GovernancePage(QWidget):
 
         self.cert_output = QPlainTextEdit()
         self.cert_output.setReadOnly(True)
-        self.cert_output.setMinimumHeight(120)
+        self.cert_output.setMinimumHeight(110)
         self.cert_output.setPlaceholderText("体检结果会显示在这里")
         card.body().addWidget(self.cert_output)
+        return card
+
+    def _build_capacity_card(self) -> Card:
+        card = Card("⑦ 容量估算", "按关注品种取最近 K 线成交量估算容量；只做估算，不改配置。")
+        form = FormGrid()
+
+        self.cap_participation = QDoubleSpinBox()
+        self.cap_participation.setRange(0.01, 100.0)
+        self.cap_participation.setDecimals(2)
+        self.cap_participation.setValue(1.0)
+        self.cap_participation.setToolTip("占同期均量的比例，默认 1.0")
+        form.add("单笔参与率(%)", self.cap_participation)
+
+        self.cap_lookback = QSpinBox()
+        self.cap_lookback.setRange(1, 5000)
+        self.cap_lookback.setValue(20)
+        self.cap_lookback.setToolTip("取最近多少根同周期 K 线，默认 20")
+        form.add("回看根数", self.cap_lookback)
+        card.body().addWidget(form)
+
+        row = QHBoxLayout()
+        self.cap_btn = QPushButton("估算关注品种容量")
+        self.cap_btn.setObjectName("Primary")
+        self.cap_btn.clicked.connect(self._run_capacity)
+        row.addWidget(self.cap_btn)
+        self.cap_status = QLabel("")
+        self.cap_status.setObjectName("CardNote")
+        self.cap_status.setWordWrap(True)
+        row.addWidget(self.cap_status, 1)
+        card.body().addLayout(row)
+
+        self.cap_output = QPlainTextEdit()
+        self.cap_output.setReadOnly(True)
+        self.cap_output.setMinimumHeight(110)
+        self.cap_output.setPlaceholderText("容量估算结果会显示在这里")
+        card.body().addWidget(self.cap_output)
         return card
 
     # ------------------------------ 刷新 ------------------------------
@@ -225,79 +315,94 @@ class GovernancePage(QWidget):
             self.hyp_output.setPlainText(f"读取失败：{exc}")
             return
         if not rows:
-            self.hyp_output.setPlainText("暂无登记的假设。")
+            self.hyp_output.setPlainText("还没有登记假设。在下面填好点「登记假设」。")
+            return
+        lines: list[str] = []
+        for row in rows:
+            line = (
+                f"{row.get('id') or MISSING}  {row.get('title') or MISSING}  "
+                f"[{row.get('symbol') or MISSING}/{row.get('period') or MISSING}]  "
+                f"状态:{row.get('status') or MISSING}"
+            )
+            conclusion = str(row.get("conclusion") or "")
+            if conclusion:
+                line += f"  结论:{conclusion}"
+            lines.append(line)
+        self.hyp_output.setPlainText("\n".join(lines))
+
+    def _refresh_governance(self) -> None:
+        """一次刷新三块列表，供页面打开时调用。"""
+        self._refresh_decisions()
+        self._refresh_changes()
+        self._refresh_failed()
+
+    def _refresh_decisions(self) -> None:
+        try:
+            from src.research import governance as gov
+
+            rows = gov.list_decisions(self.context.root_dir, limit=20)
+        except Exception as exc:  # noqa: BLE001
+            self.decisions_output.setPlainText(f"读取失败：{exc}")
+            return
+        if not rows:
+            self.decisions_output.setPlainText("暂无决策记录。")
             return
         lines: list[str] = []
         for row in rows:
             lines.append(
-                f"{row.get('id') or MISSING}  [{row.get('status') or MISSING}]  "
-                f"{row.get('title') or MISSING}  "
-                f"{row.get('symbol') or MISSING}/{row.get('period') or MISSING}"
+                f"{str(row.get('ts') or '')[:19]}  [{row.get('decision_type') or MISSING}] "
+                f"{row.get('strategy') or MISSING}/{row.get('symbol') or MISSING}  "
+                f"{row.get('decision') or MISSING}"
             )
-        self.hyp_output.setPlainText("\n".join(lines))
+        self.decisions_output.setPlainText("\n".join(lines))
 
-    def _refresh_governance(self) -> None:
+    def _refresh_changes(self) -> None:
         try:
             from src.research import governance as gov
+
+            rows = gov.list_changes(self.context.root_dir, limit=20)
         except Exception as exc:  # noqa: BLE001
-            self.governance_output.setPlainText(f"读取失败：{exc}")
+            self.changes_output.setPlainText(f"读取失败：{exc}")
             return
+        if not rows:
+            self.changes_output.setPlainText("暂无变更记录。")
+            return
+        lines: list[str] = []
+        for row in rows:
+            effective = str(row.get("effective_at") or row.get("ts") or "")[:10]
+            why = str(row.get("why") or "")
+            line = (
+                f"{effective}  {row.get('strategy') or MISSING}/{row.get('symbol') or MISSING}  "
+                f"{row.get('what') or MISSING}"
+            )
+            if why:
+                line += f"（{why}）"
+            lines.append(line)
+        self.changes_output.setPlainText("\n".join(lines))
 
-        root = self.context.root_dir
-        blocks: list[str] = []
-
-        blocks.append("最近决策")
+    def _refresh_failed(self) -> None:
         try:
-            decisions = gov.list_decisions(root, limit=10)
-        except Exception as exc:  # noqa: BLE001
-            blocks.append(f"  读取失败：{exc}")
-        else:
-            if not decisions:
-                blocks.append("  暂无")
-            for row in decisions:
-                blocks.append(
-                    f"  {row.get('id') or MISSING}  {str(row.get('ts') or '')[:19]}  "
-                    f"{row.get('strategy') or MISSING}/{row.get('symbol') or MISSING}  "
-                    f"{row.get('decision') or MISSING}"
-                )
+            from src.research import governance as gov
 
-        blocks.append("")
-        blocks.append("最近变更")
-        try:
-            changes = gov.list_changes(root, limit=10)
+            rows = gov.list_failed_experiments(self.context.root_dir)
         except Exception as exc:  # noqa: BLE001
-            blocks.append(f"  读取失败：{exc}")
-        else:
-            if not changes:
-                blocks.append("  暂无")
-            for row in changes:
-                moment = str(row.get("effective_at") or row.get("ts") or "")[:19]
-                blocks.append(
-                    f"  {row.get('id') or MISSING}  {moment}  "
-                    f"{row.get('strategy') or MISSING}/{row.get('symbol') or MISSING}  "
-                    f"{row.get('what') or MISSING}"
-                )
-
-        blocks.append("")
-        blocks.append("失败实验")
-        try:
-            failed = gov.list_failed_experiments(root)
-        except Exception as exc:  # noqa: BLE001
-            blocks.append(f"  读取失败：{exc}")
-        else:
-            if not failed:
-                blocks.append("  暂无")
-            for row in failed:
-                reason = str(row.get("failure_reason") or "")
-                if not reason:
-                    reason = f"失败 {row.get('failed_count') or 0} 次"
-                blocks.append(
-                    f"  {row.get('experiment_id') or MISSING}  "
-                    f"{str(row.get('created_at') or '')[:19]}  "
-                    f"{row.get('strategy') or MISSING}/{row.get('symbol') or MISSING}  {reason}"
-                )
-
-        self.governance_output.setPlainText("\n".join(blocks))
+            self.failed_output.setPlainText(f"读取失败：{exc}")
+            return
+        if not rows:
+            self.failed_output.setPlainText("没有失败实验。")
+            return
+        lines: list[str] = []
+        for row in rows:
+            reason = str(row.get("failure_reason") or "")
+            failed_count = row.get("failed_count")
+            line = (
+                f"{row.get('experiment_id') or MISSING}  {row.get('symbol') or MISSING}  "
+                f"失败 {failed_count} 次"
+            )
+            if reason:
+                line += f"  原因:{reason}"
+            lines.append(line)
+        self.failed_output.setPlainText("\n".join(lines))
 
     # ------------------------------ 动作 ------------------------------
 
@@ -309,18 +414,15 @@ class GovernancePage(QWidget):
             return
 
         raw = self.hyp_params.text().strip()
-        param_ranges: Any = None
+        param_ranges: Any
         if raw:
             try:
                 param_ranges = json.loads(raw)
             except ValueError:
-                warn(
-                    self,
-                    "参数范围格式不对",
-                    '参数范围要写成 JSON，例如 {"fast":[5,20]}；也可以留空。',
-                )
-                self.hyp_status.setText("参数范围 JSON 解析失败")
-                return
+                # 和旧版一致：解析不了就原样存，治理层不限制类型。
+                param_ranges = raw
+        else:
+            param_ranges = {}
 
         try:
             from src.research import governance as gov
@@ -352,7 +454,7 @@ class GovernancePage(QWidget):
         strategy = self.trace_strategy.text().strip()
         if not strategy:
             self.trace_output.setPlainText("请先填策略名。")
-            self._set_frozen("缺策略", danger=True)
+            self._set_frozen("缺策略", color=T.WARN)
             return
 
         symbol = self.trace_symbol.currentText().strip()
@@ -364,35 +466,37 @@ class GovernancePage(QWidget):
             self.trace_output.setPlainText("\n".join(lines))
         except Exception as exc:  # noqa: BLE001
             self.trace_output.setPlainText(f"查询失败：{exc}")
-            self._set_frozen(f"查询失败：{exc}", danger=True)
+            self._set_frozen(f"查询失败：{exc}", color=T.DANGER)
             return
 
         try:
             frozen, reason = gov.is_frozen(self.context.root_dir, strategy, symbol)
         except Exception as exc:  # noqa: BLE001
-            self._set_frozen(f"冻结查询失败：{exc}", danger=True)
+            self._set_frozen(f"冻结查询失败：{exc}", color=T.WARN)
             return
 
         if frozen:
-            self._set_frozen(f"变更冻结中：{reason}", danger=True)
+            self._set_frozen(f"冻结中：{reason}", color=T.DANGER)
         else:
-            self._set_frozen(f"未冻结：{reason}", danger=False)
+            self._set_frozen(reason or "未冻结", color=T.OK)
         self.context.emit_log(
             f"研究治理：追踪链 {strategy}/{symbol} 冻结={'是' if frozen else '否'}"
         )
 
-    def _set_frozen(self, text: str, *, danger: bool) -> None:
+    def _set_frozen(self, text: str, *, color: str | None = None) -> None:
         self.frozen_label.setText(text)
-        self.frozen_label.setStyleSheet(f"color: {T.DANGER};" if danger else "")
+        self.frozen_label.setStyleSheet(f"color: {color};" if color else "")
 
-    def _run_certification(self) -> None:
+    def _run_certification(self, *, write: bool = True) -> None:
         try:
             from src.review.certification import (
                 format_certification_lines,
                 run_certification,
             )
 
-            report = run_certification(self.context.cfg, root=self.context.root_dir, write=True)
+            report = run_certification(
+                self.context.clone_cfg(), root=self.context.root_dir, write=write
+            )
             lines = format_certification_lines(report)
         except Exception as exc:  # noqa: BLE001
             self.cert_output.setPlainText(f"再认证失败：{exc}")
@@ -409,3 +513,99 @@ class GovernancePage(QWidget):
             f"研究治理：再认证 {state}，错误 {errors} 项，"
             f"指纹 {report.get('fingerprint') or MISSING}"
         )
+
+    # ------------------------------ 容量估算 ------------------------------
+
+    def _run_capacity(self) -> None:
+        """按关注品种取最近 K 线成交量估算容量。取数在后台线程，界面只显示结果。"""
+        if self._cap_running:
+            return
+        participation = float(self.cap_participation.value()) / 100.0
+        lookback = int(self.cap_lookback.value())
+
+        cfg = self.context.clone_cfg()
+        try:
+            from src.review.certification import watch_symbols
+
+            symbols = watch_symbols(cfg) or list(_symbols_from_cfg(cfg))
+        except Exception:  # noqa: BLE001
+            symbols = list(_symbols_from_cfg(cfg))
+        symbols = [str(item).strip() for item in symbols if str(item).strip()]
+        if not symbols:
+            self.cap_output.setPlainText("关注列表为空，先在配置页加合约。")
+            self.cap_status.setText("没有关注品种")
+            return
+
+        self._cap_running = True
+        self.cap_btn.setEnabled(False)
+        self.cap_status.setText("正在取 K 线…")
+        self.cap_output.setPlainText(f"正在按 {len(symbols)} 个关注品种取最近 K 线估算容量…")
+        self.context.emit_log(f"研究治理：开始容量估算 {len(symbols)} 个品种")
+
+        def _work() -> None:
+            try:
+                lines, ok, total = self._collect_capacity(cfg, symbols, participation, lookback)
+            except Exception as exc:  # noqa: BLE001
+                message = str(exc)
+                self.context.post_to_main(lambda m=message: self._capacity_failed(m))
+                return
+            self.context.post_to_main(lambda: self._capacity_done(lines, ok, total))
+
+        threading.Thread(target=_work, name="QtGovernanceCapacity", daemon=True).start()
+
+    def _collect_capacity(
+        self,
+        cfg: dict[str, Any],
+        symbols: list[str],
+        participation: float,
+        lookback: int,
+    ) -> tuple[list[str], int, int]:
+        """逐个关注品种取 K 线并估算容量。阻塞调用，只在后台线程里用。"""
+        from src.backtest.capacity import estimate_capacity, format_capacity_lines
+        from src.data.kline import KlineProvider
+        from src.domain.contracts import MARGIN_RATE
+        from src.risk.universe_table import product_key
+
+        st = cfg.get("strategy") if isinstance(cfg, dict) else None
+        st = st if isinstance(st, dict) else {}
+        contracts = (cfg.get("risk") or {}).get("contracts") if isinstance(cfg, dict) else None
+        contracts = contracts if isinstance(contracts, dict) else {}
+        period = str(st.get("timeframe") or "15")
+        provider = KlineProvider(cfg)
+        lines: list[str] = []
+        ok = 0
+        for symbol in symbols:
+            box = contracts.get(product_key(symbol)) or {}
+            rate = float(box.get("margin_rate_pct") or 0) / 100.0
+            try:
+                frame = provider.fetch(symbol, period=period, keep_history=True)
+            except Exception as exc:  # noqa: BLE001 - 单个品种失败不影响其它品种
+                lines.append(f"{symbol} 容量     取 K 线失败：{exc}")
+                continue
+            estimate = estimate_capacity(
+                frame,
+                participation=participation,
+                lookback=lookback,
+                multiplier=float(box.get("multiplier") or 10.0),
+                margin_rate=rate if rate > 0 else MARGIN_RATE,
+            )
+            lines.extend(format_capacity_lines(symbol, estimate))
+            ok += 1
+        return lines, ok, len(symbols)
+
+    def _capacity_done(self, lines: list[str], ok: int, total: int) -> None:
+        self._cap_running = False
+        self.cap_btn.setEnabled(True)
+        self.cap_output.setPlainText("\n".join(lines) if lines else "没有可估算的品种。")
+        if ok > 0:
+            self.cap_status.setText(f"{ok}/{total} 个品种已估算")
+        else:
+            self.cap_status.setText("全部取数失败")
+        self.context.emit_log(f"研究治理：容量估算 {ok}/{total} 个品种完成")
+
+    def _capacity_failed(self, message: str) -> None:
+        self._cap_running = False
+        self.cap_btn.setEnabled(True)
+        self.cap_output.setPlainText(f"容量估算失败：{message}")
+        self.cap_status.setText(f"容量估算失败：{message}")
+        self.context.emit_log(f"研究治理：容量估算失败 {message}")

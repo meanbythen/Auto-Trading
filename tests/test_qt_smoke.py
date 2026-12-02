@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -178,6 +179,32 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     governance._register_hypothesis()
     assert "已登记" in governance.hyp_status.text()
     assert "冒烟假设" in governance.hyp_output.toPlainText()
+
+    # 旧版治理页的七块分区都要在：最近决策/变更/失败实验、再认证、容量估算。
+    assert governance.decisions_output.isReadOnly()
+    assert governance.changes_output.isReadOnly()
+    assert governance.failed_output.isReadOnly()
+    governance._refresh_decisions()
+    governance._refresh_changes()
+    governance._refresh_failed()
+    assert governance.decisions_output.toPlainText() != ""
+    assert governance.changes_output.toPlainText() != ""
+    assert governance.failed_output.toPlainText() != ""
+
+    # 容量估算：参与率默认 1.0(%)、回看 20 根，按钮可点。
+    assert governance.cap_participation.value() == 1.0
+    assert governance.cap_lookback.value() == 20
+    assert governance.cap_btn.text() == "估算关注品种容量"
+
+    # 再认证：只看不写不会落快照，结果仍要写进输出框。
+    governance._run_certification(write=False)
+    assert governance.cert_status.text() != ""
+    assert governance.cert_output.toPlainText() != ""
+
+    # 追踪链缺策略时冻结标签走警示色。
+    governance.trace_strategy.setText("")
+    governance._query_trace()
+    assert governance.frozen_label.text() == "缺策略"
 
     # 左侧是可折叠的树：收起分组后子项隐藏，从菜单导航过去会自动展开。
     assert window.sidebar.group_names() == ["监控", "交易", "策略研究", "数据", "测试工具"]
@@ -1365,6 +1392,61 @@ def test_combo_entry_slip_limits_keep_zero_and_round_trip() -> None:
     assert out["trade"]["max_entry_slip_points"] == 3.0
 
 
+def test_factor_page_keeps_old_page_features(qapp, tmp_path, monkeypatch) -> None:
+    """因子挖掘页保留旧版：五盏数据灯、研究目标、日历日期、过关条目与红灯禁跑。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.research_factor_page import FactorMiningPage
+
+    page = FactorMiningPage(AppContext(root=tmp_path))
+    page.on_show()
+    assert sorted(page.light_labels) == ["cross", "fresh", "kline", "lock", "oi"]
+    assert [page.goal.itemText(i) for i in range(page.goal.count())] == [
+        "因子筛选",
+        "状态识别",
+        "全流程",
+    ]
+    assert page.start.calendarPopup()
+    assert page.end.calendarPopup()
+    assert page.save_picks_btn.text() == "保存勾选（仍不下单）"
+
+    monkeypatch.setattr(
+        "src.research.data_requirements.evaluate_readiness",
+        lambda *args, **kwargs: {
+            "overall": "red",
+            "summary": "缺 K 线",
+            "lights": {},
+            "missing": ["fu2701：K 线不足"],
+        },
+    )
+    page._refresh_data_lights()
+    assert not page.run_btn.isEnabled()
+
+    monkeypatch.setattr(
+        "src.research.data_requirements.evaluate_readiness",
+        lambda *args, **kwargs: {"overall": "green", "summary": "数据齐", "lights": {}, "missing": []},
+    )
+    page._refresh_data_lights()
+    assert page.run_btn.isEnabled()
+
+
+def test_review_page_keeps_old_page_features(qapp, tmp_path) -> None:
+    """复盘页保留旧版：日历日期、推荐来源、上线评审单入口与按配置回填。"""
+    from PySide6.QtWidgets import QDateEdit
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.research_review_page import ReviewPage
+
+    page = ReviewPage(AppContext(root=tmp_path))
+    page.on_show()
+    assert isinstance(page.date_edit, QDateEdit)
+    assert page.date_edit.calendarPopup()
+    assert page.sources_label.text().strip()
+    assert page.sheet_btn.text() == "生成上线评审单"
+    page.fill_from_config()
+    assert page.tf.currentText().strip()
+    assert page.trail.currentText().strip()
+
+
 def test_cross_page_dates_are_pickers(qapp, tmp_path) -> None:
     """交叉测试页的起止日期用日历选择器；只有「自定义」时可用。"""
     from PySide6.QtWidgets import QDateEdit
@@ -1582,4 +1664,100 @@ def test_run_page_blocks_double_login_when_desk_logged_in(qapp, tmp_path, monkey
     page.start(auto=True)
     assert started == []
     assert released == []
+
+
+def test_rule_editor_page_keeps_old_features(qapp, tmp_path, monkeypatch) -> None:
+    """旧版策略编辑器的文件分组、按钮、指标库与结果框都要在新版保留。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.rule_editor_page import RuleEditorPage
+    from src.strategy import rule_dsl
+
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    monkeypatch.setattr(rule_dsl, "rules_dir", lambda: rules)
+    monkeypatch.setattr("src.ui.app_common.register_rule_engines", lambda *a, **k: [])
+
+    ctx = AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG))
+    page = RuleEditorPage(ctx, None)
+    page.on_show()
+
+    # 左列分组：程序内置 / 我的规则两组都要有。
+    root_item = page.file_list.invisibleRootItem()
+    group_titles = [root_item.child(i).text(0) for i in range(root_item.childCount())]
+    assert any("程序内置" in title for title in group_titles)
+    assert any("我的规则" in title for title in group_titles)
+
+    # 旧版控件齐全。
+    for name in ("name", "editor", "status", "bt_result", "rule_title", "builder"):
+        assert hasattr(page, name), f"缺少旧版控件 {name}"
+    assert page.builder.kind_menu.count() >= 30
+
+    # 仅校验不写盘；保存能落到 config/rules。
+    page.new_rule()
+    page.name.setText("my_smoke_rule")
+    assert page.check() is True
+    assert page.save() is True
+    saved = rules / "my_smoke_rule.yaml"
+    assert saved.exists()
+    assert "已保存" in page.status.text()
+
+    # 删除刚保存的用户规则，文件消失。
+    monkeypatch.setattr(
+        "src.qt_ui.pages.rule_editor_page.confirm", lambda *a, **k: True
+    )
+    page.delete()
+    assert not saved.exists()
+
+
+def test_rule_editor_backtest_uses_engine_override(qapp, tmp_path, monkeypatch) -> None:
+    """规则回测走历史回测页的条件，但引擎换成 rule_dsl:<文件名>，结果写回本页。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.rule_editor_page import RuleEditorPage
+    from src.qt_ui.pages.research_page import ResearchBacktestPage
+    from src.strategy import rule_dsl
+
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    monkeypatch.setattr(rule_dsl, "rules_dir", lambda: rules)
+    monkeypatch.setattr("src.ui.app_common.register_rule_engines", lambda *a, **k: [])
+    ctx = AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG))
+    backtest_page = ResearchBacktestPage(ctx)
+    backtest_page.on_show()
+    window = type("W", (), {})()
+    window._pages = {"research_backtest": backtest_page}
+    page = RuleEditorPage(ctx, window)
+    page.new_rule()
+    page.name.setText("bt_smoke_rule")
+    page.save()
+    assert page._current_stem() == "bt_smoke_rule"
+
+    recorded: dict[str, object] = {}
+
+    def fake_prepare(engine_override=None):
+        recorded["engine_override"] = engine_override
+        return (copy.deepcopy(MIN_CFG), "fu2701", "", "", engine_override or "")
+
+    def fake_work(
+        cfg, symbol, start, end, engine, use_rollover, chain, *, header, on_start=None
+    ):
+        recorded["engine"] = engine
+        recorded["header"] = header
+        return "规则回测完成（冒烟）"
+
+    monkeypatch.setattr(backtest_page.panel, "_prepare", fake_prepare)
+    monkeypatch.setattr(backtest_page.panel, "_run_backtest_work", fake_work)
+    page.backtest()
+
+    # 回测在后台线程里跑，等 task_done 回主线程后再断言。
+    import time
+
+    for _ in range(200):
+        qapp.processEvents()
+        if "规则回测完成" in page.bt_result.toPlainText():
+            break
+        time.sleep(0.01)
+    assert recorded["engine_override"] == "rule_dsl:bt_smoke_rule"
+    assert recorded["engine"] == "rule_dsl:bt_smoke_rule"
+    assert recorded["header"] == "规则回测"
+    assert "规则回测完成" in page.bt_result.toPlainText()
 

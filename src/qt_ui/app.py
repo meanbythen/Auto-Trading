@@ -71,7 +71,7 @@ PAGE_META: dict[str, tuple[str, str]] = {
     "config": ("交易配置", "各策略共用的开仓、时段、仓位、开仓设置与止损设置"),
     "strategy_legs": ("策略腿", "每条腿的合约、策略、周期，以及独立风控与策略外止损"),
     "risk_manage": ("风控管理", "全局资金配额、日亏、凯利、动态减仓与下单频率"),
-    "rule_editor": ("策略编辑器", "自定义规则 YAML 的编辑与校验"),
+    "rule_editor": ("策略编辑器", "规则 YAML 编辑、指标库、校验与规则回测"),
     "research_backtest": ("历史回测", "单品种/换月回测，报告写 data/backtest_last.json"),
     "research_cross": ("交叉测试", "策略 × 合约 × 周期组合测试与优选"),
     "research_optimize": ("策略优化", "网格搜索训练/检验分段，只出报告不自动写配置"),
@@ -244,7 +244,7 @@ class MainWindow(QMainWindow):
         _add("config", lambda: ConfigPage(self.context, self), "交易配置")
         _add("strategy_legs", lambda: StrategyLegsPage(self.context, self), "策略腿")
         _add("risk_manage", lambda: RiskPage(self.context, self), "风控管理")
-        _add("rule_editor", lambda: RuleEditorPage(), "策略编辑器")
+        _add("rule_editor", lambda: RuleEditorPage(self.context, self), "策略编辑器")
         _add("research_backtest", lambda: ResearchBacktestPage(self.context), "历史回测")
         _add("research_cross", lambda: CrossTestPage(self.context), "交叉测试")
         _add("research_optimize", lambda: ResearchOptimizePage(self.context), "策略优化")

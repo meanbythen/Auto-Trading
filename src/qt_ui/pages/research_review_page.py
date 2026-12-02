@@ -5,31 +5,118 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from datetime import date
 from typing import Any
 
 from loguru import logger
+from PySide6.QtCore import QDate, QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QComboBox,
+    QDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
+from src.data.periods import period_label
 from src.qt_ui.context import AppContext
 from src.qt_ui.models.catalog import period_combo, read_period
+from src.qt_ui.pages.backtest_page import date_edit, date_text
 from src.qt_ui.pages.research_page import _symbols_from_cfg
+from src.qt_ui.theme import tokens
 from src.qt_ui.widgets.card import Card, FormGrid
-from src.qt_ui.widgets.dialogs import error, warn
+from src.qt_ui.widgets.dialogs import confirm, error, info, warn
 from src.review.replay import ENGINE_BY_LABEL, engine_from_label
 
 SCOPES = ("日盘", "夜盘", "前夜盘+日盘")
 EMPTY_SYMBOL = "（还没有）"
+
+
+class EquityChart(QWidget):
+    """回测权益曲线：只读 data/backtest_last.json，画折线与高低点。"""
+
+    def __init__(
+        self,
+        values: list[float],
+        times: list[str],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._values = values
+        self._times = times
+        self.setMinimumSize(520, 280)
+
+    def paintEvent(self, _event: object) -> None:  # noqa: N802 - Qt 命名
+        if len(self._values) < 2:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QColor(tokens.BG))
+        width = max(480, self.width())
+        height = max(260, self.height())
+        left, right_pad, top, bottom = 78, 18, 18, 34
+        plot_w = max(60, width - left - right_pad)
+        plot_h = max(60, height - top - bottom)
+
+        values = self._values
+        low, high = min(values), max(values)
+        if high - low < 1e-9:
+            high += 1.0
+            low -= 1.0
+
+        # 横向参考线，方便对照高低点。
+        painter.setPen(QPen(QColor(tokens.BORDER), 1))
+        for index in range(5):
+            y = top + plot_h * index / 4
+            painter.drawLine(int(left), int(y), int(left + plot_w), int(y))
+
+        step = max(1, len(values) // 2000)
+        points = list(range(0, len(values), step))
+        if points[-1] != len(values) - 1:
+            points.append(len(values) - 1)
+        path = QPainterPath()
+        for order, index in enumerate(points):
+            x = left + plot_w * index / max(1, len(values) - 1)
+            y = top + plot_h * (high - values[index]) / (high - low)
+            if order == 0:
+                path.moveTo(QPointF(x, y))
+            else:
+                path.lineTo(QPointF(x, y))
+        painter.setPen(QPen(QColor(tokens.ACCENT), 2))
+        painter.drawPath(path)
+
+        painter.setFont(QFont("Consolas", 9))
+        painter.setPen(QColor(tokens.TEXT_MUTED))
+        painter.drawText(
+            QRectF(2, top - 8, left - 8, 16),
+            int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+            f"{high:,.0f}",
+        )
+        painter.drawText(
+            QRectF(2, top + plot_h - 8, left - 8, 16),
+            int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+            f"{low:,.0f}",
+        )
+        painter.drawText(
+            QRectF(left, top + plot_h + 6, plot_w / 2, 18),
+            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop),
+            self._times[0] if self._times else "起点",
+        )
+        painter.drawText(
+            QRectF(left + plot_w / 2, top + plot_h + 6, plot_w / 2, 18),
+            int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop),
+            self._times[-1] if self._times else "终点",
+        )
+        painter.end()
 
 
 class ReviewPage(QWidget):
@@ -40,6 +127,7 @@ class ReviewPage(QWidget):
         self.context = context
         self._running = False
         self._build_ui()
+        self._refresh_sources_hint()
 
     # ---------- 界面 ----------
     def _build_ui(self) -> None:
@@ -49,7 +137,12 @@ class ReviewPage(QWidget):
 
         columns = QHBoxLayout()
         columns.setSpacing(10)
-        columns.addWidget(self._build_form_card(), 2)
+        # 条件区比页面高时滚动，不压缩控件间距。
+        left = QScrollArea()
+        left.setWidgetResizable(True)
+        left.setFrameShape(QFrame.NoFrame)
+        left.setWidget(self._build_form_card())
+        columns.addWidget(left, 2)
         columns.addWidget(self._build_result_card(), 3)
         root.addLayout(columns, 1)
 
@@ -61,14 +154,15 @@ class ReviewPage(QWidget):
         form = FormGrid()
         strategy = self.context.cfg.get("strategy") or {}
 
-        self.date_edit = QLineEdit(date.today().isoformat())
-        self.date_edit.setPlaceholderText("2026-10-14")
+        self.date_edit = date_edit(QDate.currentDate())
+        self.date_edit.setToolTip("点日历选择，默认今天")
         form.add("复盘日期", self.date_edit)
 
         self.symbol = QComboBox()
         self.symbol.setMinimumWidth(160)
         symbols = list(dict.fromkeys(_symbols_from_cfg(self.context.cfg))) or [EMPTY_SYMBOL]
         self.symbol.addItems(symbols)
+        self.symbol.currentTextChanged.connect(lambda _text: self._refresh_sources_hint())
         form.add("品种", self.symbol)
 
         self.scope = QComboBox()
@@ -97,23 +191,59 @@ class ReviewPage(QWidget):
         form.add("策略对照", self.engine)
 
         self.note = QPlainTextEdit()
-        self.note.setFixedHeight(80)
+        self.note.setFixedHeight(90)
         self.note.setPlaceholderText("当日仓位、基差、库存、快讯等补充（可选）")
         form.add("基本面补充", self.note)
 
         card.body().addWidget(form)
 
-        row = QHBoxLayout()
+        self.sources_label = QLabel("")
+        self.sources_label.setObjectName("CardNote")
+        self.sources_label.setWordWrap(True)
+        card.body().addWidget(self.sources_label)
+
+        run_row = QHBoxLayout()
+        run_row.setSpacing(8)
         self.run_btn = QPushButton("生成复盘")
         self.run_btn.setObjectName("Primary")
         self.run_btn.clicked.connect(self.generate)
-        row.addWidget(self.run_btn)
+        run_row.addWidget(self.run_btn)
         self.baseline_btn = QPushButton("保存当天基线")
         self.baseline_btn.setObjectName("Ghost")
         self.baseline_btn.clicked.connect(self.save_baseline)
-        row.addWidget(self.baseline_btn)
-        row.addStretch(1)
-        card.body().addLayout(row)
+        run_row.addWidget(self.baseline_btn)
+        run_row.addStretch(1)
+        card.body().addLayout(run_row)
+
+        baseline_hint = QLabel(
+            "把这一天「策略会不会开、程序有没有下单、账本有没有记」收成一份对照。"
+            "以后改策略可以拿同一天重跑，看出信号笔数有没有变。不是买卖点。"
+        )
+        baseline_hint.setObjectName("CardNote")
+        baseline_hint.setWordWrap(True)
+        card.body().addWidget(baseline_hint)
+
+        self.sheet_btn = QPushButton("生成上线评审单")
+        self.sheet_btn.setObjectName("Ghost")
+        self.sheet_btn.clicked.connect(self.open_release_sheet)
+        card.body().addWidget(self.sheet_btn)
+        sheet_hint = QLabel(
+            "一页看完数据门禁、样本外、镜像差异率、仿真滑点。签字只写「允许小资金挂机」或"
+            "「继续观察」，不改配置，也不自动开仓。"
+        )
+        sheet_hint.setObjectName("CardNote")
+        sheet_hint.setWordWrap(True)
+        card.body().addWidget(sheet_hint)
+
+        fill_btn = QPushButton("按配置页重新填入")
+        fill_btn.setObjectName("Ghost")
+        fill_btn.clicked.connect(self.fill_from_config)
+        card.body().addWidget(fill_btn)
+
+        equity_btn = QPushButton("看最近一次回测权益曲线")
+        equity_btn.setObjectName("Ghost")
+        equity_btn.clicked.connect(self.show_backtest_equity)
+        card.body().addWidget(equity_btn)
 
         self.status = QLabel("选好日期和品种后点「生成复盘」。")
         self.status.setObjectName("CardNote")
@@ -145,6 +275,18 @@ class ReviewPage(QWidget):
         if index >= 0:
             self.symbol.setCurrentIndex(index)
         self.symbol.blockSignals(False)
+        self._refresh_sources_hint()
+
+    # ---------- 推荐来源 ----------
+    def _refresh_sources_hint(self) -> None:
+        """按当前品种刷新「推荐手动来源」小字，避免一直显示上一个品种的网站。"""
+        symbol = self._current_symbol()
+        if not symbol:
+            self.sources_label.setText("请先在配置页关注品种里选一个合约，再看推荐来源。")
+            return
+        from src.review.sources import sources_hint_lines
+
+        self.sources_label.setText("\n".join(sources_hint_lines(symbol)))
 
     # ---------- 生成复盘 ----------
     def generate(self) -> None:
@@ -277,11 +419,194 @@ class ReviewPage(QWidget):
         self.context.emit_log(f"保存基线失败: {message}")
         error(self, "保存基线失败", message)
 
+    # ---------- 上线评审单 ----------
+    def open_release_sheet(self) -> None:
+        """生成上线评审单：五项证据一页，签字另存，不改任何交易参数。"""
+        from src.review.release_sheet import build_release_sheet
+
+        try:
+            sheet = build_release_sheet(
+                self.context.root_dir,
+                self.context.cfg,
+                symbol=self._current_symbol(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("生成上线评审单失败")
+            error(self, "生成失败", f"评审单没生成出来：{exc}")
+            return
+        self._show_release_sheet_dialog(sheet)
+
+    def _show_release_sheet_dialog(self, sheet: Any) -> None:
+        """预览评审单；只有填了签字人才写 release_sheet.json。"""
+        from src.review.release_sheet import (
+            DECISIONS,
+            format_release_sheet,
+            save_release_sheet,
+            sign_release_sheet,
+        )
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("上线评审单")
+        dialog.resize(780, 720)
+        dialog.setMinimumSize(640, 520)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        preview = QPlainTextEdit()
+        preview.setReadOnly(True)
+        preview.setPlainText(format_release_sheet(sheet))
+        layout.addWidget(preview, 1)
+
+        form = QHBoxLayout()
+        form.setSpacing(8)
+        form.addWidget(QLabel("签字人"))
+        name = QLineEdit()
+        name.setPlaceholderText("姓名")
+        name.setFixedWidth(120)
+        form.addWidget(name)
+        form.addWidget(QLabel("决定"))
+        decision = QComboBox()
+        decision.addItems(list(DECISIONS))
+        decision.setCurrentIndex(1)
+        decision.setFixedWidth(150)
+        form.addWidget(decision)
+        note = QLineEdit()
+        note.setPlaceholderText("备注（可空）")
+        form.addWidget(note, 1)
+        layout.addLayout(form)
+
+        def refresh() -> None:
+            text = format_release_sheet(sheet)
+            preview.setPlainText(text)
+            self.output.setPlainText(text)
+
+        def on_save() -> None:
+            path = save_release_sheet(self.context.root_dir, format_release_sheet(sheet))
+            self.context.emit_log(f"上线评审单已保存：{path}")
+            info(dialog, "已保存", f"评审单已写到：\n{path}")
+
+        def on_sign() -> None:
+            signer = name.text().strip()
+            if not signer:
+                warn(dialog, "还差签字人", "请先填签字人名字。")
+                return
+            if sheet.verdict.startswith("不通过") and not confirm(
+                dialog,
+                "评审没通过",
+                "这份评审单有「不通过」项。仍要签字留档吗？签字不会改配置或放宽风控。",
+            ):
+                return
+            try:
+                sign_release_sheet(
+                    self.context.root_dir,
+                    sheet,
+                    signed_by=signer,
+                    decision=decision.currentText(),
+                    note=note.text(),
+                )
+            except ValueError as exc:
+                warn(dialog, "证据未齐", str(exc))
+                return
+            refresh()
+            self.context.emit_log(
+                f"上线评审单已签字：{signer} / {decision.currentText()}（只留档，不改配置）"
+            )
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        save_btn = QPushButton("只保存")
+        save_btn.setObjectName("Ghost")
+        save_btn.clicked.connect(on_save)
+        buttons.addWidget(save_btn)
+        sign_btn = QPushButton("签字并保存")
+        sign_btn.setObjectName("Primary")
+        sign_btn.clicked.connect(on_sign)
+        buttons.addWidget(sign_btn)
+        buttons.addStretch(1)
+        close_btn = QPushButton("关闭")
+        close_btn.setObjectName("Ghost")
+        close_btn.clicked.connect(dialog.accept)
+        buttons.addWidget(close_btn)
+        layout.addLayout(buttons)
+
+        dialog.exec()
+
+    # ---------- 回测权益曲线 ----------
+    def show_backtest_equity(self) -> None:
+        """只读 data/backtest_last.json 画权益曲线，不改任何东西。"""
+        path = self.context.root_dir / "data" / "backtest_last.json"
+        if not path.exists():
+            info(self, "还没有回测", "先到历史回测页跑一次，再来看权益曲线。")
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            error(self, "读不出来", f"{path} 解析失败：{exc}")
+            return
+        values = [float(value) for value in payload.get("equity") or []]
+        times = [str(value) for value in payload.get("equity_times") or []]
+        if len(values) < 2:
+            info(
+                self,
+                "没有完整曲线",
+                "这份回测是旧版本保存的，只存了最后一个权益值。\n重新跑一次回测就会带上完整曲线。",
+            )
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("回测权益曲线")
+        dialog.resize(900, 520)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(6)
+        head = QLabel(
+            f"{payload.get('symbol') or '—'} · {payload.get('timeframe') or '—'} 分钟 · "
+            f"{len(values)} 个点 · 末值 {values[-1]:,.0f} 元"
+        )
+        layout.addWidget(head)
+        layout.addWidget(EquityChart(values, times), 1)
+        footer = QLabel(
+            f"{times[0] if times else ''}  ～  {times[-1] if times else ''}    纵轴：权益（元）"
+        )
+        footer.setObjectName("CardNote")
+        layout.addWidget(footer)
+        dialog.exec()
+
+    # ---------- 按配置页回填 ----------
+    def fill_from_config(self) -> None:
+        """把配置页当前品种和周期抄到复盘页。不改复盘日期，也不写文件。"""
+        cfg = self.context.cfg
+        strategy = cfg.get("strategy") or {}
+        symbols = list(dict.fromkeys(_symbols_from_cfg(cfg)))
+        if symbols:
+            index = self.symbol.findText(symbols[0])
+            if index < 0:
+                self.symbol.addItem(symbols[0])
+                index = self.symbol.count() - 1
+            self.symbol.setCurrentIndex(index)
+        self._set_period(self.tf, str(strategy.get("timeframe") or "15"))
+        self._set_period(self.trail, str(strategy.get("trail_timeframe") or "15"))
+        self._refresh_sources_hint()
+        shown = self.symbol.currentText().strip() or EMPTY_SYMBOL
+        self.context.emit_log(f"已按配置页填好复盘的品种和周期，品种 {shown}")
+
+    def _set_period(self, combo: QComboBox, code: str) -> None:
+        label = period_label(code)
+        if combo.findText(label) < 0:
+            combo.addItem(label)
+        combo.setCurrentText(label)
+
     # ---------- 工具 ----------
+    def _current_symbol(self) -> str:
+        symbol = self.symbol.currentText().strip()
+        return "" if symbol in {"", EMPTY_SYMBOL} else symbol
+
     def _set_running(self, running: bool) -> None:
         self._running = running
         self.run_btn.setEnabled(not running)
         self.baseline_btn.setEnabled(not running)
+        self.sheet_btn.setEnabled(not running)
 
     def _cfg_for(self, symbol: str, engine: str | None) -> dict[str, Any]:
         cfg = self.context.clone_cfg()
@@ -295,15 +620,15 @@ class ReviewPage(QWidget):
 
     def _read_form(self) -> dict[str, Any] | None:
         """校验并读出表单；日期、品种、策略不对时弹框并返回 None。"""
-        raw_day = self.date_edit.text().strip()
+        raw_day = date_text(self.date_edit)
         try:
             trade_date = date.fromisoformat(raw_day)
         except ValueError:
             error(self, "日期不对", "请按 YYYY-MM-DD 填写，例如 2026-10-14。")
             return None
 
-        symbol = self.symbol.currentText().strip()
-        if not symbol or symbol == EMPTY_SYMBOL:
+        symbol = self._current_symbol()
+        if not symbol:
             warn(self, "还没有合约", "请先到交易配置页的关注品种里添加要复盘的合约。")
             return None
 
