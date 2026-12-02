@@ -6,16 +6,21 @@ import threading
 import time
 from typing import Any
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QDateTime, Qt, QTimer
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QComboBox,
+    QDateTimeEdit,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
+    QFormLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
-    QPlainTextEdit,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -24,11 +29,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.account import describe, multiplier_map, open_position_rows, today_realized_pnl
+from src.account import multiplier_map, open_position_rows, today_realized_pnl
 from src.account.ctp_sync import can_pull_from_trader
-from src.account.signal_book import describe_ctp_funds, load_named_book, matched_closes, shown_equity
+from src.account.signal_book import (
+    add_cash,
+    cashflow_records,
+    load_named_book,
+    matched_closes,
+    save_named_book,
+    shown_equity,
+    trade_records,
+)
 from src.account.workspace import labels, load_active_id, resolve_choice
 from src.qt_ui.context import AppContext
+from src.qt_ui.theme import tokens
+from src.qt_ui.widgets.account_stats import AccountStatsPanel
 from src.qt_ui.widgets.card import Card
 from src.qt_ui.widgets.dialogs import confirm, error, info, warn
 from src.trader.ctp_display import (
@@ -104,6 +119,20 @@ CONTRACT_HEADERS = [
     "上市日",
 ]
 FUND_HEADERS = ["项目", "数值"]
+TRADE_RECORD_HEADERS = [
+    "时间",
+    "合约",
+    "方向",
+    "开平",
+    "手数",
+    "成交价",
+    "成交额",
+    "手续费",
+    "平仓盈亏",
+    "净盈亏",
+    "备注",
+]
+CASHFLOW_HEADERS = ["时间", "类型", "金额", "来源", "备注"]
 
 
 def _order_sort_key(row: dict[str, Any]) -> tuple[str, int]:
@@ -172,6 +201,8 @@ class AccountsPage(QWidget):
         root.addWidget(self._build_metrics())
 
         self.tabs = QTabWidget()
+        self.stats_panel = AccountStatsPanel()
+        self.tabs.addTab(self.stats_panel, "账户统计")
         self.counter_positions = self._table(COUNTER_POSITION_HEADERS)
         self.tabs.addTab(self.counter_positions, "柜台持仓")
         self.tabs.addTab(self._build_orders_tab(), "委托")
@@ -184,10 +215,41 @@ class AccountsPage(QWidget):
         self.tabs.addTab(self.positions, "程序持仓")
         self.closes = self._table(["合约", "方向", "手数", "开仓价", "平仓价", "盈亏", "平仓时间"])
         self.tabs.addTab(self.closes, "已平仓")
-        self.ledger = QPlainTextEdit()
-        self.ledger.setReadOnly(True)
-        self.ledger.setPlaceholderText("账本说明")
-        self.tabs.addTab(self.ledger, "账本明细")
+        self.ledger_table = self._table(TRADE_RECORD_HEADERS, stretch=False)
+        ledger_header = self.ledger_table.horizontalHeader()
+        ledger_header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        ledger_header.setSectionResizeMode(
+            len(TRADE_RECORD_HEADERS) - 1, QHeaderView.ResizeMode.Stretch
+        )
+        self.tabs.addTab(self.ledger_table, "交易记录")
+
+        cashflow_page = QWidget()
+        cashflow_layout = QVBoxLayout(cashflow_page)
+        cashflow_layout.setContentsMargins(0, 8, 0, 0)
+        cashflow_layout.setSpacing(6)
+        cashflow_bar = QHBoxLayout()
+        cashflow_bar.setSpacing(8)
+        deposit_btn = QPushButton("添加入金")
+        deposit_btn.clicked.connect(lambda: self._on_add_cash("deposit"))
+        withdraw_btn = QPushButton("添加出金")
+        withdraw_btn.setObjectName("Ghost")
+        withdraw_btn.clicked.connect(lambda: self._on_add_cash("withdraw"))
+        cashflow_bar.addWidget(deposit_btn)
+        cashflow_bar.addWidget(withdraw_btn)
+        cashflow_bar.addStretch(1)
+        hint = QLabel("柜台不提供逐笔出入金流水，这里手工补记；交易盈亏和手续费按成交记录自动汇总。")
+        hint.setStyleSheet(f"color: {tokens.TEXT_MUTED}; font-size: 8pt;")
+        cashflow_bar.addWidget(hint)
+        cashflow_layout.addLayout(cashflow_bar)
+        self.cashflow_table = self._table(CASHFLOW_HEADERS, stretch=False)
+        cashflow_header = self.cashflow_table.horizontalHeader()
+        cashflow_header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        cashflow_header.setSectionResizeMode(
+            len(CASHFLOW_HEADERS) - 1, QHeaderView.ResizeMode.Stretch
+        )
+        cashflow_layout.addWidget(self.cashflow_table, 1)
+        self.tabs.addTab(cashflow_page, "资金变动")
+
         root.addWidget(self.tabs, 1)
 
     def _build_metrics(self) -> Card:
@@ -955,9 +1017,10 @@ class AccountsPage(QWidget):
         self._current_id = account_id
         try:
             book = load_named_book(self.context.root_dir, account_id)
-        except Exception as exc:  # noqa: BLE001 - 账本文件坏了只显示错误
+        except Exception as exc:  # noqa: BLE001 - 账本文件坏了只清空表格
             self._render(None)
-            self.ledger.setPlainText(f"读取账本失败：{exc}")
+            self.ledger_table.setRowCount(0)
+            self.context.emit_log(f"读取账本失败：{exc}")
             return
         self._render(book)
 
@@ -970,7 +1033,9 @@ class AccountsPage(QWidget):
             self._metrics["closed"].setText("-")
             self.positions.setRowCount(0)
             self.closes.setRowCount(0)
-            self.ledger.setPlainText("这本账还没有成交或资金记录。程序产生信号后这里会自动出现。")
+            self.stats_panel.set_book(None, self.context.cfg)
+            self.ledger_table.setRowCount(0)
+            self.cashflow_table.setRowCount(0)
             return
 
         # 华泰账的余额以柜台动态权益为准；旧版界面也是这么显示的。
@@ -1015,11 +1080,144 @@ class AccountsPage(QWidget):
             for col, text in enumerate(values):
                 self.closes.setItem(index, col, QTableWidgetItem(text))
 
+        self._fill_trade_records(book, multipliers)
+        self._fill_cashflows(book, multipliers)
+        self.stats_panel.set_book(book, self.context.cfg)
+
+    def _fill_trade_records(
+        self, book: dict[str, Any], multipliers: dict[str, float]
+    ) -> None:
+        """逐笔交易记录：平仓行带上先开先平配到的实际盈亏。"""
         try:
-            # 华泰账的余额只认柜台回报；用通用账本说明会显示成本金，和柜台对不上。
-            if str(book.get("funding") or "") == "ctp":
-                self.ledger.setPlainText(describe_ctp_funds(book))
-            else:
-                self.ledger.setPlainText(describe(book, multipliers))
-        except Exception as exc:  # noqa: BLE001
-            self.ledger.setPlainText(f"生成账本说明失败：{exc}")
+            rows = trade_records(book, multipliers)
+        except Exception:  # noqa: BLE001 - 配对失败只清空这一页，不影响其他标签
+            rows = []
+        self.ledger_table.setRowCount(len(rows))
+        for index, item in enumerate(rows):
+            pnl = item.get("pnl")
+            net = item.get("net_pnl")
+            values = [
+                str(item.get("time") or ""),
+                str(item.get("symbol") or ""),
+                str(item.get("direction") or ""),
+                str(item.get("offset") or ""),
+                str(item.get("volume") or 0),
+                f"{float(item.get('price') or 0):,.2f}",
+                f"{float(item.get('amount') or 0):,.2f}",
+                f"{float(item.get('fee') or 0):,.2f}",
+                f"{float(pnl):+,.2f}" if pnl is not None else "—",
+                f"{float(net):+,.2f}" if net is not None else "—",
+                str(item.get("note") or ""),
+            ]
+            for col, text in enumerate(values):
+                cell = QTableWidgetItem(text)
+                if col in (4, 5, 6, 7, 8, 9):
+                    cell.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    )
+                if col == 2:
+                    cell.setForeground(
+                        QColor(tokens.PNL_PROFIT if text == "多" else tokens.PNL_LOSS)
+                    )
+                if col in (8, 9) and isinstance(pnl, (int, float)):
+                    value = pnl if col == 8 else net
+                    cell.setForeground(
+                        QColor(
+                            tokens.PNL_PROFIT
+                            if value is not None and value > 0
+                            else (
+                                tokens.PNL_LOSS
+                                if value is not None and value < 0
+                                else tokens.TEXT
+                            )
+                        )
+                    )
+                self.ledger_table.setItem(index, col, cell)
+        self.ledger_table.resizeRowsToContents()
+
+    def _fill_cashflows(
+        self, book: dict[str, Any], multipliers: dict[str, float]
+    ) -> None:
+        """资金变动：出入金、结算、交易盈亏和手续费，用来看清权益为什么变。"""
+        try:
+            rows = cashflow_records(book, multipliers)
+        except Exception:  # noqa: BLE001 - 汇总失败只清空这一页
+            rows = []
+        self.cashflow_table.setRowCount(len(rows))
+        for index, item in enumerate(rows):
+            amount = float(item.get("amount") or 0)
+            values = [
+                str(item.get("time") or ""),
+                str(item.get("name") or ""),
+                f"{amount:+,.2f}",
+                str(item.get("source") or ""),
+                str(item.get("note") or ""),
+            ]
+            for col, text in enumerate(values):
+                cell = QTableWidgetItem(text)
+                if col == 2:
+                    cell.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    )
+                    cell.setForeground(
+                        QColor(
+                            tokens.PNL_PROFIT
+                            if amount > 0
+                            else (tokens.PNL_LOSS if amount < 0 else tokens.TEXT)
+                        )
+                    )
+                self.cashflow_table.setItem(index, col, cell)
+        self.cashflow_table.resizeRowsToContents()
+
+    def _on_add_cash(self, kind: str) -> None:
+        """手工补记一笔出入金；柜台只给资金汇总，没有逐笔转账流水。"""
+        if self._current_id is None:
+            warn(self, "记出入金", "先选一本账再记出入金。")
+            return
+        book = load_named_book(self.context.root_dir, self._current_id)
+        if not isinstance(book, dict):
+            warn(self, "记出入金", "这本账还没有内容，先做一笔交易或开户。")
+            return
+        values = self._ask_cash(kind)
+        if values is None:
+            return
+        amount, when, note = values
+        try:
+            add_cash(book, kind, amount, note=note, when=when)
+            save_named_book(self.context.root_dir, self._current_id, book)
+        except Exception as exc:  # noqa: BLE001 - 写盘失败提示给用户
+            error(self, "记出入金失败", str(exc))
+            return
+        name = "入金" if kind == "deposit" else "出金"
+        self.context.emit_log(f"已补记{name} {amount:,.2f} 元")
+        self._load_selected()
+
+    def _ask_cash(self, kind: str) -> tuple[float, str, str] | None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("添加入金" if kind == "deposit" else "添加出金")
+        form = QFormLayout(dialog)
+        amount = QDoubleSpinBox()
+        amount.setRange(0.01, 1_000_000_000.0)
+        amount.setDecimals(2)
+        amount.setValue(1000.0)
+        when = QDateTimeEdit(QDateTime.currentDateTime())
+        when.setCalendarPopup(True)
+        when.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
+        note = QLineEdit()
+        note.setPlaceholderText("备注（可选）")
+        form.addRow("金额", amount)
+        form.addRow("时间", when)
+        form.addRow("备注", note)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return (
+            float(amount.value()),
+            when.dateTime().toString("yyyy-MM-dd HH:mm:ss"),
+            note.text().strip(),
+        )

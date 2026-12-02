@@ -38,6 +38,28 @@ def config_flag(value: Any, default: bool = True) -> bool:
         return default
 
 
+def flatten_at_close_from_cfg(
+    cfg: dict,
+    box: dict,
+    *,
+    default: bool = False,
+    follow_global: bool = True,
+) -> bool:
+    """
+    收盘清仓开关：腿里显式选过 > 全局总开关（可选）> 策略小节旧值。
+
+    策略腿的「到点平仓 / 隔夜」必须对所有引擎一致生效，包括默认不听总开关的趋势类策略。
+    """
+    st = cfg.get("strategy") if isinstance(cfg, dict) else None
+    st = st if isinstance(st, dict) else {}
+    if st.get("_flatten_from_leg"):
+        return config_flag(st.get("flatten_at_close"), default=default)
+    if follow_global and "flatten_at_close" in st:
+        return config_flag(st.get("flatten_at_close"), default=default)
+    raw = (box or {}).get("flatten_at_close", default)
+    return config_flag(raw, default=default)
+
+
 # 开仓触发方式（strategy.entry_mode），所有策略共用：
 #   trigger = 当前未收线的高/低点碰到开仓位就进（实时看影线，激进）
 #   close   = 等这根 K 线收盘，收盘价穿越开仓位才进（保守，默认）

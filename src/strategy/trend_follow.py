@@ -38,7 +38,7 @@ from .types import (
     PositionState,
     StrategyAction,
     StrategyDecision,
-    config_flag,
+    flatten_at_close_from_cfg,
     forming_price_range,
     pick_breakout_side,
     stop_mode_from_cfg,
@@ -91,9 +91,10 @@ class TrendFollowStrategy(StrategyBase):
         # 可选斜率环境门：默认关闭，开启后只做均线斜率同向的突破。
         self.slope_gate = SlopeGate(load_slope_gate(box))
 
-        # 不读 strategy.flatten_at_close。那个总开关管日内实体/均线。
-        # 这里默认关掉：到点不平仓，才能把一段行情拿过收盘。
-        self.flatten_at_close = config_flag(box.get("flatten_at_close", False), default=False)
+        # 默认不听总开关（到点不平才能拿过收盘）；腿里显式选过「到点平仓」时按腿走。
+        self.flatten_at_close = flatten_at_close_from_cfg(
+            cfg, box, default=False, follow_global=False
+        )
         self.entry_sessions = session_tuples(cfg, live)
         self.session_scope = scope_from_cfg(cfg)
 

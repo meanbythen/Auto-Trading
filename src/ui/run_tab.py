@@ -1303,11 +1303,9 @@ class RunTabMixin:
                         from src.data import KlineProvider
                         kp = KlineProvider(self.cfg)
                         bars = kp.fetch(sym, period="5")
-                        price_tick = float(
-                            ((self.cfg.get("trade") or {}).get("ctp") or {}).get("price_tick", 1)
-                            or (self.cfg.get("trade") or {}).get("price_tick", 1)
-                            or 1
-                        )
+                        from src.domain.contracts import price_tick_for
+
+                        price_tick = price_tick_for(self.cfg, sym)
                         stop_extra_ticks = 1
                         eth_minutes = 30
                         session_open_h = 9

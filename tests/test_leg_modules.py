@@ -119,6 +119,32 @@ def test_cfg_for_leg_without_modules_keeps_global() -> None:
     assert out["strategy"]["flatten_at_close"] is True
 
 
+def test_leg_flatten_switch_reaches_engines_that_default_off() -> None:
+    """趋势跟随默认不到点平仓；腿里显式选过之后，引擎也要跟腿，不能被默认值否掉。"""
+    from src.strategy.factory import create_strategy
+
+    cfg = _cfg({"flatten": {"flatten_at_close": True}})
+    cfg["strategy"]["legs"][0]["engine"] = "trend_follow"
+    cfg["strategy"]["legs"][0]["params"] = {"trend_follow": {}}
+    out = cfg_for_leg(cfg, parse_legs(cfg)[0])
+    assert out["strategy"]["_flatten_from_leg"] is True
+    assert create_strategy(out).flatten_at_close is True
+
+    # 腿里明确选隔夜时，策略小节旧值不能再把它打开。
+    cfg = _cfg({"flatten": {"flatten_at_close": False}})
+    cfg["strategy"]["legs"][0]["engine"] = "trend_follow"
+    cfg["strategy"]["legs"][0]["params"] = {"trend_follow": {"flatten_at_close": True}}
+    out = cfg_for_leg(cfg, parse_legs(cfg)[0])
+    assert create_strategy(out).flatten_at_close is False
+
+    # 没有腿字段时保持趋势策略的默认：不跟全局总开关。
+    cfg = _cfg({})
+    cfg["strategy"]["legs"][0]["engine"] = "trend_follow"
+    cfg["strategy"]["legs"][0]["params"] = {"trend_follow": {}}
+    out = cfg_for_leg(cfg, parse_legs(cfg)[0])
+    assert create_strategy(out).flatten_at_close is False
+
+
 def test_normalize_keeps_modules_and_parse_round_trips() -> None:
     cfg = _cfg({"stop": {"stop_mode": "close"}})
     normalize_strategy_legs(cfg)
@@ -132,15 +158,15 @@ def test_build_cfg_applies_combo_and_legs() -> None:
     combo = {
         "source": "tq",
         "scan_interval": 45,
-        "sessions": "09:00-11:30, 13:30-15:00",
         "allow_live": True,
+        "trade_volume": 3,
+        "option_live_enabled": True,
         "stop_mode": "close",
         "generic_stop_kind": "chandelier",
         "generic_lookback": 25,
         "generic_atr_period": 20,
         "generic_atr_mult": 3.0,
         "generic_sar_step": 0.02,
-        "flatten_times": "14:50, 22:50",
         "flatten_at_close": True,
     }
     legs = [
@@ -156,16 +182,49 @@ def test_build_cfg_applies_combo_and_legs() -> None:
     out = build_cfg(base, combo, legs)
     assert out["data"]["source"] == "tq"
     assert out["schedule"]["scan_interval_sec"] == 45
-    assert out["schedule"]["trading_sessions"] == [["09:00", "11:30"], ["13:30", "15:00"]]
+    # 交易时段/清仓时刻由品种表决定，组合表单不再写这两项。
+    assert out["schedule"]["trading_sessions"] == [["09:00", "15:00"]]
+    assert out["strategy"]["flatten_times"] == ["14:55"]
+    assert out["trade"]["volume"] == 3
+    assert out["trade"]["option_live_enabled"] is True
     # 资金和日亏归「风控管理」页，组合表单不再覆盖。
     assert out["risk"]["capital"] == 100_000
     assert out["risk"]["max_daily_loss"] == 5_000
     assert out["live"]["multi_symbol"]["allow_live"] is True
     assert out["strategy"]["stop_mode"] == "close"
     assert out["strategy"]["generic_stop"]["lookback"] == 25
-    assert out["strategy"]["flatten_times"] == ["14:50", "22:50"]
     # 腿写回 + 派生。
     assert out["strategy"]["legs"][0]["symbol"] == "lh2701"
     assert out["strategy"]["symbols"] == ["lh2701"]
     assert out["trade"]["symbol"] == "lh2701"
     assert out["live"]["multi_symbol"]["enabled"] is False
+
+
+def test_build_cfg_keeps_unedited_generic_stop_keys() -> None:
+    """组合面板没暴露的通用止损键（sar_af_start/max、be_atr_mult）保存时不能被抹掉。"""
+    base = _cfg({})
+    base["strategy"]["generic_stop"] = {
+        "kind": "sar",
+        "sar_af_start": 0.01,
+        "sar_af_step": 0.02,
+        "sar_af_max": 0.3,
+        "be_atr_mult": 1.5,
+    }
+    out = build_cfg(
+        base,
+        {
+            "generic_stop_kind": "prior_extreme",
+            "generic_lookback": 10,
+            "generic_atr_period": 14,
+            "generic_atr_mult": 2.5,
+            "generic_sar_step": 0.03,
+        },
+        [],
+    )
+    generic = out["strategy"]["generic_stop"]
+    assert generic["kind"] == "prior_extreme"
+    assert generic["lookback"] == 10
+    assert generic["sar_af_step"] == 0.03
+    assert generic["sar_af_start"] == 0.01
+    assert generic["sar_af_max"] == 0.3
+    assert generic["be_atr_mult"] == 1.5

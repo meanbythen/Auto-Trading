@@ -1490,3 +1490,33 @@ class KlineProvider:
         df = pd.DataFrame(rows, index=pd.DatetimeIndex(idx, name="datetime"))
         self._save_cache(symbol, period, df)
         return df
+
+
+def make_bars_provider(
+    cfg: dict[str, Any],
+    provider: KlineProvider | None = None,
+) -> Callable[[str, str, int], pd.DataFrame | None]:
+    """拉 K 线并在同一轮内缓存，避免同一品种被多套策略重复请求。
+
+    provider 传入已有的 KlineProvider 可复用同一个库连接；
+    不传时按 cfg 新建一个。
+    返回的函数签名：(symbol, timeframe, need_bars) -> DataFrame | None。
+    任何异常都返回 None，调用方按「K线不足」处理，不中断整轮。
+    """
+    if provider is None:
+        provider = KlineProvider(cfg or {})
+    cache: dict[tuple[str, str], pd.DataFrame | None] = {}
+
+    def _fetch(symbol: str, timeframe: str, need_bars: int) -> pd.DataFrame | None:
+        key = (str(symbol), str(timeframe))
+        if key not in cache:
+            try:
+                cache[key] = provider.fetch(symbol, period=str(timeframe))
+            except Exception:  # noqa: BLE001 - 单个品种取数失败不影响其它组合
+                cache[key] = None
+        df = cache[key]
+        if df is None or len(df) < need_bars:
+            return None
+        return df
+
+    return _fetch

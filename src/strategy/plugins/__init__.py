@@ -22,7 +22,6 @@ from loguru import logger
 
 from ..factory import (
     ENGINE_ALIASES,
-    ENGINE_AUDIT_MODES,
     ENGINE_LABELS,
     ENGINE_SHORT_LABELS,
     PRIMARY_ENGINES,
@@ -49,7 +48,6 @@ class StrategySpec:
     short_label: str
     factory: PluginFactory | None
     section: str
-    audit_mode: str | None
     version: str
     source: str
     params: dict[str, Any] = field(default_factory=dict)
@@ -112,7 +110,6 @@ def _builtin_specs() -> dict[str, StrategySpec]:
             short_label=ENGINE_SHORT_LABELS.get(code, label),
             factory=REGISTRY.get(code),
             section=code,
-            audit_mode=ENGINE_AUDIT_MODES.get(code),
             version=BUILTIN_VERSION,
             source="builtin",
         )
@@ -172,7 +169,6 @@ def _coerce_spec(raw: Any, path: Path) -> StrategySpec:
         short_label=str(raw.get("short_label") or label).strip() or label,
         factory=factory,
         section=section,
-        audit_mode=raw.get("audit_mode"),
         version=version,
         source="plugin",
         params=dict(params) if isinstance(params, dict) else {},

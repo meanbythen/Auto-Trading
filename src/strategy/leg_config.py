@@ -80,11 +80,13 @@ def prune_leg_modules(modules: dict[str, Any] | None) -> dict[str, dict[str, Any
             cleaned["flatten_at_close"] = bool(flatten.get("flatten_at_close"))
         times = flatten.get("flatten_times")
         if isinstance(times, (list, tuple)):
-            cleaned["flatten_times"] = [str(item).strip() for item in times if str(item).strip()]
+            clocks = [str(item).strip() for item in times if str(item).strip()]
+            if clocks:
+                cleaned["flatten_times"] = clocks
         elif isinstance(times, str):
-            cleaned["flatten_times"] = [
-                part.strip() for part in times.replace(";", ",").split(",") if part.strip()
-            ]
+            clocks = [part.strip() for part in times.replace(";", ",").split(",") if part.strip()]
+            if clocks:
+                cleaned["flatten_times"] = clocks
         if cleaned:
             out["flatten"] = cleaned
     return out
@@ -126,6 +128,9 @@ def _apply_leg_modules(cfg: dict[str, Any], leg: dict[str, Any], symbol: str) ->
     if flatten_mod:
         if "flatten_at_close" in flatten_mod:
             st["flatten_at_close"] = bool(flatten_mod.get("flatten_at_close"))
+            # 腿里显式选过「到点平仓 / 隔夜」，引擎这一层也按腿走；
+            # 趋势跟随等默认不平仓的引擎只认这个标记，不会被全局开关带跑。
+            st["_flatten_from_leg"] = True
         times = flatten_mod.get("flatten_times")
         if isinstance(times, (list, tuple)) and times:
             clocks = [str(item).strip() for item in times if str(item).strip()]

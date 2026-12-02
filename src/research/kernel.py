@@ -120,6 +120,45 @@ def _perf_value(source: Any, key: str, default: Any) -> Any:
     return getattr(source, key, default)
 
 
+def _trade_stats(result: Any) -> tuple[float, float, float]:
+    """从成交明细算平均R、累计R、平均持仓分钟。没有明细或老结果缺 risk 时返回 0。"""
+    from datetime import datetime
+
+    trades = result.get("trades") if isinstance(result, dict) else getattr(result, "trades", None)
+    if not isinstance(trades, (list, tuple)) or not trades:
+        return 0.0, 0.0, 0.0
+    rs: list[float] = []
+    holds: list[float] = []
+    for trade in trades:
+        if isinstance(trade, dict):
+            pnl = trade.get("pnl")
+            risk = trade.get("risk")
+            entry = str(trade.get("entry_time") or "")
+            exit_ = str(trade.get("exit_time") or "")
+        else:
+            pnl = getattr(trade, "pnl", None)
+            risk = getattr(trade, "risk", None)
+            entry = str(getattr(trade, "entry_time", "") or "")
+            exit_ = str(getattr(trade, "exit_time", "") or "")
+        try:
+            risk_value = float(risk or 0)
+            pnl_value = float(pnl or 0)
+        except (TypeError, ValueError):
+            continue
+        if risk_value > 0:
+            rs.append(pnl_value / risk_value)
+        try:
+            held = (datetime.fromisoformat(exit_) - datetime.fromisoformat(entry)).total_seconds() / 60
+        except (TypeError, ValueError):
+            continue
+        if held >= 0:
+            holds.append(held)
+    avg_r = sum(rs) / len(rs) if rs else 0.0
+    total_r = sum(rs)
+    avg_hold = sum(holds) / len(holds) if holds else 0.0
+    return avg_r, total_r, avg_hold
+
+
 def result_summary(result: Any) -> dict[str, float | int | None]:
     """所有研究页共用的结果取值，避免各页各算一套口径。
 
@@ -127,6 +166,7 @@ def result_summary(result: Any) -> dict[str, float | int | None]:
     expectancy 可能是 None（样本不足算不出），原样保留，不强行转 0。
     """
     source = _perf_source(result)
+    avg_r, total_r, avg_hold_min = _trade_stats(result)
     return {
         "trades": int(_perf_value(source, "trades", 0) or 0),
         "net_pnl": float(_perf_value(source, "net_pnl", 0.0) or 0.0),
@@ -139,6 +179,9 @@ def result_summary(result: Any) -> dict[str, float | int | None]:
         "avg_loss": float(_perf_value(source, "avg_loss", 0.0) or 0.0),
         "payoff": float(_perf_value(source, "payoff", 0.0) or 0.0),
         "expectancy": _perf_value(source, "expectancy", None),
+        "avg_r": avg_r,
+        "total_r": total_r,
+        "avg_hold_min": avg_hold_min,
         "max_drawdown_pct": float(_perf_value(source, "max_drawdown_pct", 0.0) or 0.0),
         # 批次1可信度底座新增：每笔盈亏口径的风险指标。旧实验缺键时回退 0/False。
         "sharpe": float(_perf_value(source, "sharpe", 0.0) or 0.0),

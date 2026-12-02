@@ -32,7 +32,6 @@ import pandas as pd
 from src.scheduler.flatten_manager import FlattenManagerMixin
 from src.scheduler.login_flow import LoginFlowMixin
 from src.scheduler.order_executor import OrderExecutorMixin
-from src.scheduler.session_audit import SessionAuditMixin
 from src.trader.base import DEFAULT_CAPABILITIES
 
 
@@ -404,7 +403,7 @@ class FakeLoginManager:
         return self._window_exists
 
 
-class LightHost(SessionAuditMixin, LoginFlowMixin, OrderExecutorMixin, FlattenManagerMixin):
+class LightHost(LoginFlowMixin, OrderExecutorMixin, FlattenManagerMixin):
     """把 scheduler 各 Mixin 组合起来的最小宿主。"""
 
     def __init__(
@@ -496,10 +495,6 @@ class LightHost(SessionAuditMixin, LoginFlowMixin, OrderExecutorMixin, FlattenMa
         self._pending_intent_files: list[Path] | None = None
         self.intent_dir = Path(intent_dir) if intent_dir is not None else None
         self.intent_path = Path(intent_path) if intent_path is not None else None
-
-        # --- 审计 ----------------------------------------------------------
-        self._last_audit_at: datetime | None = None
-        self._audit_thread: Any = None
 
         # --- 记录器 --------------------------------------------------------
         self.events: list[tuple[str, dict[str, Any]]] = []

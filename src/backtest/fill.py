@@ -51,23 +51,17 @@ class FillModel:
     @classmethod
     def from_cfg(cls, cfg: dict[str, Any], symbol: str | None = None) -> "FillModel":
         bt = cfg.get("backtest") if isinstance(cfg.get("backtest"), dict) else {}
-        trade = cfg.get("trade") if isinstance(cfg.get("trade"), dict) else {}
-        ctp = trade.get("ctp") if isinstance(trade.get("ctp"), dict) else {}
+        from src.domain.contracts import price_tick_for
+
         tick_raw = bt.get("price_tick")
         if tick_raw in (None, ""):
-            # 品种表里填了每跳价格就优先用它，没填才回到全局 price_tick。
-            from src.risk.universe_table import product_key
-
-            key = product_key(str(symbol or ""))
-            contracts = (cfg.get("risk") or {}).get("contracts") or {}
-            box = contracts.get(key) if isinstance(contracts.get(key), dict) else {}
-            tick_raw = (box or {}).get("price_tick")
-        if tick_raw in (None, ""):
-            tick_raw = ctp.get("price_tick", trade.get("price_tick", 1))
-        try:
-            tick = float(tick_raw)
-        except (TypeError, ValueError):
-            tick = 1.0
+            # 品种表优先，其次 CTP/交易配置；和实盘下单共用同一处兜底顺序。
+            tick = price_tick_for(cfg, symbol or "")
+        else:
+            try:
+                tick = float(tick_raw)
+            except (TypeError, ValueError):
+                tick = 1.0
         if tick <= 0:
             tick = 1.0
         raw_slip = _symbol_slippage(bt, symbol)

@@ -18,7 +18,6 @@ _HIDE_INFO_PREFIXES = (
     "src.data.",
     "src.backtest.",
     "src.review.",
-    "src.scheduler.session_audit",
 )
 
 # 过程成功、查询回显。对账失败走 WARNING，不会被这条挡住。

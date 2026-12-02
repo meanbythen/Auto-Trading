@@ -119,6 +119,8 @@ class DeskPage(QWidget):
         self._quote_sig: list[tuple[str, ...] | None] = [None] * QUOTE_ROWS
         self._suppress_quote = False
         self._watch = watch_seed(context.cfg)
+        # 供运行页在启动常驻前检查：本页自己登的柜台不能和常驻同时挂着。
+        context.desk_session_closer = self._drop_session
         self._action_buttons: dict[str, QPushButton] = {}
 
         self._build_ui()
@@ -325,6 +327,9 @@ class DeskPage(QWidget):
 
     def _tick(self) -> None:
         self._check_attached()
+        # 常驻在后台启动/登录：等它拿到连接后自动接管，不必让用户再点「连接登录」。
+        if not self._attached_resident and self.context.running:
+            self._try_attach_resident()
         self._paint_status()
         self._refresh_quote()
         self.local_time.setText(time.strftime("%H:%M:%S"))
@@ -416,8 +421,14 @@ class DeskPage(QWidget):
     def _trader_label(self, trader: CtpTrader) -> str:
         return self._mode_label(self._settings_mode(trader))
 
-    def _drop_session(self) -> None:
-        """换账号时先关掉本页自己的连接；接管常驻的连接不能关。"""
+    def _drop_session(self) -> str:
+        """换账号时先关掉本页自己的连接；接管常驻的连接不能关。
+
+        返回空字符串表示已断开；非空是暂时断不了（后台还在等柜台回报），
+        调用方（运行页启动常驻前）应放弃启动。
+        """
+        if self._busy:
+            return "交易台还在等柜台回应，请等窗口出现结果后再启动常驻。"
         if self.md is not None:
             try:
                 self.md.close()
@@ -428,14 +439,17 @@ class DeskPage(QWidget):
             self.trader = None
             self._attached_resident = False
             self.kind_combo.setEnabled(True)
-            return
+            self.context.desk_session = None
+            return ""
         if self.trader is not None:
             try:
                 self.trader.shutdown()
             except Exception as exc:  # noqa: BLE001
                 logger.warning("关闭交易台柜台连接失败: {}", exc)
             self.trader = None
+        self.context.desk_session = None
         self.kind_combo.setEnabled(True)
+        return ""
 
     def _on_kind_change(self, _index: int) -> None:
         if self._attached_resident:
@@ -478,6 +492,8 @@ class DeskPage(QWidget):
                 self._say("真实账号还缺资金账号。请到「账号」页填「资金账号」。")
                 return None
         self.trader = CtpTrader(cfg)
+        # 只登记、不登录：运行页据此拦住「交易台登着 + 启动常驻」的双登录。
+        self.context.desk_session = self.trader
         return self.trader
 
     def _need_login(self) -> CtpTrader | None:
@@ -510,9 +526,13 @@ class DeskPage(QWidget):
         if trader is None:
             return
         if self.trader is not None and self.trader is not trader:
-            self._drop_session()
+            if self._drop_session():
+                # 本页还在等柜台回报，先别换引用，否则旧连接会留成第二条登录。
+                return
         self.trader = trader
         self._attached_resident = True
+        # 接管的是常驻那条连接，本页不再持有独立会话。
+        self.context.desk_session = None
         self.kind_combo.setCurrentText(self._trader_label(trader))
         self.kind_combo.setEnabled(False)
 

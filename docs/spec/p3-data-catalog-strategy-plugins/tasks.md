@@ -6,7 +6,7 @@
 
 - [x] A1 新增 `src/strategy/plugins/__init__.py`
   - `StrategySpec`、`discover_specs()`、`param_schema()`、`validate_params()`、`strategy_identity()`。
-  - 内置来源：`REGISTRY`（正式名）+ `ENGINE_LABELS` / `ENGINE_SHORT_LABELS` / `ENGINE_AUDIT_MODES` / `ENGINE_SECTION_DEFAULTS`。
+  - 内置来源：`REGISTRY`（正式名）+ `ENGINE_LABELS` / `ENGINE_SHORT_LABELS` / `ENGINE_MARKET_FILTER_MODES` / `ENGINE_SECTION_DEFAULTS`。
   - 插件目录默认 `src/strategy/plugins/`；单文件加载；异常只记 warning，永不抛出。
   - 尊重 `strategy.plugins_enabled`（默认 true）。
 - [x] A2 新增目录 `src/strategy/plugins/`（空目录占位即可，不放示例策略）。

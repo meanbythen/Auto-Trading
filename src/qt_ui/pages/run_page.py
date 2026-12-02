@@ -8,14 +8,16 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from PySide6.QtCore import QDateTime, Qt, QTimer
+from PySide6.QtCore import QDateTime, QEvent, QSize, Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -29,6 +31,18 @@ from src.strategy.factory import ENGINE_LABELS, engine_label
 from src.ui.app_common import format_exec_card
 
 LOG_MAX_BLOCKS = 4000
+LOG_HINT_HEIGHT = 180
+# 策略引擎卡最多露出几条腿，再多就在卡内滚动，避免把同排状态卡一起撑高。
+ENGINE_LEGS_MAX_VISIBLE = 5
+
+
+class LogView(QPlainTextEdit):
+    """运行日志框：默认 sizeHint 高近 200，单独就会把运行页撑出滚动条。"""
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt 命名
+        base = super().sizeHint()
+        return QSize(base.width(), LOG_HINT_HEIGHT)
+
 
 STATUS_CARDS: tuple[tuple[str, str], ...] = (
     ("run", "运行状态"),
@@ -71,15 +85,47 @@ class RunPage(QWidget):
 
     # ---------- 界面 ----------
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
-        root.setContentsMargins(22, 14, 22, 14)
-        root.setSpacing(10)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        root.addWidget(self._build_controls())
-        root.addLayout(self._build_status_cards())
+        content = QWidget()
+        # 6 列：首行三张卡各占 2 列；下方左列（状态卡 + 运行提示）占 2 列，
+        # 运行日志占右侧 4 列并填满剩下的高度。列宽用 6 列切分是为了让左列
+        # 和首行的卡严格同宽，不会差几像素。
+        root = QGridLayout(content)
+        root.setContentsMargins(22, 14, 22, 14)
+        root.setHorizontalSpacing(10)
+        root.setVerticalSpacing(10)
+        for col in range(6):
+            root.setColumnStretch(col, 1)
+        # 首行按卡片自然高度，多出来的高度全给下面一行（日志去掉空缺）。
+        root.setRowStretch(1, 1)
+
+        cards = self._build_status_cards()
         self.notice_card = self._build_notice_card()
-        root.addWidget(self.notice_card)
-        root.addWidget(self._build_log_card(), 1)
+
+        root.addWidget(self._build_controls(), 0, 0, 1, 2)
+        root.addWidget(cards["run"], 0, 2, 1, 2)
+        root.addWidget(cards["channel"], 0, 4, 1, 2)
+
+        left = QVBoxLayout()
+        left.setSpacing(10)
+        for key in ("engine", "account", "risk", "positions"):
+            left.addWidget(cards[key])
+        left.addWidget(self.notice_card)
+        left.addStretch(1)
+        root.addLayout(left, 1, 0, 1, 2)
+        root.addWidget(self._build_log_card(), 1, 2, 1, 4)
+
+        # 窗口不够高时滚动，而不是把状态卡压扁。
+        # 页面里有自动换行标签，QBoxLayout 走 heightForWidth 分配，空间不足时会
+        # 按 sizeHint 等比压缩、无视最小高度，策略腿文字就被裁成半截。
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
 
     def _build_controls(self) -> Card:
         card = Card("运行控制", "常驻扫描在后台线程，界面不阻塞")
@@ -100,25 +146,22 @@ class RunPage(QWidget):
         row.addStretch(1)
         card.body().addLayout(row)
 
-        dry_row = QHBoxLayout()
-        dry_row.setSpacing(8)
+        # 卡片只占一列宽（约 1/3 页宽），勾选框和说明竖排，横向放会挤成一条窄条。
         self.dry_run_check = QCheckBox("模拟模式 dry_run（只算不下单）")
         self.dry_run_check.setChecked(bool(self.context.cfg.get("dry_run", True)))
         self.dry_run_check.setToolTip("勾选：不连柜台、不发真单；取消：实盘会真发单")
         self.dry_run_check.setStyleSheet("font-weight: 600;")
         self.dry_run_check.toggled.connect(self._on_dry_run_toggled)
-        dry_row.addWidget(self.dry_run_check)
+        card.body().addWidget(self.dry_run_check)
         self.dry_run_hint = QLabel("")
         self.dry_run_hint.setWordWrap(True)
-        dry_row.addWidget(self.dry_run_hint, 1)
-        card.body().addLayout(dry_row)
+        card.body().addWidget(self.dry_run_hint)
         return card
 
-    def _build_status_cards(self) -> QGridLayout:
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(10)
-        for index, (key, title) in enumerate(STATUS_CARDS):
+    def _build_status_cards(self) -> dict[str, Card]:
+        """按 STATUS_CARDS 建卡，摆放位置由 _build_ui 决定。"""
+        cards: dict[str, Card] = {}
+        for key, title in STATUS_CARDS:
             card = Card(title)
             value = QLabel("-")
             value.setObjectName("MetricValue")
@@ -135,7 +178,14 @@ class RunPage(QWidget):
                 self.engine_legs_layout.setSpacing(2)
                 self._engine_leg_labels: list[QLabel] = []
                 self._engine_signature: Any = None
-                card.body().addWidget(self.engine_legs_box)
+                self.engine_legs_scroll = QScrollArea()
+                self.engine_legs_scroll.setWidgetResizable(True)
+                self.engine_legs_scroll.setFrameShape(QFrame.NoFrame)
+                self.engine_legs_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+                self.engine_legs_scroll.setWidget(self.engine_legs_box)
+                self._engine_legs_fit_width = -1
+                self.engine_legs_scroll.installEventFilter(self)
+                card.body().addWidget(self.engine_legs_scroll)
             else:
                 value.setStyleSheet("font-size: 14pt;")
                 card.body().addWidget(value)
@@ -151,19 +201,8 @@ class RunPage(QWidget):
             card.body().addWidget(detail)
             card.body().addStretch(1)
             self._cards[key] = (value, detail)
-            # 6 列网格：每行 3 张常规卡；最后一行不足 3 张时均分整行，
-            # 避免 5 张卡时第二行两张挤在左边、右边留一大块空白。
-            per_row = 3
-            row, col_index = divmod(index, per_row)
-            last_count = len(STATUS_CARDS) % per_row or per_row
-            if row == len(STATUS_CARDS) // per_row and last_count < per_row:
-                span = 6 // last_count
-                grid.addWidget(card, row, col_index * span, 1, span)
-            else:
-                grid.addWidget(card, row, col_index * 2, 1, 2)
-        for col in range(6):
-            grid.setColumnStretch(col, 1)
-        return grid
+            cards[key] = card
+        return cards
 
     def _build_notice_card(self) -> Card:
         card = Card("运行提示", "只在有异常或提醒时出现")
@@ -177,7 +216,7 @@ class RunPage(QWidget):
 
     def _build_log_card(self) -> Card:
         card = Card("运行日志", "只保留最近 4000 行")
-        self.log_view = QPlainTextEdit()
+        self.log_view = LogView()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(LOG_MAX_BLOCKS)
         self.log_view.setPlaceholderText("启动后这里显示后台日志")
@@ -267,7 +306,7 @@ class RunPage(QWidget):
     def _refresh_run_card(self, status: dict[str, Any], running: bool) -> None:
         value, detail = self._cards["run"]
         value.setText("运行中" if running else "待命")
-        self._set_value_color(value, tokens.OK if running else tokens.TEXT)
+        self._set_value_color(value, tokens.OK if running else tokens.TEXT_MUTED)
         now = QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss")
         if not running:
             detail.setText(f"尚未启动 · {now}")
@@ -295,7 +334,10 @@ class RunPage(QWidget):
         lines = [item.strip() for item in text.splitlines() if item.strip()]
         headline = lines[0] if lines else "-"
         value.setText(headline)
-        self._set_value_color(value, self._channel_color(headline))
+        # 未挂机时通道和行情源都是待命，统一用弱化色，和真正有状态的数据区分开。
+        self._set_value_color(
+            value, tokens.TEXT_MUTED if not running else self._channel_color(headline)
+        )
         # 已连接时柜台账号由「当前账户」卡负责，这里不再重复；错误/连接中仍保留说明。
         detail.setText("" if "已连接" in headline else " · ".join(lines[1:]))
 
@@ -404,6 +446,40 @@ class RunPage(QWidget):
             for line in lines:
                 self._add_engine_leg(line)
         detail.setText(hint)
+        self._fit_engine_legs_height()
+
+    def _fit_engine_legs_height(self) -> None:
+        """腿多时只露出前几条，超出在卡内滚动；腿少时按实际条数贴合。"""
+        if not self._engine_leg_labels:
+            self.engine_legs_scroll.setFixedHeight(0)
+            return
+        spacing = self.engine_legs_layout.spacing()
+        # 左列只有一卡宽：长策略名会折行，行高必须按滚动区实际宽度算，
+        # 用固定 sizeHint 会把限高算成一行、把第二条腿裁掉。
+        # resize 事件里 viewport 宽度还是旧值，只有滚动区自身宽度是新的；
+        # 再预留纵向滚动条的宽度，宁可早折行也不让文字被横向裁掉。
+        width = self.engine_legs_scroll.width() - 2 * self.engine_legs_scroll.frameWidth()
+        if width > 0:
+            width -= self.engine_legs_scroll.verticalScrollBar().sizeHint().width()
+        heights = [
+            label.heightForWidth(width) if width > 0 else label.sizeHint().height()
+            for label in self._engine_leg_labels
+        ]
+        # 每条腿可能折成两行，高度不一样；按前 N 条实际高度累加，不留多余空白。
+        visible = heights[:ENGINE_LEGS_MAX_VISIBLE]
+        self.engine_legs_scroll.setFixedHeight(
+            sum(visible) + (len(visible) - 1) * spacing
+        )
+
+    def eventFilter(self, watched: Any, event: Any) -> bool:  # noqa: N802 - Qt 命名
+        # 刷新时滚动区还是默认宽度，算出的一行高度会在真正排版后被折行推翻，
+        # 所以宽度一变就重算一次限高。改高度会再触发 resize，靠宽度比对止住。
+        if watched is getattr(self, "engine_legs_scroll", None) and event.type() == QEvent.Resize:
+            width = self.engine_legs_scroll.width()
+            if width != self._engine_legs_fit_width:
+                self._engine_legs_fit_width = width
+                self._fit_engine_legs_height()
+        return super().eventFilter(watched, event)
 
     def _clear_engine_legs(self) -> None:
         while self.engine_legs_layout.count():
@@ -417,10 +493,14 @@ class RunPage(QWidget):
         label = QLabel(text)
         label.setTextFormat(Qt.PlainText)
         label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        # 左列只有一卡宽，长策略名要折行而不是被横向裁掉。
+        label.setWordWrap(True)
         if muted:
             label.setObjectName("CardNote")
         else:
             label.setStyleSheet(f"font-size: 10.5pt; color: {tokens.TEXT};")
+        # 行高按样式解析后的字体算，否则会拿到全局 9pt 的高度、把卡内限高算小。
+        label.ensurePolished()
         self.engine_legs_layout.addWidget(label)
         self._engine_leg_labels.append(label)
 
@@ -495,6 +575,16 @@ class RunPage(QWidget):
         value, detail = self._cards["risk"]
         risk = cfg.get("risk") or {}
         capital = float(risk.get("capital") or 0)
+        # 实盘连上柜台后，算手数用的是柜台动态权益（常驻那份 cfg 和界面这份是两本），
+        # 卡片跟运行时权益走，才不会出现「配置 40279.11 / 柜台 40275.12」两套数字。
+        runtime_capital = float(status.get("capital") or 0) if running else 0.0
+        if runtime_capital > 0:
+            capital = runtime_capital
+        by_ctp = running and self._account_funded_by_ctp()
+        if by_ctp and runtime_capital > 0:
+            # 旧版界面和常驻共用一份 cfg，柜台资金能直接同步到风控配置；Qt 版常驻
+            # 用的是启动时的副本，这里把柜台权益写回界面这份，风控页才不会两套数字。
+            self._sync_runtime_capital(runtime_capital)
         loss_limit = float(risk.get("max_daily_loss") or 0)
         risk_pct = risk.get("risk_per_trade_pct")
         margin_pct = risk.get("margin_usage_pct")
@@ -503,8 +593,13 @@ class RunPage(QWidget):
         if running and status.get("daily_pnl") is not None:
             pnl = float(status.get("daily_pnl") or 0)
             # 口径跟账本：CTP 账是柜台动态权益（含浮盈），其余账是当日已实现累计。
-            label = "当日动态盈亏" if self._account_funded_by_ctp() else "当日累计盈亏"
+            label = "当日动态盈亏" if by_ctp else "当日累计盈亏"
             value.setText(f"{label} {pnl:+,.0f}")
+            value.setToolTip(
+                "当日累计：柜台动态权益 − 昨结 − 入金 + 出金，含浮盈与手续费"
+                if by_ctp
+                else "当日累计：今天已平仓盈亏之和（含手续费），不是单笔"
+            )
             # 国内交易习惯：盈利红、亏损绿；与多空方向一致，故障色仍用 DANGER。
             tone = (
                 tokens.PNL_PROFIT
@@ -517,6 +612,7 @@ class RunPage(QWidget):
             self._set_value_color(value, tokens.TEXT_MUTED)
         else:
             value.setText("待命")
+            # 未挂机的待命统一弱化，和其它卡片的待命状态保持一致。
             self._set_value_color(value, tokens.TEXT_MUTED)
 
         lines: list[str] = []
@@ -524,6 +620,11 @@ class RunPage(QWidget):
             reason = str(status.get("halt_reason") or "").strip() or "达到风控上限"
             lines.append(f"已熔断：{reason}")
         lines.append(f"资金 {self._money_short(capital)}")
+        detail.setToolTip(
+            "实盘按柜台动态权益（资金同步柜台），不是配置页的初始本金"
+            if runtime_capital > 0
+            else ""
+        )
         lines.append(
             f"单日最大亏损 {loss_limit:,.0f}" if loss_limit > 0 else "单日最大亏损 不限"
         )
@@ -550,6 +651,12 @@ class RunPage(QWidget):
             shown = "、".join(frozen[:3]) + ("…" if len(frozen) > 3 else "")
             lines.append(f"冻结品种 {shown}")
         detail.setText("\n".join(lines))
+
+    def _sync_runtime_capital(self, capital: float) -> None:
+        """把柜台动态权益写回界面这份配置，风控页与实际算手数用同一个数。"""
+        risk = self.context.cfg.setdefault("risk", {})
+        if abs(float(risk.get("capital") or 0) - capital) >= 0.01:
+            risk["capital"] = round(capital, 2)
 
     def _account_funded_by_ctp(self) -> bool:
         """当前账本是否以柜台资金为准；决定当日盈亏叫「动态」还是「累计」。"""
@@ -770,6 +877,25 @@ class RunPage(QWidget):
         if not self._has_legs(cfg):
             self._notify(auto, "无法启动", "配置里至少需要一条策略腿。请先在交易配置页填写合约与策略。")
             return
+        # 旧版同样限制：交易台自己登着柜台时启动常驻，会是同一账号两条连接。
+        block = self.context.desk_login_block_reason()
+        if block:
+            if auto:
+                self._append_log("定时启动放弃：" + block)
+                return
+            if not confirm(
+                self,
+                "交易台还连着柜台",
+                block + "\n\n要断开交易台那条连接再启动常驻吗？",
+                ok_text="断开并启动",
+                cancel_text="不启动",
+            ):
+                return
+            reason = self.context.release_desk_session()
+            if reason:
+                self._append_log("没有启动：" + reason)
+                return
+            self._append_log("已断开交易台的登录，继续启动常驻。")
         if not self._preflight(cfg, auto=auto):
             return
         try:

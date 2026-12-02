@@ -33,7 +33,8 @@ def _cfg(**box) -> dict:
             "timeframe": "15",
             "symbols": ["bu2612"],
             "flatten_times": ["14:55", "22:55"],
-            "flatten_at_close": True,
+            # 基线不开收盘清仓，免得开仓用例在 14:55 被强平；开关本身另写用例。
+            "flatten_at_close": False,
             "stop_mode": "close",
             "ema_swing": inner,
         },
@@ -69,6 +70,65 @@ def test_trail_timeframe_follows_public_stop_period() -> None:
     s = EmaSwingStrategy(cfg)
     assert s.timeframe == "15"
     assert s.trail_timeframe == "5"
+
+
+def test_entry_side_respects_checked_filters() -> None:
+    """勾选才生效：方向器关了，就由信号排列或 SAR 决定方向。"""
+    s = EmaSwingStrategy(_cfg(use_sar=False, use_dir_filter=False, use_sig_filter=True))
+    side, _msg = s._entry_side("long", 8, 9, 10, None, e_fast=1, e_slow=2)
+    assert side == "short"
+    # 信号排列也没排好时不开。
+    side, msg = s._entry_side("long", 9, 10, 8, None, e_fast=1, e_slow=2)
+    assert side == "" and "排列" in msg
+    # 全关时退回最近一次交叉方向。
+    s2 = EmaSwingStrategy(_cfg(use_sar=False, use_dir_filter=False, use_sig_filter=False))
+    side, _ = s2._entry_side("long", 10, 9, 8, None, e_fast=1, e_slow=2)
+    assert side == "long"
+
+
+def test_logic_exit_switches_can_be_turned_off() -> None:
+    """逻辑止损三项都取消勾选时，反向交叉不再平仓，只等价格止损。"""
+    s = EmaSwingStrategy(
+        _cfg(use_sar=False, exit_on_dir=False, exit_on_sig=False, exit_on_sar=False)
+    )
+    pos = PositionState(symbol="bu2612", side="long", volume=1, entry_price=100.0)
+    pos.initial_stop = 90.0
+    pos.trail_stop = 90.0
+    decision = s._manage(
+        "bu2612",
+        pos,
+        datetime(2026, 10, 20, 10, 0),
+        "bar-1",
+        100.0,
+        high=100.5,
+        low=99.5,
+        stop_line=90.0,
+        side_ma=95.0,
+        cross_up=False,
+        cross_down=True,
+        stacked=True,
+        sar_now=None,
+        sar_bull=None,
+    )
+    assert decision.action is StrategyAction.HOLD
+    s.exit_on_dir = True
+    decision = s._manage(
+        "bu2612",
+        pos,
+        datetime(2026, 10, 20, 10, 0),
+        "bar-1",
+        100.0,
+        high=100.5,
+        low=99.5,
+        stop_line=90.0,
+        side_ma=95.0,
+        cross_up=False,
+        cross_down=True,
+        stacked=True,
+        sar_now=None,
+        sar_bull=None,
+    )
+    assert decision.action is StrategyAction.CLOSE
 
 
 def test_daily_timeframe_skips_intraday_session_checks() -> None:
@@ -631,10 +691,20 @@ def test_old_stop_ema_only_config_keeps_side_synced() -> None:
     assert s.stop_ema == 60
 
 
-def test_ignores_root_flatten_switch() -> None:
-    s = EmaSwingStrategy(_cfg())
-    assert s.flatten_at_close is False
-    assert s.is_flatten_time(datetime(2026, 10, 23, 14, 55)) is False
+def test_flatten_switch_follows_root() -> None:
+    """收盘清仓以 strategy.flatten_at_close 总开关为准，不再看本节旧值。"""
+    cfg = _cfg()
+    cfg["strategy"]["flatten_at_close"] = True
+    s = EmaSwingStrategy(cfg)
+    assert s.flatten_at_close is True
+    assert s.is_flatten_time(datetime(2026, 10, 23, 14, 55)) is True
+
+
+def test_flatten_switch_falls_back_to_section() -> None:
+    """总开关没写过时，才回头用本节旧值，避免老配置突然改行为。"""
+    cfg = _cfg(flatten_at_close=True)
+    del cfg["strategy"]["flatten_at_close"]
+    assert EmaSwingStrategy(cfg).flatten_at_close is True
 
 
 def test_create_via_factory() -> None:

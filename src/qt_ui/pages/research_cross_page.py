@@ -6,27 +6,29 @@
 from __future__ import annotations
 
 import threading
-from datetime import date, timedelta
+from datetime import timedelta
 from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from src.qt_ui.context import AppContext
+from src.qt_ui.pages.backtest_page import date_edit as _date_edit, date_text as _date_text
 from src.qt_ui.pages.research_page import _symbols_from_cfg
 from src.qt_ui.widgets.card import Card, FormGrid
 from src.qt_ui.widgets.dialogs import error, warn
@@ -89,7 +91,12 @@ class CrossTestPage(QWidget):
 
         columns = QHBoxLayout()
         columns.setSpacing(10)
-        columns.addWidget(self._build_form_card(), 2)
+        # 条件块比页面高时滚动，不让 Qt 压缩列表行距（列表有固定高度，压缩会互相贴住）。
+        left = QScrollArea()
+        left.setWidgetResizable(True)
+        left.setFrameShape(QFrame.NoFrame)
+        left.setWidget(self._build_form_card())
+        columns.addWidget(left, 2)
         columns.addWidget(self._build_result_card(), 3)
         root.addLayout(columns, 1)
 
@@ -117,17 +124,18 @@ class CrossTestPage(QWidget):
         self.date_range = QComboBox()
         for preset in DATE_PRESETS:
             self.date_range.addItem(preset)
-        self.date_range.currentTextChanged.connect(self._on_date_preset)
         form.add("日期", self.date_range)
 
-        self.date_start = QLineEdit()
-        self.date_start.setPlaceholderText("2024-01-01")
-        self.date_start.setEnabled(False)
+        # 日期框始终可点：改日期就自动切到「自定义」，避免选着「全部可用」时点日历没反应。
+        today = QDate.currentDate()
+        self.date_start = _date_edit(QDate(today.year(), 1, 1))
+        self.date_start.setToolTip("改这里会自动把上面的「日期」切到自定义")
+        self.date_start.dateChanged.connect(self._on_date_edited)
         form.add("开始日期", self.date_start)
 
-        self.date_end = QLineEdit()
-        self.date_end.setPlaceholderText("2025-12-31")
-        self.date_end.setEnabled(False)
+        self.date_end = _date_edit(today)
+        self.date_end.setToolTip("改这里会自动把上面的「日期」切到自定义")
+        self.date_end.dateChanged.connect(self._on_date_edited)
         form.add("结束日期", self.date_end)
 
         risk = self.context.cfg.get("risk") or {}
@@ -245,10 +253,10 @@ class CrossTestPage(QWidget):
         """按配置刷新品种名单，保留已经勾选的项；不自动开跑。"""
         self._fill_symbols()
 
-    def _on_date_preset(self, preset: str) -> None:
-        custom = preset == "自定义"
-        self.date_start.setEnabled(custom)
-        self.date_end.setEnabled(custom)
+    def _on_date_edited(self, _value: Any) -> None:
+        """手动改日期就说明要自定义区间，跟着切换预设。"""
+        if self.date_range.currentText() != "自定义":
+            self.date_range.setCurrentText("自定义")
 
     # ---------- 运行 ----------
     def start(self) -> None:
@@ -383,15 +391,8 @@ class CrossTestPage(QWidget):
         """把「日期」选项换成起止日期；非自定义时忽略两个日期框。"""
         preset = self.date_range.currentText()
         if preset == "自定义":
-            start = self.date_start.text().strip()
-            end = self.date_end.text().strip()
-            try:
-                if start:
-                    date.fromisoformat(start)
-                if end:
-                    date.fromisoformat(end)
-            except ValueError as exc:
-                raise ValueError("日期请按 YYYY-MM-DD 填写，例如 2026-10-14。") from exc
+            start = _date_text(self.date_start)
+            end = _date_text(self.date_end)
             if start and end and start > end:
                 raise ValueError("开始日期不能晚于结束日期。")
             return start, end

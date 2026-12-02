@@ -180,7 +180,11 @@ class FlattenManagerMixin:
 
     def _next_flatten_at(self, now: datetime | None = None) -> datetime | None:
         """下一次收盘清仓的钟点。向后找下一个真正会清仓的交易日，周末和节假日不预约。"""
-        if not getattr(self.strategy, "flatten_at_close", False):
+        if self._multi_symbol_enabled():
+            # 多品种：只看真正要清仓的腿。主腿隔夜不能把别的腿的定时器一起关掉。
+            if not any(self._leg_flatten_at_close(name) for name in self.scan_symbols):
+                return None
+        elif not getattr(self.strategy, "flatten_at_close", False):
             return None
         clocks: list[Any] = []
         if self._multi_symbol_enabled():
@@ -189,6 +193,8 @@ class FlattenManagerMixin:
 
             seen: set[str] = set()
             for name in self.scan_symbols:
+                if not self._leg_flatten_at_close(name):
+                    continue
                 for text in self._symbol_flatten_clocks(name):
                     key = str(text)[:5]
                     if key and key not in seen:

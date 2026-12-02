@@ -307,7 +307,7 @@ class FillReconcileMixin:
         slip: float | None = None
         try:
             from src.account.slippage_log import record_fill
-            from src.risk.universe_table import product_key
+            from src.domain.contracts import price_tick_for
 
             meta = decision.meta or {}
             raw_theory = meta.get("theory_price")
@@ -317,13 +317,7 @@ class FillReconcileMixin:
                 theory = float(decision.entry_price or 0) or None
             elif decision.action == StrategyAction.CLOSE and decision.stop_price:
                 theory = float(decision.stop_price)
-            tick_box = contracts.get(product_key(symbol)) if isinstance(contracts, dict) else {}
-            tick_raw = (tick_box or {}).get("price_tick")
-            if tick_raw in (None, ""):
-                trade_box: dict[str, Any] = self.cfg.get("trade") or {}
-                raw_ctp = trade_box.get("ctp")
-                ctp_box = raw_ctp if isinstance(raw_ctp, dict) else {}
-                tick_raw = ctp_box.get("price_tick", trade_box.get("price_tick", 1))
+            tick = price_tick_for(self.cfg, symbol)
             trade_cfg = self.cfg.get("trade") if isinstance(self.cfg.get("trade"), dict) else {}
             raw_ctp = trade_cfg.get("ctp")
             ctp_cfg = raw_ctp if isinstance(raw_ctp, dict) else {}
@@ -334,7 +328,7 @@ class FillReconcileMixin:
                 volume=vol,
                 theory_price=theory,
                 fill_price=fill_price,
-                tick=float(tick_raw or 1),
+                tick=tick,
                 side_before=side_before,
                 executor=str(trade_cfg.get("executor", "")),
                 dry_run=bool(self.cfg.get("dry_run", True)),

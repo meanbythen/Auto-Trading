@@ -80,15 +80,17 @@ QScrollArea#SidebarScroll, QWidget#SidebarTree, QWidget#NavGroupBody {
 QPushButton#NavGroupHeader {
     background: transparent;
     border: none;
+    border-top: 1px solid {{edge_soft}};
     color: {{text_muted}};
     text-align: left;
+    /* 一级分组：小号、加粗、上下留白，和二级菜单项拉开层级。 */
     font-size: 8pt;
-    font-weight: 600;
-    padding: 9px 8px 4px 10px;
+    font-weight: 700;
+    padding: 13px 8px 6px 9px;
 }
 
 QPushButton#NavGroupHeader:hover {
-    color: {{text}};
+    color: {{text_secondary}};
 }
 
 QPushButton#NavGroupHeader[open="true"] {
@@ -102,7 +104,8 @@ QPushButton#NavButton {
     border-radius: {{radius_control}}px;
     color: {{text_secondary}};
     text-align: left;
-    padding: 7px 10px 7px 13px;
+    font-size: 9.5pt;
+    padding: 7px 10px 7px 16px;
     min-height: {{item_height}}px;
 }
 

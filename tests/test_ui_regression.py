@@ -545,7 +545,7 @@ def test_config_page_edits_multi_symbol_legs(real_app) -> None:
     assert [row["symbol_var"].get() for row in real_app._leg_rows] == ["fu2701", "lh2701"]
 
     real_app.ms_allow_live_var.set(False)
-    real_app.ms_interval_var.set("20")
+    real_app.scan_var.set("20")
     first = real_app._leg_rows[0]
     first["engine_var"].set("daily_body")
     real_app._set_period_vars("60", first["tf_var"], first["tf_custom_var"])
@@ -555,7 +555,9 @@ def test_config_page_edits_multi_symbol_legs(real_app) -> None:
     live = cfg["live"]["multi_symbol"]
     assert live["enabled"] is True
     assert live["allow_live"] is False
-    assert live["scan_interval_sec"] == 20
+    # 扫描间隔只有 schedule 一处，多品种白名单里不再另存。
+    assert "scan_interval_sec" not in live
+    assert cfg["schedule"]["scan_interval_sec"] == 20
     assert live["symbols"] == ["fu2701", "lh2701"]
     legs = cfg["strategy"]["legs"]
     assert [leg["symbol"] for leg in legs] == ["fu2701", "lh2701"]

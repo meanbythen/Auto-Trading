@@ -1,8 +1,9 @@
 """
 信号账户的统计。
 
-功能：按时间段、按品种，算出胜率、盈利因子、最大回撤、资金使用率和每日盈亏。
+功能：按时间段、按品种，算出胜率、盈亏比、盈利因子、最大回撤、资金使用率和每日盈亏。
 原理：平仓仍按先开先平配对。盈利因子是赚到的钱除以亏掉的钱的绝对值，和历史回测用的是同一个名字。
+盈亏比是平均盈利除以平均亏损，和凯利里用的是同一个口径，不是盈利因子。
 资金使用率是这段时间里保证金占用的最高值，除以这段开始时的余额。
 日历上的每日盈亏：同花顺账只加已经平仓的交易盈亏；华泰账跟期货公司当日动态权益，不跟程序配对平仓。
 日历按期货交易日分：夜盘 21:00 起算下一个交易日，归到次日那格。
@@ -15,7 +16,12 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from src.account.signal_book import matched_closes
+from src.account.signal_book import (
+    ctp_history_equity,
+    equity_points,
+    matched_closes,
+    trade_records,
+)
 from src.domain.contracts import DEFAULT_MULTIPLIER, MARGIN_RATE
 from src.domain.pnl_stats import summarize_pnl
 from src.utils.trading_day import futures_trading_day
@@ -37,6 +43,7 @@ class SliceStat:
     closed: int = 0
     win_rate: float | None = None
     profit_factor: float | None = None
+    payoff_ratio: float | None = None
     max_drawdown: float = 0.0
     utilization: float | None = None
     net_pnl: float = 0.0
@@ -51,6 +58,27 @@ class SymbolStat:
 
 
 @dataclass
+class AccountSummary:
+    """所选区间最上面那块整体情况：权益怎么变、赚亏多少、做到什么程度。"""
+
+    range_start: date | None = None
+    range_end: date | None = None
+    start_equity: float = 0.0
+    end_equity: float = 0.0
+    deposit: float = 0.0
+    withdraw: float = 0.0
+    close_pnl: float = 0.0
+    commission: float = 0.0
+    margin: float = 0.0
+    available: float = 0.0
+    pnl: float = 0.0
+    other: float = 0.0
+    return_rate: float | None = None
+    win_days: int = 0
+    loss_days: int = 0
+
+
+@dataclass
 class SignalReport:
     """给界面画图和填数字用的一份统计结果。"""
 
@@ -58,6 +86,15 @@ class SignalReport:
     symbols: list[SymbolStat] = field(default_factory=list)
     equity: list[tuple[datetime, float]] = field(default_factory=list)
     daily_pnl: dict[date, float] = field(default_factory=dict)
+    # 权益图的另外两条线：静态权益不含浮盈，市值权益是柜台动态权益。
+    static_equity: list[tuple[datetime, float]] = field(default_factory=list)
+    market_equity: list[tuple[datetime, float]] = field(default_factory=list)
+    returns: list[tuple[datetime, float]] = field(default_factory=list)
+    max_principal_returns: list[tuple[datetime, float]] = field(default_factory=list)
+    usage: list[tuple[datetime, float]] = field(default_factory=list)
+    daily_returns: dict[date, float] = field(default_factory=dict)
+    turnover: dict[str, float] = field(default_factory=dict)
+    summary: AccountSummary = field(default_factory=AccountSummary)
 
 
 def span_bounds(name: str, today: date) -> tuple[date | None, date]:
@@ -152,7 +189,50 @@ def analyze_book(
         account.net_pnl = span_pnl
         if len(symbols) == 1:
             symbols[0].stat.net_pnl = span_pnl
-    return SignalReport(account=account, symbols=symbols, equity=equity, daily_pnl=daily)
+    report = SignalReport(account=account, symbols=symbols, equity=equity, daily_pnl=daily)
+    refresh_derived(
+        report,
+        book,
+        start,
+        end,
+        margin_rate=margin_rate,
+        margin_rates=margin_rates,
+    )
+    return report
+
+
+def refresh_derived(
+    report: SignalReport,
+    book: dict[str, Any],
+    start: date | None,
+    end: date | None,
+    *,
+    margin_rate: float = MARGIN_RATE,
+    margin_rates: dict[str, float] | None = None,
+) -> None:
+    """
+    按 report.equity（可能已被柜台历史替换）重算收益走势、占用曲线和顶部整体情况。
+
+    权益图、收益率、盈亏、品种成交额和日历都从这里取数，界面不再自己算一遍。
+    """
+    equity = report.equity
+    report.static_equity, report.market_equity = _static_market_equity(
+        book, equity, start, end
+    )
+    margin_curve = _margin_curve(book, margin_rate, margin_rates)
+    report.usage = _usage_curve(equity, margin_curve, start, end)
+    report.daily_returns = _daily_returns(book, report.daily_pnl)
+    report.turnover = _turnover(book, start, end, margin_rates)
+    report.returns, report.max_principal_returns = _return_curves(book, equity, start, end)
+    report.summary = _summary(
+        book,
+        equity,
+        report.daily_pnl,
+        margin_curve,
+        start,
+        end,
+        trade_records(book),
+    )
 
 
 def _ctp_broker_daily(book: dict[str, Any]) -> dict[date, float]:
@@ -213,16 +293,25 @@ def format_utilization(rate: float | None) -> str:
 
 
 def _slice_from_closes(rows: list[dict[str, Any]], equity_points: list[float]) -> SliceStat:
-    """用已经平掉的几段，算出胜率、盈利因子、净盈亏和回撤。"""
+    """用已经平掉的几段，算出胜率、盈亏比、盈利因子、净盈亏和回撤。"""
     stats = summarize_pnl(
         [float(row.get("pnl") or 0) for row in rows],
         zero_as_loss=False,
     )
     decided = stats.wins + stats.losses
+    avg_win = stats.gross_profit / stats.wins if stats.wins else 0.0
+    avg_loss = stats.gross_loss / stats.losses if stats.losses else 0.0
+    if avg_loss > 1e-9:
+        payoff = avg_win / avg_loss
+    elif avg_win > 0:
+        payoff = math.inf
+    else:
+        payoff = None
     return SliceStat(
         closed=len(rows),
         win_rate=(stats.wins / decided) if decided else None,
         profit_factor=stats.profit_factor,
+        payoff_ratio=payoff,
         max_drawdown=_drawdown(equity_points),
         net_pnl=round(sum(float(row.get("pnl") or 0) for row in rows), 2),
     )
@@ -359,6 +448,344 @@ def _margin_peaks(
             for name, used in per_symbol.items():
                 peak_symbol[name] = max(peak_symbol.get(name, 0.0), used)
     return round(peak, 2), {key: round(value, 2) for key, value in peak_symbol.items()}
+
+
+def apply_ctp_override(
+    report: SignalReport,
+    book: dict[str, Any],
+    start: date | None,
+    end: date | None,
+    *,
+    margin_rates: dict[str, float] | None = None,
+) -> bool:
+    """CTP 账的权益和占用以柜台历史为准；没有历史就保留本地账本结果。"""
+    if str(book.get("funding") or "") != "ctp":
+        return False
+    series: list[tuple[datetime, float]] = []
+    for stamp, value in ctp_history_equity(book):
+        moment = _as_datetime(stamp)
+        if moment is None:
+            continue
+        if not _in_span(futures_trading_day(moment), start, end):
+            continue
+        series.append((moment, float(value)))
+    if not series:
+        return False
+    report.equity = series
+    peak = series[0][1]
+    drawdown = 0.0
+    for _moment, point in series:
+        peak = max(peak, point)
+        drawdown = max(drawdown, peak - point)
+    report.account.max_drawdown = drawdown
+    snapshot = book.get("ctp_snapshot") or {}
+    if not isinstance(snapshot, dict):
+        snapshot = {}
+    try:
+        usage = float(snapshot.get("usage") or 0)
+    except (TypeError, ValueError):
+        usage = 0.0
+    if usage > 0:
+        report.account.utilization = usage
+    refresh_derived(report, book, start, end, margin_rates=margin_rates)
+    return True
+
+
+def _static_market_equity(
+    book: dict[str, Any],
+    equity: list[tuple[datetime, float]],
+    start: date | None,
+    end: date | None,
+) -> tuple[list[tuple[datetime, float]], list[tuple[datetime, float]]]:
+    """
+    权益图的两条线。
+
+    华泰账：权益是柜台动态权益减去持仓浮盈（静态），市值权益是动态权益。
+    同花顺账没有盘中浮盈，两条线相同。
+    """
+    if str(book.get("funding") or "") != "ctp":
+        return list(equity), list(equity)
+    static: list[tuple[datetime, float]] = []
+    market: list[tuple[datetime, float]] = []
+    for row in book.get("ctp_history") or []:
+        if not isinstance(row, dict):
+            continue
+        moment = _as_datetime(row.get("time"))
+        if moment is None or not _in_span(futures_trading_day(moment), start, end):
+            continue
+        try:
+            balance = float(row.get("balance") or 0)
+            floating = float(row.get("position_profit") or 0)
+        except (TypeError, ValueError):
+            continue
+        if balance <= 0:
+            continue
+        market.append((moment, balance))
+        static.append((moment, round(balance - floating, 2)))
+    if not market:
+        return list(equity), list(equity)
+    return static, market
+
+
+def _margin_curve(
+    book: dict[str, Any],
+    margin_rate: float,
+    margin_rates: dict[str, float] | None,
+) -> list[tuple[datetime, float]]:
+    """按开平仓重放，给出每一笔成交之后的保证金占用。"""
+    held: list[dict[str, Any]] = []
+    total = 0.0
+    points: list[tuple[datetime, float]] = []
+    for row in book.get("trades") or []:
+        moment = _as_datetime(row.get("time"))
+        if moment is None:
+            continue
+        symbol = str(row.get("symbol") or "")
+        if row.get("offset") == "开仓":
+            margin = lot_margin(
+                symbol,
+                float(row.get("price") or 0),
+                int(row.get("volume") or 0),
+                float(row.get("multiplier") or DEFAULT_MULTIPLIER),
+                rate=margin_rate,
+                margin_rates=margin_rates,
+            )
+            held.append({**row, "left": int(row.get("volume") or 0), "margin_left": margin})
+            total = round(total + margin, 2)
+        elif row.get("offset") == "平仓":
+            need = int(row.get("volume") or 0)
+            for item in held:
+                if need <= 0:
+                    break
+                if item.get("symbol") != symbol or item.get("direction") != row.get("direction"):
+                    continue
+                left = int(item.get("left") or 0)
+                if left <= 0:
+                    continue
+                take = min(left, need)
+                part_margin = float(item.get("margin_left") or 0) * take / left if left else 0.0
+                item["left"] = left - take
+                item["margin_left"] = round(float(item.get("margin_left") or 0) - part_margin, 2)
+                total = round(total - part_margin, 2)
+                need -= take
+        points.append((moment, total))
+    return points
+
+
+def _value_at(points: list[tuple[datetime, float]], moment: datetime, default: float = 0.0) -> float:
+    """取 moment 时点上最后一次出现的数值。"""
+    value = None
+    for stamp, point in points:
+        if stamp <= moment:
+            value = point
+        else:
+            break
+    if value is None:
+        return default
+    return float(value)
+
+
+def _usage_curve(
+    equity: list[tuple[datetime, float]],
+    margin_curve: list[tuple[datetime, float]],
+    start: date | None,
+    end: date | None,
+) -> list[tuple[datetime, float]]:
+    """保证金占权益的比例，给权益卡里的资金使用率线用。"""
+    points: list[tuple[datetime, float]] = []
+    for moment, margin in margin_curve:
+        if not _in_span(futures_trading_day(moment), start, end):
+            continue
+        base = _value_at(equity, moment, 0.0)
+        if base > 0:
+            points.append((moment, margin / base * 100.0))
+    return points
+
+
+def _funding_curve(
+    book: dict[str, Any], start: date | None, end: date | None
+) -> list[tuple[datetime, float]]:
+    """区间内累计净入金：入金减出金。收益率要把这部分剔掉。"""
+    total = 0.0
+    points: list[tuple[datetime, float]] = []
+    for row in book.get("changes") or []:
+        moment = _as_datetime(row.get("time"))
+        if moment is None or not _in_span(futures_trading_day(moment), start, end):
+            continue
+        if str(row.get("kind") or "") in {"deposit", "withdraw"}:
+            total = round(total + float(row.get("amount") or 0), 2)
+            points.append((moment, total))
+    return points
+
+
+def _return_curves(
+    book: dict[str, Any],
+    equity: list[tuple[datetime, float]],
+    start: date | None,
+    end: date | None,
+) -> tuple[list[tuple[datetime, float]], list[tuple[datetime, float]]]:
+    """累计收益率和最大本金收益率。入金、出金不算收益。"""
+    if not equity:
+        return [], []
+    base = next((float(value) for _moment, value in equity if float(value) > 0), 0.0)
+    if base <= 0:
+        return [], []
+    funding = _funding_curve(book, start, end)
+    pnl_points: list[tuple[datetime, float]] = []
+    for moment, value in equity:
+        deposit = _value_at(funding, moment, 0.0)
+        pnl_points.append((moment, float(value) - base - deposit))
+    max_principal = max([base] + [base + value for _moment, value in funding])
+    returns = [(moment, pnl / base * 100.0) for moment, pnl in pnl_points]
+    max_returns = [
+        (moment, pnl / max_principal * 100.0) for moment, pnl in pnl_points
+    ]
+    return returns, max_returns
+
+
+def _daily_equity(
+    book: dict[str, Any],
+) -> tuple[dict[date, float], dict[date, float]]:
+    """每个交易日开始和结束时的权益，给日历的日收益率当分母。"""
+    raw = (
+        ctp_history_equity(book)
+        if str(book.get("funding") or "") == "ctp"
+        else equity_points(book)
+    )
+    parsed: list[tuple[datetime, float]] = []
+    for stamp, value in raw:
+        moment = _as_datetime(stamp)
+        if moment is None:
+            continue
+        parsed.append((moment, float(value)))
+    parsed.sort(key=lambda item: item[0])
+    starts: dict[date, float] = {}
+    ends: dict[date, float] = {}
+    last = 0.0
+    for moment, value in parsed:
+        day = futures_trading_day(moment)
+        starts.setdefault(day, last)
+        ends[day] = value
+        last = value
+    return starts, ends
+
+
+def _daily_returns(
+    book: dict[str, Any], daily_pnl: dict[date, float]
+) -> dict[date, float]:
+    """每个交易日的盈亏除以当天开始时的权益。"""
+    starts, ends = _daily_equity(book)
+    known = sorted(ends)
+    out: dict[date, float] = {}
+    for day, pnl in daily_pnl.items():
+        base = starts.get(day)
+        if base is None or base <= 0:
+            earlier = [item for item in known if item < day]
+            base = ends[earlier[-1]] if earlier else 0.0
+        if base > 0:
+            out[day] = pnl / base
+    return out
+
+
+def _turnover(
+    book: dict[str, Any],
+    start: date | None,
+    end: date | None,
+    margin_rates: dict[str, float] | None,
+) -> dict[str, float]:
+    """按成交额（价格 × 手数 × 乘数）汇总每个品种，给品种结构饼图用。"""
+    del margin_rates
+    out: dict[str, float] = {}
+    for row in book.get("trades") or []:
+        moment = _as_datetime(row.get("time"))
+        day = futures_trading_day(moment) if moment else None
+        if not _in_span(day, start, end):
+            continue
+        symbol = str(row.get("symbol") or "未填品种")
+        amount = (
+            float(row.get("price") or 0)
+            * int(row.get("volume") or 0)
+            * float(row.get("multiplier") or DEFAULT_MULTIPLIER)
+        )
+        if amount > 0:
+            out[symbol] = round(out.get(symbol, 0.0) + amount, 2)
+    return out
+
+
+def _summary(
+    book: dict[str, Any],
+    equity: list[tuple[datetime, float]],
+    daily_pnl: dict[date, float],
+    margin_curve: list[tuple[datetime, float]],
+    start: date | None,
+    end: date | None,
+    records: list[dict[str, Any]],
+) -> AccountSummary:
+    """
+    顶部整体情况。
+
+    交易盈亏从逐笔成交配对里取，不拿期初、期末权益相减；这样中间入金不会
+    被算成赚的钱。剩下的权益变化（浮盈、没补记的出入金、结算差）单列「其他差额」。
+    """
+    summary = AccountSummary(range_start=start, range_end=end)
+    if equity:
+        # 账期在区间内才开户时，权益线前面会先放一个 0 起点；期初权益要取第一笔真钱。
+        positives = [float(value) for _moment, value in equity if float(value) > 0]
+        summary.start_equity = round(
+            positives[0] if positives else float(equity[0][1]), 2
+        )
+        summary.end_equity = round(float(equity[-1][1]), 2)
+        if summary.range_start is None:
+            summary.range_start = futures_trading_day(equity[0][0])
+    deposit = withdraw = 0.0
+    for row in book.get("changes") or []:
+        moment = _as_datetime(row.get("time"))
+        day = futures_trading_day(moment) if moment else None
+        if not _in_span(day, start, end):
+            continue
+        amount = float(row.get("amount") or 0)
+        kind = str(row.get("kind") or "")
+        if kind == "deposit":
+            deposit += amount
+        elif kind == "withdraw":
+            withdraw += -amount
+    close_pnl = commission = 0.0
+    for item in records:
+        moment = _as_datetime(item.get("time"))
+        day = futures_trading_day(moment) if moment else None
+        if not _in_span(day, start, end):
+            continue
+        pnl = item.get("pnl")
+        if isinstance(pnl, (int, float)):
+            close_pnl += float(pnl)
+        commission += float(item.get("commission") or 0)
+    summary.deposit = round(deposit, 2)
+    summary.withdraw = round(withdraw, 2)
+    summary.close_pnl = round(close_pnl, 2)
+    summary.commission = round(commission, 2)
+    for moment, margin in margin_curve:
+        if _in_span(futures_trading_day(moment), start, end):
+            summary.margin = round(margin, 2)
+    summary.available = round(summary.end_equity - summary.margin, 2)
+    summary.pnl = round(summary.close_pnl - summary.commission, 2)
+    summary.other = round(
+        summary.end_equity
+        - summary.start_equity
+        - summary.deposit
+        + summary.withdraw
+        - summary.pnl,
+        2,
+    )
+    if summary.start_equity > 0:
+        summary.return_rate = summary.pnl / summary.start_equity
+    for day, value in daily_pnl.items():
+        if not _in_span(day, start, end):
+            continue
+        if value > 0:
+            summary.win_days += 1
+        elif value < 0:
+            summary.loss_days += 1
+    return summary
 
 
 def _in_span(day: date | None, start: date | None, end: date | None) -> bool:

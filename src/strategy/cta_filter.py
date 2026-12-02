@@ -27,6 +27,9 @@ ADX_MODE_LABELS: dict[str, str] = {
     ADX_MODE_TDX: "同花顺（通达信）",
 }
 
+# 这些引擎走本模块自己的闸门，不看公共 market_filter。
+CTA_OWN_FILTER: frozenset[str] = frozenset({"multi_factor", "cta"})
+
 
 def normalize_adx_mode(value: Any) -> str:
     """口径写成中文、全大写、简写都认；认不出回 Wilder。"""

@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import sys
+from collections import deque
 from pathlib import Path
+from typing import Any
 
 from loguru import logger
-from PySide6.QtCore import QDateTime, Qt, QTimer
-from PySide6.QtGui import QAction, QCloseEvent
+from PySide6.QtCore import QDateTime, QEvent, Qt, QTimer
+from PySide6.QtGui import QAction, QCloseEvent, QIcon, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
-    QDockWidget,
+    QComboBox,
+    QDialog,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QPlainTextEdit,
     QPushButton,
@@ -21,6 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.qt_ui.assets import app_icon_path
 from src.qt_ui.context import AppContext
 from src.qt_ui.pages.placeholder import PlaceholderPage
 from src.qt_ui.theme.qss import apply_theme
@@ -29,7 +34,13 @@ from src.version import __version__
 
 NAV_GROUPS: NavGroups = [
     ("监控", [("run", "运行"), ("account_analysis", "账户分析")]),
-    ("交易", [("desk", "交易台"), ("accounts", "交易账号"), ("config", "交易配置"), ("risk_manage", "风控管理"), ("rule_editor", "策略编辑器")]),
+    ("交易", [
+        ("desk", "交易台"),
+        ("accounts", "交易账号"),
+        ("config", "交易配置"),
+        ("strategy_legs", "策略腿"),
+        ("risk_manage", "风控管理"),
+    ]),
     (
         "策略研究",
         [
@@ -39,6 +50,7 @@ NAV_GROUPS: NavGroups = [
             ("research_review", "复盘"),
             ("research_factor", "因子挖掘"),
             ("research_governance", "研究治理"),
+            ("rule_editor", "策略编辑器"),
         ],
     ),
     ("数据", [("data", "数据管理")]),
@@ -56,7 +68,8 @@ PAGE_META: dict[str, tuple[str, str]] = {
     "account_analysis": ("账户分析", "权益、程序/柜台持仓、委托、成交、资金与合约"),
     "desk": ("交易台", "状态、连接登录、行情订阅、5 行盘口与手工开平撤；明细在账户分析"),
     "accounts": ("交易账号", "仿真/真实账户与 CTP 登录"),
-    "config": ("交易配置", "组合级设置与每条策略腿的模块化配置"),
+    "config": ("交易配置", "各策略共用的开仓、时段、仓位、开仓设置与止损设置"),
+    "strategy_legs": ("策略腿", "每条腿的合约、策略、周期，以及独立风控与策略外止损"),
     "risk_manage": ("风控管理", "全局资金配额、日亏、凯利、动态减仓与下单频率"),
     "rule_editor": ("策略编辑器", "自定义规则 YAML 的编辑与校验"),
     "research_backtest": ("历史回测", "单品种/换月回测，报告写 data/backtest_last.json"),
@@ -75,6 +88,32 @@ PAGE_META: dict[str, tuple[str, str]] = {
 
 LOG_MAX_BLOCKS = 4000
 
+# 日志级别过滤；dock 里只做「按已收到的行筛」，级别从 loguru 的格式化行里解析。
+LOG_LEVEL_FILTERS: tuple[tuple[str, str], ...] = (
+    ("全部", "ALL"),
+    ("警告及以上", "WARNING"),
+    ("错误及以上", "ERROR"),
+    ("仅信息", "INFO"),
+)
+LOG_LEVEL_RANK: dict[str, int] = {
+    "TRACE": 5,
+    "DEBUG": 10,
+    "INFO": 20,
+    "SUCCESS": 25,
+    "WARNING": 30,
+    "ERROR": 40,
+    "CRITICAL": 50,
+}
+
+
+def log_level_of(line: str) -> str:
+    """从「21:23:48 | INFO    | 消息」里取级别；续行（traceback、事件）返回空串。"""
+    parts = line.split(" | ", 2)
+    if len(parts) < 2:
+        return ""
+    token = parts[1].strip()
+    return token.upper() if token.isalpha() else ""
+
 
 class MainWindow(QMainWindow):
     def __init__(self, context: AppContext | None = None) -> None:
@@ -86,9 +125,15 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"Auto-Trading {__version__} · 期货自动交易台")
         self.resize(1440, 900)
         self.setMinimumSize(1180, 760)
+        # 关掉窗口图标后系统托盘/任务栏会退回默认图标，这里显式带上旧版 logo。
+        icon = app_icon_path("app.ico")
+        if icon is not None:
+            self.setWindowIcon(QIcon(str(icon)))
 
         self._pages: dict[str, QWidget] = {}
         self._nav_actions: dict[str, QAction] = {}
+        # 日志 dock 的原始行缓冲：筛选时从这里重建视图，不清空已经有内容的日志。
+        self._log_entries: deque[tuple[str, str]] = deque(maxlen=LOG_MAX_BLOCKS)
 
         self._build_ui()
         self._build_menus()
@@ -135,7 +180,7 @@ class MainWindow(QMainWindow):
 
         self._register_pages()
         self._build_status_bar()
-        self._build_log_dock()
+        self._build_log_window()
 
     def _build_top_bar(self) -> QWidget:
         bar = QWidget()
@@ -187,6 +232,7 @@ class MainWindow(QMainWindow):
         from src.qt_ui.pages.research_review_page import ReviewPage
         from src.qt_ui.pages.risk_page import RiskPage
         from src.qt_ui.pages.rule_editor_page import RuleEditorPage
+        from src.qt_ui.pages.strategy_legs_page import StrategyLegsPage
         from src.qt_ui.pages.run_once_page import RunOncePage
         from src.qt_ui.pages.run_page import RunPage
         from src.qt_ui.pages.sim_counter_page import SimCounterPage
@@ -196,6 +242,7 @@ class MainWindow(QMainWindow):
         _add("desk", lambda: DeskPage(self.context), "交易台")
         _add("accounts", lambda: CredentialsPage(self.context), "交易账号")
         _add("config", lambda: ConfigPage(self.context, self), "交易配置")
+        _add("strategy_legs", lambda: StrategyLegsPage(self.context, self), "策略腿")
         _add("risk_manage", lambda: RiskPage(self.context, self), "风控管理")
         _add("rule_editor", lambda: RuleEditorPage(), "策略编辑器")
         _add("research_backtest", lambda: ResearchBacktestPage(self.context), "历史回测")
@@ -228,18 +275,119 @@ class MainWindow(QMainWindow):
             bar.addPermanentWidget(label)
         self.log_button = QPushButton("日志")
         self.log_button.setObjectName("Ghost")
-        self.log_button.clicked.connect(lambda: self.log_dock.setVisible(not self.log_dock.isVisible()))
+        self.log_button.setToolTip("打开完整运行日志窗口：可按级别筛选、按关键字搜索")
+        self.log_button.clicked.connect(self._toggle_log_window)
         bar.addPermanentWidget(self.log_button)
 
-    def _build_log_dock(self) -> None:
-        self.log_dock = QDockWidget("运行日志", self)
-        self.log_dock.setObjectName("LogDock")
+    def _build_log_window(self) -> None:
+        # 用独立窗口而不是底部 dock：dock 的最大高度被中央控件的最小高度卡住，
+        # 只能露出一小条；独立窗口才能铺满，也方便挪到第二块屏幕看日志。
+        self.log_window = QDialog(self)
+        self.log_window.setObjectName("LogWindow")
+        self.log_window.setWindowTitle("运行日志")
+        self.log_window.setWindowFlag(Qt.Window)
+        self.log_window.setModal(False)
+        self.log_window.resize(1180, 780)
+        self.log_window.installEventFilter(self)
+
+        box = QVBoxLayout(self.log_window)
+        box.setContentsMargins(12, 10, 12, 12)
+        box.setSpacing(8)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        bar.addWidget(QLabel("级别"))
+        self.log_level = QComboBox()
+        for label, value in LOG_LEVEL_FILTERS:
+            self.log_level.addItem(label, value)
+        self.log_level.setToolTip("按日志级别筛选；异常与 traceback 续行会跟着它上一条日志一起显示")
+        self.log_level.currentIndexChanged.connect(self._rebuild_log_view)
+        bar.addWidget(self.log_level)
+        self.log_filter = QLineEdit()
+        self.log_filter.setPlaceholderText("搜索关键字：合约、策略、错误信息…")
+        self.log_filter.setClearButtonEnabled(True)
+        self.log_filter.textChanged.connect(self._rebuild_log_view)
+        bar.addWidget(self.log_filter, 1)
+        self.log_count = QLabel("")
+        self.log_count.setObjectName("CardNote")
+        bar.addWidget(self.log_count)
+        clear = QPushButton("清空")
+        clear.setObjectName("Ghost")
+        clear.clicked.connect(self._clear_log)
+        bar.addWidget(clear)
+        box.addLayout(bar)
+
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(LOG_MAX_BLOCKS)
-        self.log_dock.setWidget(self.log_view)
-        self.addDockWidget(Qt.BottomDockWidgetArea, self.log_dock)
-        self.log_dock.hide()
+        self.log_view.setPlaceholderText("启动后这里显示日志；可按级别筛选、按关键字搜索")
+        box.addWidget(self.log_view, 1)
+
+    # ---------- 日志窗口 ----------
+    def _log_matches(self, level: str, line: str) -> bool:
+        mode = self.log_level.currentData() or "ALL"
+        if mode != "ALL":
+            rank = LOG_LEVEL_RANK.get(level, LOG_LEVEL_RANK["INFO"])
+            if mode == "INFO":
+                if rank >= LOG_LEVEL_RANK["WARNING"]:
+                    return False
+            elif rank < LOG_LEVEL_RANK.get(mode, 0):
+                return False
+        keyword = self.log_filter.text().strip().lower()
+        return keyword in line.lower() if keyword else True
+
+    def _append_log(self, text: str) -> None:
+        line = str(text)
+        # traceback、事件这类没有时间戳前缀的行，沿用上一条的级别。
+        level = log_level_of(line) or (self._log_entries[-1][0] if self._log_entries else "INFO")
+        self._log_entries.append((level, line))
+        if self._log_matches(level, line):
+            self.log_view.appendPlainText(line)
+        self._update_log_count()
+
+    def _rebuild_log_view(self) -> None:
+        lines = [line for level, line in self._log_entries if self._log_matches(level, line)]
+        self.log_view.setPlainText("\n".join(lines))
+        self.log_view.moveCursor(QTextCursor.End)
+        self._update_log_count(len(lines))
+
+    def _update_log_count(self, shown: int | None = None) -> None:
+        total = len(self._log_entries)
+        if shown is None:
+            shown = self.log_view.blockCount() if self.log_view.toPlainText() else 0
+        self.log_count.setText(f"显示 {shown} / {total} 行")
+
+    def _clear_log(self) -> None:
+        self._log_entries.clear()
+        self.log_view.clear()
+        self._update_log_count(0)
+
+    def _toggle_log_window(self) -> None:
+        if self.log_window.isVisible():
+            self.log_window.hide()
+            return
+        self._show_log_window()
+
+    def _show_log_window(self) -> None:
+        self.log_window.showMaximized()
+        self.log_window.raise_()
+        self.log_window.activateWindow()
+
+    def _on_log_action(self, checked: bool) -> None:
+        if checked:
+            self._show_log_window()
+        else:
+            self.log_window.hide()
+
+    def eventFilter(self, watched: Any, event: Any) -> bool:  # noqa: N802 - Qt 命名
+        # 日志窗口被 X 关掉后，把「视图 → 运行日志」的对勾同步回去。
+        if watched is getattr(self, "log_window", None) and event.type() in (QEvent.Show, QEvent.Hide):
+            action = getattr(self, "_log_action", None)
+            if action is not None and action.isEnabled():
+                action.blockSignals(True)
+                action.setChecked(self.log_window.isVisible())
+                action.blockSignals(False)
+        return super().eventFilter(watched, event)
 
     def _build_menus(self) -> None:
         menu = self.menuBar()
@@ -267,8 +415,8 @@ class MainWindow(QMainWindow):
         view_menu.addSeparator()
         log_action = QAction("运行日志", self)
         log_action.setCheckable(True)
-        log_action.toggled.connect(self.log_dock.setVisible)
-        self.log_dock.visibilityChanged.connect(log_action.setChecked)
+        log_action.toggled.connect(self._on_log_action)
+        self._log_action = log_action
         view_menu.addAction(log_action)
 
         help_menu = menu.addMenu("帮助")
@@ -362,9 +510,6 @@ class MainWindow(QMainWindow):
         os.startfile(str(path))  # noqa: S606 - 仅打开本地目录
 
     # ---------- 日志与状态 ----------
-    def _append_log(self, text: str) -> None:
-        self.log_view.appendPlainText(str(text))
-
     def _on_event(self, name: str, data: object) -> None:
         self._append_log(f"[事件] {name}: {data}")
 
@@ -380,7 +525,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt 命名
         self.context.closing = True
         try:
-            for key in ("config", "risk_manage"):
+            for key in ("config", "strategy_legs", "risk_manage"):
                 saver = getattr(self._pages.get(key), "save_if_dirty", None)
                 if callable(saver):
                     saver()
@@ -411,6 +556,9 @@ class MainWindow(QMainWindow):
 def main() -> None:
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("Auto-Trading")
+    icon = app_icon_path()
+    if icon is not None:
+        app.setWindowIcon(QIcon(str(icon)))
     apply_theme(app)
     window = MainWindow()
     window.show()

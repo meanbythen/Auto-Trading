@@ -72,3 +72,34 @@ def contract_multipliers(cfg: dict[str, Any] | None) -> dict[str, float]:
     if not cfg:
         return {}
     return {key: float(info.get("multiplier", DEFAULT_MULTIPLIER)) for key, info in build_contracts(cfg).items()}
+
+
+def price_tick_for(cfg: dict[str, Any] | None, symbol: Any) -> float:
+    """
+    每跳价格：完整合约 → 品种 → trade.ctp.price_tick → trade.price_tick → 1。
+
+    实盘下单、滑点记录、回测统一走这一处，避免各模块兜底顺序不同、
+    同一笔单在界面和柜台按不同跳价计算。
+    """
+    from src.domain.options import option_product
+
+    box: dict[str, Any] = {}
+    contracts = ((cfg or {}).get("risk") or {}).get("contracts") or {}
+    if isinstance(contracts, dict):
+        key = str(symbol or "").strip().lower()
+        box = contracts.get(key) or {}
+        if not box:
+            box = contracts.get(option_product(symbol)) or {}
+    raw = box.get("price_tick") if isinstance(box, dict) else None
+    if raw in (None, ""):
+        trade = (cfg or {}).get("trade") or {}
+        ctp = trade.get("ctp") or {}
+        if isinstance(ctp, dict):
+            raw = ctp.get("price_tick", trade.get("price_tick", 1))
+        else:
+            raw = trade.get("price_tick", 1)
+    try:
+        tick = float(raw or 1)
+    except (TypeError, ValueError):
+        tick = 1.0
+    return tick if tick > 0 else 1.0

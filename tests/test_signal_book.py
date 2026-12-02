@@ -5,6 +5,7 @@ from src.account.signal_book import (
     append_trade,
     balance_of,
     book_path,
+    cashflow_records,
     describe,
     new_book,
     open_position_rows,
@@ -12,6 +13,7 @@ from src.account.signal_book import (
     set_initial_capital,
     settle_to,
     today_realized_pnl,
+    trade_records,
 )
 
 
@@ -452,3 +454,71 @@ def test_today_realized_pnl_only_counts_pnl_and_commission():
     assert today_realized_pnl(book, "2026-11-01") == 397
     # 前一天自己那笔平仓的盈亏仍归前一天（(3500-3480) × 1 × 10 = 200）。
     assert today_realized_pnl(book, "2026-10-31") == 200
+
+
+def test_trade_records_carry_actual_pnl_and_fee_on_close():
+    """交易记录里每笔平仓都带实际盈亏，手续费按先开先平分摊。"""
+    book = new_book(10000, version="1.9.0", started_at="2026-10-22 18:00:00")
+    assert append_trade(
+        book,
+        symbol="bu2612",
+        offset="开仓",
+        direction="多",
+        price=3500,
+        volume=2,
+        multiplier=10,
+        commission=6,
+        when="2026-10-23 09:00:00",
+    )
+    assert append_trade(
+        book,
+        symbol="bu2612",
+        offset="平仓",
+        direction="多",
+        price=3520,
+        volume=1,
+        multiplier=10,
+        commission=4,
+        when="2026-10-23 10:00:00",
+    )
+    assert append_trade(
+        book,
+        symbol="bu2612",
+        offset="平仓",
+        direction="多",
+        price=3540,
+        volume=1,
+        multiplier=10,
+        commission=5,
+        when="2026-10-23 11:00:00",
+    )
+    rows = trade_records(book)
+    assert [row["offset"] for row in rows] == ["开仓", "平仓", "平仓"]
+    assert rows[0]["pnl"] is None
+    assert rows[0]["fee"] == 6
+    assert rows[1]["pnl"] == 200
+    # 开仓费 6 元按 2 手分摊，这一笔占 3 元；平仓费 4 元 → 这一行手续费 7，净 193。
+    assert rows[1]["commission"] == 4
+    assert rows[1]["fee"] == 7
+    assert rows[1]["net_pnl"] == 193
+    assert rows[2]["pnl"] == 400
+    # 第二笔分摊开仓费 3 元 + 自己的 5 元 → 净 392。
+    assert rows[2]["fee"] == 8
+    assert rows[2]["net_pnl"] == 392
+    assert rows[1]["matched_volume"] == 1
+
+    flows = cashflow_records(book)
+    names = [row["name"] for row in flows]
+    assert names[0] == "初始资金"
+    assert names[1:] == ["手续费", "交易盈亏", "手续费", "交易盈亏", "手续费"]
+    assert [row["amount"] for row in flows[1:]] == [-6, 200, -4, 400, -5]
+
+
+def test_add_cash_can_backfill_old_time():
+    """补记以前的出入金时，账本时间要按填的日期记。"""
+    book = new_book(10000, version="1.9.0", started_at="2026-10-22 18:00:00")
+    row = add_cash(book, "deposit", 500, note="补记入金", when="2026-10-05 09:00:00")
+    assert row["time"] == "2026-10-05 09:00:00"
+    changes = [item for item in book["changes"] if item["kind"] == "deposit"]
+    assert changes and changes[-1]["time"] == "2026-10-05 09:00:00"
+    assert changes[-1]["amount"] == 500

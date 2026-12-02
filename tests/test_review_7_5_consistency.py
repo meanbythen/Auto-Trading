@@ -72,6 +72,9 @@ def test_result_summary_none_is_zeroed_and_complete() -> None:
         "avg_loss",
         "payoff",
         "expectancy",
+        "avg_r",
+        "total_r",
+        "avg_hold_min",
         "max_drawdown_pct",
         # 批次1可信度底座新增风险指标。
         "sharpe",

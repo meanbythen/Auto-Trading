@@ -31,22 +31,20 @@ def test_engine_metadata_comes_from_one_registry() -> None:
     from src.review.replay import ENGINE_BY_LABEL, LABEL_BY_ENGINE
     from src.strategy.factory import (
         CROSS_TEST_ENGINE_ORDER,
-        ENGINE_AUDIT_MODES,
         ENGINE_ALIASES,
         ENGINE_LABELS,
+        ENGINE_MARKET_FILTER_MODES,
         PRIMARY_ENGINES,
         engine_label_map,
     )
-    from src.strategy.session_audit import ENGINE_NAMES
 
     labels = engine_label_map()
     for code in PRIMARY_ENGINES:
         assert code in ENGINE_LABELS, f"{code} 缺少中文名"
-        assert code in ENGINE_AUDIT_MODES, f"{code} 缺少审计模式"
+        assert code in ENGINE_MARKET_FILTER_MODES, f"{code} 缺少行情过滤模式"
     for alias, target in ENGINE_ALIASES.items():
-        assert alias in labels and alias in ENGINE_NAMES, f"{alias} 缺少中文名"
+        assert alias in labels, f"{alias} 缺少中文名"
         assert labels[alias] == ENGINE_LABELS[target]
-    assert ENGINE_NAMES == labels
 
     # 复盘下拉和工厂用同一份名单，中文名可以反查回引擎。
     for code in CROSS_TEST_ENGINE_ORDER:

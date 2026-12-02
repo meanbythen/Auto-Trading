@@ -139,12 +139,10 @@ def _prepare(
         "login": [],
         "ctp": [],
         "price": [],
-        "audit": [],
     }
     monkeypatch.setattr(bot, "setup_schedule", lambda: None)
     monkeypatch.setattr(bot, "_check_guardian_actions", lambda: None)
     monkeypatch.setattr(bot, "_check_holiday_calendar", lambda: None)
-    monkeypatch.setattr(bot, "_run_session_audit", lambda trigger="": rec["audit"].append(trigger))
     monkeypatch.setattr(bot, "_next_flatten_at", lambda now=None: None)
     monkeypatch.setattr(bot, "_any_flatten_due", lambda now=None: False)
     monkeypatch.setattr(bot, "_maybe_shutdown_after_close", lambda: None)
@@ -190,7 +188,6 @@ def test_startup_broker_channel_skips_gui_login(tmp_path, monkeypatch) -> None:
     assert rec["price"] == []
     assert bot._gui_price_ready is True
     assert bot.logged_in is False
-    assert rec["audit"] == ["启动"]
     assert rec["scan"] == [1]
     assert bot._stopped.is_set()
 

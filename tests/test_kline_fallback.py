@@ -105,3 +105,24 @@ def test_fallback_failure_raises_clear_error(tmp_path, monkeypatch) -> None:
 
     with pytest.raises(RuntimeError, match="备用源也没连上|天勤这次没有拿到"):
         provider.fetch("fu2701", "5", max_bars=10)
+
+
+def test_make_bars_provider_caches_per_symbol_and_handles_short_bars() -> None:
+    """交叉测试补「当下行情」时每个品种周期只拉一次；根数不够或取数失败返回 None。"""
+    from src.data.kline import make_bars_provider
+
+    calls: list[tuple[str, str]] = []
+
+    class _Fake:
+        def fetch(self, symbol: str, period: str | None = None) -> pd.DataFrame:
+            calls.append((symbol, str(period)))
+            if symbol == "bad":
+                raise RuntimeError("取数失败")
+            return _bars()
+
+    fetch = make_bars_provider({}, provider=_Fake())
+    assert fetch("fu2701", "5", 1) is not None
+    assert fetch("fu2701", "5", 1) is not None
+    assert calls == [("fu2701", "5")]  # 第二次走缓存，不再拉
+    assert fetch("fu2701", "5", 99) is None  # 根数不够
+    assert fetch("bad", "5", 1) is None  # 异常不外抛

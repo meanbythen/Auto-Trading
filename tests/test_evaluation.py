@@ -18,6 +18,27 @@ from src.backtest.evaluation import (
 from src.backtest.metrics import TradeRecord, calc_performance
 
 
+def test_result_summary_reports_r_and_holding() -> None:
+    """回测摘要补上平均R、累计R、平均持仓：用成交里的初始风险和开平时间算。"""
+    from types import SimpleNamespace
+
+    from src.research.kernel import result_summary
+
+    trades = [
+        TradeRecord(
+            "bu", "long", "2026-10-01 09:00:00", "2026-10-01 10:00:00", 100, 101, 1, 100, risk=100
+        ),
+        TradeRecord(
+            "bu", "short", "2026-10-01 09:00:00", "2026-10-01 10:00:00", 100, 99.5, 1, -50, risk=100
+        ),
+    ]
+    result = SimpleNamespace(trades=trades, performance=SimpleNamespace(trades=2))
+    summary = result_summary(result)
+    assert summary["avg_r"] == 0.25
+    assert summary["total_r"] == 0.5
+    assert summary["avg_hold_min"] == 60.0
+
+
 def _trade(pnl: float, index: int, adx: float | None = None) -> TradeRecord:
     day = 1 + index // 60
     minute = index % 60

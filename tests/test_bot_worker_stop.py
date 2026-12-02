@@ -112,7 +112,6 @@ def test_run_forever_sets_stopped_after_shutdown_and_persist(tmp_path, monkeypat
 
     monkeypatch.setattr(bot, "scan_once", lambda *a, **k: None)
     monkeypatch.setattr(bot, "setup_schedule", lambda *a, **k: None)
-    monkeypatch.setattr(bot, "_run_session_audit", lambda *a, **k: None)
     monkeypatch.setattr(bot, "_next_flatten_at", lambda *a, **k: None)
     monkeypatch.setattr(bot, "_arm_ctp", lambda *a, **k: None)
     monkeypatch.setattr(bot, "_arm_order_price", lambda *a, **k: None)

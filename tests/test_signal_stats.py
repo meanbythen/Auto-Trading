@@ -87,6 +87,41 @@ def test_profit_factor_is_gains_over_losses() -> None:
     assert format_factor(won.account.profit_factor) == "没有亏损"
 
 
+def test_payoff_ratio_is_average_win_over_average_loss() -> None:
+    """盈亏比是平均盈利除以平均亏损，和盈利因子不是一个数。"""
+    book = new_book(10000, version="test", started_at="2026-10-01 09:00:00")
+    _trade(book, "开仓", "多", 100, "2026-10-02 09:00:00")
+    _trade(book, "平仓", "多", 115, "2026-10-02 15:00:00")
+    _trade(book, "开仓", "多", 100, "2026-10-08 09:00:00")
+    _trade(book, "平仓", "多", 115, "2026-10-08 15:00:00")
+    _trade(book, "开仓", "空", 100, "2026-10-09 09:00:00")
+    _trade(book, "平仓", "空", 110, "2026-10-09 15:00:00")
+    report = analyze_book(book, start=None, end=date(2026, 10, 22))
+    # 两笔各赚 150，一笔亏 100：盈亏比 1.5，盈利因子 300/100=3。
+    assert abs((report.account.payoff_ratio or 0) - 1.5) < 0.001
+    assert abs((report.account.profit_factor or 0) - 3) < 0.001
+
+
+def test_summary_and_daily_return_exclude_cash_movements() -> None:
+    """整体情况和日收益率把入金剔掉，不能把本金变动算成赚的钱。"""
+    book = new_book(10000, version="test", started_at="2026-10-01 09:00:00")
+    _trade(book, "开仓", "多", 100, "2026-10-02 09:00:00")
+    _trade(book, "平仓", "多", 110, "2026-10-02 15:00:00")
+    book["changes"].append(
+        {"time": "2026-10-05 09:00:00", "kind": "deposit", "amount": 5000, "note": "测试入金"}
+    )
+    report = analyze_book(book, start=None, end=date(2026, 10, 22))
+    summary = report.summary
+    assert summary.start_equity == 10000
+    assert summary.end_equity == 15100
+    assert summary.deposit == 5000
+    assert summary.pnl == 100
+    assert summary.return_rate is not None
+    assert abs(summary.return_rate - 0.01) < 1e-6
+    assert abs(report.daily_returns[date(2026, 10, 2)] - 0.01) < 1e-6
+    assert report.turnover["bu2612"] == 2100
+
+
 def test_night_close_goes_to_next_trading_day() -> None:
     """周一 21:30 开的仓已经是周二这个交易日，盈亏也记在周二，不记周一。"""
     book = new_book(10000, version="1.9.1", started_at="2026-10-05 09:00:00")

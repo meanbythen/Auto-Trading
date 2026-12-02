@@ -79,6 +79,7 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
         "desk",
         "accounts",
         "config",
+        "strategy_legs",
         "risk_manage",
         "rule_editor",
         "research_backtest",
@@ -100,14 +101,15 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
         "desk",
         "accounts",
         "config",
+        "strategy_legs",
         "risk_manage",
-        "rule_editor",
         "research_backtest",
         "research_cross",
         "research_optimize",
         "research_review",
         "research_factor",
         "research_governance",
+        "rule_editor",
         "data",
         "test_go_live",
         "sim_counter",
@@ -115,6 +117,17 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
         "test_order",
         "test_full",
     ]
+    # 策略编辑器归到「策略研究」末尾，不再挂在「交易」下。
+    assert window.sidebar._groups["策略研究"].buttons.keys() == {
+        "research_backtest",
+        "research_cross",
+        "research_optimize",
+        "research_review",
+        "research_factor",
+        "research_governance",
+        "rule_editor",
+    }
+    assert "rule_editor" not in window.sidebar._groups["交易"].buttons
 
     # 策略研究拆成六个独立页，不能退回占位页或混排页签。
     assert [
@@ -168,6 +181,10 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
 
     # 左侧是可折叠的树：收起分组后子项隐藏，从菜单导航过去会自动展开。
     assert window.sidebar.group_names() == ["监控", "交易", "策略研究", "数据", "测试工具"]
+    # 一级分组标题比二级菜单项小一号、更弱，避免两层看起来一样。
+    header = window.sidebar._groups["策略研究"].header
+    item = window.sidebar.button("research_governance")
+    assert header.font().pointSizeF() < item.font().pointSizeF()
     window.sidebar.set_group_open("交易", False)
     qapp.processEvents()
     assert not window.sidebar.is_group_open("交易")
@@ -182,21 +199,30 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     window.navigate("config")
     qapp.processEvents()
     page = window._pages["config"]
-    assert len(page._cards) == 1
-    assert page._cards[0].symbol_text() == "fu2701"
-    assert page._cards[0].engine_code() == "ema_swing"
-    assert page.param_panel.form.section == "ema_swing"
+    # 交易配置页只留各策略共用设置，不再承载策略腿。
+    assert not hasattr(page, "_cards")
+    assert page._combo_widgets["entry_mode"].currentData() == "close"
+    assert page._combo_widgets["session_scope"].currentData() == "all"
+    assert page._combo_widgets["sizing_mode"].currentData() == "risk_pct"
+
+    window.navigate("strategy_legs")
+    qapp.processEvents()
+    legs_page = window._pages["strategy_legs"]
+    assert len(legs_page.rows) == 1
+    assert legs_page.rows[0].symbol_text() == "fu2701"
+    assert legs_page.rows[0].engine_code() == "ema_swing"
+    assert legs_page.param_form.section == "ema_swing"
 
     # 恢复出厂设置：可编辑项回默认，账户/连接/路径/本金保留。
     from src.qt_ui.pages.config_page import factory_config
 
     assert page.reset_btn.text() == "恢复出厂设置"
-    assert page.splitter.widget(1).minimumWidth() >= 360
-    page.splitter.setSizes([820, 480])
+    assert legs_page.splitter.widget(1).minimumWidth() >= 400
+    legs_page.splitter.setSizes([820, 480])
     qapp.processEvents()
-    page.save()
+    legs_page.save()
     qapp.processEvents()
-    assert window.context.cfg["ui"]["config_splitter"] == page.splitter.sizes()
+    assert window.context.cfg["ui"]["legs_splitter"] == legs_page.splitter.sizes()
 
     # 全局风控统一在「风控管理」页设置，状态卡读的就是这里保存的值。
     risk_page = window._pages["risk_manage"]
@@ -258,17 +284,17 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     if old_profiles is not None:
         assert merged["trade"]["ctp"]["ctp_profiles"] == old_profiles
 
-    card = page._cards[0]
-    card.add_module("risk")
-    card.add_module("stop")
-    card.add_module("flatten")
+    row = legs_page.rows[0]
+    row.add_field("risk")
+    row.add_field("stop")
+    row.add_field("flatten")
     qapp.processEvents()
-    modules = card.module_values()
+    modules = row.module_values()
     assert set(modules) == {"risk", "stop", "flatten"}
     assert modules["risk"]["sizing_mode"] == "risk_pct"
     assert modules["flatten"]["flatten_at_close"] is False
 
-    data = card.collect()
+    data = row.collect()
     assert data["params"]["ema_swing"]["stop_atr_mult"] == 3.0
     assert set(data["modules"]) == {"risk", "stop", "flatten"}
 
@@ -373,11 +399,11 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     assert "#30D158" in short_html and "空" in short_html
 
     # 腿周期改完切页会自动落盘；策略引擎卡按腿显示「合约·策略·周期」。
-    card.timeframe.setCurrentText("5分钟")
-    assert page._dirty
+    row.timeframe.setCurrentText("5分钟")
+    assert legs_page._dirty
     window.navigate("run")
     qapp.processEvents()
-    assert not page._dirty
+    assert not legs_page._dirty
     assert run_page._cards["engine"][0].text() == "1 条腿"
     assert "fu2701" in run_page.engine_legs_text()
     assert "均线波段" in run_page.engine_legs_text()
@@ -444,6 +470,23 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     run_page._refresh_risk_card({"risk": {"capital": 40_279.11}}, {}, False)
     assert "资金 40,279.11 元" in run_page._cards["risk"][1].text()
 
+    # 常驻连着柜台时，资金必须显示柜台动态权益，而不是配置页里的初始本金。
+    run_page._refresh_risk_card(
+        {"risk": {"capital": 40_279.11, "max_daily_loss": 5_000}},
+        {"daily_pnl": 0, "capital": 40_275.12},
+        True,
+    )
+    assert "资金 40,275.12 元" in run_page._cards["risk"][1].text()
+    # CTP 账还要把柜台权益写回界面这份配置，风控页不会留两套数字。
+    monkeypatch.setattr(run_page, "_account_funded_by_ctp", lambda: True)
+    run_page._refresh_risk_card(
+        {"risk": {"capital": 40_279.11}},
+        {"daily_pnl": 0, "capital": 40_275.12},
+        True,
+    )
+    assert run_page.context.cfg["risk"]["capital"] == 40_275.12
+    monkeypatch.setattr(run_page, "_account_funded_by_ctp", lambda: False)
+
     # 执行通道只讲通道/连接；当日盈亏只在风控卡出现，不再并入这里。
     run_page._refresh_channel_card(
         {"trade": {"executor": "ctp"}, "data": {"source": "tq"}, "dry_run": False},
@@ -456,6 +499,23 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     assert "数据源" not in run_page._cards["channel"][1].text()
     # 数据源健康行与 CTP 主状态同级，按 market_health 聚合成彩色状态。
     assert run_page.channel_data_label.text() == "行情数据源 天勤 检测中"
+
+    # 未挂机时所有「待命」统一用弱化色，和真正有状态的数据区分开。
+    from src.qt_ui.theme import tokens
+
+    run_page._refresh_channel_card(
+        {"trade": {"executor": "ctp"}, "data": {"source": "tq"}}, {}, False
+    )
+    assert run_page._cards["channel"][0].text() == "CTP 柜台"
+    assert run_page.channel_data_label.text() == "行情数据源 天勤 待命"
+    assert tokens.TEXT_MUTED in run_page._cards["channel"][0].styleSheet()
+    assert tokens.TEXT_MUTED in run_page.channel_data_label.styleSheet()
+    run_page._refresh_run_card({}, False)
+    assert run_page._cards["run"][0].text() == "待命"
+    assert tokens.TEXT_MUTED in run_page._cards["run"][0].styleSheet()
+    run_page._refresh_risk_card({"risk": {"capital": 100_000}}, {}, False)
+    assert run_page._cards["risk"][0].text() == "待命"
+    assert tokens.TEXT_MUTED in run_page._cards["risk"][0].styleSheet()
 
     run_page._refresh_channel_card(
         {"trade": {"executor": "ctp"}, "data": {"source": "tq"}},
@@ -664,15 +724,15 @@ def test_other_test_tool_pages(qapp, tmp_path) -> None:
     full.shutdown()
 
 
-def test_click_second_leg_header_selects_it(qapp, tmp_path) -> None:
-    """点第二条腿的标题即可选中并展开，右侧参数面板跟着切到该腿。"""
+def test_click_second_leg_selects_it(qapp, tmp_path) -> None:
+    """点第二条腿的「参数」即可选中，右侧参数面板跟着切到该腿。"""
     import copy
 
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
 
     from src.qt_ui.context import AppContext
-    from src.qt_ui.pages.config_page import ConfigPage
+    from src.qt_ui.pages.strategy_legs_page import StrategyLegsPage
 
     cfg = copy.deepcopy(MIN_CFG)
     second = copy.deepcopy(cfg["strategy"]["legs"][0])
@@ -683,22 +743,103 @@ def test_click_second_leg_header_selects_it(qapp, tmp_path) -> None:
     cfg["strategy"]["legs"].append(second)
     cfg["strategy"]["symbols"] = ["fu2701", "fu2703"]
 
-    page = ConfigPage(AppContext(root=tmp_path, cfg=cfg))
-    page.resize(900, 700)
+    page = StrategyLegsPage(AppContext(root=tmp_path, cfg=cfg))
+    page.resize(1100, 700)
     page.show()
     qapp.processEvents()
-    assert len(page._cards) == 2
-    first, second_card = page._cards
-    assert page.active is first
+    assert len(page.rows) == 2
+    first, second_row = page.rows
+    assert page.active_row is first
 
-    QTest.mouseClick(second_card.title_label, Qt.LeftButton)
+    QTest.mouseClick(second_row.param_btn, Qt.LeftButton)
     qapp.processEvents()
-    assert page.active is second_card
-    assert second_card.active_tag.isVisible()
-    assert not first.active_tag.isVisible()
-    assert second_card.content.isVisible()
-    assert "fu2703" in page.param_panel.title.text()
-    assert page.param_panel.form.values()["stop_atr_mult"] == 2.0
+    assert page.active_row is second_row
+    assert page.active_section == "params"
+    assert second_row.property("selected") == "true"
+    assert first.property("selected") == "false"
+    assert "fu2703" in page.panel_title.text()
+    assert page.param_form.values()["stop_atr_mult"] == 2.0
+    page.close()
+    qapp.processEvents()
+
+
+def test_leg_independent_risk_and_stop_panels(qapp, tmp_path) -> None:
+    """选中腿的风控管理 / 止损时，右侧切到该腿自己的字段编辑器并独立保存。"""
+    import copy
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.strategy_legs_page import StopEditor, StrategyLegsPage
+
+    cfg = copy.deepcopy(MIN_CFG)
+    context = AppContext(root=tmp_path, cfg=cfg)
+    page = StrategyLegsPage(context)
+    page.resize(1100, 700)
+    page.show()
+    qapp.processEvents()
+    row = page.rows[0]
+
+    page.select(row, "risk")
+    qapp.processEvents()
+    assert page.stack.currentWidget() is row.modules["risk"]
+    assert "风控管理" in page.panel_title.text()
+    row.modules["risk"].risk_pct.setValue(1.25)
+    assert page._dirty
+
+    page.select(row, "stop")
+    qapp.processEvents()
+    editor = row.modules["stop"]
+    assert isinstance(editor, StopEditor)
+    assert page.stack.currentWidget() is editor
+    assert "策略外止损" in page.panel_title.text()
+    editor.trail.setCurrentText("60分钟")
+    editor.kind.setCurrentIndex(editor.kind.findData("chandelier"))
+    editor.atr_mult.setValue(3.5)
+
+    page.select(row, "params")
+    assert "策略参数" in page.panel_title.text()
+    page.save()
+    qapp.processEvents()
+    saved = context.cfg["strategy"]["legs"][0]
+    assert saved["modules"]["risk"]["risk_per_trade_pct"] == 1.25
+    assert saved["trail_timeframe"] == "60"
+    assert saved["modules"]["stop"]["generic_stop"]["kind"] == "chandelier"
+    assert saved["modules"]["stop"]["generic_stop"]["atr_mult"] == 3.5
+    page.close()
+    qapp.processEvents()
+
+
+def test_leg_flatten_cell_shows_effective_times_and_overnight(qapp, tmp_path) -> None:
+    """清仓格显示真正会生效的钟点；关掉到点平仓就显示「隔夜」。"""
+    import copy
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.strategy_legs_page import StrategyLegsPage
+
+    cfg = copy.deepcopy(MIN_CFG)
+    cfg["strategy"]["flatten_at_close"] = True
+    cfg["strategy"]["flatten_times"] = ["14:55", "22:55"]
+    cfg["risk"]["contracts"] = {
+        "fu": {
+            "name": "燃油",
+            "margin_rate_pct": 10.0,
+            "multiplier": 10.0,
+            "flatten_times": "14:55,22:55",
+        }
+    }
+    cfg["strategy"]["legs"][0]["modules"] = {"flatten": {"flatten_at_close": True}}
+    page = StrategyLegsPage(AppContext(root=tmp_path, cfg=cfg))
+    page.show()
+    qapp.processEvents()
+    row = page.rows[0]
+    assert row.flatten_btn.text() == "14:55、22:55"
+    editor = row.modules["flatten"]
+    assert editor.times.isEnabled()
+    editor.at_close.setChecked(False)
+    qapp.processEvents()
+    assert row.flatten_btn.text() == "隔夜"
+    assert not editor.times.isEnabled()
+    editor.at_close.setChecked(True)
+    assert editor.times.isEnabled()
     page.close()
     qapp.processEvents()
 
@@ -790,6 +931,131 @@ def test_run_page_engine_shows_trail_period(qapp, tmp_path) -> None:
     text = page.engine_legs_text()
     assert "信号 15分" in text
     assert "止损 60分" in text
+
+
+def test_run_page_keeps_engine_legs_when_window_short(qapp, tmp_path) -> None:
+    """窗口不够高时整页滚动，不能把策略引擎卡的腿文字压成半截。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.run_page import RunPage
+
+    page = RunPage(AppContext(root=tmp_path, cfg=MIN_CFG))
+    page.resize(1100, 520)
+    page.show()
+    qapp.processEvents()
+    page.refresh()
+    # 滚动区要两轮事件循环才会把内容撑到最小高度，等它稳定再断言。
+    for _ in range(3):
+        qapp.processEvents()
+
+    card = page._cards["engine"][0].parentWidget()
+    assert card.height() >= card.minimumSizeHint().height()
+    for label in page._engine_leg_labels:
+        # 高度低于折行后的需要高度时 QLabel 会把文字裁掉。
+        assert label.height() >= label.heightForWidth(max(1, label.width()))
+    page.close()
+
+
+def test_run_page_limits_engine_legs_height(qapp, tmp_path) -> None:
+    """腿多了在卡内滚动：卡片最高只到 5 条，不再把同排卡一起撑高。"""
+    import copy
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.run_page import ENGINE_LEGS_MAX_VISIBLE, RunPage
+
+    page = RunPage(AppContext(root=tmp_path, cfg=MIN_CFG))
+    page.resize(1440, 900)
+    page.show()
+    qapp.processEvents()
+
+    def show_legs(count: int) -> None:
+        cfg = copy.deepcopy(MIN_CFG)
+        cfg["strategy"]["legs"] = [
+            {"symbol": f"fu{i:04d}", "engine": "ema_swing", "timeframe": "15"}
+            for i in range(count)
+        ]
+        page._engine_signature = None
+        page._refresh_engine_card(cfg, {})
+        # 滚动区要两轮事件循环才会把内容撑到最小高度。
+        for _ in range(3):
+            qapp.processEvents()
+
+    show_legs(3)
+    three = page._cards["engine"][0].parentWidget().height()
+    assert not page.engine_legs_scroll.verticalScrollBar().isVisible()
+
+    show_legs(ENGINE_LEGS_MAX_VISIBLE)
+    capped = page._cards["engine"][0].parentWidget().height()
+    assert capped > three
+    assert not page.engine_legs_scroll.verticalScrollBar().isVisible()
+
+    show_legs(12)
+    card = page._cards["engine"][0].parentWidget()
+    # 超过上限后卡片高度不再增长，多出来的腿靠卡内滚动条查看。
+    assert card.height() == capped
+    assert page.engine_legs_scroll.verticalScrollBar().isVisible()
+    for label in page._engine_leg_labels:
+        assert label.height() >= label.heightForWidth(max(1, label.width()))
+    page.close()
+
+
+def test_main_window_uses_bundled_icon(qapp, tmp_path) -> None:
+    """主窗口必须带上项目自带的图标，否则任务栏会退回系统默认图标。"""
+    from src.qt_ui.app import MainWindow
+    from src.qt_ui.assets import app_icon_path
+    from src.qt_ui.context import AppContext
+
+    assert app_icon_path("app.ico") is not None
+    assert app_icon_path("app.png") is not None
+
+    window = MainWindow(AppContext(root=tmp_path, cfg=MIN_CFG))
+    icon = window.windowIcon()
+    assert not icon.isNull()
+    assert not icon.pixmap(32, 32).isNull()
+    window.close()
+
+
+def test_log_window_filters_and_searches(qapp, tmp_path) -> None:
+    """日志窗口：级别筛选、关键字搜索、traceback 续行跟随上一条日志。"""
+    from src.qt_ui.app import MainWindow
+    from src.qt_ui.context import AppContext
+
+    window = MainWindow(AppContext(root=tmp_path, cfg=MIN_CFG))
+    window.show()
+    qapp.processEvents()
+
+    window._append_log("21:00:00 | INFO    | 扫描完成 fu2701")
+    window._append_log("21:00:01 | WARNING | 滑点偏大 fu2701")
+    window._append_log("21:00:02 | ERROR   | 下单失败 lh2703")
+    window._append_log("Traceback (most recent call last):")
+    window._append_log("21:00:03 | INFO    | 心跳正常")
+
+    window.log_level.setCurrentIndex(window.log_level.findData("WARNING"))
+    text = window.log_view.toPlainText()
+    assert "滑点偏大" in text and "下单失败" in text
+    assert "Traceback (most recent call last)" in text
+    assert "扫描完成" not in text and "心跳正常" not in text
+
+    window.log_level.setCurrentIndex(window.log_level.findData("ALL"))
+    window.log_filter.setText("心跳")
+    lines = window.log_view.toPlainText().splitlines()
+    assert lines == ["21:00:03 | INFO    | 心跳正常"]
+
+    window.log_filter.clear()
+    window.log_level.setCurrentIndex(window.log_level.findData("ALL"))
+    assert len(window.log_view.toPlainText().splitlines()) == 5
+
+    # 点「日志」按钮打开独立窗口（最大化），菜单项勾选状态跟着同步。
+    window._toggle_log_window()
+    for _ in range(3):
+        qapp.processEvents()
+    assert window.log_window.isVisible()
+    assert window._log_action.isChecked()
+    window._toggle_log_window()
+    qapp.processEvents()
+    assert not window.log_window.isVisible()
+    assert not window._log_action.isChecked()
+
+    window.close()
 
 
 def test_run_page_notice_card(qapp, tmp_path) -> None:
@@ -896,3 +1162,424 @@ def test_accounts_page_export_button(qapp, tmp_path) -> None:
 
     page = AccountsPage(AppContext(root=tmp_path, cfg=MIN_CFG))
     assert page.export_btn.text() == "一键导出全部"
+
+
+def test_accounts_page_trade_records_tab(qapp, tmp_path) -> None:
+    """「交易记录」是固定表头的表格，平仓行带实际盈亏。"""
+    from src.account.signal_book import append_trade, new_book
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.accounts_page import AccountsPage
+
+    book = new_book(10000, version="test", started_at="2026-10-01 09:00:00")
+    append_trade(
+        book,
+        symbol="bu2612",
+        offset="开仓",
+        direction="多",
+        price=100,
+        volume=1,
+        multiplier=10,
+        commission=2,
+        when="2026-10-08 09:00:00",
+    )
+    append_trade(
+        book,
+        symbol="bu2612",
+        offset="平仓",
+        direction="多",
+        price=110,
+        volume=1,
+        multiplier=10,
+        commission=1,
+        when="2026-10-08 15:00:00",
+    )
+    page = AccountsPage(AppContext(root=tmp_path, cfg=MIN_CFG))
+    page._render(book)
+    assert page.tabs.tabText(page.tabs.indexOf(page.ledger_table)) == "交易记录"
+    assert page.ledger_table.rowCount() == 2
+    assert page.ledger_table.horizontalHeaderItem(8).text() == "平仓盈亏"
+    assert page.ledger_table.item(0, 8).text() == "—"
+    assert page.ledger_table.item(1, 8).text() == "+100.00"
+    # 开仓费 2 元 + 平仓费 1 元 → 净 97。
+    assert page.ledger_table.item(1, 9).text() == "+97.00"
+    assert page.tabs.tabText(page.tabs.count() - 1) == "资金变动"
+    assert page.cashflow_table.rowCount() == 4
+    assert [
+        page.cashflow_table.item(index, 1).text()
+        for index in range(4)
+    ] == ["初始资金", "手续费", "交易盈亏", "手续费"]
+    assert page.cashflow_table.item(2, 2).text() == "+100.00"
+
+
+def test_accounts_page_stats_tab(qapp, tmp_path) -> None:
+    """账户分析的新「账户统计」标签能按账本算出胜率、分品种和日历。"""
+    from src.account.signal_book import append_trade, new_book
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.accounts_page import AccountsPage
+
+    book = new_book(10000, version="test", started_at="2026-10-01 09:00:00")
+    append_trade(
+        book,
+        symbol="bu2612",
+        offset="开仓",
+        direction="多",
+        price=100,
+        volume=1,
+        multiplier=10,
+        bar_id="2026-10-08 09:00:00",
+        when="2026-10-08 09:00:00",
+    )
+    append_trade(
+        book,
+        symbol="bu2612",
+        offset="平仓",
+        direction="多",
+        price=110,
+        volume=1,
+        multiplier=10,
+        bar_id="2026-10-08 15:00:00",
+        when="2026-10-08 15:00:00",
+    )
+    page = AccountsPage(AppContext(root=tmp_path, cfg=MIN_CFG))
+    panel = page.stats_panel
+    panel.set_book(book, MIN_CFG)
+    assert panel.stat_values["win"].text() == "100.00%"
+    assert panel.symbol_table.rowCount() == 1
+    assert panel.symbol_table.item(0, 0).text() == "bu2612"
+    assert panel.symbol_table.item(0, 4).text() == "+100.00"
+    assert panel.calendar_grid.count() >= 7
+    assert panel._tab_buttons["权益"].text() == "账户权益"
+    assert panel._equity_checks["权益"].text() == "账户权益"
+    panel._on_chart_mode("盈亏")
+    assert panel.chart._mode == "当日盈亏"
+    panel._on_trend_tab("收益率")
+    assert panel.chart._mode == "累计收益率"
+
+    panel._on_trend_tab("权益")
+    panel._equity_checks["市值权益"].setChecked(True)
+    assert panel._equity_checks["市值权益"].isChecked()
+    assert not panel._equity_checks["权益"].isChecked()
+    panel._equity_checks["资金使用率"].setChecked(True)
+    assert panel._equity_checks["市值权益"].isChecked()
+    assert panel._equity_checks["资金使用率"].isChecked()
+    panel._equity_checks["市值权益"].setChecked(False)
+    # 两个都不选时自动保留当前这个。
+    assert panel._equity_checks["市值权益"].isChecked()
+
+
+def test_ema_swing_panel_hides_legacy_param_keys(qapp) -> None:
+    """均线波段面板只显示两个中文框，旧兼容键隐藏但保存时不丢。"""
+    from PySide6.QtWidgets import QLabel
+
+    from src.qt_ui.models.param_form import ParamForm
+
+    legacy = {
+        "ema_fast": 60,
+        "ema_slow": 120,
+        "dir_ema_fast": 60,
+        "dir_ema_slow": 120,
+        "sig_ema_a": 5,
+        "sig_ema_b": 10,
+        "sig_ema_c": 20,
+    }
+    form = ParamForm()
+    form.load(
+        "ema_swing",
+        {
+            "ema_swing": {
+                **legacy,
+                "dir_ema_pair": "60/120",
+                "sig_ema_triple": "5/10/20",
+            }
+        },
+    )
+    labels = [item.text() for item in form.findChildren(QLabel)]
+    for key in legacy:
+        assert key.replace("_", " ") not in labels
+    assert "方向选择器（2根）" in labels
+    assert "信号发生器（3根）" in labels
+
+    values = form.values()
+    assert values["dir_ema_pair"] == "60/120"
+    assert values["sig_ema_triple"] == "5/10/20"
+    for key, expected in legacy.items():
+        assert values[key] == expected
+
+
+def test_ema_swing_ema_editors_are_free_numbers(qapp) -> None:
+    """方向/信号均线改成逐个数输入，保存时标签和旧键一起更新。"""
+    from PySide6.QtWidgets import QLabel
+
+    from src.qt_ui.models.param_form import ParamForm
+
+    form = ParamForm()
+    form.load(
+        "ema_swing",
+        {"ema_swing": {"dir_ema_pair": "60/120", "sig_ema_triple": "5/10/30"}},
+    )
+    form._ema_editors["dir_ema_pair"]._spins[0].setValue(21)
+    form._ema_editors["dir_ema_pair"]._spins[1].setValue(122)
+    for spin, value in zip(form._ema_editors["sig_ema_triple"]._spins, (8, 21, 55)):
+        spin.setValue(value)
+    values = form.values()
+    assert values["dir_ema_pair"] == "21/122"
+    assert (values["dir_ema_fast"], values["dir_ema_slow"]) == (21, 122)
+    assert (values["ema_fast"], values["ema_slow"]) == (21, 122)
+    assert values["sig_ema_triple"] == "8/21/55"
+    assert (values["sig_ema_a"], values["sig_ema_b"], values["sig_ema_c"]) == (8, 21, 55)
+    # 开关跟参数同一行，不再单独占一行。
+    assert "use_dir_filter" not in form._widgets
+    assert "use_sig_filter" not in form._widgets
+    assert "logical_exit_boundary" not in form._widgets
+    assert "use_sar" not in form._widgets
+    # 收盘清仓只在「交易配置」总开关 / 策略腿「清仓」字段里调，参数面板不再重复。
+    assert ("flatten_at_close",) not in form._widgets
+    # SAR 确认单独一行，不和加速因子混在一起。
+    labels = [item.text() for item in form.findChildren(QLabel)]
+    assert "启用SAR确认" in labels
+    assert "use_sar" in form._flag_boxes
+    assert "exit_on_sar" in form._flag_boxes
+    assert form.values()["use_dir_filter"] is True
+    form._flag_boxes["use_dir_filter"].setChecked(False)
+    form._flag_boxes["exit_on_sig"].setChecked(False)
+    form._flag_boxes["logical_exit_boundary"].setChecked(True)
+    values = form.values()
+    assert values["use_dir_filter"] is False
+    assert values["exit_on_sig"] is False
+    assert values["logical_exit_boundary"] is True
+
+
+def test_combo_entry_slip_limits_keep_zero_and_round_trip() -> None:
+    """开仓滑点上限进组合默认：0 表示关闭，不能被当成缺省值兜底掉。"""
+    from src.qt_ui.models.config_model import apply_combo, read_combo
+
+    values = read_combo(
+        {"trade": {"max_entry_slip_atr": 0, "max_entry_slip_points": 3.0}}
+    )
+    assert values["max_entry_slip_atr"] == 0.0
+    assert values["max_entry_slip_points"] == 3.0
+
+    out: dict = {}
+    apply_combo(out, values)
+    assert out["trade"]["max_entry_slip_atr"] == 0.0
+    assert out["trade"]["max_entry_slip_points"] == 3.0
+
+
+def test_cross_page_dates_are_pickers(qapp, tmp_path) -> None:
+    """交叉测试页的起止日期用日历选择器；只有「自定义」时可用。"""
+    from PySide6.QtWidgets import QDateEdit
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.research_cross_page import CrossTestPage
+
+    page = CrossTestPage(AppContext(root=tmp_path))
+    page.on_show()
+    assert isinstance(page.date_start, QDateEdit)
+    assert isinstance(page.date_end, QDateEdit)
+    assert page.date_start.calendarPopup()
+    # 日期框始终可点；改日期会自动切到「自定义」，不再被预设禁用。
+    assert page.date_start.isEnabled()
+    assert page.date_range.currentText() == "全部可用"
+    page.date_start.setDate(page.date_start.date().addDays(-1))
+    assert page.date_range.currentText() == "自定义"
+    start, end = page._date_range()
+    assert len(start) == 10 and len(end) == 10
+
+
+def test_backtest_panel_keeps_old_page_features(qapp, tmp_path) -> None:
+    """旧版回测页的条件、成交模拟、开仓限制、评估与辅助按钮都要在新版保留。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.backtest_page import BacktestPanel
+
+    panel = BacktestPanel(AppContext(root=tmp_path))
+    panel.on_show()
+    for name in (
+        "source",
+        "include_night",
+        "flatten",
+        "rollover",
+        "chain",
+        "fill_next_open",
+        "mirror",
+        "slippage",
+        "limits_on",
+        "capital",
+        "risk_pct",
+        "margin_usage",
+        "ev_enabled",
+        "ev_pf",
+        "table_btn",
+        "output",
+    ):
+        assert hasattr(panel, name), f"缺少旧版控件 {name}"
+    assert panel.range.count() == 5
+
+
+def test_optimize_panel_receives_period_night_from_backtest(qapp, tmp_path, monkeypatch) -> None:
+    """旧版优化页的信号周期/止损周期/含当晚夜盘要能从历史回测页同步过来。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.models.catalog import read_period
+    from src.qt_ui.pages.backtest_page import BacktestPanel
+    from src.qt_ui.pages.research_page import OptimizePanel
+
+    ctx = AppContext(root=tmp_path)
+    back = BacktestPanel(ctx)
+    back.on_show()
+    back.symbol.setCurrentText("fu2701")
+    back.timeframe.setCurrentText("30分")
+    back.trail.setCurrentText("15分")
+    back.include_night.setChecked(True)
+    monkeypatch.setattr("src.qt_ui.pages.backtest_page.info", lambda *a, **k: None)
+    back._sync_to_optimize()
+    assert "30" in str(ctx.research_prefill["timeframe"])
+    assert "15" in str(ctx.research_prefill["trail"])
+    assert ctx.research_prefill["night"] is True
+
+    opt = OptimizePanel(ctx)
+    opt.on_show()
+    assert read_period(opt.timeframe) == "30"
+    assert read_period(opt.trail) == "15"
+    assert opt.include_night.isChecked()
+    assert not ctx.research_prefill
+
+
+def test_extend_end_for_night_pushes_end_to_next_trading_day(qapp, tmp_path) -> None:
+    """含当晚夜盘：结束日只到 20:59，夜盘算下一交易日，所以往后推一格。"""
+    from src.qt_ui.pages.backtest_page import extend_end_for_night
+
+    cfg = {"_project_root": str(tmp_path), "schedule": {}}
+    assert extend_end_for_night("2026-12-01", cfg) == "2026-12-02"
+
+
+def test_context_desk_session_guard(qapp, tmp_path) -> None:
+    """交易台自己登着柜台时启动常驻会开第二条连接；接管常驻不算。"""
+    from types import SimpleNamespace
+
+    from src.qt_ui.context import AppContext
+
+    context = AppContext(root=tmp_path, cfg=MIN_CFG)
+    assert context.desk_login_block_reason() == ""
+
+    context.desk_session = SimpleNamespace(
+        settings=SimpleNamespace(user_id="20318052"),
+        gateway=SimpleNamespace(session=SimpleNamespace(phase="idle", ready=False)),
+    )
+    assert context.desk_login_block_reason() == ""
+
+    context.desk_session = SimpleNamespace(
+        settings=SimpleNamespace(user_id="20318052"),
+        gateway=SimpleNamespace(session=SimpleNamespace(phase="ready", ready=True)),
+    )
+    reason = context.desk_login_block_reason()
+    assert "20318052" in reason
+    assert "踢" in reason
+
+    released: list[int] = []
+    context.desk_session_closer = lambda: released.append(1)
+    assert context.release_desk_session() == ""
+    assert released == [1]
+    assert context.desk_session is None
+
+    context.desk_session = SimpleNamespace(
+        settings=SimpleNamespace(user_id="20318052"),
+        gateway=SimpleNamespace(session=SimpleNamespace(phase="ready", ready=True)),
+    )
+    context.desk_session_closer = lambda: "还在等柜台回应"
+    assert "等" in context.release_desk_session()
+    assert context.desk_session is not None
+
+
+def test_release_desk_session_falls_back_to_shutdown(qapp, tmp_path) -> None:
+    """没有页面注册 closer 时也要能断开，不能带着第二天连接启动常驻。"""
+    from types import SimpleNamespace
+
+    from src.qt_ui.context import AppContext
+
+    context = AppContext(root=tmp_path, cfg=MIN_CFG)
+    closed: list[int] = []
+    context.desk_session = SimpleNamespace(shutdown=lambda: closed.append(1))
+    context.release_desk_session()
+    assert closed == [1]
+    assert context.desk_session is None
+
+
+def test_desk_page_busy_keeps_session_for_resident(qapp, tmp_path) -> None:
+    """后台还在等柜台回报时不能强关连接（同旧版），此时运行页应放弃启动。"""
+    from types import SimpleNamespace
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.desk_page import DeskPage
+
+    context = AppContext(root=tmp_path, cfg=MIN_CFG)
+    desk = DeskPage(context)
+    closed: list[int] = []
+    trader = SimpleNamespace(shutdown=lambda: closed.append(1))
+    desk.trader = trader
+
+    desk._busy = True
+    reason = context.desk_login_block_reason()
+    assert reason == ""  # 没真登进柜台，只是页面忙
+    assert "等" in desk._drop_session()
+    assert desk.trader is trader
+
+    desk._busy = False
+    assert desk._drop_session() == ""
+    assert closed == [1]
+    assert desk.trader is None
+
+
+def test_desk_page_registers_desk_session_closer(qapp, tmp_path) -> None:
+    """运行页通过 AppContext 让交易台断开，而不是直接碰页面控件。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.desk_page import DeskPage
+
+    context = AppContext(root=tmp_path, cfg=MIN_CFG)
+    desk = DeskPage(context)
+    assert context.desk_session_closer == desk._drop_session
+
+
+def test_run_page_blocks_double_login_when_desk_logged_in(qapp, tmp_path, monkeypatch) -> None:
+    """交易台登着时手动启动先确认断开；定时启动不弹窗，直接放弃。"""
+    import copy
+    from types import SimpleNamespace
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.run_page import RunPage
+
+    context = AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG))
+    context.desk_session = SimpleNamespace(
+        settings=SimpleNamespace(user_id="20318052"),
+        gateway=SimpleNamespace(session=SimpleNamespace(phase="ready", ready=True)),
+    )
+    page = RunPage(context)
+
+    started: list[dict] = []
+    released: list[int] = []
+    monkeypatch.setattr(context, "start_bot", lambda cfg, **kwargs: started.append(cfg))
+    monkeypatch.setattr(context, "release_desk_session", lambda: released.append(1))
+    monkeypatch.setattr("src.qt_ui.pages.run_page.warn", lambda *args, **kwargs: None)
+
+    monkeypatch.setattr("src.qt_ui.pages.run_page.confirm", lambda *args, **kwargs: False)
+    page.start()
+    assert started == []
+    assert released == []
+
+    monkeypatch.setattr("src.qt_ui.pages.run_page.confirm", lambda *args, **kwargs: True)
+    page.start()
+    assert released == [1]
+    assert started
+
+    started.clear()
+    released.clear()
+    monkeypatch.setattr(
+        "src.qt_ui.pages.run_page.confirm",
+        lambda *args, **kwargs: pytest.fail("定时启动不应弹窗"),
+    )
+    context.desk_session = SimpleNamespace(
+        settings=SimpleNamespace(user_id="20318052"),
+        gateway=SimpleNamespace(session=SimpleNamespace(phase="ready", ready=True)),
+    )
+    page.start(auto=True)
+    assert started == []
+    assert released == []
+

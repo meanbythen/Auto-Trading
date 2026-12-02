@@ -24,8 +24,8 @@ from .types import (
     PositionState,
     StrategyAction,
     StrategyDecision,
-    config_flag,
     entry_touched,
+    flatten_at_close_from_cfg,
     forming_price_range,
     stop_mode_from_cfg,
     stop_triggered,
@@ -72,14 +72,9 @@ class TrendStrategyBase(StrategyBase):
 
         live = self.symbols[0] if self.symbols else ""
         self.flatten_times = flatten_clocks_for_symbol(cfg, live)
-        # 布林 / SAR / 多因子 / 凯利 / 以损定开：收盘清仓听交易配置总开关。
-        # 总开关写过就用总开关；没写过才看自己那一节（旧 yaml）。
-        if "flatten_at_close" in st:
-            self.flatten_at_close = config_flag(st.get("flatten_at_close"), default=True)
-        else:
-            self.flatten_at_close = config_flag(
-                self.box.get("flatten_at_close", False), default=False
-            )
+        # 布林 / SAR / 多因子 / 凯利 / 以损定开：收盘清仓听交易配置总开关；
+        # 腿里显式选过「到点平仓 / 隔夜」时按腿走。
+        self.flatten_at_close = flatten_at_close_from_cfg(cfg, self.box, default=False)
         self.entry_sessions = session_tuples(cfg, live)
         self.session_scope = scope_from_cfg(cfg)
 

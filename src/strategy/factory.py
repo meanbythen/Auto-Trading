@@ -175,7 +175,7 @@ _ENGINE_ALIASES = {
     "macd_swing": "ema_swing",
 }
 
-# 对外公开的别名表：界面、回测、复盘、审计统一从这里取，不再各写一份。
+# 对外公开的别名表：界面、回测、复盘、交叉测试统一从这里取，不再各写一份。
 ENGINE_ALIASES: dict[str, str] = dict(_ENGINE_ALIASES)
 
 # 已删除的引擎名：配置里读到这些要明确提示并回退，不能静默当成别的策略。
@@ -225,9 +225,9 @@ CROSS_TEST_ENGINE_ORDER: list[str] = [
 # 配置页能选，但交叉测试不测：参数格子太大，一轮组合会爆。
 CROSS_TEST_SKIP_ENGINES: frozenset[str] = frozenset({"liq_stop", "kelly_break"})
 
-# 每个引擎盘前审计时该套哪种公共行情过滤。None = 不接公共过滤器。
+# 每个引擎在交叉测试里补「当下行情」时该套哪种公共行情过滤。None = 不接公共过滤器。
 # 和引擎名、中文名放在同一处，新增策略只改这个文件。
-ENGINE_AUDIT_MODES: dict[str, MarketFilterMode | None] = {
+ENGINE_MARKET_FILTER_MODES: dict[str, MarketFilterMode | None] = {
     "daily_body": "range",
     "trend_follow": "trend",
     "supertrend": "trend",
@@ -295,7 +295,7 @@ REGISTRY: dict[str, StrategyFactory] = {
     "option_hedge": OptionHedgeStrategy,
 }
 
-# 只含正式引擎名（不含别名），顺序与注册表一致。审计/复盘按这个顺序列策略。
+# 只含正式引擎名（不含别名），顺序与注册表一致。界面/复盘/交叉测试按这个顺序列策略。
 PRIMARY_ENGINES: list[str] = [name for name in REGISTRY if name not in _ENGINE_ALIASES]
 
 
@@ -569,7 +569,7 @@ def engine_label(name: Any, *, short: bool = False) -> str:
 
 
 def engine_label_map(*, short: bool = False) -> dict[str, str]:
-    """中文名表：正式名和别名都指向同一个中文名。界面、复盘、审计共用这一份。"""
+    """中文名表：正式名和别名都指向同一个中文名。界面、复盘、交叉测试共用这一份。"""
     table = ENGINE_SHORT_LABELS if short else ENGINE_LABELS
     labels = dict(table)
     for alias, target in _ENGINE_ALIASES.items():

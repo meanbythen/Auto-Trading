@@ -79,7 +79,6 @@ def test_session_skip_logged_once_per_pause(tmp_path, monkeypatch) -> None:
     from loguru import logger
 
     bot = TradingBot(_cfg(tmp_path))
-    monkeypatch.setattr(bot, "_maybe_run_session_audit", lambda: None)
     monkeypatch.setattr(bot, "_scan_session_active", lambda: False)
     messages: list[str] = []
     sink = logger.add(lambda m: messages.append(m.record["message"]), level="INFO")
@@ -98,7 +97,6 @@ def test_session_skip_resets_after_reentering_session(tmp_path, monkeypatch) -> 
     from loguru import logger
 
     bot = TradingBot(_cfg(tmp_path))
-    monkeypatch.setattr(bot, "_maybe_run_session_audit", lambda: None)
     messages: list[str] = []
     sink = logger.add(lambda m: messages.append(m.record["message"]), level="INFO")
     try:

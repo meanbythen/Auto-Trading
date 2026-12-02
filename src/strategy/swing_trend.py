@@ -32,7 +32,7 @@ from .types import (
     PositionState,
     StrategyAction,
     StrategyDecision,
-    config_flag,
+    flatten_at_close_from_cfg,
     stop_mode_from_cfg,
     stop_triggered,
 )
@@ -171,8 +171,10 @@ class SwingTrendStrategy(StrategyBase):
 
         live = self.symbols[0] if self.symbols else ""
         self.flatten_times = flatten_clocks_for_symbol(cfg, live)
-        # 长线默认不听收盘清仓总开关；本小节单独控制。
-        self.flatten_at_close = config_flag(box.get("flatten_at_close", False), default=False)
+        # 长线默认不听收盘清仓总开关；腿里显式选过「到点平仓」时按腿走。
+        self.flatten_at_close = flatten_at_close_from_cfg(
+            cfg, box, default=False, follow_global=False
+        )
         # 长线自己的趋势过滤：大周期没趋势时加减仓没意义。
         self.market_filter = MarketFilter(trend_params_for_section(cfg, "swing_trend"))
         self.entry_sessions = session_tuples(cfg, live)

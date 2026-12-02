@@ -645,6 +645,9 @@ def _fill_backtest_row(result: Any, row: dict[str, Any]) -> None:
     row["losses"] = int(getattr(perf, "losses", 0) or 0)
     _exp = getattr(perf, "expectancy", None)
     row["expectancy"] = 0.0 if _exp is None else float(_exp)
+    row["avg_r"] = float(summary.get("avg_r") or 0.0)
+    row["total_r"] = float(summary.get("total_r") or 0.0)
+    row["avg_hold_min"] = float(summary.get("avg_hold_min") or 0.0)
     row["max_drawdown"] = float(summary["max_drawdown"])
     row["net_pnl"] = float(summary["net_pnl"])
     row["score"] = float(getattr(perf, "score", 0.0) or 0.0)
@@ -1008,7 +1011,7 @@ def screen_cross(
         fallback = str(spec.get("timeframe") or "5")
         period_codes = normalize_cross_periods([fallback]) or ["5"]
     # 每个品种只拉一次最新 K 线，给「当下行情」列用；和回测那份数据分开取，避免把回测末日当成现在。
-    from src.strategy.session_audit import make_bars_provider
+    from src.data.kline import make_bars_provider
 
     bars_fn = make_bars_provider(cfg)
     rows: list[dict[str, Any]] = []
@@ -1212,6 +1215,9 @@ def _empty_cross_row(code: str, product: str, label: str, engine: str, period: s
         "win_rate": 0.0,
         "profit_factor": 0.0,
         "payoff": 0.0,
+        "avg_r": 0.0,
+        "total_r": 0.0,
+        "avg_hold_min": 0.0,
         "expectancy": 0.0,
         "max_drawdown": 0.0,
         "net_pnl": 0.0,
@@ -1509,7 +1515,7 @@ def screen_cross_parallel(
 
     ordered = [rows[index] for index in sorted(rows)]
     # 回测在子进程，当下行情在主进程统一补：只登录一次、每个品种周期只拉一遍。
-    from src.strategy.session_audit import make_bars_provider
+    from src.data.kline import make_bars_provider
 
     bars_fn = make_bars_provider(cfg)
     for row in ordered:
@@ -1561,7 +1567,7 @@ def _market_snapshot(
     """
     交叉测试附带的「当下行情」：用这套引擎的过滤模式给现在这一刻打分。
 
-    口径和盘前审计一致；行情过滤开关关着也照算，分数只作参考，不影响回测成绩。
+    口径和实盘行情过滤一致；行情过滤开关关着也照算，分数只作参考，不影响回测成绩。
     """
     from dataclasses import replace
 
@@ -1574,9 +1580,10 @@ def _market_snapshot(
         score_market_state,
         trend_params_for_section,
     )
-    from src.strategy.session_audit import CTA_OWN_FILTER, ENGINE_AUDIT_MODES
+    from src.strategy.factory import ENGINE_MARKET_FILTER_MODES
+    from src.strategy.cta_filter import CTA_OWN_FILTER
 
-    mode = ENGINE_AUDIT_MODES.get(engine)
+    mode = ENGINE_MARKET_FILTER_MODES.get(engine)
     if mode is None:
         return {"market_score": None, "market_ok": None, "market_note": "未接入行情过滤"}
 
@@ -1752,6 +1759,9 @@ def list_rows(result: dict[str, Any]) -> list[dict[str, str]]:
                 "win_rate": "—",
                 "profit_factor": "—",
                 "payoff": "—",
+                "avg_r": "—",
+                "total_r": "—",
+                "avg_hold": "—",
                 "expectancy": "—",
                 "max_drawdown": "—",
                 "calmar": "—",
@@ -1924,6 +1934,9 @@ def _display_row(
         "win_rate": _pct(source.get("win_rate")),
         "profit_factor": _num(source.get("profit_factor")),
         "payoff": _payoff_text(source.get("payoff")),
+        "avg_r": _r_text(source.get("avg_r")),
+        "total_r": _r_text(source.get("total_r")),
+        "avg_hold": _hold_text(source.get("avg_hold_min")),
         "expectancy": _expectancy_text(source),
         "max_drawdown": _money(source.get("max_drawdown")),
         "calmar": _calmar_text(source.get("calmar")),
@@ -2216,7 +2229,7 @@ def format_report(result: dict[str, Any]) -> str:
     """把结果表收成一段文字，写入优选记录，方便以后打开还能对上同一张表。"""
     lines = [board_summary(result), ""]
     lines.append(
-        "品种 | 策略 | 胜率 | 盈利因子 | 盈亏比 | 收益期望 | 最大回撤 | 净盈亏 | 盈利覆盖 | 收益率 | 交易频率 | 笔数 | "
+        "品种 | 策略 | 胜率 | 盈利因子 | 盈亏比 | 平均R | 累计R | 平均持仓 | 收益期望 | 最大回撤 | 净盈亏 | 盈利覆盖 | 收益率 | 交易频率 | 笔数 | "
         "每笔收益 | 实际测试时段 | 开始时间 | 结束时间 | 天数 | 日均 | K线根数 | 得分 | 流动性 | 结果"
     )
     for row in list_rows(result):
@@ -2228,6 +2241,9 @@ def format_report(result: dict[str, Any]) -> str:
                     row["win_rate"],
                     row["profit_factor"],
                     row.get("payoff") or "—",
+                    row.get("avg_r") or "—",
+                    row.get("total_r") or "—",
+                    row.get("avg_hold") or "—",
                     row.get("expectancy") or "—",
                     row["max_drawdown"],
                     row["net_pnl"],
@@ -2281,6 +2297,28 @@ def _payoff_text(value: Any) -> str:
     if number <= 1e-9:
         return "—"
     return f"{number:.2f}"
+
+
+def _r_text(value: Any) -> str:
+    """R 倍数：平均R/累计R。带正负号，没有成交时横杠。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    return f"{number:+.2f}"
+
+
+def _hold_text(value: Any) -> str:
+    """平均持仓：不足 2 小时写分钟，长一点写小时。"""
+    try:
+        minutes = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    if minutes <= 0:
+        return "—"
+    if minutes >= 120:
+        return f"{minutes / 60:.1f}时"
+    return f"{minutes:.0f}分"
 
 
 def _expectancy_text(source: dict[str, Any]) -> str:

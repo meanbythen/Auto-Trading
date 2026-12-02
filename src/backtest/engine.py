@@ -223,6 +223,11 @@ def _make_trade_record(
 ) -> TradeRecord:
     """记一笔已平仓交易；多因子会附上四因子得分和分摊盈亏。"""
     extra = factor_fields_for_trade(open_meta, pnl)
+    try:
+        risk_per_lot = float(open_meta.get("risk_per_lot") or 0.0)
+    except (TypeError, ValueError):
+        risk_per_lot = 0.0
+    risk = risk_per_lot * float(volume) if risk_per_lot > 0 and volume > 0 else None
     return TradeRecord(
         symbol=symbol,
         side=side,
@@ -237,6 +242,7 @@ def _make_trade_record(
         commission=commission,
         multiplier=float(multiplier or 0.0) or None,
         adx_at_entry=adx_at_entry,
+        risk=risk,
         **extra,
     )
 
@@ -1402,6 +1408,7 @@ def _open_position(run: _BacktestRun, ctx: _BarContext) -> bool | None:
             "reason": decision.reason,
             "open_fee": open_fee,
             "open_volume": open_vol,
+            "risk_per_lot": abs(float(entry) - float(stop)) * float(mult) if float(stop or 0) > 0 else 0.0,
             "lots": [
                 {
                     "time": _ts_to_dt(entry_ts).isoformat(timespec="seconds"),

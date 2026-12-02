@@ -1,0 +1,1044 @@
+"""历史回测页：条件、成交模拟、开仓限制、策略评估与结果。"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+from loguru import logger
+from PySide6.QtCore import QDate
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDateEdit,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from src.qt_ui.context import AppContext
+from src.qt_ui.models.catalog import engine_choices, period_combo, read_period
+from src.qt_ui.widgets.card import Card
+from src.qt_ui.widgets.dialogs import confirm, error, info, warn
+
+
+def symbols_from_cfg(cfg: dict[str, Any]) -> list[str]:
+    strategy = cfg.get("strategy") or {}
+    legs = strategy.get("legs") or []
+    symbols = [str(item.get("symbol") or "") for item in legs if isinstance(item, dict)]
+    symbols = [item for item in symbols if item]
+    return symbols or [str(item) for item in (strategy.get("symbols") or [])]
+
+
+def date_edit(default: QDate) -> QDateEdit:
+    """回测/优化用日期选择器：点日历选，不允许选到未来。"""
+    edit = QDateEdit()
+    edit.setCalendarPopup(True)
+    edit.setDisplayFormat("yyyy-MM-dd")
+    edit.setMinimumDate(QDate(1900, 1, 1))
+    edit.setMaximumDate(QDate.currentDate())
+    edit.setDate(default)
+    return edit
+
+
+def date_text(edit: QDateEdit) -> str:
+    return edit.date().toString("yyyy-MM-dd")
+
+
+def extend_end_for_night(end: str, cfg: dict[str, Any]) -> str:
+    """勾了「含当晚夜盘」：结束日只算到 20:59，当晚 21:00 起的夜盘属于下一交易日。"""
+    from src.utils.holidays import calendar_from_config
+    from src.utils.trading_day import next_trading_day
+
+    try:
+        calendar = calendar_from_config(cfg, cfg.get("_project_root"))
+        return next_trading_day(end, calendar=calendar).isoformat()
+    except Exception as exc:  # noqa: BLE001 - 日历异常时保持原结束日，不拦回测
+        logger.warning("含当晚夜盘推算失败，沿用原结束日 {}: {}", end, exc)
+        return end
+
+
+# 这些策略除了总开关，自己那一节也要跟着收盘清仓，避免仍到点强平。
+FLATTEN_NESTED_SECTIONS = {
+    "multi_factor": "multi_factor",
+    "multi": "multi_factor",
+    "cta": "multi_factor",
+    "bollinger": "bollinger",
+    "boll": "bollinger",
+    "sar_trend": "sar_trend",
+    "sar": "sar_trend",
+    "parabolic_sar": "sar_trend",
+}
+
+
+def apply_run_switches(
+    cfg: dict[str, Any],
+    *,
+    flatten_at_close: bool,
+    chain_capital: bool = False,
+    fill_on_next_open: bool = True,
+    mirror_live_gates: bool = False,
+    slippage_ticks: float = 1.0,
+) -> None:
+    """收盘清仓、真实账户口径与成交模拟只写进本次回测/优化副本，不改交易配置。"""
+    strategy = cfg.setdefault("strategy", {})
+    strategy["flatten_at_close"] = flatten_at_close
+    section = FLATTEN_NESTED_SECTIONS.get(str(strategy.get("engine") or ""))
+    if section:
+        box = strategy.setdefault(section, {})
+        if isinstance(box, dict):
+            box["flatten_at_close"] = flatten_at_close
+    backtest = cfg.setdefault("backtest", {})
+    backtest["chain_capital"] = chain_capital
+    backtest["fill_on_next_open"] = fill_on_next_open
+    backtest["mirror_live_gates"] = mirror_live_gates
+    backtest["slippage_ticks"] = float(slippage_ticks)
+
+
+
+class BacktestPanel(QWidget):
+    """单品种/换月历史回测，条件与结果对齐旧版历史回测页。"""
+
+    def __init__(self, context: AppContext, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.context = context
+        self._running = False
+        self._table_busy = False
+        self._loaded = False
+        self._build_ui()
+        self.context.bridge.task_done.connect(self._on_task_done)
+
+    # ---------- 界面 ----------
+    def _build_ui(self) -> None:
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(10)
+
+        left = QScrollArea()
+        left.setWidgetResizable(True)
+        left.setFrameShape(QFrame.NoFrame)
+        left.setMinimumWidth(450)
+        left.setMaximumWidth(560)
+        left_content = QWidget()
+        left_box = QVBoxLayout(left_content)
+        left_box.setContentsMargins(0, 0, 8, 0)
+        left_box.setSpacing(10)
+        left_box.addWidget(self._build_condition_card())
+        left_box.addWidget(self._build_table_card())
+        left_box.addWidget(self._build_fill_card())
+        left_box.addWidget(self._build_limits_card())
+        left_box.addWidget(self._build_eval_card())
+        left_box.addWidget(self._build_actions())
+        left_box.addStretch(1)
+        left.setWidget(left_content)
+        root.addWidget(left, 2)
+
+        result_card = Card("历史回测结果", "最近一次报告保存在 data/backtest_last.json")
+        self.output = QPlainTextEdit()
+        self.output.setReadOnly(True)
+        self.output.setPlaceholderText("点「开始历史回测」后在这里显示绩效、评估与成交明细")
+        result_card.body().addWidget(self.output, 1)
+        root.addWidget(result_card, 3)
+
+    def _build_condition_card(self) -> Card:
+        card = Card("回测条件", "按策略腿参数跑；没匹配到腿时用组合默认模板")
+        form = _form()
+        self.engine = QComboBox()
+        for label, code in engine_choices():
+            self.engine.addItem(label, code)
+        form.add("策略引擎", self.engine)
+
+        self.source = QComboBox()
+        from src.data.quote_check import BACKTEST_SOURCE_LABELS
+
+        self.source.addItems(list(BACKTEST_SOURCE_LABELS))
+        self.source.currentTextChanged.connect(self._refresh_source_hint)
+        form.add("行情数据源", self.source)
+        self.source_hint = QLabel("")
+        self.source_hint.setObjectName("CardNote")
+        self.source_hint.setWordWrap(True)
+        form.add_full(self.source_hint)
+
+        self.symbol = QComboBox()
+        self.symbol.setEditable(True)
+        form.add("回测品种", self.symbol)
+
+        self.timeframe = period_combo("15")
+        form.add("信号周期", self.timeframe)
+        self.trail = period_combo("15")
+        form.add("止损周期", self.trail)
+
+        self.range = QComboBox()
+        self.range.addItems(["全部可用", "最近3天", "最近7天", "最近14天", "自定义"])
+        form.add("时间段", self.range)
+
+        today = QDate.currentDate()
+        self.start = date_edit(QDate(today.year(), 1, 1))
+        form.add("开始日期", self.start)
+        self.end = date_edit(today)
+        form.add("结束日期", self.end)
+
+        self.include_night = QCheckBox("含当晚夜盘（结束日推到下一交易日）")
+        form.add("夜盘", self.include_night)
+        self.flatten = QCheckBox("到点强平，仓不留过收盘")
+        form.add("收盘清仓", self.flatten)
+        self.rollover = QCheckBox("按主力合约换月连续回测")
+        form.add("主力换月", self.rollover)
+        self.chain = QCheckBox("手数跟着账户剩余权益走")
+        form.add("真实账户口径", self.chain)
+        card.body().addWidget(form)
+        return card
+
+    def _build_table_card(self) -> Card:
+        card = Card("主力合约表", "按「主力时段」分段回测时用它决定换月日")
+        row = QHBoxLayout()
+        self.table_btn = QPushButton("更新主力合约表")
+        self.table_btn.clicked.connect(self._update_main_table)
+        row.addWidget(self.table_btn)
+        self.table_open_btn = QPushButton("打开表格")
+        self.table_open_btn.setObjectName("Ghost")
+        self.table_open_btn.clicked.connect(self._open_main_table)
+        row.addWidget(self.table_open_btn)
+        row.addStretch(1)
+        card.body().addLayout(row)
+        self.table_state = QLabel("")
+        self.table_state.setObjectName("CardNote")
+        card.body().addWidget(self.table_state)
+        return card
+
+    def _build_fill_card(self) -> Card:
+        card = Card("成交模拟", "只影响这一次回测副本，不改磁盘配置")
+        form = _form()
+        self.fill_next_open = QCheckBox("信号那根收盘确认，下一根开盘价成交")
+        form.add("下一根开盘", self.fill_next_open)
+        self.mirror = QCheckBox("过期K、追价过大的根放弃开仓")
+        form.add("实盘镜像闸门", self.mirror)
+        self.slippage = QDoubleSpinBox()
+        self.slippage.setRange(0.0, 50.0)
+        self.slippage.setDecimals(1)
+        self.slippage.setSingleStep(0.5)
+        self.slippage.setSuffix(" 跳")
+        form.add("滑点", self.slippage)
+        card.body().addWidget(form)
+        row = QHBoxLayout()
+        hint_btn = QPushButton("用实盘滑点建议填入")
+        hint_btn.setObjectName("Ghost")
+        hint_btn.clicked.connect(self._apply_slippage_hint)
+        row.addWidget(hint_btn)
+        row.addStretch(1)
+        card.body().addLayout(row)
+        note = QLabel("从成交滑点记录算出建议跳数，点一下才填入，不会自动改配置。没有真实成交时不要用。")
+        note.setObjectName("CardNote")
+        note.setWordWrap(True)
+        card.body().addWidget(note)
+        return card
+
+    def _build_limits_card(self) -> Card:
+        card = Card("开仓和止损限制", "账户权益可改，只影响回测；关掉「启用限制」后固定 1 手")
+        form = _form()
+        self.limits_on = QCheckBox("启用开仓限制")
+        form.add("启用限制", self.limits_on)
+        self.sizing = QComboBox()
+        self.sizing.addItem("按风险比例", "risk_pct")
+        self.sizing.addItem("固定手数", "fixed")
+        self.sizing.setEnabled(False)
+        form.add("仓位模式", self.sizing)
+        self.capital = QDoubleSpinBox()
+        self.capital.setRange(0.0, 1e9)
+        self.capital.setDecimals(0)
+        self.capital.setGroupSeparatorShown(True)
+        form.add("账户权益(元)", self.capital)
+        self.risk_pct = _spin(form, "每笔风险%", 0.0, 100.0, 2)
+        self.margin_usage = _spin(form, "仓位上限%", 0.0, 100.0, 1)
+        self.volume_ro = _int_spin(form, "固定手数", 1, 1000)
+        self.min_volume = _int_spin(form, "最少手数", 1, 1000)
+        self.max_loss = _spin(form, "日最大亏损(元)", 0.0, 1e9, 0)
+        self.interval = _int_spin(form, "开盘最小间隔秒", 0, 3600)
+        self.max_orders = _int_spin(form, "每天最多开仓", 1, 1000)
+        card.body().addWidget(form)
+        row = QHBoxLayout()
+        copy_btn = QPushButton("按配置页重新填入")
+        copy_btn.setObjectName("Ghost")
+        copy_btn.clicked.connect(self._copy_from_config)
+        row.addWidget(copy_btn)
+        write_btn = QPushButton("把本页参数写入配置页")
+        write_btn.setObjectName("Ghost")
+        write_btn.clicked.connect(self._write_to_config)
+        row.addWidget(write_btn)
+        row.addStretch(1)
+        card.body().addLayout(row)
+        return card
+
+    def _build_eval_card(self) -> Card:
+        card = Card("策略评估", "阈值默认来自 docs/策略评估标准/评估指标.md")
+        form = _form()
+        self.ev_enabled = QCheckBox("回测完成后给通过/观察/淘汰结论")
+        form.add("启用评估", self.ev_enabled)
+        self.ev_stress = QCheckBox("再跑滑点 +1 跳与参数扰动 10%")
+        form.add("压力测试", self.ev_stress)
+        self.ev_gate = QCheckBox("优化碰到红线时不写入参数")
+        form.add("优化闸门", self.ev_gate)
+
+        self.ev_pf = _spin(form, "最低盈利因子", 0.0, 10.0, 2)
+        self.ev_r = _spin(form, "最低收益期望", -1.0, 5.0, 3)
+        self.ev_calmar = _spin(form, "最低卡尔玛", 0.0, 20.0, 2)
+        self.ev_dd = _spin(form, "最大回撤(小数)", 0.0, 1.0, 3)
+        self.ev_trades = _int_spin(form, "样本参考线(笔)", 0, 100000)
+        self.ev_observe = _int_spin(form, "样本观察线(笔)", 0, 100000)
+        self.ev_streak = _int_spin(form, "最大连亏(笔)", 0, 1000)
+        card.body().addWidget(form)
+        return card
+
+    def _build_actions(self) -> QWidget:
+        box = QWidget()
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        self.run_btn = QPushButton("开始历史回测")
+        self.run_btn.setObjectName("Primary")
+        self.run_btn.clicked.connect(self.run)
+        layout.addWidget(self.run_btn)
+        self.status = QLabel("")
+        self.status.setObjectName("CardNote")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+        row1 = QHBoxLayout()
+        for text, slot in (
+            ("1 分钟复核", self._minute_review),
+            ("滑点灵敏度", self._slippage_scan),
+            ("导出本次历史回测", self._export_backtest),
+        ):
+            btn = QPushButton(text)
+            btn.setObjectName("Ghost")
+            btn.clicked.connect(slot)
+            row1.addWidget(btn)
+        layout.addLayout(row1)
+        row2 = QHBoxLayout()
+        for text, slot in (
+            ("画出因子衰减图", self._factor_decay),
+            ("把条件同步到「策略优化」页", self._sync_to_optimize),
+        ):
+            btn = QPushButton(text)
+            btn.setObjectName("Ghost")
+            btn.clicked.connect(slot)
+            row2.addWidget(btn)
+        layout.addLayout(row2)
+        return box
+
+    # ---------- 数据 ----------
+    def on_show(self) -> None:
+        self._refresh_symbols()
+        self._refresh_table_state()
+        if not self._loaded:
+            self._load_from_cfg()
+            self._loaded = True
+
+    def _refresh_symbols(self) -> None:
+        symbols = symbols_from_cfg(self.context.cfg)
+        current = self.symbol.currentText().strip()
+        self.symbol.clear()
+        self.symbol.addItems(symbols)
+        if current:
+            self.symbol.setCurrentText(current)
+        elif symbols:
+            self.symbol.setCurrentIndex(0)
+
+    def _load_from_cfg(self) -> None:
+        cfg = self.context.cfg
+        strategy = cfg.get("strategy") or {}
+        backtest = cfg.get("backtest") or {}
+        risk = cfg.get("risk") or {}
+
+        index = self.engine.findData(str(strategy.get("engine") or ""))
+        if index >= 0:
+            self.engine.setCurrentIndex(index)
+        self._select_source(str((cfg.get("data") or {}).get("source") or ""))
+
+        from src.data.periods import period_label
+
+        self.timeframe.setCurrentText(period_label(str(strategy.get("timeframe") or "15")))
+        self.trail.setCurrentText(period_label(str(strategy.get("trail_timeframe") or "15")))
+
+        self.include_night.setChecked(bool(backtest.get("include_end_night", False)))
+        self.flatten.setChecked(bool(strategy.get("flatten_at_close", True)))
+        self.chain.setChecked(bool(backtest.get("chain_capital", False)))
+        self.fill_next_open.setChecked(bool(backtest.get("fill_on_next_open", True)))
+        self.mirror.setChecked(bool(backtest.get("mirror_live_gates", False)))
+        self.slippage.setValue(_as_float(backtest.get("slippage_ticks"), 1.0))
+
+        self.limits_on.setChecked(bool(risk.get("apply_limits", True)))
+        self.capital.setValue(_as_float(risk.get("capital"), 100000.0))
+        index = self.sizing.findData(str(risk.get("sizing_mode") or "risk_pct"))
+        self.sizing.setCurrentIndex(max(0, index))
+
+        from src.backtest.evaluation import EvaluationThresholds
+
+        thresholds = EvaluationThresholds.from_cfg(cfg)
+        self.ev_enabled.setChecked(thresholds.enabled)
+        self.ev_stress.setChecked(thresholds.stress_on_backtest)
+        self.ev_gate.setChecked(thresholds.gate_on_optimize)
+        self.ev_pf.setValue(thresholds.profit_factor_min)
+        self.ev_r.setValue(thresholds.r_expect_min)
+        self.ev_calmar.setValue(thresholds.calmar_min)
+        self.ev_dd.setValue(thresholds.max_drawdown_pct)
+        self.ev_trades.setValue(thresholds.trades_min)
+        self.ev_observe.setValue(thresholds.trades_observe)
+        self.ev_streak.setValue(thresholds.max_consecutive_losses)
+        self._refresh_limits_display()
+        self._refresh_source_hint()
+
+    def _refresh_limits_display(self) -> None:
+        """开仓限制的默认值来自配置页；改这里只影响本次回测。"""
+        risk = self.context.cfg.get("risk") or {}
+        trade = self.context.cfg.get("trade") or {}
+        self.risk_pct.setValue(_as_float(risk.get("risk_per_trade_pct"), 0.0))
+        self.margin_usage.setValue(_as_float(risk.get("margin_usage_pct"), 0.0))
+        self.volume_ro.setValue(int(_as_float(trade.get("volume"), 1)))
+        self.min_volume.setValue(int(_as_float(risk.get("min_volume"), 1)))
+        self.max_loss.setValue(_as_float(risk.get("max_daily_loss"), 0.0))
+        self.interval.setValue(int(_as_float(risk.get("min_order_interval_sec"), 0)))
+        self.max_orders.setValue(int(_as_float(risk.get("max_orders_per_day"), 1)))
+
+    def _copy_from_config(self) -> None:
+        """从当前配置抄一份到本页；不改磁盘。"""
+        self._load_from_cfg()
+        self._refresh_symbols()
+        self.context.emit_log("已按配置页重新填入历史回测条件。")
+
+    def _select_source(self, code: str) -> None:
+        from src.data.quote_check import normalize_source
+
+        want = normalize_source(code)
+        for index in range(self.source.count()):
+            if normalize_source(self.source.itemText(index)) == want:
+                self.source.setCurrentIndex(index)
+                return
+        self.source.setCurrentIndex(0)
+
+    def _refresh_source_hint(self) -> None:
+        from src.data.quote_check import is_ths_source
+
+        if is_ths_source(self.source.currentText()):
+            self.source_hint.setText(
+                "同花顺图：只用已经点「从同花顺图读取K线」存进本地的那一份，不会抢鼠标；没有库存请先读图。"
+            )
+        else:
+            self.source_hint.setText("")
+
+    def _main_table_path(self) -> Path:
+        from src.backtest.rollover import resolve_main_table
+
+        found = resolve_main_table({"_project_root": str(self.context.root_dir)})
+        return found if found else (self.context.root_dir / "config" / "主力合约表.xlsx")
+
+    def _refresh_table_state(self) -> None:
+        path = self._main_table_path()
+        if path.exists():
+            stamp = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+            self.table_state.setText(f"更新于 {stamp}")
+        else:
+            self.table_state.setText("还没有表，点「更新主力合约表」生成")
+
+    # ---------- 组装本次回测 cfg ----------
+    def _prepare(self) -> tuple[dict[str, Any], str, str, str, str] | None:
+        symbol = self.symbol.currentText().strip()
+        if not symbol:
+            warn(self, "还没有品种", "请先填写要回测的合约，例如 fu2701。")
+            return None
+        cfg = self.context.clone_cfg()
+        strategy = cfg.setdefault("strategy", {})
+        engine = str(self.engine.currentData() or strategy.get("engine") or "")
+        if engine:
+            strategy["engine"] = engine
+        from src.data.quote_check import normalize_source
+
+        cfg.setdefault("data", {})["source"] = normalize_source(self.source.currentText())
+        strategy["timeframe"] = read_period(self.timeframe)
+        strategy["trail_timeframe"] = read_period(self.trail)
+        strategy["symbols"] = [symbol]
+        self._apply_switches(cfg)
+        self._apply_limits(cfg, symbol)
+        self._apply_evaluation(cfg)
+        start, end = self._resolve_range()
+        if self.include_night.isChecked():
+            adjusted = extend_end_for_night(end, cfg)
+            if adjusted != end:
+                self.context.emit_log(f"含结束日当晚夜盘：结束日 {end} → 实际按 {adjusted} 取K线")
+                end = adjusted
+        # 合约命中策略腿且引擎一致时，按这条腿的参数和周期跑；否则用页面选择。
+        try:
+            from src.strategy.factory import normalize_engine
+            from src.strategy.leg_config import cfg_for_leg, legs_for_symbol
+
+            leg = legs_for_symbol(cfg, symbol)
+            if leg and normalize_engine(engine) == normalize_engine(leg.get("engine")):
+                cfg = cfg_for_leg(cfg, leg, symbol=symbol)
+                strategy = cfg["strategy"]
+                engine = str(strategy.get("engine") or engine)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("按策略腿取参数失败，改用页面模板参数: {}", exc)
+        return cfg, symbol, start, end, engine
+
+    def _resolve_range(self) -> tuple[str, str]:
+        from datetime import timedelta
+
+        from src.utils.trading_day import futures_trading_day
+
+        preset = self.range.currentText()
+        today = futures_trading_day()
+        days = {"最近3天": 3, "最近7天": 7, "最近14天": 14}.get(preset)
+        if days:
+            return (today - timedelta(days=days)).isoformat(), today.isoformat()
+        return date_text(self.start), date_text(self.end)
+
+    def _apply_switches(self, cfg: dict[str, Any]) -> None:
+        """收盘清仓与成交模拟只写本次副本，不改交易配置。"""
+        apply_run_switches(
+            cfg,
+            flatten_at_close=self.flatten.isChecked(),
+            chain_capital=self.chain.isChecked(),
+            fill_on_next_open=self.fill_next_open.isChecked(),
+            mirror_live_gates=self.mirror.isChecked(),
+            slippage_ticks=float(self.slippage.value()),
+        )
+
+    def _apply_limits(self, cfg: dict[str, Any], symbol: str) -> None:
+        risk = cfg.setdefault("risk", {})
+        trade = cfg.setdefault("trade", {})
+        risk["apply_limits"] = self.limits_on.isChecked()
+        risk["capital"] = float(self.capital.value())
+        risk.pop("margin_per_lot", None)
+        risk.pop("max_position", None)
+        if not risk["apply_limits"]:
+            trade["volume"] = 1
+            risk["sizing_mode"] = "fixed"
+            return
+        risk["sizing_mode"] = str(self.sizing.currentData() or "risk_pct")
+        risk["risk_per_trade_pct"] = float(self.risk_pct.value())
+        risk["margin_usage_pct"] = float(self.margin_usage.value())
+        trade["volume"] = int(self.volume_ro.value())
+        risk["min_volume"] = int(self.min_volume.value())
+        risk["max_daily_loss"] = float(self.max_loss.value())
+        risk["min_order_interval_sec"] = int(self.interval.value())
+        risk["max_orders_per_day"] = int(self.max_orders.value())
+        logger.info(
+            "开仓限制已写入本次回测 | 测试权益={:g} 风险%={} 模式={} 品种={}",
+            risk["capital"],
+            risk["risk_per_trade_pct"],
+            risk["sizing_mode"],
+            symbol or "?",
+        )
+
+    def _apply_evaluation(self, cfg: dict[str, Any]) -> None:
+        box = cfg.setdefault("evaluation", {})
+        box.update(
+            {
+                "enabled": self.ev_enabled.isChecked(),
+                "stress_on_backtest": self.ev_stress.isChecked(),
+                "gate_on_optimize": self.ev_gate.isChecked(),
+                "profit_factor_min": float(self.ev_pf.value()),
+                "r_expect_min": float(self.ev_r.value()),
+                "calmar_min": float(self.ev_calmar.value()),
+                "max_drawdown_pct": float(self.ev_dd.value()),
+                "trades_min": int(self.ev_trades.value()),
+                "trades_observe": int(self.ev_observe.value()),
+                "max_consecutive_losses": int(self.ev_streak.value()),
+            }
+        )
+
+    # ---------- 主流程 ----------
+    def run(self) -> None:
+        if self._running:
+            return
+        if self.context.running:
+            self.status.setText("常驻扫描正在运行，请先停止再做回测。")
+            return
+        prepared = self._prepare()
+        if prepared is None:
+            return
+        cfg, symbol, start, end, engine = prepared
+        use_rollover = self.rollover.isChecked()
+        chain = self.chain.isChecked()
+        self._begin("回测进行中，请稍候…")
+        self.context.emit_log(
+            f"开始历史回测 {symbol} engine={engine} 行情={self.source.currentText()} "
+            f"区间={start}~{end} 换月={'是' if use_rollover else '否'}"
+        )
+
+        def _work() -> None:
+            try:
+                from src.backtest.engine import run_backtest, save_backtest_report
+                from src.backtest.evaluation import EvaluationThresholds
+                from src.backtest.report_text import backtest_summary_text
+                from src.backtest.rollover import run_backtest_rollover
+                from src.backtest.stress import evaluate_with_stress
+                from src.research.kernel import record_run
+
+                if use_rollover:
+                    result = run_backtest_rollover(
+                        cfg, symbol=symbol, start_date=start, end_date=end,
+                        engine=engine, chain_capital=chain,
+                    )
+                else:
+                    result = run_backtest(
+                        cfg, symbol=symbol, start_date=start, end_date=end,
+                        engine=engine, chain_capital=chain, source="backtest",
+                    )
+                try:
+                    record_run(result.run, root=self.context.root_dir)
+                except Exception:  # noqa: BLE001 - 研究记录失败不影响报告
+                    pass
+
+                def _runner(local_cfg: dict[str, Any], **kwargs: Any) -> Any:
+                    if use_rollover:
+                        return run_backtest_rollover(local_cfg, **kwargs)
+                    return run_backtest(local_cfg, **kwargs)
+
+                result.evaluation, _slip, _pert, stress_note = evaluate_with_stress(
+                    cfg,
+                    result,
+                    symbol=symbol,
+                    engine=engine,
+                    start_date=start,
+                    end_date=end,
+                    chain_capital=chain,
+                    thresholds=EvaluationThresholds.from_cfg(cfg),
+                    runner=_runner,
+                    on_start=lambda: self.context.post_to_main(
+                        lambda: self.context.emit_log("回测完成，开始滑点压力测试与参数扰动…")
+                    ),
+                )
+                path = self.context.root_dir / "data" / "backtest_last.json"
+                save_backtest_report(result, path)
+                text = backtest_summary_text(
+                    result,
+                    cfg=cfg,
+                    root_dir=self.context.root_dir,
+                    report_path=path,
+                    stress_note=stress_note,
+                    engine_fallback=engine,
+                )
+                self.context.bridge.task_done.emit("backtest", text)
+            except Exception as exc:  # noqa: BLE001
+                self.context.bridge.task_done.emit("backtest_error", str(exc))
+
+        threading.Thread(target=_work, name="QtBacktest", daemon=True).start()
+
+    def _begin(self, message: str) -> None:
+        self._running = True
+        self.run_btn.setEnabled(False)
+        self.status.setText(message)
+        self.output.setPlainText(message)
+
+    def _finish(self) -> None:
+        self._running = False
+        self.run_btn.setEnabled(True)
+
+    def _on_task_done(self, name: str, payload: object) -> None:
+        if name == "backtest":
+            self.output.setPlainText(str(payload))
+            self.status.setText("回测完成")
+            self._finish()
+        elif name == "backtest_error":
+            self.output.setPlainText(f"回测失败：\n{payload}")
+            self.status.setText("回测失败")
+            self._finish()
+        elif name == "table_done":
+            self._table_busy = False
+            self.table_btn.setEnabled(True)
+            self.table_btn.setText("更新主力合约表")
+            self.table_state.setText(str(payload))
+        elif name == "table_error":
+            self._table_busy = False
+            self.table_btn.setEnabled(True)
+            self.table_btn.setText("更新主力合约表")
+            self.table_state.setText("更新失败，表没有改动")
+            error(self, "主力合约表更新失败", str(payload))
+        elif name == "export_done":
+            self._finish()
+            self.output.setPlainText(str(payload))
+            info(self, "已导出", str(payload))
+        elif name == "export_error":
+            self._finish()
+            error(self, "导出失败", str(payload))
+        elif name == "decay_done":
+            self._finish()
+            path, text = payload  # type: ignore[misc]
+            self.output.setPlainText(str(text))
+            info(self, "因子衰减图", str(text))
+            _open_path(str(path))
+        elif name == "decay_error":
+            self._finish()
+            warn(self, "还不能画图", str(payload))
+
+    # ---------- 辅助按钮 ----------
+    def _update_main_table(self) -> None:
+        if self._table_busy:
+            return
+        path = self._main_table_path()
+        if not confirm(
+            self,
+            "更新主力合约表",
+            f"现在重新下载日行情并重算主力时段？\n\n输出：{path}\n\n"
+            "「手动修正」页会原样保留。大商所品种要逐个拉日线，会慢一些。",
+            ok_text="开始更新",
+        ):
+            return
+        self._table_busy = True
+        self.table_btn.setEnabled(False)
+        self.table_btn.setText("更新中…")
+        self.table_state.setText("正在更新，请稍候…")
+        self.context.emit_log("开始更新主力合约表（手动触发）…")
+        start = f"{date.today().year}-01-01"
+        root = self.context.root_dir
+
+        def _progress(message: str) -> None:
+            self.context.post_to_main(lambda m=message: self.context.emit_log(m))
+
+        def _work() -> None:
+            try:
+                from src.backtest.main_table import update_table
+
+                summary = update_table(root, start=start, out=path, progress=_progress)
+                self.context.emit_log(
+                    f"主力合约表已更新：{summary['products']} 个品种、{summary['periods']} 段 | "
+                    f"区间 {summary['start']}~{summary['end']}"
+                )
+                self.context.bridge.task_done.emit("table_done", self._table_stamp())
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("主力合约表更新失败")
+                text = str(exc)
+                if isinstance(exc, PermissionError):
+                    text = f"写不进表，文件正被占用。请先关闭 Excel 里打开的{path.name}再更新。\n（{exc}）"
+                self.context.post_to_main(lambda m=text: self.context.emit_log(f"主力合约表更新失败: {m}"))
+                self.context.bridge.task_done.emit("table_error", text)
+
+        threading.Thread(target=_work, name="QtMainTable", daemon=True).start()
+
+    def _table_stamp(self) -> str:
+        path = self._main_table_path()
+        if not path.exists():
+            return "还没有表，点「更新主力合约表」生成"
+        stamp = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+        return f"更新于 {stamp}"
+
+    def _open_main_table(self) -> None:
+        path = self._main_table_path()
+        if not path.exists():
+            info(self, "还没有主力合约表", "先点「更新主力合约表」生成，再打开。")
+            return
+        if not _open_path(str(path)):
+            error(self, "无法打开", f"打不开主力合约表。\n\n{path}")
+
+    def _apply_slippage_hint(self) -> None:
+        from src.account.slippage_log import summarize
+        from src.backtest.slippage import build_ladder, ladder_lines
+
+        symbol = self.symbol.currentText().strip()
+        record = summarize(self.context.root_dir)
+        ladder = build_ladder(self.context.cfg, symbol=symbol, root=self.context.root_dir)
+        if ladder.actual is None and not record["n"]:
+            info(self, "实盘滑点", "还没有滑点记录。有真实成交（尤其是 CTP 回报）之后才会给出建议。")
+            return
+        if ladder.actual is not None:
+            suggested = float(ladder.actual)
+            scope = f"同品种真实成交 {ladder.actual_n} 笔"
+        else:
+            suggested = float(record["suggested"] or 0)
+            scope = "真实成交" if record["used_real"] else "全部记录（含点击假定成交，仅供参考）"
+        if not confirm(
+            self,
+            "填入回测滑点",
+            "\n".join(ladder_lines(ladder))
+            + f"\n\n建议回测填 {suggested:g} 跳（{scope}）。\n\n只改本页数字，不自动保存配置文件。要填入吗？",
+            ok_text="填入",
+        ):
+            return
+        self.slippage.setValue(suggested)
+        self.context.emit_log(f"回测滑点已改成建议值 {suggested:g} 跳（未自动保存配置文件）")
+
+    def _minute_review(self) -> None:
+        from src.backtest.minute_review import (
+            format_minute_review,
+            load_one_minute_bars,
+            review_trades_on_minutes,
+            trades_from_backtest_file,
+        )
+
+        report_path = self.context.root_dir / "data" / "backtest_last.json"
+        trades = trades_from_backtest_file(report_path)
+        if not trades:
+            warn(self, "还没有回测成交", "请先点「开始历史回测」，有成交后再做 1 分钟复核。")
+            return
+        if self._running:
+            return
+        symbol = str(trades[0].symbol or self.symbol.currentText() or "")
+        start = min((str(item.entry_time)[:10] for item in trades if item.entry_time), default="")
+        end = max((str(item.exit_time)[:10] for item in trades if item.exit_time), default="")
+        cfg = self.context.clone_cfg()
+        self._begin("正在用 1 分钟复核上一回测的止损…")
+        self.context.emit_log(f"开始 1 分钟复核 {symbol} {len(trades)} 笔")
+
+        def _work() -> None:
+            try:
+                minutes = load_one_minute_bars(cfg, symbol, start=start or None, end=end or None)
+                report = review_trades_on_minutes(trades, minutes)
+                text = format_minute_review(report)
+                self.context.bridge.task_done.emit("backtest", text)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("1 分钟复核失败")
+                self.context.bridge.task_done.emit("backtest_error", str(exc))
+
+        threading.Thread(target=_work, name="QtMinuteReview", daemon=True).start()
+
+    def _slippage_scan(self) -> None:
+        if self._running:
+            return
+        prepared = self._prepare()
+        if prepared is None:
+            return
+        cfg, symbol, start, end, engine = prepared
+        self._begin("滑点灵敏度进行中…K线只拉一次，之后每档滑点各跑一遍。")
+        self.context.emit_log(f"开始滑点灵敏度 {symbol} 区间={start}~{end}")
+        current = float(self.slippage.value())
+
+        def _work() -> None:
+            try:
+                from src.backtest.engine import FillModel
+                from src.backtest.sensitivity import format_slip_scan, run_slippage_scan
+                from src.risk.sizing import PositionSizer
+
+                scan = run_slippage_scan(cfg, symbol=symbol, start_date=start, end_date=end, engine=engine)
+                text = format_slip_scan(
+                    scan,
+                    symbol=symbol,
+                    current_slip=current,
+                    tick=FillModel.from_cfg(cfg, symbol).price_tick,
+                    mult=PositionSizer(cfg).multiplier_for(symbol),
+                )
+                self.context.post_to_main(lambda: self.context.emit_log(f"滑点灵敏度完成 {symbol}"))
+                self.context.bridge.task_done.emit("backtest", text)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("滑点灵敏度失败")
+                self.context.bridge.task_done.emit("backtest_error", str(exc))
+
+        threading.Thread(target=_work, name="QtSlippageScan", daemon=True).start()
+
+    def _export_backtest(self) -> None:
+        report = self.context.root_dir / "data" / "backtest_last.json"
+        if not report.exists():
+            warn(self, "还不能导出", "请先点「开始历史回测」，跑完后再导出。")
+            return
+        if self._running:
+            return
+        from src.export.book import default_workbook_path
+
+        default = default_workbook_path(self.context.root_dir)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出历史回测到统一 Excel", str(default), "Excel 文件 (*.xlsx)"
+        )
+        if not path:
+            return
+        self._begin("正在追加到统一 Excel…")
+
+        def _work() -> None:
+            try:
+                from src.export.bundle import export_backtest
+
+                out, summary_added, trade_added, summary_total, trade_total = export_backtest(
+                    self.context.root_dir, path
+                )
+                text = (
+                    f"已追加到三张表，原来的记录还在：\n"
+                    f"回测摘要 新增 {summary_added} 行，合计 {summary_total} 行\n"
+                    f"回测成交 新增 {trade_added} 行，合计 {trade_total} 行\n"
+                    f"回测信号 已追加本次没开成的信号和原因\n\n"
+                    f"文件：\n{out}"
+                )
+                self.context.emit_log(
+                    f"历史回测已追加到 {out} | 摘要新增{summary_added}合计{summary_total}"
+                    f" | 成交新增{trade_added}合计{trade_total}"
+                )
+                self.context.bridge.task_done.emit("export_done", text)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("导出历史回测失败")
+                self.context.bridge.task_done.emit("export_error", str(exc))
+
+        threading.Thread(target=_work, name="QtBacktestExport", daemon=True).start()
+
+    def _factor_decay(self) -> None:
+        if self._running:
+            return
+        self._begin("正在画因子衰减图…")
+
+        def _work() -> None:
+            try:
+                from src.export.factor_decay_plot import factor_summary, write_factor_decay_plot
+
+                path, frame = write_factor_decay_plot(self.context.root_dir)
+                lines = [f"已保存 {path}", f"一共 {len(frame)} 笔带四因子分数的成交。"]
+                summary = factor_summary(frame)
+                for row in summary.to_dict(orient="records"):
+                    lines.append(
+                        f"{row['因子']}：总盈亏 {row['总盈亏']:.2f}，有分摊 {row['交易次数']} 笔，"
+                        f"赚钱 {row['盈利次数']} 笔"
+                    )
+                self.context.bridge.task_done.emit("decay_done", (str(path), "\n".join(lines)))
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("画出因子衰减图失败")
+                self.context.bridge.task_done.emit("decay_error", str(exc))
+
+        threading.Thread(target=_work, name="QtFactorDecay", daemon=True).start()
+
+    def _sync_to_optimize(self) -> None:
+        from src.data.periods import period_label
+
+        engine = str(self.engine.currentData() or "")
+        self.context.research_prefill = {
+            "engine": engine,
+            "symbol": self.symbol.currentText().strip(),
+            "timeframe": period_label(read_period(self.timeframe)),
+            "trail": period_label(read_period(self.trail)),
+            "night": self.include_night.isChecked(),
+            "start": date_text(self.start),
+            "end": date_text(self.end),
+        }
+        info(
+            self,
+            "已同步",
+            "策略、品种、周期、夜盘和日期已准备复制到「策略优化」页。\n"
+            "切到那个页时自动填入；其余参数仍按配置页。",
+        )
+        self.context.emit_log(
+            f"已把历史回测条件同步到策略优化页：{engine} {self.symbol.currentText().strip()} "
+            f"{date_text(self.start)}~{date_text(self.end)}"
+        )
+
+    def _write_to_config(self) -> None:
+        symbol = self.symbol.currentText().strip()
+        if not symbol:
+            warn(self, "还没有品种", "请先在历史回测页选一个合约，再写入配置页。")
+            return
+        from src.data.quote_check import is_ths_source, normalize_source
+        from src.data.periods import period_label
+
+        engine = str(self.engine.currentData() or "")
+        source_label = self.source.currentText()
+        keep_source = is_ths_source(source_label)
+        timeframe = read_period(self.timeframe)
+        trail = read_period(self.trail)
+        flatten = self.flatten.isChecked()
+        if not confirm(
+            self,
+            "写入配置页",
+            "下面内容会写入配置并保存。实盘以后按这套策略和手数跑。\n"
+            "账户权益仍是当前余额；回测日期不写入。\n\n"
+            f"策略  {self.engine.currentText()}\n"
+            f"品种  {symbol}\n"
+            f"信号周期  {period_label(timeframe)}    止损周期  {period_label(trail)}\n"
+            f"行情来源  {'同花顺图不写入实盘（配置页仍用现在那家）' if keep_source else source_label}\n"
+            f"收盘清仓  {'开' if flatten else '关'}\n\n"
+            "确定写入？",
+            ok_text="写入并保存",
+            cancel_text="不写入",
+        ):
+            return
+        cfg = self.context.clone_cfg()
+        strategy = cfg.setdefault("strategy", {})
+        strategy["engine"] = engine
+        strategy["timeframe"] = timeframe
+        strategy["trail_timeframe"] = trail
+        strategy["flatten_at_close"] = flatten
+        legs = strategy.get("legs")
+        if isinstance(legs, list):
+            for item in legs:
+                if isinstance(item, dict) and str(item.get("symbol") or "").lower() == symbol.lower():
+                    item["engine"] = engine
+                    item["timeframe"] = timeframe
+                    item["trail_timeframe"] = trail
+                    break
+        symbols = [str(x) for x in (strategy.get("symbols") or []) if str(x)]
+        if symbol.lower() not in {x.lower() for x in symbols}:
+            symbols.insert(0, symbol)
+        strategy["symbols"] = symbols
+        if not keep_source:
+            cfg.setdefault("data", {})["source"] = normalize_source(source_label)
+        source_risk = self.context.cfg.get("risk") or {}
+        risk = cfg.setdefault("risk", {})
+        risk["apply_limits"] = self.limits_on.isChecked()
+        risk["capital"] = float(self.capital.value())
+        risk["sizing_mode"] = str(self.sizing.currentData() or source_risk.get("sizing_mode") or "risk_pct")
+        risk["risk_per_trade_pct"] = float(self.risk_pct.value())
+        risk["margin_usage_pct"] = float(self.margin_usage.value())
+        risk["min_volume"] = int(self.min_volume.value())
+        risk["max_daily_loss"] = float(self.max_loss.value())
+        risk["min_order_interval_sec"] = int(self.interval.value())
+        risk["max_orders_per_day"] = int(self.max_orders.value())
+        risk.pop("margin_per_lot", None)
+        risk.pop("max_position", None)
+        cfg.setdefault("trade", {})["volume"] = int(self.volume_ro.value())
+        self.context.save(cfg)
+        info(
+            self,
+            "已写入",
+            "交易配置已换成历史回测本页的策略、品种、周期、来源与收盘清仓，并保存。\n"
+            "如「策略腿」页正开着，请重新打开确认对应腿已更新。",
+        )
+        self.context.emit_log(f"历史回测参数已写入配置并保存：{engine} {symbol}")
+
+
+def _form() -> Any:
+    from src.qt_ui.widgets.card import FormGrid
+
+    return FormGrid()
+
+
+def _spin(form: Any, label: str, low: float, high: float, decimals: int) -> QDoubleSpinBox:
+    box = QDoubleSpinBox()
+    box.setRange(low, high)
+    box.setDecimals(decimals)
+    box.setSingleStep(0.01)
+    form.add(label, box)
+    return box
+
+
+def _int_spin(form: Any, label: str, low: int, high: int) -> QSpinBox:
+    box = QSpinBox()
+    box.setRange(low, high)
+    form.add(label, box)
+    return box
+
+
+def _as_float(value: object, default: float) -> float:
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _open_path(path: str) -> bool:
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(path)  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("打不开 {}: {}", path, exc)
+        return False

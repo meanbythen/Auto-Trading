@@ -362,7 +362,7 @@ def build_multi_symbol_section(
     scroll: ctk.CTkFrame,
     engine_choices: list[str],
 ) -> None:
-    """多品种运行：腿数自动判定单/多品种，这里只留真实账户放行和扫描间隔。"""
+    """多品种运行：腿数自动判定单/多品种，这里只留真实账户放行。"""
     app._section(scroll, "多品种运行（按策略腿自动判定）")
     card = app._card(scroll)
     switch_row(
@@ -372,18 +372,12 @@ def build_multi_symbol_section(
         app.ms_allow_live_var,
         hint="2 条及以上策略腿就是多品种；真实账户再开这一道，仿真账户不用",
     )
-    param_entry(
-        app,
-        card,
-        "扫描间隔(秒)",
-        app.ms_interval_var,
-        hint="多品种轮询间隔，5~600 秒，默认 15",
-    )
     ctk.CTkLabel(
         card,
         text=(
             "1 条腿=单品种，2 条及以上=多品种；不再单独开关。\n"
-            "真实账户未放行时自动退回单品种，跑 trade.symbol 命中的那条腿。"
+            "真实账户未放行时自动退回单品种，跑 trade.symbol 命中的那条腿。\n"
+            "扫描间隔统一用上面的「扫描间隔」一项，多品种不再单独设。"
         ),
         font=T.FONT_SMALL,
         text_color=T.TEXT_DIM,

@@ -877,10 +877,6 @@ class ConfigCollectMixin:
             trade["max_entry_slip_points"] = max(0.0, float(self.max_slip_points_var.get()))
         except ValueError:
             trade["max_entry_slip_points"] = 0.0
-        try:
-            trade["max_entry_bias_atr"] = max(0.0, float(self.max_bias_var.get()))
-        except ValueError:
-            trade["max_entry_bias_atr"] = 2.5
         # 期权实盘开关默认关；仿真账号不受影响，真实账号只平不开。
         trade["option_live_enabled"] = bool(self.option_live_enabled_var.get())
         if st["symbols"]:
@@ -1065,11 +1061,6 @@ class ConfigCollectMixin:
             ms = {}
             live["multi_symbol"] = ms
         ms["allow_live"] = bool(self.ms_allow_live_var.get())
-        try:
-            interval = int(float(self.ms_interval_var.get()))
-        except (TypeError, ValueError):
-            interval = 15
-        ms["scan_interval_sec"] = max(5, min(600, interval))
 
         legs: list[dict[str, Any]] = []
         seen: set[str] = set()

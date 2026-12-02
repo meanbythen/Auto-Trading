@@ -169,13 +169,14 @@ def test_entry_bias_blocked_boundaries(order_price, stop_price, atr, limit, expe
 def test_open_bias_blocked_records_event_and_respects_limit():
     class _Leg:
         timeframe = "15"
+        max_entry_bias_atr = 2.5
 
         @staticmethod
         def _atr(bars):
             return 10.0
 
     pricing = _Pricing(
-        {"trade": {"max_entry_bias_atr": 2.5}},
+        {},
         kline=_FakeKline(latest=0, df=pd.DataFrame({"close": [100.0]})),
         strategy=object(),
     )
@@ -189,20 +190,28 @@ def test_open_bias_blocked_records_event_and_respects_limit():
 def test_open_bias_blocked_disabled_and_atr_missing_allow():
     decision = _decision(StrategyAction.BUY_OPEN, entry=100.0, stop=95.0)
 
+    class _Off:
+        timeframe = "15"
+        max_entry_bias_atr = 0
+
     off = _Pricing(
-        {"trade": {"max_entry_bias_atr": 0}},
+        {},
         kline=_FakeKline(latest=0, df=pd.DataFrame({"close": [100.0]})),
         strategy=object(),
     )
-    off._strategy_for = lambda symbol: object()
+    off._strategy_for = lambda symbol: _Off()
     assert off._ctp_open_bias_blocked(decision, 999.0) is False
 
+    class _On:
+        timeframe = "15"
+        max_entry_bias_atr = 2.5
+
     no_atr = _Pricing(
-        {"trade": {"max_entry_bias_atr": 2.5}},
+        {},
         kline=_FakeKline(latest=0, df=None),
         strategy=object(),
     )
-    no_atr._strategy_for = lambda symbol: object()
+    no_atr._strategy_for = lambda symbol: _On()
     assert no_atr._ctp_open_bias_blocked(decision, 999.0) is False
     assert no_atr.events == []
 
@@ -210,12 +219,13 @@ def test_open_bias_blocked_disabled_and_atr_missing_allow():
 def test_open_bias_blocked_falls_back_to_bar_atr_without_leg_atr():
     class _Leg:
         timeframe = "15"
+        max_entry_bias_atr = 2.5
 
     bars = pd.DataFrame(
         {"high": [101.0] * 25, "low": [100.0] * 25, "close": [100.5] * 25}
     )
     pricing = _Pricing(
-        {"trade": {"max_entry_bias_atr": 2.5}},
+        {},
         kline=_FakeKline(latest=0, df=bars),
         strategy=object(),
     )

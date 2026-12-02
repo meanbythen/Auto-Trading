@@ -46,6 +46,9 @@ class _FlattenBot(FlattenManagerMixin):
     def _symbol_flatten_clocks(self, symbol):
         return self.clocks.get(symbol, [])
 
+    def _leg_flatten_at_close(self, symbol):
+        return bool(getattr(self.strategy, "flatten_at_close", True))
+
 
 def _bot(**kwargs):
     return _FlattenBot(_Strategy(**kwargs))
@@ -134,6 +137,25 @@ def test_next_flatten_at_uses_union_of_multi_symbol_clocks():
     bot.scan_symbols = ["fu2601", "lh2601"]
     bot.clocks = {"fu2601": ["14:55", "22:55"], "lh2601": ["14:55"]}
     assert bot._next_flatten_at(datetime(2026, 11, 24, 14, 0)) == datetime(2026, 11, 24, 14, 55)
+
+
+def test_next_flatten_at_skips_overnight_legs_but_keeps_others():
+    """一条腿隔夜、另一条腿清仓：定时器按要清仓那条腿的钟点预约。"""
+    bot = _bot(flatten_at_close=False)
+    bot.multi = True
+    bot.scan_symbols = ["fu2601", "lh2601"]
+    bot.clocks = {"fu2601": ["14:55", "22:55"], "lh2601": ["14:55"]}
+    bot._leg_flatten_at_close = lambda symbol: symbol == "lh2601"  # type: ignore[method-assign]
+    assert bot._next_flatten_at(datetime(2026, 11, 24, 14, 0)) == datetime(2026, 11, 24, 14, 55)
+
+
+def test_next_flatten_at_none_when_all_legs_hold_overnight():
+    bot = _bot(flatten_at_close=True)
+    bot.multi = True
+    bot.scan_symbols = ["fu2601", "lh2601"]
+    bot.clocks = {"fu2601": ["14:55"], "lh2601": ["14:55"]}
+    bot._leg_flatten_at_close = lambda symbol: False  # type: ignore[method-assign]
+    assert bot._next_flatten_at(datetime(2026, 11, 24, 14, 0)) is None
 
 
 def test_multi_symbol_strategy_veto_is_ignored():

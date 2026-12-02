@@ -129,26 +129,10 @@ class OrderPricingMixin:
     """价格、盘口与滑点闸门；只读 cfg/trader/kline，不改账本。"""
 
     def _price_tick_for(self, symbol: str) -> float:
-        """每跳价格：先按完整合约找，再按品种，再看 CTP/交易配置，最后退回 1。"""
-        from src.risk.universe_table import product_key
+        """每跳价格：统一走 domain.contracts.price_tick_for。"""
+        from src.domain.contracts import price_tick_for
 
-        contracts = (self.cfg.get("risk") or {}).get("contracts") or {}
-        box: dict = {}
-        if isinstance(contracts, dict):
-            box = contracts.get(str(symbol or "").strip().lower()) or {}
-            if not box:
-                box = contracts.get(product_key(symbol)) or {}
-        raw = (box or {}).get("price_tick")
-        if raw in (None, ""):
-            trade = self.cfg.get("trade") or {}
-            raw_ctp = trade.get("ctp")
-            ctp_box = raw_ctp if isinstance(raw_ctp, dict) else {}
-            raw = ctp_box.get("price_tick", trade.get("price_tick", 1))
-        try:
-            tick = float(raw or 1)
-        except (TypeError, ValueError):
-            tick = 1.0
-        return tick if tick > 0 else 1.0
+        return price_tick_for(self.cfg, symbol)
 
     def _close_protect_ticks(self) -> int:
         """平仓保护滑点跳数。对手价再让几跳，避免刚好挂在盘口外侧。"""
@@ -319,10 +303,17 @@ class OrderPricingMixin:
         return blocked
 
     def _ctp_open_bias_blocked(self, decision: StrategyDecision, order_price: float) -> bool:
-        """实际限价离初始止损超过 max_entry_bias_atr 倍 ATR 就不开；0=关闭。"""
-        trade = (getattr(self, "cfg", None) or {}).get("trade") or {}
+        """实际限价离初始止损超过策略自己配的乖离上限就不开；0=关闭。
+
+        阈值只从策略腿的 max_entry_bias_atr 取，不再读 trade 里的副本，
+        避免界面改了策略参数、下单层却按旧值把单拦掉。策略没有这个属性时沿用 2.5。
+        """
         try:
-            limit_atr = float(trade.get("max_entry_bias_atr", 2.5) or 0)
+            leg = self._strategy_for(decision.symbol)
+        except Exception:  # noqa: BLE001
+            return False
+        try:
+            limit_atr = float(getattr(leg, "max_entry_bias_atr", 2.5) or 0)
         except (TypeError, ValueError):
             limit_atr = 2.5
         if limit_atr <= 0:

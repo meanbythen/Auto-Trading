@@ -1,16 +1,22 @@
-"""交易配置页：组合级设置 + 策略腿模块化卡片 + 右侧策略参数面板。"""
+"""交易配置页：各策略共用的开仓、时段、仓位、开仓设置与止损设置。
+
+策略腿自己的合约/策略/周期/参数、独立风控与止损器在「策略腿」页。
+"""
 
 from __future__ import annotations
 
 import copy
+import os
 import shutil
+import threading
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import yaml
 
-from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -18,31 +24,21 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMenu,
     QPushButton,
     QScrollArea,
     QSpinBox,
-    QSplitter,
-    QToolButton,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from src.qt_ui.context import AppContext
-from src.qt_ui.models.catalog import engine_choices as _engine_choices
-from src.qt_ui.models.catalog import period_combo as _period_combo
-from src.qt_ui.models.catalog import read_period as _read_period
-from src.qt_ui.models.config_model import (
-    STOP_MODE_LABELS,
-    build_cfg,
-    read_combo,
-    validate_legs,
-)
-from src.qt_ui.models.param_form import ParamForm
-from src.qt_ui.widgets.card import Card, CollapsibleCard, FormGrid
-from src.qt_ui.widgets.dialogs import confirm, error
+from src.qt_ui.models.config_model import STOP_MODE_LABELS, apply_combo, read_combo, text_to_clocks
+from src.qt_ui.widgets.card import Card, FormGrid
+from src.qt_ui.widgets.dialogs import confirm, error, info, warn
 from src.strategy.generic_stop import GENERIC_STOP_LABELS
-from src.strategy.leg_config import LEG_MODULE_NAMES, LEG_PARAMS_VERSION, parse_legs, snapshot_leg_params
+from src.strategy.session_scope import SCOPE_LABELS
+from src.strategy.types import ENTRY_MODE_LABELS
 
 
 _FACTORY_KEEP_TOP = ("account", "data", "runtime", "logging", "storage", "app")
@@ -86,422 +82,40 @@ def factory_config(current: dict[str, Any], example: dict[str, Any]) -> dict[str
     return merged
 
 
-class BaseModule(QFrame):
-    removed = Signal(str)
-    changed = Signal()
-
-    title = "模块"
-
-    def __init__(self, key: str, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.key = key
-        self.setObjectName("ModuleCard")
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 8, 10, 8)
-        outer.setSpacing(6)
-        header = QHBoxLayout()
-        header.setSpacing(8)
-        title = QLabel(self.title)
-        title.setStyleSheet("color: #EEF4F9; font-weight: 600;")
-        header.addWidget(title)
-        header.addStretch(1)
-        remove = QPushButton("移除")
-        remove.setObjectName("Ghost")
-        remove.clicked.connect(lambda: self.removed.emit(self.key))
-        header.addWidget(remove)
-        outer.addLayout(header)
-        self.body = QVBoxLayout()
-        self.body.setSpacing(4)
-        outer.addLayout(self.body)
-
-    def _connect_changed(self, widget: QWidget) -> None:
-        """子控件一改就叫醒页面，保存提示才能跟上。"""
-        if isinstance(widget, QComboBox):
-            widget.currentIndexChanged.connect(self.changed)
-        elif isinstance(widget, QDoubleSpinBox):
-            widget.valueChanged.connect(self.changed)
-        elif isinstance(widget, QSpinBox):
-            widget.valueChanged.connect(self.changed)
-        elif isinstance(widget, QCheckBox):
-            widget.toggled.connect(self.changed)
-        elif isinstance(widget, QLineEdit):
-            widget.textEdited.connect(self.changed)
-
-    def collect(self) -> dict[str, Any]:
-        raise NotImplementedError
+def _double(value: Any, default: float, *, decimals: int = 4, suffix: str = "") -> QDoubleSpinBox:
+    box = QDoubleSpinBox()
+    box.setDecimals(decimals)
+    box.setRange(0.0, 100_000.0)
+    if suffix:
+        box.setSuffix(suffix)
+    try:
+        box.setValue(float(value))
+    except (TypeError, ValueError):
+        box.setValue(default)
+    return box
 
 
-class RiskModule(BaseModule):
-    title = "风控（这条腿单独覆盖）"
-
-    MODES = [("按风险比例", "risk_pct"), ("固定手数", "fixed")]
-
-    def __init__(self, value: dict[str, Any], defaults: dict[str, Any], parent: QWidget | None = None) -> None:
-        super().__init__("risk", parent)
-        base = copy.deepcopy(defaults)
-        base.update(value or {})
-        form = FormGrid()
-        self.mode = QComboBox()
-        for label, code in self.MODES:
-            self.mode.addItem(label, code)
-        index = self.mode.findData(str(base.get("sizing_mode") or "risk_pct"))
-        self.mode.setCurrentIndex(max(0, index))
-        form.add("仓位模式", self.mode)
-
-        self.risk_pct = self._double(base.get("risk_per_trade_pct"), 0.5)
-        form.add("单笔风险%", self.risk_pct)
-        self.margin_pct = self._double(base.get("margin_usage_pct"), 80.0)
-        form.add("保证金占用%", self.margin_pct)
-        self.min_volume = QSpinBox()
-        self.min_volume.setRange(0, 9999)
-        self.min_volume.setValue(int(base.get("min_volume") or 1))
-        form.add("最小手数", self.min_volume)
-        self.fixed_volume = QSpinBox()
-        self.fixed_volume.setRange(0, 9999)
-        self.fixed_volume.setValue(int(base.get("fixed_volume") or 1))
-        form.add("固定手数", self.fixed_volume)
-        self.body.addWidget(form)
-        for widget in (
-            self.mode,
-            self.risk_pct,
-            self.margin_pct,
-            self.min_volume,
-            self.fixed_volume,
-        ):
-            self._connect_changed(widget)
-
-    @staticmethod
-    def _double(value: Any, default: float) -> QDoubleSpinBox:
-        box = QDoubleSpinBox()
-        box.setDecimals(4)
-        box.setRange(0.0, 100_000.0)
-        try:
-            box.setValue(float(value))
-        except (TypeError, ValueError):
-            box.setValue(default)
-        return box
-
-    def collect(self) -> dict[str, Any]:
-        mode = str(self.mode.currentData())
-        out = {
-            "sizing_mode": mode,
-            "risk_per_trade_pct": float(self.risk_pct.value()),
-            "margin_usage_pct": float(self.margin_pct.value()),
-            "min_volume": int(self.min_volume.value()),
-        }
-        if mode == "fixed":
-            out["fixed_volume"] = int(self.fixed_volume.value())
-        return out
-
-
-class StopModule(BaseModule):
-    title = "止损（这条腿单独覆盖）"
-
-    def __init__(self, value: dict[str, Any], defaults: dict[str, Any], parent: QWidget | None = None) -> None:
-        super().__init__("stop", parent)
-        base = copy.deepcopy(defaults)
-        base.update(value or {})
-        generic = base.get("generic_stop") if isinstance(base.get("generic_stop"), dict) else {}
-        form = FormGrid()
-        self.stop_mode = QComboBox()
-        for code, label in STOP_MODE_LABELS.items():
-            self.stop_mode.addItem(label, code)
-        index = self.stop_mode.findData(str(base.get("stop_mode") or "close"))
-        self.stop_mode.setCurrentIndex(max(0, index))
-        form.add("止损触发", self.stop_mode)
-
-        self.kind = QComboBox()
-        for code, label in GENERIC_STOP_LABELS.items():
-            self.kind.addItem(label, code)
-        index = self.kind.findData(str(generic.get("kind") or "off"))
-        self.kind.setCurrentIndex(max(0, index))
-        form.add("通用止损", self.kind)
-
-        self.lookback = QSpinBox()
-        self.lookback.setRange(1, 500)
-        self.lookback.setValue(int(generic.get("lookback") or 20))
-        form.add("回看根数", self.lookback)
-        self.atr_period = QSpinBox()
-        self.atr_period.setRange(1, 500)
-        self.atr_period.setValue(int(generic.get("atr_period") or 14))
-        form.add("ATR根数", self.atr_period)
-        self.atr_mult = QDoubleSpinBox()
-        self.atr_mult.setDecimals(3)
-        self.atr_mult.setRange(0.0, 100.0)
-        self.atr_mult.setValue(float(generic.get("atr_mult") or 2.0))
-        form.add("ATR倍数", self.atr_mult)
-        self.sar_step = QDoubleSpinBox()
-        self.sar_step.setDecimals(4)
-        self.sar_step.setRange(0.0, 10.0)
-        self.sar_step.setValue(float(generic.get("sar_af_step") or 0.02))
-        form.add("SAR步长", self.sar_step)
-        self.body.addWidget(form)
-        for widget in (
-            self.stop_mode,
-            self.kind,
-            self.lookback,
-            self.atr_period,
-            self.atr_mult,
-            self.sar_step,
-        ):
-            self._connect_changed(widget)
-
-    def collect(self) -> dict[str, Any]:
-        return {
-            "stop_mode": str(self.stop_mode.currentData()),
-            "generic_stop": {
-                "kind": str(self.kind.currentData()),
-                "lookback": int(self.lookback.value()),
-                "atr_period": int(self.atr_period.value()),
-                "atr_mult": float(self.atr_mult.value()),
-                "sar_af_step": float(self.sar_step.value()),
-            },
-        }
-
-
-class FlattenModule(BaseModule):
-    title = "清仓时刻（这条腿单独覆盖）"
-
-    def __init__(self, value: dict[str, Any], defaults: dict[str, Any], parent: QWidget | None = None) -> None:
-        super().__init__("flatten", parent)
-        base = copy.deepcopy(defaults)
-        base.update(value or {})
-        if isinstance(value.get("flatten_times"), (list, tuple)):
-            base["flatten_times_text"] = ", ".join(str(x) for x in value["flatten_times"])
-        form = FormGrid()
-        self.times = QLineEdit(str(base.get("flatten_times_text") or ""))
-        self.times.setPlaceholderText("如 14:55, 22:55；留空表示继承组合")
-        form.add("清仓时刻", self.times)
-        self.at_close = QCheckBox("收盘前强制清仓")
-        self.at_close.setChecked(bool(base.get("flatten_at_close")))
-        form.add("收盘清仓", self.at_close)
-        self.body.addWidget(form)
-        self._connect_changed(self.times)
-        self._connect_changed(self.at_close)
-
-    def collect(self) -> dict[str, Any]:
-        from src.qt_ui.models.config_model import text_to_clocks
-
-        return {"flatten_times": text_to_clocks(self.times.text()), "flatten_at_close": bool(self.at_close.isChecked())}
-
-
-class LegCard(CollapsibleCard):
-    """一条策略腿：必选字段 + 可选模块。"""
-
-    def __init__(self, page: "ConfigPage", leg: dict[str, Any], index: int, parent: QWidget | None = None) -> None:
-        super().__init__(f"策略腿 {index + 1}", parent)
-        self.page = page
-        self.params: dict[str, Any] = copy.deepcopy(leg.get("params") or {})
-        self._modules: dict[str, BaseModule] = {}
-        self._engine_choices = _engine_choices()
-
-        self.summary = QLabel("")
-        self.summary.setObjectName("CardNote")
-        self.summary.installEventFilter(self)
-        self._click_targets.append(self.summary)
-        self.add_header_widget(self.summary)
-        self.active_tag = QLabel("编辑中")
-        self.active_tag.setObjectName("Tag")
-        self.active_tag.installEventFilter(self)
-        self._click_targets.append(self.active_tag)
-        self.active_tag.hide()
-        self.add_header_widget(self.active_tag)
-        self.header_host.setToolTip("点击卡片标题选中这条腿，在右侧修改参数")
-        self.header_clicked.connect(self._on_header_clicked)
-        edit = QPushButton("编辑参数")
-        edit.setObjectName("Ghost")
-        edit.clicked.connect(self._on_header_clicked)
-        self.add_header_widget(edit)
-        delete = QPushButton("删除")
-        delete.setObjectName("Ghost")
-        delete.clicked.connect(lambda: self.page.remove_leg(self))
-        self.add_header_widget(delete)
-
-        form = FormGrid()
-        self.symbol = QLineEdit(str(leg.get("symbol") or ""))
-        self.symbol.setPlaceholderText("如 fu2701")
-        self.symbol.textChanged.connect(self._refresh_summary)
-        form.add("合约", self.symbol)
-
-        self.engine = QComboBox()
-        for label, code in self._engine_choices:
-            self.engine.addItem(label, code)
-        engine = str(leg.get("engine") or (self._engine_choices[0][1] if self._engine_choices else "daily_body"))
-        index = self.engine.findData(engine)
-        if index < 0:
-            self.engine.addItem(engine, engine)
-            index = self.engine.count() - 1
-        self.engine.setCurrentIndex(index)
-        self.engine.currentIndexChanged.connect(lambda _i: self.page.on_leg_engine_changed(self))
-        form.add("策略", self.engine)
-
-        self.timeframe = _period_combo(str(leg.get("timeframe") or "15"))
-        form.add("信号周期", self.timeframe)
-        self.trail_timeframe = _period_combo(str(leg.get("trail_timeframe") or leg.get("timeframe") or "15"))
-        form.add("止损周期", self.trail_timeframe)
-        self.content_layout.addWidget(form)
-        self.symbol.textEdited.connect(lambda _text: self.page.mark_dirty())
-        self.engine.currentIndexChanged.connect(lambda _index: self.page.mark_dirty())
-        self.timeframe.currentTextChanged.connect(lambda _text: self.page.mark_dirty())
-        self.trail_timeframe.currentTextChanged.connect(lambda _text: self.page.mark_dirty())
-
-        module_bar = QHBoxLayout()
-        module_bar.setSpacing(8)
-        add = QToolButton()
-        add.setText("＋ 添加模块")
-        add.setPopupMode(QToolButton.InstantPopup)
-        menu = QMenu(add)
-        menu.addAction("风控", lambda: self.page.add_module(self, "risk"))
-        menu.addAction("止损", lambda: self.page.add_module(self, "stop"))
-        menu.addAction("清仓时刻", lambda: self.page.add_module(self, "flatten"))
-        add.setMenu(menu)
-        module_bar.addWidget(add)
-        module_bar.addStretch(1)
-        self.content_layout.addLayout(module_bar)
-
-        self.modules_host = QWidget()
-        self.modules_layout = QVBoxLayout(self.modules_host)
-        self.modules_layout.setContentsMargins(0, 0, 0, 0)
-        self.modules_layout.setSpacing(6)
-        self.content_layout.addWidget(self.modules_host)
-
-        for key, value in (leg.get("modules") or {}).items():
-            if key in LEG_MODULE_NAMES and isinstance(value, dict):
-                self._add_module_widget(key, value, refresh=False)
-        self._refresh_summary()
-
-    def engine_code(self) -> str:
-        data = self.engine.currentData()
-        return str(data) if data is not None else self.engine.currentText()
-
-    def _on_header_clicked(self) -> None:
-        """点卡片标题即选中并展开；已选中的腿不重载参数，避免冲掉右侧未保存的修改。"""
-        self.set_expanded(True)
-        if self is not self.page.active:
-            self.page.select_leg(self)
-
-    def symbol_text(self) -> str:
-        return self.symbol.text().strip()
-
-    def _refresh_summary(self, *_args: object) -> None:
-        engine_label_text = self.engine.currentText() if hasattr(self, "engine") else ""
-        symbol = self.symbol.text().strip() if hasattr(self, "symbol") else ""
-        self.summary.setText(f"{symbol or '未填合约'} · {engine_label_text}")
-
-    def _add_module_widget(self, key: str, value: dict[str, Any], *, refresh: bool = True) -> BaseModule | None:
-        if key in self._modules:
-            return self._modules[key]
-        defaults = self.page.module_defaults()
-        if key == "risk":
-            widget: BaseModule = RiskModule(value, defaults, self)
-        elif key == "stop":
-            widget = StopModule(value, defaults, self)
-        elif key == "flatten":
-            widget = FlattenModule(value, defaults, self)
-        else:
-            return None
-        widget.removed.connect(self.remove_module)
-        widget.changed.connect(self.page.mark_dirty)
-        self._modules[key] = widget
-        self.modules_layout.addWidget(widget)
-        if refresh:
-            self.set_expanded(True)
-        return widget
-
-    def add_module(self, key: str) -> None:
-        self._add_module_widget(key, {})
-        self.page.mark_dirty()
-
-    def remove_module(self, key: str) -> None:
-        widget = self._modules.pop(key, None)
-        if widget is not None:
-            widget.setParent(None)
-            widget.deleteLater()
-        self.page.mark_dirty()
-
-    def module_values(self) -> dict[str, Any]:
-        return {key: widget.collect() for key, widget in self._modules.items()}
-
-    def collect(self) -> dict[str, Any]:
-        return {
-            "symbol": self.symbol_text(),
-            "engine": self.engine_code(),
-            "timeframe": _read_period(self.timeframe),
-            "trail_timeframe": _read_period(self.trail_timeframe),
-            "params": copy.deepcopy(self.params),
-            "params_version": LEG_PARAMS_VERSION,
-            "modules": self.module_values(),
-        }
-
-    def set_index(self, index: int) -> None:
-        self.title_label.setText(f"策略腿 {index + 1}")
-
-    def set_expanded(self, expanded: bool) -> None:
-        self.toggle.setChecked(expanded)
-        self._on_toggle(expanded)
-
-    def set_selected(self, selected: bool) -> None:
-        self.setProperty("selected", "true" if selected else "false")
-        self.active_tag.setVisible(selected)
-        self.style().unpolish(self)
-        self.style().polish(self)
-
-
-class ParamPanel(QWidget):
-    """右侧策略参数面板：跟随当前选中的腿。"""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
-        self.title = QLabel("策略参数")
-        self.title.setObjectName("CardTitle")
-        self.subtitle = QLabel("先在左侧选中一条策略腿")
-        self.subtitle.setObjectName("CardNote")
-        self.subtitle.setWordWrap(True)
-        layout.addWidget(self.title)
-        layout.addWidget(self.subtitle)
-        self.form = ParamForm()
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setWidget(self.form)
-        layout.addWidget(scroll, 1)
-        self._engine = ""
-        self._symbol = ""
-
-    def load(self, engine: str, params: dict[str, Any], symbol: str) -> None:
-        self._engine = engine
-        self._symbol = symbol
-        self.title.setText(f"策略参数 · {symbol or '未填合约'}")
-        self.subtitle.setText("只写入这条腿；切走前会自动暂存。")
-        self.form.load(engine, params)
-
-    def clear(self) -> None:
-        self._engine = ""
-        self._symbol = ""
-        self.title.setText("策略参数")
-        self.subtitle.setText("先在左侧选中一条策略腿")
-        self.form.load("daily_body", {})
-
-    def collect_section(self) -> tuple[str, dict[str, Any]]:
-        return self.form.section, self.form.values()
+def _int(value: Any, default: int, *, low: int = 0, high: int = 9999, suffix: str = "") -> QSpinBox:
+    box = QSpinBox()
+    box.setRange(low, high)
+    if suffix:
+        box.setSuffix(suffix)
+    try:
+        box.setValue(int(value))
+    except (TypeError, ValueError):
+        box.setValue(default)
+    return box
 
 
 class ConfigPage(QWidget):
-    """交易配置页。"""
+    """交易配置页：只放各策略共用的交易设置。"""
 
     def __init__(self, context: AppContext, window: QWidget | None = None) -> None:
         super().__init__()
         self.context = context
         self.window = window
-        self.active: LegCard | None = None
-        self._cards: list[LegCard] = []
         self._combo_widgets: dict[str, QWidget] = {}
         self._dirty = False
-        self._splitter_dirty = False
-        self._applying_sizes = False
         self._loading = False
         self._build_ui()
         self.reload()
@@ -530,70 +144,25 @@ class ConfigPage(QWidget):
         bar.addWidget(save_btn)
         root.addLayout(bar)
 
-        splitter = QSplitter(Qt.Horizontal)
-        splitter.setChildrenCollapsible(False)
-        self.splitter = splitter
-
-        left_scroll = QScrollArea()
-        left_scroll.setWidgetResizable(True)
-        left_scroll.setFrameShape(QFrame.NoFrame)
-        left = QWidget()
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 8, 0)
-        left_layout.setSpacing(10)
-        left_layout.addWidget(self._build_combo_card())
-        left_layout.addWidget(self._build_global_card())
-        legs_head = QHBoxLayout()
-        title = QLabel("策略腿")
-        title.setObjectName("CardTitle")
-        legs_head.addWidget(title)
-        note = QLabel("1 条=单品种，2 条及以上自动多品种；改完点保存，切页也会自动保存")
-        note.setObjectName("CardNote")
-        legs_head.addWidget(note)
-        legs_head.addStretch(1)
-        save_legs = QPushButton("保存策略腿")
-        save_legs.setObjectName("Primary")
-        save_legs.clicked.connect(lambda: self.save())
-        legs_head.addWidget(save_legs)
-        add_leg = QPushButton("＋ 添加一条腿")
-        add_leg.setObjectName("Ghost")
-        add_leg.clicked.connect(self._on_add_leg)
-        legs_head.addWidget(add_leg)
-        left_layout.addLayout(legs_head)
-        self.legs_host = QWidget()
-        self.legs_layout = QVBoxLayout(self.legs_host)
-        self.legs_layout.setContentsMargins(0, 0, 0, 0)
-        self.legs_layout.setSpacing(8)
-        left_layout.addWidget(self.legs_host)
-        left_layout.addStretch(1)
-        left_scroll.setWidget(left)
-
-        right_scroll = QScrollArea()
-        right_scroll.setWidgetResizable(True)
-        right_scroll.setFrameShape(QFrame.NoFrame)
-        # 右侧策略参数要留出值框的位置，不能只剩标签。
-        right_scroll.setMinimumWidth(360)
-        right = QWidget()
-        right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(8, 0, 0, 0)
-        right_layout.setSpacing(8)
-        self.param_panel = ParamPanel()
-        self.param_panel.form.changed.connect(self.mark_dirty)
-        right_layout.addWidget(self.param_panel)
-        right_scroll.setWidget(right)
-
-        splitter.addWidget(left_scroll)
-        splitter.addWidget(right_scroll)
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
-        splitter.splitterMoved.connect(self._on_splitter_moved)
-        self._apply_splitter_sizes()
-        root.addWidget(splitter, 1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(0, 0, 8, 0)
+        layout.setSpacing(10)
+        layout.addWidget(self._build_source_card())
+        layout.addWidget(self._build_shared_card())
+        layout.addWidget(self._build_entry_card())
+        layout.addWidget(self._build_stop_card())
+        layout.addStretch(1)
+        scroll.setWidget(body)
+        root.addWidget(scroll, 1)
         self._bind_combo_dirty()
 
-    def _build_combo_card(self) -> Card:
-        card = Card("组合设置", "行情、扫描与时段；资金和风控在「风控管理」")
-        form = FormGrid()
+    def _build_source_card(self) -> Card:
+        card = Card("行情与运行", "行情源、扫描间隔与多品种实盘放行；所有策略共用")
+        form = FormGrid(hint_stretch=True)
         from src.data.quote_check import SOURCE_LABELS, normalize_source
 
         self._combo_widgets["source"] = combo = QComboBox()
@@ -601,61 +170,262 @@ class ConfigPage(QWidget):
             combo.addItem(str(label), normalize_source(label))
         form.add("行情源", combo)
 
-        self._combo_widgets["scan_interval"] = spin = QSpinBox()
-        spin.setRange(1, 3600)
-        spin.setSuffix(" 秒")
+        self._combo_widgets["scan_interval"] = spin = _int(30, 30, low=1, high=3600, suffix=" 秒")
+        spin.setToolTip("全程序只看这一处；多品种也按这个间隔逐条扫描")
         form.add("扫描间隔", spin)
 
-        self._combo_widgets["sessions"] = sessions = QLineEdit()
-        sessions.setPlaceholderText("如 09:00-11:30, 13:30-15:00, 21:00-02:30")
-        form.add("交易时段", sessions)
-
         self._combo_widgets["allow_live"] = allow = QCheckBox("真实账户放行（只对真实账户生效）")
+        allow.setToolTip("2 条及以上策略腿就是多品种；真实账户再开这一道，仿真账户不用")
         form.add("多品种实盘", allow)
         card.body().addWidget(form)
         return card
 
-    def _build_global_card(self) -> Card:
-        card = Card("组合默认", "新腿和未添加模块的腿继承这里")
-        form = FormGrid()
+    def _build_shared_card(self) -> Card:
+        card = Card("各策略共用的开仓、时段与仓位", "策略腿只选合约、策略和周期；这里决定怎么开、什么时候开、开多少")
+        form = FormGrid(hint_stretch=True)
+
+        self._combo_widgets["max_entry_slip_atr"] = slip_atr = _double(0.5, 0.5, decimals=2)
+        slip_atr.setSingleStep(0.1)
+        slip_atr.setRange(0.0, 10.0)
+        slip_atr.setToolTip("信号价和现价差超过它就不开这一根，等下一根；0=关闭")
+        form.add("开仓滑点上限(×ATR)", slip_atr, "信号价和现价差超过它就不开这一根，等下一根；0=关闭")
+
+        self._combo_widgets["max_entry_slip_points"] = slip_points = _double(0.0, 0.0, decimals=1)
+        slip_points.setSingleStep(1.0)
+        slip_points.setRange(0.0, 1000.0)
+        form.add(
+            "开仓滑点上限(点)",
+            slip_points,
+            "直接写死多少点；0=不用。和上一行同时开，取更严的那个",
+        )
+
+        self._combo_widgets["session_scope"] = scope = QComboBox()
+        for code, label in SCOPE_LABELS.items():
+            scope.addItem(label, code)
+        form.add("交易时段", scope, "具体时段仍由「品种与合约.xlsx」的「交易时段」列决定")
+
+        self._combo_widgets["sizing_mode"] = sizing = QComboBox()
+        sizing.addItem("按风险比例", "risk_pct")
+        sizing.addItem("固定手数", "fixed")
+        form.add("仓位模式", sizing, "策略腿里的「独立风控」可以单独覆盖这一条腿")
+
+        self._combo_widgets["capital"] = capital = QDoubleSpinBox()
+        capital.setRange(0, 1e12)
+        capital.setDecimals(2)
+        capital.setGroupSeparatorShown(True)
+        capital.setSuffix(" 元")
+        capital.setReadOnly(True)
+        capital.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        form.add("账户权益(元)", capital, "当前账户余额；要改去「账户分析」或「风控管理」")
+
+        form.add_full(self._build_universe_row())
+
+        self._combo_widgets["trade_volume"] = volume = _int(1, 1, low=1, high=9999)
+        form.add("固定手数(后备)", volume, "仓位模式=fixed 时用；或缺止损价时")
+
+        self._combo_widgets["flatten_times"] = flatten = QLineEdit()
+        flatten.setPlaceholderText("如 14:55, 22:55；留空=按品种表")
+        form.add("清仓时刻", flatten, "仅当「品种与合约.xlsx」该品种这一行没填时作兜底")
+
+        self._combo_widgets["flatten_at_close"] = flatten_close = QCheckBox("到清仓时刻强制平仓")
+        flatten_close.setToolTip("组合级总开关；策略参数里的 flatten_at_close 是策略自己收盘离场")
+        form.add("收盘清仓", flatten_close, "开=到点强平（除非策略写死关闭）；关=仓可留过清仓时刻，只靠止损")
+
+        self._combo_widgets["option_live_enabled"] = option_live = QCheckBox("允许期权实盘")
+        option_live.setToolTip("关=真实账户只平不开期权，仿真账户不受影响")
+        form.add("允许期权实盘", option_live, "账户开通期权权限后再打开；仿真账户不受影响")
+
+        self._combo_widgets["auto_shutdown"] = shutdown = QCheckBox("收盘后关机")
+        shutdown.setToolTip("开=当日最后清仓后再关电脑；倒计时内可 shutdown /a 取消")
+        form.add("收盘后关机", shutdown, "开=当日最后清仓后再关电脑；有夜盘会等到夜里")
+
+        card.body().addWidget(form)
+        self.universe_summary = QLabel("")
+        self.universe_summary.setObjectName("CardNote")
+        self.universe_summary.setWordWrap(True)
+        card.body().addWidget(self.universe_summary)
+        return card
+
+    def _build_universe_row(self) -> QWidget:
+        host = QWidget()
+        row = QHBoxLayout(host)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        label = QLabel("品种与合约表")
+        label.setStyleSheet("color: #8A94A6;")
+        label.setMinimumWidth(76)
+        row.addWidget(label)
+        self._combo_widgets["universe_table"] = self.universe_path = QLineEdit()
+        self.universe_path.setPlaceholderText("config/品种与合约.xlsx")
+        self.universe_path.setMinimumWidth(240)
+        row.addWidget(self.universe_path, 1)
+        open_btn = QPushButton("打开表格")
+        open_btn.setObjectName("Ghost")
+        open_btn.clicked.connect(self.open_universe_table)
+        row.addWidget(open_btn)
+        reload_btn = QPushButton("重新读取")
+        reload_btn.setObjectName("Ghost")
+        reload_btn.clicked.connect(lambda: self.reload_universe_table())
+        row.addWidget(reload_btn)
+        refresh_btn = QPushButton("刷新全市场主力")
+        refresh_btn.setObjectName("Primary")
+        refresh_btn.clicked.connect(self.refresh_universe_from_tq)
+        row.addWidget(refresh_btn)
+        return host
+
+    def _build_entry_card(self) -> Card:
+        card = Card("开仓设置（所有策略共用）", "决定这一根 K 线收线前还是收线后才进")
+        form = FormGrid(hint_stretch=True)
+        self._combo_widgets["entry_mode"] = entry = QComboBox()
+        for code, label in ENTRY_MODE_LABELS.items():
+            entry.addItem(label, code)
+        form.add("开仓触发方式", entry)
+        card.body().addWidget(form)
+        note = QLabel(
+            "触发即开仓：盘中用未收线K线的最高/最低碰到触发价就市价开仓，不等收线。\n"
+            "支持：日内实体、趋势跟随、SuperTrend、布林突破、以损定开、凯利突破、"
+            "SAR波段、长线箱体、双周期通道。\n"
+            "其余策略（双均线、均线波段、多因子、长线趋势、双周期分型、自定义规则）"
+            "没有固定触发价，仍按收盘价确认。"
+        )
+        note.setObjectName("CardNote")
+        note.setWordWrap(True)
+        card.body().addWidget(note)
+        return card
+
+    def _build_stop_card(self) -> Card:
+        card = Card("止损设置（所有策略共用）", "止损周期在策略腿的「止损」里单独设置；这里决定触发方式和策略外通用止损")
+        row = QHBoxLayout()
+        row.setSpacing(12)
+
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(8)
+        left_form = FormGrid(hint_stretch=True)
         self._combo_widgets["stop_mode"] = stop_mode = QComboBox()
         for code, label in STOP_MODE_LABELS.items():
             stop_mode.addItem(label, code)
-        form.add("止损触发", stop_mode)
+        left_form.add("止损触发方式", stop_mode, "触及=碰线就走；收盘=收线确认")
 
         self._combo_widgets["generic_stop_kind"] = kind = QComboBox()
         for code, label in GENERIC_STOP_LABELS.items():
             kind.addItem(label, code)
-        form.add("通用止损", kind)
+        left_form.add("通用止损", kind, "独立于策略自身止损，谁先触发就平")
+        left_layout.addWidget(left_form)
+        left_note = QLabel(
+            "通用止损叠加在策略自身止损之外；策略腿里的「止损」字段可以单独覆盖这条腿。\n"
+            "通用止损本身也在优化网格里：精简/标准只比类型，完整再搜回看根数、SAR 步长和 ATR 参数。"
+        )
+        left_note.setObjectName("CardNote")
+        left_note.setWordWrap(True)
+        left_layout.addWidget(left_note)
+        left_layout.addStretch(1)
 
-        self._combo_widgets["generic_lookback"] = lookback = QSpinBox()
-        lookback.setRange(1, 500)
-        form.add("回看根数", lookback)
-        self._combo_widgets["generic_atr_period"] = atr_period = QSpinBox()
-        atr_period.setRange(1, 500)
-        form.add("ATR根数", atr_period)
-        self._combo_widgets["generic_atr_mult"] = atr_mult = QDoubleSpinBox()
-        atr_mult.setDecimals(3)
-        atr_mult.setRange(0, 100)
-        form.add("ATR倍数", atr_mult)
-        self._combo_widgets["generic_sar_step"] = sar_step = QDoubleSpinBox()
-        sar_step.setDecimals(4)
-        sar_step.setRange(0, 10)
-        form.add("SAR步长", sar_step)
+        right = QFrame()
+        right.setObjectName("CardInner")
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(12, 10, 12, 12)
+        right_layout.setSpacing(6)
+        title = QLabel("通用止损参数")
+        title.setStyleSheet("color: #0A84FF; font-weight: 600;")
+        right_layout.addWidget(title)
+        self.stop_panel_note = QLabel("")
+        self.stop_panel_note.setObjectName("CardNote")
+        self.stop_panel_note.setWordWrap(True)
+        right_layout.addWidget(self.stop_panel_note)
+        self.stop_stack = QStackedWidget()
+        self._stop_panels: dict[str, QWidget] = {}
+        self._stop_kind_order: list[str] = []
+        self._build_stop_panels()
+        right_layout.addWidget(self.stop_stack)
+        right_layout.addStretch(1)
+        right.setMinimumWidth(330)
 
-        self._combo_widgets["flatten_times"] = flatten_times = QLineEdit()
-        flatten_times.setPlaceholderText("如 14:55, 22:55")
-        form.add("清仓时刻", flatten_times)
-        self._combo_widgets["flatten_at_close"] = flatten_close = QCheckBox("收盘前强制清仓")
-        form.add("收盘清仓", flatten_close)
-        card.body().addWidget(form)
+        row.addWidget(left, 1)
+        row.addWidget(right, 1)
+        card.body().addLayout(row)
+        kind.currentIndexChanged.connect(self._on_stop_kind_changed)
+        self._on_stop_kind_changed()
         return card
+
+    def _stop_panel(self, kind: str) -> tuple[QWidget, FormGrid]:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        form = FormGrid(hint_stretch=True)
+        layout.addWidget(form)
+        self._stop_panels[kind] = panel
+        self._stop_kind_order.append(kind)
+        self.stop_stack.addWidget(panel)
+        return panel, form
+
+    def _build_stop_panels(self) -> None:
+        off_panel, _ = self._stop_panel("off")
+        off_layout = off_panel.layout()
+        off_note = QLabel("当前关闭。上面选 SAR / 前高低点 / Chandelier 吊灯 / 盈利1ATR后保本，这里会出现对应参数。")
+        off_note.setObjectName("CardNote")
+        off_note.setWordWrap(True)
+        off_layout.addWidget(off_note)
+
+        _, sar_form = self._stop_panel("sar")
+        self._combo_widgets["generic_sar_start"] = sar_start = _double(0.02, 0.02)
+        sar_form.add("SAR初始加速", sar_start, "默认 0.02，常用 0.01~0.04")
+        self._combo_widgets["generic_sar_step"] = sar_step = _double(0.02, 0.02)
+        sar_form.add("SAR加速步长", sar_step, "默认 0.02；越大越灵敏")
+        self._combo_widgets["generic_sar_max"] = sar_max = _double(0.2, 0.2)
+        sar_form.add("SAR加速上限", sar_max, "默认 0.2，常用 0.1~0.3")
+
+        _, prior_form = self._stop_panel("prior_extreme")
+        self._combo_widgets["generic_lookback"] = lookback = _int(20, 20, low=1, high=500)
+        prior_form.add("回看根数", lookback, "最近 N 根，2~200，默认 20")
+
+        _, chandelier_form = self._stop_panel("chandelier")
+        self._combo_widgets["chandelier_lookback"] = chand_lookback = _int(20, 20, low=1, high=500)
+        chandelier_form.add("回看根数", chand_lookback, "最近 N 根，2~200，默认 20")
+        self._combo_widgets["generic_atr_period"] = atr_period = _int(14, 14, low=1, high=500)
+        chandelier_form.add("ATR根数", atr_period, "默认 14，常用 10~20")
+        self._combo_widgets["generic_atr_mult"] = atr_mult = _double(3.0, 3.0, decimals=2)
+        chandelier_form.add("ATR倍数", atr_mult, "默认 3.0，常用 2.5~4")
+
+        _, be_form = self._stop_panel("breakeven")
+        self._combo_widgets["generic_be_atr_mult"] = be_mult = _double(1.0, 1.0, decimals=2)
+        be_form.add(
+            "浮盈触发倍数",
+            be_mult,
+            "单位 ATR，默认 1.0；越小越早保本，也越容易被正常回踩扫掉",
+        )
+
+    def _on_stop_kind_changed(self, *_args: object) -> None:
+        kind = str(self._combo_widgets["generic_stop_kind"].currentData() or "off")  # type: ignore[attr-defined]
+        if kind not in self._stop_panels:
+            kind = "off"
+        # 前高低点和 Chandelier 共用同一个「回看根数」，切类型时把当前值带过去，避免另一项被悄悄改掉。
+        previous = getattr(self, "_stop_kind_current", "")
+        source_key = "chandelier_lookback" if previous in {"chandelier", "sar", "off", "breakeven"} else "generic_lookback"
+        if previous and previous != kind:
+            value = self._combo_widgets[source_key].value()  # type: ignore[attr-defined]
+            for key in ("generic_lookback", "chandelier_lookback"):
+                widget = self._combo_widgets[key]
+                if int(widget.value()) != int(value):  # type: ignore[attr-defined]
+                    widget.blockSignals(True)  # type: ignore[attr-defined]
+                    widget.setValue(int(value))  # type: ignore[attr-defined]
+                    widget.blockSignals(False)  # type: ignore[attr-defined]
+        self._stop_kind_current = kind
+        self.stop_stack.setCurrentWidget(self._stop_panels[kind])
+        notes = {
+            "off": "只用各策略自身的止损，不额外加公共止损。",
+            "sar": "按止损周期的K线算 SAR。刚开仓时 SAR 若还在持仓反方向，先不启用，等它转向后再生效。",
+            "prior_extreme": "多单守最近 N 根最低，空单守最近 N 根最高；窗口不含当前这根。",
+            "chandelier": "多单止损=最近 N 根最高−k×ATR，空单=最近 N 根最低+k×ATR；随新高/新低移动。",
+            "breakeven": "开仓后浮盈达到 k×ATR，就把止损抬到开仓价；没赚到之前不生效。",
+        }
+        self.stop_panel_note.setText(notes.get(kind, ""))
 
     # ---------- 数据 ----------
     def reload(self) -> None:
         self.context.reload()
         self._dirty = False
-        self._splitter_dirty = False
         self.status.setText("修改后点「保存配置」写回 config.yaml；切到其他页会自动保存")
         self.status.setStyleSheet("")
         values = read_combo(self.context.cfg)
@@ -664,28 +434,199 @@ class ConfigPage(QWidget):
             self._fill_combo(values)
         finally:
             self._loading = False
-        self._rebuild_legs()
-        self._apply_splitter_sizes()
+        self._refresh_universe_summary()
 
-    def _apply_splitter_sizes(self) -> None:
-        """恢复上次保存的左右宽度；没有记录时给右侧留出值框的位置。"""
-        raw = (self.context.cfg.get("ui") or {}).get("config_splitter")
-        sizes: list[int] | None = None
-        if isinstance(raw, (list, tuple)) and len(raw) == 2:
-            try:
-                sizes = [max(1, int(raw[0])), max(1, int(raw[1]))]
-            except (TypeError, ValueError):
-                sizes = None
-        self._applying_sizes = True
+    def _fill_combo(self, values: dict[str, Any]) -> None:
+        source = self._combo_widgets["source"]
+        index = source.findData(values["source"])  # type: ignore[attr-defined]
+        source.setCurrentIndex(max(0, index))  # type: ignore[attr-defined]
+        self._combo_widgets["scan_interval"].setValue(int(values["scan_interval"]))  # type: ignore[attr-defined]
+        self._combo_widgets["allow_live"].setChecked(bool(values["allow_live"]))  # type: ignore[attr-defined]
+
+        scope = self._combo_widgets["session_scope"]
+        index = scope.findData(values["session_scope"])  # type: ignore[attr-defined]
+        scope.setCurrentIndex(max(0, index))  # type: ignore[attr-defined]
+        sizing = self._combo_widgets["sizing_mode"]
+        index = sizing.findData(values["sizing_mode"])  # type: ignore[attr-defined]
+        sizing.setCurrentIndex(max(0, index))  # type: ignore[attr-defined]
+        self._combo_widgets["capital"].setValue(float(values["capital"]))  # type: ignore[attr-defined]
+
+        self._combo_widgets["max_entry_slip_atr"].setValue(float(values["max_entry_slip_atr"]))  # type: ignore[attr-defined]
+        self._combo_widgets["max_entry_slip_points"].setValue(float(values["max_entry_slip_points"]))  # type: ignore[attr-defined]
+        self._combo_widgets["trade_volume"].setValue(int(values["trade_volume"]))  # type: ignore[attr-defined]
+        table = str(values.get("universe_table") or "").strip()
+        if not table:
+            from src.risk.universe_table import DEFAULT_REL_PATH
+
+            table = DEFAULT_REL_PATH
+        self.universe_path.setText(table)
+        self._combo_widgets["flatten_times"].setText(", ".join(values["flatten_times"]))  # type: ignore[attr-defined]
+        self._combo_widgets["flatten_at_close"].setChecked(bool(values["flatten_at_close"]))  # type: ignore[attr-defined]
+        self._combo_widgets["option_live_enabled"].setChecked(bool(values["option_live_enabled"]))  # type: ignore[attr-defined]
+        self._combo_widgets["auto_shutdown"].setChecked(bool(values["auto_shutdown"]))  # type: ignore[attr-defined]
+
+        entry = self._combo_widgets["entry_mode"]
+        index = entry.findData(values["entry_mode"])  # type: ignore[attr-defined]
+        entry.setCurrentIndex(max(0, index))  # type: ignore[attr-defined]
+
+        stop_mode = self._combo_widgets["stop_mode"]
+        index = stop_mode.findData(values["stop_mode"])  # type: ignore[attr-defined]
+        stop_mode.setCurrentIndex(max(0, index))  # type: ignore[attr-defined]
+        kind = self._combo_widgets["generic_stop_kind"]
+        index = kind.findData(values["generic_stop_kind"])  # type: ignore[attr-defined]
+        kind.setCurrentIndex(max(0, index))  # type: ignore[attr-defined]
+        self._combo_widgets["generic_lookback"].setValue(int(values["generic_lookback"]))  # type: ignore[attr-defined]
+        self._combo_widgets["chandelier_lookback"].setValue(int(values["generic_lookback"]))  # type: ignore[attr-defined]
+        self._combo_widgets["generic_atr_period"].setValue(int(values["generic_atr_period"]))  # type: ignore[attr-defined]
+        self._combo_widgets["generic_atr_mult"].setValue(float(values["generic_atr_mult"]))  # type: ignore[attr-defined]
+        self._combo_widgets["generic_sar_start"].setValue(float(values["generic_sar_start"]))  # type: ignore[attr-defined]
+        self._combo_widgets["generic_sar_step"].setValue(float(values["generic_sar_step"]))  # type: ignore[attr-defined]
+        self._combo_widgets["generic_sar_max"].setValue(float(values["generic_sar_max"]))  # type: ignore[attr-defined]
+        self._combo_widgets["generic_be_atr_mult"].setValue(float(values["generic_be_atr_mult"]))  # type: ignore[attr-defined]
+        self._on_stop_kind_changed()
+
+    def _combo_values(self) -> dict[str, Any]:
+        source = self._combo_widgets["source"]
+        scope = self._combo_widgets["session_scope"]
+        sizing = self._combo_widgets["sizing_mode"]
+        entry = self._combo_widgets["entry_mode"]
+        stop_mode = self._combo_widgets["stop_mode"]
+        kind = self._combo_widgets["generic_stop_kind"]
+        kind_code = str(kind.currentData() or "off")  # type: ignore[attr-defined]
+        lookback = (
+            self._combo_widgets["generic_lookback"].value()  # type: ignore[attr-defined]
+            if kind_code == "prior_extreme"
+            else self._combo_widgets["chandelier_lookback"].value()  # type: ignore[attr-defined]
+        )
+        return {
+            "source": str(source.currentData() or "akshare"),  # type: ignore[attr-defined]
+            "scan_interval": int(self._combo_widgets["scan_interval"].value()),  # type: ignore[attr-defined]
+            "allow_live": self._combo_widgets["allow_live"].isChecked(),  # type: ignore[attr-defined]
+            "option_live_enabled": self._combo_widgets["option_live_enabled"].isChecked(),  # type: ignore[attr-defined]
+            "entry_mode": str(entry.currentData() or "close"),  # type: ignore[attr-defined]
+            "session_scope": str(scope.currentData() or "all"),  # type: ignore[attr-defined]
+            "sizing_mode": str(sizing.currentData() or "risk_pct"),  # type: ignore[attr-defined]
+            "universe_table": self.universe_path.text().strip(),
+            "trade_volume": int(self._combo_widgets["trade_volume"].value()),  # type: ignore[attr-defined]
+            "flatten_times": text_to_clocks(self._combo_widgets["flatten_times"].text()),  # type: ignore[attr-defined]
+            "flatten_at_close": self._combo_widgets["flatten_at_close"].isChecked(),  # type: ignore[attr-defined]
+            "auto_shutdown": self._combo_widgets["auto_shutdown"].isChecked(),  # type: ignore[attr-defined]
+            "stop_mode": str(stop_mode.currentData() or "close"),  # type: ignore[attr-defined]
+            "generic_stop_kind": kind_code,
+            "generic_lookback": int(lookback),
+            "generic_atr_period": int(self._combo_widgets["generic_atr_period"].value()),  # type: ignore[attr-defined]
+            "generic_atr_mult": float(self._combo_widgets["generic_atr_mult"].value()),  # type: ignore[attr-defined]
+            "generic_sar_start": float(self._combo_widgets["generic_sar_start"].value()),  # type: ignore[attr-defined]
+            "generic_sar_step": float(self._combo_widgets["generic_sar_step"].value()),  # type: ignore[attr-defined]
+            "generic_sar_max": float(self._combo_widgets["generic_sar_max"].value()),  # type: ignore[attr-defined]
+            "generic_be_atr_mult": float(self._combo_widgets["generic_be_atr_mult"].value()),  # type: ignore[attr-defined]
+            "max_entry_slip_atr": float(self._combo_widgets["max_entry_slip_atr"].value()),  # type: ignore[attr-defined]
+            "max_entry_slip_points": float(self._combo_widgets["max_entry_slip_points"].value()),  # type: ignore[attr-defined]
+        }
+
+    def _collect_cfg(self) -> dict[str, Any]:
+        cfg = copy.deepcopy(self.context.cfg)
+        apply_combo(cfg, self._combo_values())
+        return cfg
+
+    def _refresh_universe_summary(self) -> None:
+        risk = self.context.cfg.get("risk") or {}
+        contracts = risk.get("contracts") if isinstance(risk.get("contracts"), dict) else {}
+        path = self.universe_path.text().strip() or "config/品种与合约.xlsx"
+        self.universe_summary.setText(
+            f"当前表：{path}；已载入 {len(contracts)} 个品种的保证金/乘数/时段/清仓时刻。"
+            "填了「清仓时刻」列就以表为准，路径和按钮只影响下次读取。"
+        )
+
+    # ---------- 品种表 ----------
+    def _universe_path(self, cfg: dict[str, Any] | None = None) -> Path:
+        from src.risk.universe_table import resolve_universe_path
+
+        return resolve_universe_path(cfg or self._collect_cfg(), root=self.context.root_dir)
+
+    def open_universe_table(self) -> None:
+        from src.risk.universe_table import ensure_universe_table
+
         try:
-            self.splitter.setSizes(sizes or [900, 460])
-        finally:
-            self._applying_sizes = False
+            cfg = self._collect_cfg()
+            path = self._universe_path(cfg)
+            ensure_universe_table(path, cfg)
+            os.startfile(str(path))  # noqa: S606 - 仅打开本地表格
+        except Exception as exc:  # noqa: BLE001
+            error(self, "打开表格", f"打不开品种与合约表：{exc}")
 
-    def _on_splitter_moved(self, *_args: Any) -> None:
-        if not self._applying_sizes:
-            self._splitter_dirty = True
+    def reload_universe_table(self, *, silent: bool = False) -> bool:
+        """重新读品种表并写回配置；会同步策略腿的启用合约。"""
+        from src.risk.universe_table import apply_universe_table_to_cfg
+        from src.strategy.leg_config import normalize_strategy_legs
 
+        try:
+            cfg = self._collect_cfg()
+            path = self._universe_path(cfg)
+            symbols, contracts = apply_universe_table_to_cfg(cfg, path=path, create_if_missing=True)
+            legs = normalize_strategy_legs(cfg)
+            if legs:
+                symbols = [str(leg["symbol"]) for leg in legs]
+            self.context.save(cfg)
+        except Exception as exc:  # noqa: BLE001
+            if not silent:
+                error(self, "读取品种与合约表失败", f"读不到品种与合约表，请先关掉 Excel 再试。\n\n{exc}")
+            return False
+        self.reload()
+        if not silent:
+            info(
+                self,
+                "品种与合约",
+                f"已读取关注 {len(symbols)} 个合约、{len(contracts)} 个品种，并写进配置。\n{path}",
+            )
+        return True
+
+    def refresh_universe_from_tq(self) -> None:
+        """后台刷新全市场主力，完成后回主线程重新读表。"""
+        if not confirm(
+            self,
+            "刷新全市场主力",
+            "将向天勤查询全市场主力合约，并改写「品种与合约.xlsx」。\n"
+            "需要已安装 tqsdk 且配置了天勤账号。过程约一两分钟，期间不要关闭程序。\n\n确定开始？",
+            ok_text="开始刷新",
+        ):
+            return
+
+        def worker() -> None:
+            try:
+                from tools.refresh_universe import refresh_universe_table
+
+                rows = refresh_universe_table(dry_run=False)
+            except Exception as exc:  # noqa: BLE001
+                message = f"{exc}"
+                self.context.post_to_main(
+                    lambda: error(
+                        self,
+                        "刷新失败",
+                        f"{message}\n\n可能原因：天勤 tqsdk 未安装，或账号密码没填。",
+                    )
+                )
+                return
+            self.context.post_to_main(lambda: self._on_universe_refreshed(rows))
+
+        threading.Thread(target=worker, name="UniverseRefresh", daemon=True).start()
+        info(self, "正在刷新", "正在问天勤查询全市场主力，完成后会自动重新读表并提示结果。")
+
+    def _on_universe_refreshed(self, rows: list[dict[str, Any]]) -> None:
+        total = len(rows)
+        enabled = sum(1 for row in rows if row.get("enabled", True))
+        if self.reload_universe_table(silent=True):
+            info(
+                self,
+                "主力合约刷新完成",
+                f"天勤主力查询 {total} 个品种成功。\n"
+                f"启用={enabled}，停用={total - enabled}。\n\n"
+                "保证金比例请在表里手填；想启用新品种，在 Excel 里把「启用」改成「是」。",
+            )
+        else:
+            warn(self, "刷新完成但读表失败", "主力合约已刷新，但重新读取品种表失败，请点「重新读取」。")
+
+    # ---------- 保存 ----------
     def factory_reset(self) -> None:
         """用 config.example.yaml 还原可编辑设置；账户/连接/本金等运行必需项保留。"""
         example = self.context.config_path.parent / "config.example.yaml"
@@ -694,7 +635,7 @@ class ConfigPage(QWidget):
             return
         message = (
             "将用 config/config.example.yaml 覆盖：\n"
-            "策略腿与参数、风控（本金/合约表除外）、调度、回测/评估、交易参数、dry_run。\n\n"
+            "交易设置、策略腿与参数、风控（本金/合约表除外）、调度、回测/评估、dry_run。\n\n"
             "保留：账户、CTP 连接资料与前置、执行通道、GUI 坐标、数据目录、当前本金与合约表。\n\n"
             "当前配置会先备份为 config.yaml.bak-factory-时间戳。\n"
             "常驻运行中不会立即生效，需停止后重新启动。\n\n确定恢复出厂设置？"
@@ -720,7 +661,6 @@ class ConfigPage(QWidget):
         self.context.emit_log(f"已恢复出厂设置，原配置备份在 {backup.name}")
 
     def mark_dirty(self) -> None:
-        """腿上任何控件改过就提示未保存；真正落盘在保存或切页时。"""
         if self._loading or self._dirty:
             return
         self._dirty = True
@@ -728,7 +668,6 @@ class ConfigPage(QWidget):
         self.status.setStyleSheet("color: #FF9F0A;")
 
     def _bind_combo_dirty(self) -> None:
-        """组合设置/组合默认里的控件改动也要触发自动保存。"""
         for widget in self._combo_widgets.values():
             if isinstance(widget, QComboBox):
                 widget.currentIndexChanged.connect(lambda *_: self.mark_dirty())
@@ -739,179 +678,15 @@ class ConfigPage(QWidget):
             elif isinstance(widget, QLineEdit):
                 widget.textEdited.connect(lambda *_: self.mark_dirty())
 
-    def _fill_combo(self, values: dict[str, Any]) -> None:
-        source = self._combo_widgets["source"]
-        index = source.findData(values["source"])  # type: ignore[attr-defined]
-        source.setCurrentIndex(max(0, index))  # type: ignore[attr-defined]
-        self._combo_widgets["scan_interval"].setValue(int(values["scan_interval"]))  # type: ignore[attr-defined]
-        self._combo_widgets["sessions"].setText(str(values["sessions"]))  # type: ignore[attr-defined]
-        self._combo_widgets["allow_live"].setChecked(bool(values["allow_live"]))  # type: ignore[attr-defined]
-
-        stop_mode = self._combo_widgets["stop_mode"]
-        index = stop_mode.findData(values["stop_mode"])  # type: ignore[attr-defined]
-        stop_mode.setCurrentIndex(max(0, index))  # type: ignore[attr-defined]
-        kind = self._combo_widgets["generic_stop_kind"]
-        index = kind.findData(values["generic_stop_kind"])  # type: ignore[attr-defined]
-        kind.setCurrentIndex(max(0, index))  # type: ignore[attr-defined]
-        self._combo_widgets["generic_lookback"].setValue(int(values["generic_lookback"]))  # type: ignore[attr-defined]
-        self._combo_widgets["generic_atr_period"].setValue(int(values["generic_atr_period"]))  # type: ignore[attr-defined]
-        self._combo_widgets["generic_atr_mult"].setValue(float(values["generic_atr_mult"]))  # type: ignore[attr-defined]
-        self._combo_widgets["generic_sar_step"].setValue(float(values["generic_sar_step"]))  # type: ignore[attr-defined]
-        self._combo_widgets["flatten_times"].setText(str(values["flatten_times"]))  # type: ignore[attr-defined]
-        self._combo_widgets["flatten_at_close"].setChecked(bool(values["flatten_at_close"]))  # type: ignore[attr-defined]
-
-    def _combo_values(self) -> dict[str, Any]:
-        source = self._combo_widgets["source"]
-        stop_mode = self._combo_widgets["stop_mode"]
-        kind = self._combo_widgets["generic_stop_kind"]
-        return {
-            "source": str(source.currentData() or "akshare"),  # type: ignore[attr-defined]
-            "scan_interval": int(self._combo_widgets["scan_interval"].value()),  # type: ignore[attr-defined]
-            "sessions": self._combo_widgets["sessions"].text(),  # type: ignore[attr-defined]
-            "allow_live": self._combo_widgets["allow_live"].isChecked(),  # type: ignore[attr-defined]
-            "stop_mode": str(stop_mode.currentData() or "close"),  # type: ignore[attr-defined]
-            "generic_stop_kind": str(kind.currentData() or "off"),  # type: ignore[attr-defined]
-            "generic_lookback": int(self._combo_widgets["generic_lookback"].value()),  # type: ignore[attr-defined]
-            "generic_atr_period": int(self._combo_widgets["generic_atr_period"].value()),  # type: ignore[attr-defined]
-            "generic_atr_mult": float(self._combo_widgets["generic_atr_mult"].value()),  # type: ignore[attr-defined]
-            "generic_sar_step": float(self._combo_widgets["generic_sar_step"].value()),  # type: ignore[attr-defined]
-            "flatten_times": self._combo_widgets["flatten_times"].text(),  # type: ignore[attr-defined]
-            "flatten_at_close": self._combo_widgets["flatten_at_close"].isChecked(),  # type: ignore[attr-defined]
-        }
-
-    def module_defaults(self) -> dict[str, Any]:
-        cfg = self.context.cfg
-        risk = cfg.get("risk") or {}
-        trade = cfg.get("trade") or {}
-        strategy = cfg.get("strategy") or {}
-        generic = strategy.get("generic_stop") if isinstance(strategy.get("generic_stop"), dict) else {}
-        return {
-            "sizing_mode": risk.get("sizing_mode", "risk_pct"),
-            "risk_per_trade_pct": risk.get("risk_per_trade_pct", 0.5),
-            "margin_usage_pct": risk.get("margin_usage_pct", 80),
-            "min_volume": risk.get("min_volume", 1),
-            "fixed_volume": trade.get("volume", 1),
-            "stop_mode": strategy.get("stop_mode", "close"),
-            "generic_stop": dict(generic),
-            "flatten_times_text": ", ".join(str(x) for x in (strategy.get("flatten_times") or [])),
-            "flatten_at_close": bool(strategy.get("flatten_at_close")),
-        }
-
-    def _rebuild_legs(self) -> None:
-        self._clear_cards()
-        legs = parse_legs(self.context.cfg)
-        for index, leg in enumerate(legs):
-            self._append_card(leg, index)
-        if self._cards:
-            self.select_leg(self._cards[0])
-        else:
-            self.active = None
-            self.param_panel.clear()
-
-    def _clear_cards(self) -> None:
-        self.active = None
-        for card in self._cards:
-            card.setParent(None)
-            card.deleteLater()
-        self._cards.clear()
-
-    def _append_card(self, leg: dict[str, Any], index: int) -> LegCard:
-        card = LegCard(self, leg, index, self.legs_host)
-        self.legs_layout.addWidget(card)
-        self._cards.append(card)
-        return card
-
-    # ---------- 交互 ----------
-    def select_leg(self, card: LegCard) -> None:
-        if card is not self.active:
-            self._flush_active()
-        self.active = card
-        for item in self._cards:
-            item.set_selected(item is card)
-        if card is None:
-            self.param_panel.clear()
-            return
-        self.param_panel.load(card.engine_code(), card.params, card.symbol_text())
-
-    def on_leg_engine_changed(self, card: LegCard) -> None:
-        card._refresh_summary()
-        if card is self.active:
-            self._flush_active()
-            self.param_panel.load(card.engine_code(), card.params, card.symbol_text())
-
-    def _flush_active(self) -> None:
-        if self.active is None:
-            return
-        section, values = self.param_panel.collect_section()
-        if section:
-            self.active.params[section] = values
-
-    def add_module(self, card: LegCard, key: str) -> None:
-        if card is not self.active:
-            self.select_leg(card)
-        card.add_module(key)
-
-    def _on_add_leg(self) -> None:
-        self._flush_active()
-        strategy = self.context.cfg.get("strategy") or {}
-        active_engine = self.active.engine_code() if self.active is not None else str(strategy.get("engine") or "daily_body")
-        if not active_engine:
-            active_engine = "daily_body"
-        leg = {
-            "symbol": "",
-            "engine": active_engine,
-            "timeframe": "15",
-            "trail_timeframe": "15",
-            "params": snapshot_leg_params(strategy),
-            "params_version": 1,
-            "modules": {},
-        }
-        card = self._append_card(leg, len(self._cards))
-        self.select_leg(card)
-        self.mark_dirty()
-
-    def remove_leg(self, card: LegCard) -> None:
-        self._flush_active()
-        index = self._cards.index(card)
-        self._cards.remove(card)
-        card.setParent(None)
-        card.deleteLater()
-        self.mark_dirty()
-        for i, item in enumerate(self._cards):
-            item.set_index(i)
-        if not self._cards:
-            self.active = None
-            self.param_panel.clear()
-            return
-        if card is self.active:
-            self.active = None
-            self.select_leg(self._cards[min(index, len(self._cards) - 1)])
-
-    # ---------- 保存 ----------
     def save(self, *, auto: bool = False) -> None:
-        self._flush_active()
-        legs = [card.collect() for card in self._cards]
-        problem = validate_legs(legs)
-        if problem:
-            self.status.setText(f"未保存：{problem}")
-            self.status.setStyleSheet("color: #FF453A;")
-            return
         try:
-            cfg = build_cfg(self.context.cfg, self._combo_values(), legs)
-            sizes = [int(x) for x in self.splitter.sizes()]
-            if len(sizes) == 2 and all(x > 0 for x in sizes):
-                cfg.setdefault("ui", {})["config_splitter"] = sizes
+            cfg = self._collect_cfg()
             self.context.save(cfg)
         except Exception as exc:  # noqa: BLE001
             self.status.setText(f"保存失败：{exc}")
             self.status.setStyleSheet("color: #FF453A;")
             return
         self._dirty = False
-        self._splitter_dirty = False
-        if self.context.running:
-            self.context.emit_log(
-                "配置已保存；常驻仍在用启动时的配置，停止后重新启动才会用新的策略腿周期"
-            )
         if auto:
             self.status.setText("离开页面已自动保存到 config/config.yaml")
         else:
@@ -922,8 +697,7 @@ class ConfigPage(QWidget):
             self.reload()
 
     def save_if_dirty(self) -> None:
-        """切页或关窗口时把没点的修改落盘，避免只改了控件没生效。"""
-        if self._dirty or self._splitter_dirty:
+        if self._dirty:
             self.save(auto=True)
 
     def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
@@ -931,8 +705,5 @@ class ConfigPage(QWidget):
         super().hideEvent(event)
 
     def on_show(self) -> None:
-        if not self._cards:
+        if not self._dirty:
             self.reload()
-        elif not self._splitter_dirty:
-            # 首次显示时控件才有真实宽度，按保存的比例再分一次。
-            self._apply_splitter_sizes()

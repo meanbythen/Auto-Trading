@@ -33,7 +33,7 @@
 
 | 位置 | 事实 |
 |---|---|
-| `src/strategy/factory.py` | `REGISTRY` 正式名 + 别名；`ENGINE_LABELS`、`ENGINE_AUDIT_MODES`、`ENGINE_SECTION_DEFAULTS`、`PRIMARY_ENGINES` 都在此处/`params.py` |
+| `src/strategy/factory.py` | `REGISTRY` 正式名 + 别名；`ENGINE_LABELS`、`ENGINE_MARKET_FILTER_MODES`、`ENGINE_SECTION_DEFAULTS`、`PRIMARY_ENGINES` 都在此处/`params.py` |
 | `src/strategy/params.py` | `ENGINE_SECTION_DEFAULTS` 是各策略参数默认值唯一来源 |
 | `src/ui/app_common.py` | `ENGINE_CHOICES` 在 import 时由 `REGISTRY` 静态拼出；配置页、回测页、优化页共用 |
 | `src/ui/review_tab.py` | 复盘下拉用 `src/review/replay.py` 的 `ENGINE_BY_LABEL`（静态） |
@@ -60,7 +60,6 @@ class StrategySpec:
     short_label: str           # 交叉测试短名
     factory: Callable[[dict], Any] | None
     section: str               # 参数小节名，默认等于 code
-    audit_mode: str | None
     version: str               # 内置 "builtin-1"；插件必须在 SPEC 里声明
     source: str                # "builtin" | "plugin"
     params: dict[str, Any]     # 额外参数 schema；默认取 ENGINE_SECTION_DEFAULTS[section]
@@ -70,9 +69,9 @@ class StrategySpec:
 
 `discover_specs(directory: str | Path | None = None) -> dict[str, StrategySpec]`
 
-1. **内置**：遍历 `REGISTRY` 的正式名（排除 `_ENGINE_ALIASES` 的键），用 `ENGINE_LABELS`、`ENGINE_SHORT_LABELS`、`ENGINE_AUDIT_MODES`、`ENGINE_SECTION_DEFAULTS` 填 spec；`version="builtin-1"`、`source="builtin"`。
+1. **内置**：遍历 `REGISTRY` 的正式名（排除 `_ENGINE_ALIASES` 的键），用 `ENGINE_LABELS`、`ENGINE_SHORT_LABELS`、`ENGINE_MARKET_FILTER_MODES`、`ENGINE_SECTION_DEFAULTS` 填 spec；`version="builtin-1"`、`source="builtin"`。
 2. **插件目录**：默认 `src/strategy/plugins/`（新目录）。只扫描 `*.py`、跳过 `_` 开头文件；用 `importlib.util.spec_from_file_location` 按文件加载，不要求包导入。
-3. 模块契约：必须导出 `SPEC`（dict 或 `StrategySpec`）。必填 `code`、`label`、`factory`、`version`；可选 `short_label`、`section`、`audit_mode`、`params`。
+3. 模块契约：必须导出 `SPEC`（dict 或 `StrategySpec`）。必填 `code`、`label`、`factory`、`version`；可选 `short_label`、`section`、`params`。
 4. **任何插件异常**（语法错误、导入失败、缺字段、code 与内置/别名冲突）只 `logger.warning`，跳过该插件，继续返回其他 spec；函数本身永不抛出。
 5. 不缓存扫描结果（目录很小），避免新文件要重启才生效；`discover_specs` 可被测试用参数指定目录。
 

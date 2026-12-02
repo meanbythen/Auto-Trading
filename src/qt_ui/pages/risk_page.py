@@ -101,9 +101,9 @@ class RiskPage(QWidget):
         self.capital.setSuffix(" 元")
         self.capital.valueChanged.connect(self.mark_dirty)
         form.add(
-            "资金配额",
+            "初始本金",
             self.capital,
-            "账户权益没同步时用它算手数；有账户余额时以余额为准",
+            "估算手数用。实盘对账后会按柜台余额自动改写这里，手填的值会被覆盖",
         )
 
         self.max_loss = QDoubleSpinBox()

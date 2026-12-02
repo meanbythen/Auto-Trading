@@ -11,32 +11,6 @@ SIZING_LABELS = {"risk_pct": "按风险比例", "fixed": "固定手数"}
 STOP_MODE_LABELS = {"touch": "触及即止损", "close": "收盘价确认"}
 
 
-def sessions_to_text(sessions: Any) -> str:
-    parts: list[str] = []
-    for item in sessions or []:
-        if isinstance(item, (list, tuple)) and len(item) >= 2:
-            parts.append(f"{item[0]}-{item[1]}")
-        elif isinstance(item, str) and item.strip():
-            parts.append(item.strip())
-    return ", ".join(parts)
-
-
-def text_to_sessions(text: str) -> list[list[str]]:
-    out: list[list[str]] = []
-    for chunk in str(text or "").replace("；", ",").replace(";", ",").split(","):
-        chunk = chunk.strip()
-        if not chunk:
-            continue
-        if "-" in chunk:
-            start, end = chunk.split("-", 1)
-            start, end = start.strip(), end.strip()
-        else:
-            start = end = chunk
-        if start and end:
-            out.append([start, end])
-    return out
-
-
 def text_to_clocks(text: str) -> list[str]:
     """清仓时刻是单个时刻列表，不做区间拆分。"""
     out: list[str] = []
@@ -47,37 +21,63 @@ def text_to_clocks(text: str) -> list[str]:
     return out
 
 
+def _as_float(value: Any, fallback: float) -> float:
+    """0 是有效值（表示关闭），不能用 or 兜底。"""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(fallback)
+
+
 def read_combo(cfg: dict[str, Any]) -> dict[str, Any]:
     schedule = cfg.get("schedule") or {}
     strategy = cfg.get("strategy") or {}
     live = (cfg.get("live") or {}).get("multi_symbol") or {}
+    trade = cfg.get("trade") or {}
+    risk = cfg.get("risk") or {}
+    runtime = cfg.get("runtime") or {}
     generic = strategy.get("generic_stop") if isinstance(strategy.get("generic_stop"), dict) else {}
     return {
         "source": str((cfg.get("data") or {}).get("source") or "akshare"),
-        "scan_interval": int(schedule.get("scan_interval_sec") or live.get("scan_interval_sec") or 30),
-        "sessions": sessions_to_text(schedule.get("trading_sessions")),
+        "scan_interval": int(schedule.get("scan_interval_sec") or 30),
         "allow_live": bool(live.get("allow_live")),
+        "trade_volume": int(trade.get("volume") or 1),
+        "option_live_enabled": bool(trade.get("option_live_enabled")),
+        "entry_mode": str(strategy.get("entry_mode") or "close"),
+        "session_scope": str(schedule.get("session_scope") or "all"),
+        "sizing_mode": str(risk.get("sizing_mode") or "risk_pct"),
+        "capital": float(risk.get("capital") or 0.0),
+        "universe_table": str(risk.get("universe_table") or risk.get("margin_table") or ""),
         "stop_mode": str(strategy.get("stop_mode") or "close"),
         "generic_stop_kind": str(generic.get("kind") or "off"),
         "generic_lookback": int(generic.get("lookback") or 20),
         "generic_atr_period": int(generic.get("atr_period") or 14),
         "generic_atr_mult": float(generic.get("atr_mult") or 2.0),
+        "generic_sar_start": float(generic.get("sar_af_start") or 0.02),
         "generic_sar_step": float(generic.get("sar_af_step") or 0.02),
-        "flatten_times": sessions_to_text(strategy.get("flatten_times")),
+        "generic_sar_max": float(generic.get("sar_af_max") or 0.2),
+        "generic_be_atr_mult": float(generic.get("be_atr_mult") or 1.0),
+        "flatten_times": [str(x) for x in (strategy.get("flatten_times") or [])],
         "flatten_at_close": bool(strategy.get("flatten_at_close")),
+        "auto_shutdown": bool(runtime.get("auto_shutdown_after_close")),
+        "max_entry_slip_atr": _as_float(trade.get("max_entry_slip_atr"), 0.5),
+        "max_entry_slip_points": _as_float(trade.get("max_entry_slip_points"), 0.0),
     }
 
 
 def apply_combo(cfg: dict[str, Any], values: dict[str, Any]) -> None:
+    from src.strategy.session_scope import normalize_scope
+    from src.strategy.types import normalize_entry_mode
+
     data = cfg.setdefault("data", {})
     if isinstance(data, dict):
         data["source"] = str(values.get("source") or "akshare")
     schedule = cfg.setdefault("schedule", {})
     if isinstance(schedule, dict):
         schedule["scan_interval_sec"] = int(values.get("scan_interval") or 30)
-        sessions = text_to_sessions(str(values.get("sessions") or ""))
-        if sessions:
-            schedule["trading_sessions"] = sessions
+        # 真实时段仍由「品种与合约.xlsx」决定；这里只存「全时段/日盘/夜盘」这一层开关。
+        if "session_scope" in values:
+            schedule["session_scope"] = normalize_scope(values.get("session_scope"))
     live = cfg.setdefault("live", {})
     if isinstance(live, dict):
         multi = live.setdefault("multi_symbol", {})
@@ -85,18 +85,64 @@ def apply_combo(cfg: dict[str, Any], values: dict[str, Any]) -> None:
             multi["allow_live"] = bool(values.get("allow_live"))
     strategy = cfg.setdefault("strategy", {})
     if isinstance(strategy, dict):
+        if "entry_mode" in values:
+            strategy["entry_mode"] = normalize_entry_mode(values.get("entry_mode"))
         strategy["stop_mode"] = str(values.get("stop_mode") or "close")
-        strategy["generic_stop"] = {
-            "kind": str(values.get("generic_stop_kind") or "off"),
-            "lookback": int(values.get("generic_lookback") or 20),
-            "atr_period": int(values.get("generic_atr_period") or 14),
-            "atr_mult": float(values.get("generic_atr_mult") or 2.0),
-            "sar_af_step": float(values.get("generic_sar_step") or 0.02),
-        }
-        flatten_times = text_to_clocks(str(values.get("flatten_times") or ""))
-        if flatten_times:
-            strategy["flatten_times"] = flatten_times
+        # 合并写回：只改面板上的键，保留没暴露的通用止损参数。
+        generic = strategy.get("generic_stop")
+        merged = copy.deepcopy(generic) if isinstance(generic, dict) else {}
+        for key, cast in (
+            ("generic_stop_kind", ("kind", str, "off")),
+            ("generic_lookback", ("lookback", int, 20)),
+            ("generic_atr_period", ("atr_period", int, 14)),
+            ("generic_atr_mult", ("atr_mult", float, 2.0)),
+            ("generic_sar_start", ("sar_af_start", float, 0.02)),
+            ("generic_sar_step", ("sar_af_step", float, 0.02)),
+            ("generic_sar_max", ("sar_af_max", float, 0.2)),
+            ("generic_be_atr_mult", ("be_atr_mult", float, 1.0)),
+        ):
+            if key not in values:
+                continue
+            name, cast_fn, default = cast
+            raw = values.get(key)
+            if raw is None:
+                merged[name] = default
+                continue
+            try:
+                merged[name] = cast_fn(raw)
+            except (TypeError, ValueError):
+                merged[name] = default
+        strategy["generic_stop"] = merged
+        if "flatten_times" in values:
+            raw_times = values.get("flatten_times")
+            if isinstance(raw_times, str):
+                times = text_to_clocks(raw_times)
+            elif isinstance(raw_times, (list, tuple)):
+                times = [str(x).strip() for x in raw_times if str(x).strip()]
+            else:
+                times = []
+            strategy["flatten_times"] = times
         strategy["flatten_at_close"] = bool(values.get("flatten_at_close"))
+    risk = cfg.setdefault("risk", {})
+    if isinstance(risk, dict):
+        if "sizing_mode" in values:
+            mode = str(values.get("sizing_mode") or "risk_pct").strip().lower()
+            risk["sizing_mode"] = "fixed" if mode == "fixed" else "risk_pct"
+        if "universe_table" in values:
+            table = str(values.get("universe_table") or "").strip()
+            if table:
+                risk["universe_table"] = table
+                # 兼容旧键：两处指向同一张表。
+                risk["margin_table"] = table
+    runtime = cfg.setdefault("runtime", {})
+    if isinstance(runtime, dict) and "auto_shutdown" in values:
+        runtime["auto_shutdown_after_close"] = bool(values.get("auto_shutdown"))
+    trade = cfg.setdefault("trade", {})
+    if isinstance(trade, dict):
+        trade["volume"] = max(1, int(values.get("trade_volume") or 1))
+        trade["option_live_enabled"] = bool(values.get("option_live_enabled"))
+        trade["max_entry_slip_atr"] = _as_float(values.get("max_entry_slip_atr"), 0.5)
+        trade["max_entry_slip_points"] = _as_float(values.get("max_entry_slip_points"), 0.0)
 
 
 def validate_legs(legs: list[dict[str, Any]]) -> str:

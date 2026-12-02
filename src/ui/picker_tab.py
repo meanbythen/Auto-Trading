@@ -262,7 +262,7 @@ class PickerTabMixin:
         # 列顺序和导出「交叉测试」表一致：盈亏比后是收益期望；净盈亏后是盈利覆盖；交易频率后是笔数、每笔。
         # 「当下行情」只在这里显示（这一轮跑的时候现算），不写进导出表。
         self._pick_col_widths = (
-            108, 132, 64, 48, 64, 56, 72, 72, 56, 64, 72, 72, 64, 120, 40, 72,
+            108, 132, 64, 48, 64, 56, 60, 60, 64, 72, 72, 56, 64, 72, 72, 64, 120, 40, 72,
             176, 88, 88, 40, 72, 72, 48, 96, 180, 96, 52, 64,
         )
         self._pick_headers = [
@@ -272,6 +272,9 @@ class PickerTabMixin:
             "胜率",
             "盈利因子",
             "盈亏比",
+            "平均R",
+            "累计R",
+            "平均持仓",
             "收益期望",
             "最大回撤",
             "卡尔玛",
@@ -456,6 +459,9 @@ class PickerTabMixin:
                     item.get("win_rate") or "—",
                     item.get("profit_factor") or "—",
                     item.get("payoff") or "—",
+                    item.get("avg_r") or "—",
+                    item.get("total_r") or "—",
+                    item.get("avg_hold") or "—",
                     item.get("expectancy") or "—",
                     item.get("max_drawdown") or "—",
                     item.get("calmar") or "—",
@@ -774,6 +780,9 @@ class PickerTabMixin:
                             "win_rate": "-" if err else f"{float(row.get('win_rate') or 0):.0%}",
                             "profit_factor": "-" if err else f"{float(row.get('profit_factor') or 0):.2f}",
                             "payoff": "—" if err else "—",
+                            "avg_r": "—" if err else f"{float(row.get('avg_r') or 0):+.2f}",
+                            "total_r": "—" if err else f"{float(row.get('total_r') or 0):+.2f}",
+                            "avg_hold": "—" if err else f"{float(row.get('avg_hold_min') or 0):.0f}分",
                             "expectancy": expect_text,
                             "max_drawdown": "-" if err else f"{float(row.get('max_drawdown') or 0):.0f}",
                             "net_pnl": err if err else f"{float(row.get('net_pnl') or 0):.0f}",

@@ -1,7 +1,7 @@
 """
 主调度与交易循环
 功能：协调登录、K线扫描、策略评估、风控下单和收盘清仓。
-原理：schedule 负责定时；登录、订单执行、清仓和盘前审计分模块，TradingBot 只协调主流程。
+原理：schedule 负责定时；登录、订单执行和清仓分模块，TradingBot 只协调主流程。
 """
 
 from __future__ import annotations
@@ -37,7 +37,6 @@ from src.scheduler.flatten_manager import FlattenManagerMixin
 from src.scheduler.login_flow import LoginFlowMixin
 from src.scheduler.order_executor import OrderExecutorMixin
 from src.scheduler.order_pricing import entry_slip_blocked as entry_slip_blocked
-from src.scheduler.session_audit import SessionAuditMixin
 from src.strategy import StrategyAction, StrategyDecision, create_strategy
 from src.strategy.decision_guard import (
     apply_delivery_gate,
@@ -262,7 +261,6 @@ class TradingBot(
     LoginFlowMixin,
     OrderExecutorMixin,
     FlattenManagerMixin,
-    SessionAuditMixin,
 ):
     """协调登录、行情扫描、策略评估、订单执行、清仓和运行状态。"""
 
@@ -362,11 +360,6 @@ class TradingBot(
         # 只给交叉测试等需要多品种的功能用。多品种开关打开时，白名单内的空仓品种也扫。
         self.scan_symbols = self._pick_scan_symbols()
         self.scan_interval = int(cfg.get("schedule", {}).get("scan_interval_sec", 30))
-        if self._multi_enabled:
-            # 两个品种串行拉K线、等回报，5 秒一轮扫不完；按决策 D3 抬到 15 秒。
-            multi_interval = int(self._multi_cfg.get("scan_interval_sec", 0) or 0)
-            if multi_interval > 0:
-                self.scan_interval = max(self.scan_interval, multi_interval)
         self._symbol_sessions: dict[str, list[list[str]]] = {}
         self._symbol_flatten_times: dict[str, list[str]] = {}
         from src.utils.session_clock import sessions_for_symbol
@@ -441,11 +434,6 @@ class TradingBot(
         self._ledger_failed = False
         # 手工录入与后台扫描共用一把交易锁，避免同时改同一份策略仓位。
         self._trade_lock = threading.RLock()
-        # 盘前行情适配审计：启动时跑一次 + 每天 08:55 / 13:25 / 20:25 各跑一次。
-        # 记录上次触发时间避免同一时段重复跑。
-        self._last_audit_at: datetime | None = None
-        # 审计同一时刻只跑一个线程。候选池大、触发密时不让它们叠加。
-        self._audit_thread: threading.Thread | None = None
 
         self.event_log = root / "data" / "events.jsonl"
         self.market_health_log = root / "data" / "market_health.jsonl"
@@ -2201,6 +2189,9 @@ class TradingBot(
             "daily_pnl": self.risk.daily_pnl,
             "halted": self.risk.halted,
             "halt_reason": self.risk.halt_reason,
+            # 实际用于算手数的权益：CTP 账会被柜台动态权益覆盖，界面要显示这个而不是配置里的初始本金。
+            "capital": float(getattr(self.sizer, "capital", 0) or 0),
+            "cash_available": getattr(self.sizer, "cash_available", None),
             "halt_kind": str(getattr(self.risk, "halt_kind", "") or ""),
             "positions": snapshot_positions(self.strategy),
             "symbols": self.symbols,
@@ -2900,9 +2891,6 @@ class TradingBot(
         self._rollover_trading_day()
         self._refresh_sessions()
 
-        # 盘前定时审计：每轮扫描开头检查一次，落在 08:55 / 13:25 / 20:25 前后 3 分钟内且距上次
-        # 触发已超过 1 小时就跑一次，避免同一时段重复跑。
-        self._maybe_run_session_audit()
         if not force and not self._scan_session_active():
             # 同一段连续暂停只记一次，避免每分钟刷屏；重新进入交易时段后才再记。
             if not self._session_skip_active:
@@ -3093,10 +3081,6 @@ class TradingBot(
             caps.confirms_fill,
             caps.window_driven,
         )
-
-        # 启动即跑一次盘前行情适配审计：打印所有关注品种 × 各策略的行情适配状态。
-        # 独立线程跑，不阻塞启动（K 线拉取有网络延迟）。
-        self._run_session_audit("启动")
 
         # 挂机防休眠：否则电脑一睡，扫描与 GUI 点击都会停
         from src.utils.keepalive import KeepAwake

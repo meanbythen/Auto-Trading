@@ -46,6 +46,8 @@ class TradeRecord:
     strike: float | None = None
     expiry: str = ""
     underlying: str = ""
+    # 开仓时的初始风险（元）= |开仓价−初始止损| × 乘数 × 手数。老结果没有这个字段。
+    risk: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """导出可 JSON 的成交字典。"""

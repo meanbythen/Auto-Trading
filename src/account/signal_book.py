@@ -426,11 +426,19 @@ def set_initial_capital(book: dict[str, Any], amount: float) -> float:
     return delta
 
 
-def add_cash(book: dict[str, Any], kind: str, amount: float, *, note: str = "") -> dict[str, Any]:
+def add_cash(
+    book: dict[str, Any],
+    kind: str,
+    amount: float,
+    *,
+    note: str = "",
+    when: str | None = None,
+) -> dict[str, Any]:
     """
     记一笔入金或出金。
 
     金额用正数。入金让余额变多，出金让余额变少。
+    when 可以补记以前某一天的出入金，不传就记在当前时刻。
     """
     if kind not in {"deposit", "withdraw"}:
         raise ValueError("只能记入金或出金")
@@ -438,11 +446,12 @@ def add_cash(book: dict[str, Any], kind: str, amount: float, *, note: str = "") 
     value = round(float(amount), 2)
     if value <= 0:
         raise ValueError("金额要大于 0")
-    row = {"time": _now(), "kind": kind, "amount": value, "note": note}
+    moment = when or _now()
+    row = {"time": moment, "kind": kind, "amount": value, "note": note}
     book.setdefault("cashflows", []).append(row)
     # 出金记成负数，这样余额直接把每笔变动加起来。
     signed = value if kind == "deposit" else -value
-    _append_change(book, kind, signed, note=note)
+    _append_change(book, kind, signed, note=note, when=moment)
     return row
 
 
@@ -972,6 +981,119 @@ def matched_closes(
     return _walk_matches(book, multipliers)[4]
 
 
+def trade_records(
+    book: dict[str, Any],
+    multipliers: dict[str, float] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    逐笔交易记录：一笔成交一行，平仓行带上实际配到的平仓盈亏。
+
+    开仓行只有成交价、手数和手续费；平仓行按先开先平把毛盈亏、配对手续费和
+    扣费后的净盈亏算出来。界面的「交易记录」直接照这个展示，不再自己配对。
+    """
+    details = _walk_matches(book, multipliers)[4]
+    matched: dict[int, dict[str, float]] = {}
+    for item in details:
+        index = item.get("exit_index")
+        if not isinstance(index, int):
+            continue
+        bucket = matched.setdefault(index, {"pnl": 0.0, "fee": 0.0, "net": 0.0, "volume": 0})
+        bucket["pnl"] += float(item.get("pnl") or 0)
+        bucket["fee"] += float(item.get("commission") or 0)
+        bucket["net"] += float(item.get("net_pnl") or 0)
+        bucket["volume"] += int(item.get("volume") or 0)
+
+    table = multipliers or {}
+    rows: list[dict[str, Any]] = []
+    for index, row in enumerate(book.get("trades") or []):
+        symbol = str(row.get("symbol") or "")
+        volume = int(row.get("volume") or 0)
+        price = float(row.get("price") or 0)
+        mult = float(row.get("multiplier") or _lookup_multiplier(symbol, table))
+        closed = matched.get(index)
+        own_fee = round(max(0.0, float(row.get("commission") or 0)), 2)
+        rows.append(
+            {
+                "time": str(row.get("time") or ""),
+                "symbol": symbol,
+                "direction": str(row.get("direction") or ""),
+                "offset": str(row.get("offset") or ""),
+                "volume": volume,
+                "price": price,
+                "amount": round(price * volume * mult, 2),
+                "commission": own_fee,
+                # 平仓行的手续费是这一笔实际摊到的：本笔平仓费 + 分摊的开仓费。
+                "fee": round(closed["fee"], 2) if closed else own_fee,
+                "pnl": round(closed["pnl"], 2) if closed else None,
+                "net_pnl": round(closed["net"], 2) if closed else None,
+                "matched_volume": int(closed["volume"]) if closed else 0,
+                "note": str(row.get("reason") or row.get("note") or ""),
+            }
+        )
+    return rows
+
+
+def cashflow_records(
+    book: dict[str, Any],
+    multipliers: dict[str, float] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    资金变动流水：出入金、结算、初始资金，加上按成交配出来的交易盈亏和手续费。
+
+    旧账里的 pnl / commission 不再直接展示，统一从成交记录重算，避免两套数重复。
+    这样权益为什么变，一眼能对上：出入金 + 交易盈亏 − 手续费 + 结算差额。
+    """
+    rows: list[dict[str, Any]] = []
+    for row in book.get("changes") or []:
+        kind = str(row.get("kind") or "")
+        if kind in {"pnl", "commission", "ctp_equity"}:
+            continue
+        amount = float(row.get("amount") or 0)
+        if abs(amount) < 0.005 and kind != "initial":
+            continue
+        source = "开户" if kind == "initial" else "手工"
+        rows.append(
+            {
+                "time": str(row.get("time") or ""),
+                "kind": kind,
+                "name": _KIND_NAME.get(kind, kind),
+                "amount": round(amount, 2),
+                "source": source,
+                "note": str(row.get("note") or ""),
+            }
+        )
+    for item in trade_records(book, multipliers):
+        moment = str(item.get("time") or "")
+        symbol = str(item.get("symbol") or "")
+        volume = int(item.get("volume") or 0)
+        pnl = item.get("pnl")
+        if pnl is not None:
+            rows.append(
+                {
+                    "time": moment,
+                    "kind": "pnl",
+                    "name": "交易盈亏",
+                    "amount": round(float(pnl), 2),
+                    "source": "成交记录",
+                    "note": f"{symbol} {item.get('direction') or ''} {volume}手 平仓",
+                }
+            )
+        fee = float(item.get("commission") or 0)
+        if fee > 0:
+            rows.append(
+                {
+                    "time": moment,
+                    "kind": "commission",
+                    "name": "手续费",
+                    "amount": round(-fee, 2),
+                    "source": "成交记录",
+                    "note": f"{symbol} {item.get('offset') or ''} {volume}手",
+                }
+            )
+    rows.sort(key=lambda row: (row["time"], 0 if row["kind"] == "initial" else 1))
+    return rows
+
+
 def open_position_rows(
     book: dict[str, Any],
     multipliers: dict[str, float] | None = None,
@@ -1109,11 +1231,12 @@ def _walk_matches(
     details: list[dict[str, Any]] = []
     pnl = 0.0
     table = multipliers or {}
-    for row in book.get("trades") or []:
+    for index, row in enumerate(book.get("trades") or []):
         if row.get("offset") == "开仓":
             opens.append(
                 {
                     **row,
+                    "trade_index": index,
                     "left": int(row.get("volume") or 0),
                     "fee_left": max(0.0, float(row.get("commission") or 0)),
                 }
@@ -1159,6 +1282,8 @@ def _walk_matches(
                     "net_pnl": round(part - commission, 2),
                     "volume": take,
                     "multiplier": mult,
+                    "entry_index": held.get("trade_index"),
+                    "exit_index": index,
                 }
             )
             held["left"] = held_left - take

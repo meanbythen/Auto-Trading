@@ -53,6 +53,12 @@ class AppContext:
 
         self.worker = BotWorker()
         self.events = EventBus()
+        # 交易台自己登录的柜台连接（接管常驻连接时为空）：启动常驻前要先确认，
+        # 否则同一账号会有两条登录，柜台会踢掉其中一条。
+        self.desk_session: Any = None
+        self.desk_session_closer: Callable[[], str] | None = None
+        # 历史回测页「把条件同步到策略优化页」的临时中转；优化页 on_show 取走即清空。
+        self.research_prefill: dict[str, Any] = {}
         self.research_busy = ""
         self.prep_busy = False
         self.closing = False
@@ -147,6 +153,40 @@ class AppContext:
 
     def start_bot(self, cfg: dict[str, Any], on_stopped: Callable[[], None] | None = None) -> None:
         self.worker.start(cfg, on_stopped)
+
+    def desk_login_block_reason(self) -> str:
+        """交易台自己还登着柜台时返回提示；只是接管常驻连接不算重复登录。"""
+        trader = self.desk_session
+        if trader is None:
+            return ""
+        session = getattr(getattr(trader, "gateway", None), "session", None)
+        phase = str(getattr(session, "phase", "") or "").strip().lower()
+        if phase in {"", "idle"}:
+            return ""
+        user = str(getattr(getattr(trader, "settings", None), "user_id", "") or "").strip()
+        account = f"（{user}）" if user else ""
+        return f"交易台还登着柜台{account}。同一账号开两条连接，柜台会踢掉先登录的那条。"
+
+    def release_desk_session(self) -> str:
+        """让交易台断开它自己那条连接；接管常驻的连接不归这里管。
+
+        返回空字符串表示已断开；非空表示暂时断不了（页面正等柜台回应），
+        调用方应放弃启动，别硬开第二条连接。
+        """
+        closer = self.desk_session_closer
+        if callable(closer):
+            reason = str(closer() or "")
+            if reason:
+                return reason
+        else:
+            trader = self.desk_session
+            if trader is not None:
+                try:
+                    trader.shutdown()
+                except Exception as exc:  # noqa: BLE001 - 断开失败也要继续启动常驻
+                    logger.warning("断开交易台连接失败: {}", exc)
+        self.desk_session = None
+        return ""
 
     def stop_bot(self, *, wait: bool = False) -> bool:
         return self.worker.stop(wait=wait)

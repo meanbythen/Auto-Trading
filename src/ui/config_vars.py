@@ -119,7 +119,6 @@ class ConfigVarsMixin:
         ms_box = live_box.get("multi_symbol")
         ms_box = ms_box if isinstance(ms_box, dict) else {}
         self.ms_allow_live_var = ctk.BooleanVar(value=bool(ms_box.get("allow_live", False)))
-        self.ms_interval_var = ctk.StringVar(value=str(ms_box.get("scan_interval_sec", 15)))
         self._leg_rows: list[dict[str, Any]] = []
         self._leg_rows_host: ctk.CTkFrame | None = None
         self._leg_engine_choices: list[str] = []
@@ -136,7 +135,6 @@ class ConfigVarsMixin:
         self.volume_var = ctk.StringVar(value=str(trade.get("volume", 1)))
         self.max_slip_var = ctk.StringVar(value=str(trade.get("max_entry_slip_atr", 0.5)))
         self.max_slip_points_var = ctk.StringVar(value=str(trade.get("max_entry_slip_points", 0)))
-        self.max_bias_var = ctk.StringVar(value=str(trade.get("max_entry_bias_atr", 2.5)))
         # 期权实盘开关：默认关闭，先只跑仿真；账户开通期权权限后再打开。
         self.option_live_enabled_var = ctk.BooleanVar(
             value=bool(trade.get("option_live_enabled", False))
@@ -1146,12 +1144,10 @@ class ConfigVarsMixin:
         ms_box = live_box.get("multi_symbol")
         ms_box = ms_box if isinstance(ms_box, dict) else {}
         self.ms_allow_live_var.set(bool(ms_box.get("allow_live", False)))
-        self.ms_interval_var.set(str(ms_box.get("scan_interval_sec", 15)))
         self._rebuild_leg_rows()
         self.volume_var.set(str(trade.get("volume", 1)))
         self.max_slip_var.set(str(trade.get("max_entry_slip_atr", 0.5)))
         self.max_slip_points_var.set(str(trade.get("max_entry_slip_points", 0)))
-        self.max_bias_var.set(str(trade.get("max_entry_bias_atr", 2.5)))
         self.option_live_enabled_var.set(bool(trade.get("option_live_enabled", False)))
         self.sizing_mode_var.set(str(risk.get("sizing_mode", "risk_pct")))
         self.capital_var.set(str(risk.get("capital", 1000000)))

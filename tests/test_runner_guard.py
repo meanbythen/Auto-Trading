@@ -584,13 +584,6 @@ def test_manual_open_ledger_failure_keeps_position_flat() -> None:
     assert bot._ledger_failed is True
 
 
-class _Alive:
-    """假装一条还在跑的审计线程。"""
-
-    def is_alive(self) -> bool:
-        return True
-
-
 def test_gui_real_order_writes_intent_without_dry_run_attribute() -> None:
     """GUI 真下单走 _execute 时不能再引用不存在的 self.dry_run。"""
     class _Result:
@@ -845,19 +838,6 @@ def test_scan_symbol_skips_open_when_price_already_ran_away(tmp_path) -> None:
                 with patch.object(bot, "_execute") as execute:
                     bot.scan_symbol("fu2701")
     assert not execute.called
-
-
-def test_audit_skips_when_previous_thread_is_still_running() -> None:
-    bot = TradingBot.__new__(TradingBot)
-    bot._last_audit_at = None
-    original = _Alive()
-    bot._audit_thread = original  # type: ignore[assignment]
-
-    bot._run_session_audit("重复触发")
-
-    # 没刷新触发时间，也没换新线程；上一次跑完后下一次自然会再触发。
-    assert bot._last_audit_at is None
-    assert bot._audit_thread is original
 
 
 class _StrategyWithoutNow:

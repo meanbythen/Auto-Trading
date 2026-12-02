@@ -121,6 +121,9 @@ ENGINE_SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "sig_ema_triple": "5/10/30",
         "stop_ema": 120,
         "side_ema": 120,
+        # 开仓逻辑开关：勾上才用这一条。全关时只按方向均线兜底定方向。
+        "use_dir_filter": True,
+        "use_sig_filter": True,
         # SAR 红绿点确认：做多要红点（价在 SAR 上方），做空要绿点。
         "use_sar": True,
         "sar_af_start": 0.02,
@@ -128,6 +131,7 @@ ENGINE_SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "sar_af_max": 0.2,
         # 乖离率过滤：价格离止损均线超过这么多倍 ATR 就不追，等回调。0=关。
         "max_entry_bias_atr": 2.5,
+        "use_bias_filter": True,
         "bias_atr_period": 20,
         # fixed=开仓固定止损；trail=旧移动止损（仅对照，不进界面）。
         "stop_style": "fixed",
@@ -136,6 +140,10 @@ ENGINE_SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "stop_atr_mult": 2.5,
         # 逻辑止损=开仓三条件任一失效；分界线只做开仓把关，打开后额外按收盘破线离场。
         "logical_exit_boundary": False,
+        # 逻辑止损开关：勾上才按这一条离场。
+        "exit_on_dir": True,
+        "exit_on_sig": True,
+        "exit_on_sar": True,
         # fixed=固定倍数；quantile=最近窗口 |bias| 的历史分位。
         "bias_mode": "fixed",
         "bias_quantile": 0.90,

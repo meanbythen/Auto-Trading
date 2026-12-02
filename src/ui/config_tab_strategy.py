@@ -984,13 +984,6 @@ def build_strategy_section(
         hint="直接写死多少点；0=不用。和上一行同时开，取更严的那个",
         width=160,
     )
-    app._entry_row(
-        left,
-        "开仓乖离上限(×ATR)",
-        app.max_bias_var,
-        hint="实际限价离初始止损超过它就不开，等下一根；0=关闭。只拦开仓",
-        width=160,
-    )
     from src.strategy.session_scope import SCOPE_LABELS
 
     app._option_row(

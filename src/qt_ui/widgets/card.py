@@ -50,7 +50,13 @@ class Card(QFrame):
 class FormGrid(QWidget):
     """两列表单：左标签、右控件。长文本自动换行。"""
 
-    def __init__(self, parent: QWidget | None = None, *, columns: int = 1) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        columns: int = 1,
+        hint_stretch: bool = False,
+    ) -> None:
         super().__init__(parent)
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(0, 0, 0, 0)
@@ -59,6 +65,7 @@ class FormGrid(QWidget):
         self.grid.setColumnStretch(1, 1)
         self._row = 0
         self._columns = max(1, columns)
+        self._hint_stretch = hint_stretch
 
     def add(self, label: str, widget: QWidget, hint: str = "") -> None:
         col = self._row % self._columns
@@ -70,6 +77,12 @@ class FormGrid(QWidget):
                 note.setObjectName("CardNote")
                 note.setWordWrap(True)
                 self.grid.addWidget(note, self._row, 2)
+                if self._hint_stretch:
+                    # 需要说明占剩余宽度的页面：控件保持自然宽度，说明不被挤成窄条。
+                    self.grid.setColumnStretch(1, 0)
+                    self.grid.setColumnStretch(2, 1)
+                else:
+                    note.setMinimumWidth(180)
         else:
             base = col * 2
             self.grid.addWidget(self._label(label), self._row, base)

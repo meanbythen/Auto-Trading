@@ -54,7 +54,7 @@ B 档的硬性前置只有三件事：
 ### 2.3 策略层：注册即用
 
 - `src/strategy/factory.py` 的 `REGISTRY`（L240-287）登记即生效；
-  `ENGINE_LABELS` / `ENGINE_AUDIT_MODES` 各加一行即可在配置页出现。
+  `ENGINE_LABELS` / `ENGINE_MARKET_FILTER_MODES` 各加一行即可在配置页出现。
 - `src/strategy/base.py`（L15-60）只保存信号去重和最近开仓 K 线，不含期货假设。
 - `src/strategy/types.py` `StrategyDecision`（L231-242）只有
   `action / entry_price / stop_price / meta`；期权买方把「权利金」当 entry、把「权利金止损价」当 stop 即可复用。
@@ -128,7 +128,7 @@ B 档的硬性前置只有三件事：
 | `src/scheduler/order_pricing.py` | `_price_tick_for()` L97-113 | 先按完整合约查 tick，再退回品种 | 同品种不同行权价 tick 可能不同 |
 | `src/trader/ctp_symbols.py` | `_CTP_EXCHANGE_BY_PRODUCT` L21-40 | 补 `IO/HO/MO` 等期权品种 | 否则中金所期权拿不到交易所 |
 | `src/scheduler/order_executor.py` | 开仓算仓前（`calc_open()` 之前，L615-645 附近） | 调 `option_lifecycle.assert_tradable(symbol)`；到期/最后交易日限制拒开 | 防止到期日误开、行权不可控 |
-| `src/strategy/factory.py` | `REGISTRY` L240-287、`ENGINE_LABELS`、`ENGINE_AUDIT_MODES` | 登记 `option_long`、`option_hedge` | 新增策略的唯一登记处 |
+| `src/strategy/factory.py` | `REGISTRY` L240-287、`ENGINE_LABELS`、`ENGINE_MARKET_FILTER_MODES` | 登记 `option_long`、`option_hedge` | 新增策略的唯一登记处 |
 | `src/domain/trade.py` | `TradeRecord` L13-46 | 追加可选 `option_type/strike/expiry/underlying` | 复盘和导出能区分期权 |
 | `config/品种与合约.xlsx` + `src/data/catalog.py` L32-48 | 表结构 | 新增 `合约类型 / 标的 / 到期日 / 行权价 / 期权方向` 列 | 期权元数据必须持久化 |
 | `src/ui/ctp_probe.py` | 「写入品种表」L1719 起 | 写表时带上期权字段 | 从柜台查询结果一键落表，避免手填错 |

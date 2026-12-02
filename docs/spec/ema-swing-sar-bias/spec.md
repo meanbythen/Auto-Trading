@@ -52,7 +52,7 @@
 收盘清仓时段 → 交易时段 → 尾盘保护 → 本根已处理 → 方向交叉 → 分界线 → 信号排列 → SAR 确认 → 乖离率 → `_open`。
 
 ### 2.4 行情过滤
-`factory.ENGINE_AUDIT_MODES["ema_swing"]` 仍为 `None`（不接公共 ADX 过滤），仅更新注释措辞。
+`factory.ENGINE_MARKET_FILTER_MODES["ema_swing"]` 仍为 `None`（不接公共 ADX 过滤），仅更新注释措辞。
 
 ## 3. 配置键与默认值
 
@@ -103,7 +103,7 @@
 
 ### 4.3 `src/strategy/factory.py`
 - `sanitize_strategy_config` 的 ema_swing 分支：删除 `if "slope_ema" not in ema_box` 补默认；新增 pop 全部 `slope_*` 死键（列表见第 1 节）。
-- `ENGINE_AUDIT_MODES["ema_swing"]` 注释由「只用均线斜率」改为「SAR + 乖离率，不接公共 ADX」。
+- `ENGINE_MARKET_FILTER_MODES["ema_swing"]` 注释由「只用均线斜率」改为「SAR + 乖离率，不接公共 ADX」。
 
 ### 4.4 `src/backtest/param_meta.py`
 - `GRID_MACD_SWING_LIGHT`：删 slope；保留 timeframe/方向/信号/stop/side；加 `use_sar:[True]`、`max_entry_bias_atr:[2.5,3.5]`。

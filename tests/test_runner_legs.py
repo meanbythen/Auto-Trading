@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -156,6 +157,10 @@ def test_per_leg_modules_build_sizers_stops_and_flatten(tmp_path, monkeypatch) -
     assert bot._symbol_flatten_clocks("lh2701") == ["14:55"]
     assert bot._leg_flatten_at_close("fu2701") is False
     assert bot._leg_flatten_at_close("lh2701") is True
+
+    # 主腿隔夜（fu 关掉），另一条腿要清仓：定时器仍要按 lh 的 14:55 预约。
+    next_at = bot._next_flatten_at(datetime(2026, 12, 1, 9, 0))
+    assert next_at == datetime(2026, 12, 1, 14, 55)
 
     bot.set_capital(250_000)
     assert fu.capital == 250_000

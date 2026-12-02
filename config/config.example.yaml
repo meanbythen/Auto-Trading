@@ -50,7 +50,6 @@ live:
     symbols:
     - fu2701
     - lh2701
-    scan_interval_sec: 15
     allow_live: false
 
 schedule:
@@ -89,7 +88,7 @@ strategy:
   symbols:
     - "bu2612"
   # 策略腿：唯一品种来源。1 条=单品种，2 条及以上=多品种（自动判定）。
-  # 可在交易配置页「策略腿」里逐条编辑，也可直接手工改本段。
+  # 在「策略腿」页里逐条编辑，也可直接手工改本段。
   # 每条腿独立设置合约、策略、信号周期、止损周期，以及该策略自己的 params 快照。
   # 不写或留空时，按下面的 symbols 各生成一条腿，共用 engine / timeframe，
   # 参数取全局策略小节的快照。
@@ -287,6 +286,9 @@ strategy:
     sig_ema_c: 30
     side_ema: 120
     stop_ema: 120
+    # 开仓逻辑开关：勾上才用这一条。全关时只按方向均线兜底。
+    use_dir_filter: true
+    use_sig_filter: true
     # 当前信号周期 SAR 红绿点确认：做多要红点（价在上方），做空要绿点。
     use_sar: true
     sar_af_start: 0.02
@@ -294,6 +296,7 @@ strategy:
     sar_af_max: 0.2
     # 乖离率过滤：价格离止损均线超过这么多倍 ATR 就不追，等回调。0=关。
     max_entry_bias_atr: 2.5
+    use_bias_filter: true
     # 主力连续 A/B：lh 用 20 最优，fu 偏好 60；全局取 20。
     bias_atr_period: 20
     bias_mode: fixed
@@ -306,6 +309,10 @@ strategy:
     stop_atr_mult: 2.5
     # 逻辑止损=开仓三条件任一失效；分界线默认只做开仓把关，打开后额外按收盘破线离场。
     logical_exit_boundary: false
+    # 逻辑止损开关：勾上才按这一条离场。
+    exit_on_dir: true
+    exit_on_sig: true
+    exit_on_sar: true
     no_open_before_close_min: 30
     flatten_at_close: false
 
@@ -697,9 +704,6 @@ trade:
   max_entry_slip_atr: 0.5
   # 再叠一个绝对点数上限，和上面同时开就取更严的；0=不用
   max_entry_slip_points: 0
-  # 开仓乖离闸门：实际限价离初始止损超过 N×ATR 就不开，等下一根。0=关闭
-  # 日线评估：>2.5×ATR 的交易平均 R 从 0.51 掉到 0.12，先按 2.5 落地。
-  max_entry_bias_atr: 2.5
   # 期权实盘开关：关=真实账号只平不开期权，仿真账号不受影响；账户开通期权权限后再打开。
   option_live_enabled: false
   ctp:
@@ -893,3 +897,5 @@ logging:
 ui:
   # 交易配置页左右分栏宽度，保存配置时记下，重开按这个比例恢复。
   config_splitter: [900, 460]
+  # 策略腿页左右分栏宽度（列表 / 右侧字段编辑区）。
+  legs_splitter: [820, 460]

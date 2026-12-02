@@ -34,6 +34,7 @@ from .types import (
     StrategyAction,
     StrategyDecision,
     config_flag,
+    flatten_at_close_from_cfg,
     stop_mode_from_cfg,
     stop_triggered,
 )
@@ -66,7 +67,9 @@ class EmaSwingStrategy(StrategyBase):
         self.volume = int(trade.get("volume", 1))
         self.stop_mode = stop_mode_from_cfg(cfg)
         self.stop_on_touch = self.stop_mode == STOP_MODE_TOUCH
-        self.price_tick = float(trade.get("price_tick", 1) or 1)
+        from src.domain.contracts import price_tick_for
+
+        self.price_tick = price_tick_for(cfg, self.symbols[0] if self.symbols else "")
 
         # 方向选择器：两根均线根数自己填，出厂 60 和 120。兼容旧键 ema_fast / ema_slow。
         self.fast_ma, self.slow_ma = parse_dir_pair(
@@ -86,6 +89,14 @@ class EmaSwingStrategy(StrategyBase):
 
         # SAR 红绿点确认：做多要红点（价在 SAR 上方），做空要绿点（价在 SAR 下方）。
         self.use_sar = config_flag(box.get("use_sar", True), default=True)
+        # 开仓逻辑开关：勾上才用这一条，全部关掉时只按方向均线兜底。
+        self.use_dir_filter = config_flag(box.get("use_dir_filter", True), default=True)
+        self.use_sig_filter = config_flag(box.get("use_sig_filter", True), default=True)
+        self.use_bias_filter = config_flag(box.get("use_bias_filter", True), default=True)
+        # 逻辑止损开关：勾上才按这一条离场。
+        self.exit_on_dir = config_flag(box.get("exit_on_dir", True), default=True)
+        self.exit_on_sig = config_flag(box.get("exit_on_sig", True), default=True)
+        self.exit_on_sar = config_flag(box.get("exit_on_sar", True), default=True)
         self.sar_af_start = parse_positive_float(box.get("sar_af_start", 0.02), 0.02)
         self.sar_af_step = parse_positive_float(box.get("sar_af_step", 0.02), 0.02)
         self.sar_af_max = parse_positive_float(box.get("sar_af_max", 0.2), 0.2)
@@ -114,7 +125,8 @@ class EmaSwingStrategy(StrategyBase):
             self.NO_OPEN_BEFORE_CLOSE_MIN,
         )
 
-        self.flatten_at_close = config_flag(box.get("flatten_at_close", False), default=False)
+        # 收盘清仓：腿里显式选过就按腿，其次总开关，最后本节旧值。
+        self.flatten_at_close = flatten_at_close_from_cfg(cfg, box, default=False)
         from src.utils.session_clock import flatten_clocks_for_symbol, session_tuples
 
         live = self.symbols[0] if self.symbols else ""
@@ -261,7 +273,6 @@ class EmaSwingStrategy(StrategyBase):
         last_cross = _last_cross_side(ema_fast, ema_slow)
         cross_up = e_fast_p <= e_slow_p and e_fast > e_slow
         cross_down = e_fast_p >= e_slow_p and e_fast < e_slow
-        stacked = _fast_stacked(last_cross, va, vb, vc)
         sar_now: float | None = None
         sar_bull: bool | None = None
         if self.use_sar:
@@ -316,13 +327,10 @@ class EmaSwingStrategy(StrategyBase):
             if not self.in_entry_session(now, symbol):
                 return StrategyDecision(StrategyAction.HOLD, symbol, "非交易时段，换月移仓等下一根")
             sar_against = self.use_sar and sar_bull is not None and sar_bull != (wait_side == "long")
-            if (
-                not last_cross
-                or last_cross != wait_side
-                or _broke_stop_ma(wait_side, close, e_side)
-                or not _fast_stacked(wait_side, va, vb, vc)
-                or sar_against
-            ):
+            dir_bad = self.use_dir_filter and (not last_cross or last_cross != wait_side)
+            side_bad = self.use_dir_filter and _broke_stop_ma(wait_side, close, e_side)
+            sig_bad = self.use_sig_filter and not _fast_stacked(wait_side, va, vb, vc)
+            if dir_bad or side_bad or sig_bad or sar_against:
                 self._carry_side = None
             else:
                 lots = max(1, int(self._carry_volume or 1))
@@ -355,18 +363,15 @@ class EmaSwingStrategy(StrategyBase):
         if self._signaled_bar.get(symbol) == bar_id:
             return StrategyDecision(StrategyAction.HOLD, symbol, "这一根已经处理过")
 
-        if not last_cross:
-            return StrategyDecision(
-                StrategyAction.HOLD,
-                symbol,
-                f"还没有 EMA{self.fast_ma}/{self.slow_ma} 金叉或死叉，"
-                f"EMA{self.fast_ma}={e_fast:.2f} EMA{self.slow_ma}={e_slow:.2f}",
-            )
+        side, side_msg = self._entry_side(
+            last_cross, va, vb, vc, sar_bull, e_fast=e_fast, e_slow=e_slow
+        )
+        if not side:
+            return StrategyDecision(StrategyAction.HOLD, symbol, side_msg)
+        wait = "空" if side == "short" else "多"
 
-        broken = _broke_stop_ma(last_cross, close, e_side)
-        wait = "空" if last_cross == "short" else "多"
-        if broken:
-            if last_cross == "short":
+        if self.use_dir_filter and _broke_stop_ma(side, close, e_side):
+            if side == "short":
                 msg = (
                     f"大方向仍是空（EMA{self.fast_ma}/{self.slow_ma} 没金叉）。"
                     f"价格 {close:.2f} 还在多空分界线 EMA{self.side_ema} {e_side:.2f} 上面，"
@@ -379,35 +384,67 @@ class EmaSwingStrategy(StrategyBase):
                     f"站错边，等站上再开多"
                 )
             return StrategyDecision(StrategyAction.HOLD, symbol, msg)
-        if not stacked:
+        if self.use_sig_filter and not _fast_stacked(side, va, vb, vc):
             return StrategyDecision(
                 StrategyAction.HOLD,
                 symbol,
                 (
                     f"大方向{wait}，等 EMA{self.sig_a}/{self.sig_b}/{self.sig_c} "
-                    f"{'多头' if last_cross == 'long' else '空头'}排列"
+                    f"{'多头' if side == 'long' else '空头'}排列"
                     f"（现在 {va:.2f}/{vb:.2f}/{vc:.2f}）"
                 ),
             )
         if self.use_sar and sar_bull is not None:
-            if last_cross == "long" and not sar_bull:
+            if side == "long" and not sar_bull:
                 return StrategyDecision(
                     StrategyAction.HOLD,
                     symbol,
                     "大方向多，但 SAR 还是绿点（价在 SAR 下方），等翻红再做多",
                 )
-            if last_cross == "short" and sar_bull:
+            if side == "short" and sar_bull:
                 return StrategyDecision(
                     StrategyAction.HOLD,
                     symbol,
                     "大方向空，但 SAR 还是红点（价在 SAR 上方），等翻绿再做空",
                 )
-        blocked, bias_msg = self._bias_blocks(close, e_stop, bars, close_s, ema_stop)
-        if blocked:
-            return StrategyDecision(StrategyAction.HOLD, symbol, bias_msg)
+        if self.use_bias_filter:
+            blocked, bias_msg = self._bias_blocks(close, e_stop, bars, close_s, ema_stop)
+            if blocked:
+                return StrategyDecision(StrategyAction.HOLD, symbol, bias_msg)
         return self._open(
-            symbol, now, bar_id, close, last_cross, entry_stop(last_cross), va, vb, vc
+            symbol, now, bar_id, close, side, entry_stop(side), va, vb, vc
         )
+
+    def _entry_side(
+        self,
+        last_cross: str,
+        va: float,
+        vb: float,
+        vc: float,
+        sar_bull: bool | None,
+        *,
+        e_fast: float,
+        e_slow: float,
+    ) -> tuple[str, str]:
+        """按勾选的开仓条件决定做多/做空。返回 (方向, 不能开仓的说明)。"""
+        if self.use_dir_filter:
+            if not last_cross:
+                return "", (
+                    f"还没有 EMA{self.fast_ma}/{self.slow_ma} 金叉或死叉，"
+                    f"EMA{self.fast_ma}={e_fast:.2f} EMA{self.slow_ma}={e_slow:.2f}"
+                )
+            return last_cross, ""
+        if self.use_sig_filter:
+            if _fast_stacked("long", va, vb, vc):
+                return "long", ""
+            if _fast_stacked("short", va, vb, vc):
+                return "short", ""
+            return "", f"方向选择器已关，等 EMA{self.sig_a}/{self.sig_b}/{self.sig_c} 按方向排列"
+        if self.use_sar and sar_bull is not None:
+            return ("long" if sar_bull else "short"), ""
+        if last_cross:
+            return last_cross, ""
+        return "", "开仓条件全关，无法确定方向"
 
     def _bias_blocks(
         self,
@@ -547,7 +584,7 @@ class EmaSwingStrategy(StrategyBase):
         # 逻辑止损=开仓三条件任一失效：方向交叉反向 / 三线排列破坏 / SAR 翻向。
         # 先走逻辑，逻辑没破再看固定价格止损兜底。
         opposite = (pos.side == "long" and cross_down) or (pos.side == "short" and cross_up)
-        if opposite:
+        if self.exit_on_dir and opposite:
             return self._close_decision(
                 symbol,
                 pos,
@@ -557,7 +594,7 @@ class EmaSwingStrategy(StrategyBase):
                 f"{'死叉' if cross_down else '金叉'}，大方向反了，平"
                 f"{'多' if pos.side == 'long' else '空'}",
             )
-        if stacked is False:
+        if self.exit_on_sig and stacked is False:
             return self._close_decision(
                 symbol,
                 pos,
@@ -567,7 +604,7 @@ class EmaSwingStrategy(StrategyBase):
                 f"{'多头' if pos.side == 'long' else '空头'}排列破坏，开仓逻辑不成立，平"
                 f"{'多' if pos.side == 'long' else '空'}",
             )
-        if self.use_sar and sar_bull is not None:
+        if self.exit_on_sar and self.use_sar and sar_bull is not None:
             against = (pos.side == "long" and not sar_bull) or (pos.side == "short" and sar_bull)
             if against:
                 dot = "绿点" if pos.side == "long" else "红点"
@@ -638,9 +675,17 @@ class EmaSwingStrategy(StrategyBase):
                 f"止损改挂 {self._stop_label()}={stop:.2f}"
             )
         else:
+            parts: list[str] = []
+            if self.use_dir_filter:
+                parts.append(f"EMA{self.fast_ma}/{self.slow_ma}方向")
+            if self.use_sig_filter:
+                parts.append(f"EMA{self.sig_a}/{self.sig_b}/{self.sig_c}排列")
+            if self.use_sar:
+                parts.append("SAR红点" if side == "long" else "SAR绿点")
+            if self.use_bias_filter:
+                parts.append("乖离率通过")
             text = (
-                f"均线波段{'多头' if side == 'long' else '空头'}排列 + SAR"
-                f"{'红点' if side == 'long' else '绿点'}，开"
+                f"均线波段（{' + '.join(parts) or '仅价格止损'}），开"
                 f"{'多' if side == 'long' else '空'} "
                 f"（EMA{self.sig_a}={e_a:.2f} {self.sig_b}={e_b:.2f} {self.sig_c}={e_c:.2f}），"
                 f"止损 {self._stop_label()}={stop:.2f}"

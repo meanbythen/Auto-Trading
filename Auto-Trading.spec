@@ -40,6 +40,8 @@ _REQUIRED = {
     "config/多因子复合CTA回测评估与因子衰减监控模板.xlsx": "CTA 因子衰减导出模板",
     "src/account/schema.sql": "SQLite 账号/成交库建表脚本",
     "strategies": "策略说明目录",
+    "assets/icon/app.ico": "程序图标（exe 与任务栏）",
+    "assets/icon/app.png": "运行期窗口图标",
 }
 _missing = [f"{rel}（{why}）" for rel, why in _REQUIRED.items() if not (ROOT / rel).exists()]
 if _missing:
@@ -62,6 +64,8 @@ datas = [
     ),
     # 节假日表：实盘开仓要盖到未来 60 天。漏打会退回内置表或缺年份禁开仓。
     (str(ROOT / "config" / "holidays.yaml"), "config"),
+    # 程序图标：运行期按 assets/icon 查找，漏打会退回系统默认图标。
+    (str(ROOT / "assets" / "icon"), "assets/icon"),
 ]
 
 # 优化参数表：策略优化的网格档位、中文名、取值说明。用户不装 IDE 也能改。
@@ -216,6 +220,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=str(ROOT / "assets" / "icon" / "app.ico"),
 )
 
 coll = COLLECT(
