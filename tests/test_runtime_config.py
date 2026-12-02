@@ -110,7 +110,14 @@ def test_sync_risk_limits_updates_frequency_while_running() -> None:
 
 def test_positions_snapshot_is_a_copy() -> None:
     bot = _bot()
-    position = SimpleNamespace(side="long", volume=2, entry_price=3000.0, opened_at="2026-11-20T09:00")
+    position = SimpleNamespace(
+        side="long",
+        volume=2,
+        entry_price=3000.0,
+        trail_stop=2950.0,
+        initial_stop=2900.0,
+        opened_at="2026-11-20T09:00",
+    )
     bot.strategy.positions = {"fu2701": position}
 
     snapshot = bot.positions_snapshot()
@@ -120,6 +127,8 @@ def test_positions_snapshot_is_a_copy() -> None:
             "side": "long",
             "volume": 2,
             "entry_price": 3000.0,
+            # 有移动止损时取移动止损，没有才退回开仓止损。
+            "stop_price": 2950.0,
             "opened_at": "2026-11-20T09:00",
         }
     }

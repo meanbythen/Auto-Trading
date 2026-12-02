@@ -436,6 +436,7 @@ def test_format_rollover_lines_lists_segments() -> None:
     assert "新主力空仓按策略重新开" in text
     assert "rb2605" in text and "rb2610" in text
     assert "+100元" in text and "-50元" in text
+    assert "合计  3笔 +50元" in text
 
 
 def test_relabel_mid_segment_flatten_not_backtest_end() -> None:

@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.qt_ui.context import AppContext
-from src.qt_ui.models.catalog import engine_choices, period_combo, read_period
+from src.qt_ui.models.catalog import engine_choices, period_combo, read_period, universe_symbols
 from src.qt_ui.widgets.card import Card
 from src.qt_ui.widgets.dialogs import confirm, error, info, warn
 
@@ -40,7 +40,13 @@ def symbols_from_cfg(cfg: dict[str, Any]) -> list[str]:
     legs = strategy.get("legs") or []
     symbols = [str(item.get("symbol") or "") for item in legs if isinstance(item, dict)]
     symbols = [item for item in symbols if item]
-    return symbols or [str(item) for item in (strategy.get("symbols") or [])]
+    if not symbols:
+        symbols = [str(item) for item in (strategy.get("symbols") or [])]
+    # 全局可选合约 = 配置里已有的合约 + 「品种与合约.xlsx」启用=是的合约。
+    for item in universe_symbols(cfg):
+        if item not in symbols:
+            symbols.append(item)
+    return symbols
 
 
 def date_edit(default: QDate) -> QDateEdit:
@@ -233,7 +239,7 @@ class BacktestPanel(QWidget):
 
         self.symbol = QComboBox()
         self.symbol.setEditable(True)
-        form.add("回测品种", self.symbol)
+        form.add("回测品种", self.symbol, "下拉读取「品种与合约.xlsx」启用=是的合约，也可手填；改表后点下面「按配置页重新填入」同步")
 
         self.timeframe = period_combo("15")
         form.add("信号周期", self.timeframe)
@@ -246,18 +252,18 @@ class BacktestPanel(QWidget):
 
         today = QDate.currentDate()
         self.start = date_edit(QDate(today.year(), 1, 1))
-        form.add("开始日期", self.start)
+        form.add("开始日期", self.start, "点日历选择，默认当年1月1日")
         self.end = date_edit(today)
-        form.add("结束日期", self.end)
+        form.add("结束日期", self.end, "点日历选择，默认今天；只算到当天 20:59")
 
         self.include_night = QCheckBox("含当晚夜盘（结束日推到下一交易日）")
-        form.add("夜盘", self.include_night)
+        form.add("夜盘", self.include_night, "把结束日当晚 21:00 起的夜盘算进来")
         self.flatten = QCheckBox("到点强平，仓不留过收盘")
-        form.add("收盘清仓", self.flatten)
+        form.add("收盘清仓", self.flatten, "开=到清仓时刻强平；关=仓可以隔夜")
         self.rollover = QCheckBox("按主力合约换月连续回测")
-        form.add("主力换月", self.rollover)
+        form.add("主力换月", self.rollover, "换月日仍用旧合约，次日切新主力，不沿用旧仓方向")
         self.chain = QCheckBox("手数跟着账户剩余权益走")
-        form.add("真实账户口径", self.chain)
+        form.add("真实账户口径", self.chain, "开=上一段权益接到下一段；关=每笔都按同一份起始资金")
         card.body().addWidget(form)
         return card
 
@@ -282,15 +288,15 @@ class BacktestPanel(QWidget):
         card = Card("成交模拟", "只影响这一次回测副本，不改磁盘配置")
         form = _form()
         self.fill_next_open = QCheckBox("信号那根收盘确认，下一根开盘价成交")
-        form.add("下一根开盘", self.fill_next_open)
+        form.add("下一根开盘", self.fill_next_open, "关=按信号那根收盘价成交，容易偏乐观")
         self.mirror = QCheckBox("过期K、追价过大的根放弃开仓")
-        form.add("实盘镜像闸门", self.mirror)
+        form.add("实盘镜像闸门", self.mirror, "和实盘一样，过期K或滑点过大就不开这一根")
         self.slippage = QDoubleSpinBox()
-        self.slippage.setRange(0.0, 50.0)
+        self.slippage.setRange(0.0, 1000.0)
         self.slippage.setDecimals(1)
         self.slippage.setSingleStep(0.5)
         self.slippage.setSuffix(" 跳")
-        form.add("滑点", self.slippage)
+        form.add("滑点", self.slippage, "0=不加滑点；每跳价格优先用品种表的「每跳价格」")
         card.body().addWidget(form)
         row = QHBoxLayout()
         hint_btn = QPushButton("用实盘滑点建议填入")
@@ -309,7 +315,7 @@ class BacktestPanel(QWidget):
         card = Card("开仓和止损限制", "账户权益可改，只影响回测；关掉「启用限制」后固定 1 手")
         form = _form()
         self.limits_on = QCheckBox("启用开仓限制")
-        form.add("启用限制", self.limits_on)
+        form.add("启用限制", self.limits_on, "关掉后固定 1 手")
         self.sizing = QComboBox()
         self.sizing.addItem("按风险比例", "risk_pct")
         self.sizing.addItem("固定手数", "fixed")
@@ -317,16 +323,17 @@ class BacktestPanel(QWidget):
         form.add("仓位模式", self.sizing)
         self.capital = QDoubleSpinBox()
         self.capital.setRange(0.0, 1e9)
-        self.capital.setDecimals(0)
+        # 旧版权益可填 41857.8 这类小数，不能用整数框四舍五入。
+        self.capital.setDecimals(2)
         self.capital.setGroupSeparatorShown(True)
-        form.add("账户权益(元)", self.capital)
-        self.risk_pct = _spin(form, "每笔风险%", 0.0, 100.0, 2)
-        self.margin_usage = _spin(form, "仓位上限%", 0.0, 100.0, 1)
-        self.volume_ro = _int_spin(form, "固定手数", 1, 1000)
-        self.min_volume = _int_spin(form, "最少手数", 1, 1000)
-        self.max_loss = _spin(form, "日最大亏损(元)", 0.0, 1e9, 0)
-        self.interval = _int_spin(form, "开盘最小间隔秒", 0, 3600)
-        self.max_orders = _int_spin(form, "每天最多开仓", 1, 1000)
+        form.add("账户权益(元)", self.capital, "可改成准备投入的资金；点「按配置页重新填入」抄回当前余额")
+        self.risk_pct = _spin(form, "每笔风险%", 0.0, 100.0, 2, "跟配置页一致，2 表示权益的 2%")
+        self.margin_usage = _spin(form, "仓位上限%", 0.0, 100.0, 1, "跟配置页一致；权益×此比例内交保证金")
+        self.volume_ro = _int_spin(form, "固定手数", 1, 1000, "跟配置页一致")
+        self.min_volume = _int_spin(form, "最少手数", 1, 1000, "跟配置文件 risk.min_volume 一致")
+        self.max_loss = _spin(form, "日最大亏损(元)", 0.0, 1e9, 2, "当天亏到这里就停开；0=不限")
+        self.interval = _int_spin(form, "开盘最小间隔秒", 0, 86400, "跟配置页一致")
+        self.max_orders = _int_spin(form, "每天最多开仓", 1, 10000, "跟配置页一致，次数换日清零")
         card.body().addWidget(form)
         row = QHBoxLayout()
         copy_btn = QPushButton("按配置页重新填入")
@@ -351,13 +358,13 @@ class BacktestPanel(QWidget):
         self.ev_gate = QCheckBox("优化碰到红线时不写入参数")
         form.add("优化闸门", self.ev_gate)
 
-        self.ev_pf = _spin(form, "最低盈利因子", 0.0, 10.0, 2)
-        self.ev_r = _spin(form, "最低收益期望", -1.0, 5.0, 3)
-        self.ev_calmar = _spin(form, "最低卡尔玛", 0.0, 20.0, 2)
-        self.ev_dd = _spin(form, "最大回撤(小数)", 0.0, 1.0, 3)
-        self.ev_trades = _int_spin(form, "样本参考线(笔)", 0, 100000)
-        self.ev_observe = _int_spin(form, "样本观察线(笔)", 0, 100000)
-        self.ev_streak = _int_spin(form, "最大连亏(笔)", 0, 1000)
+        self.ev_pf = _spin(form, "最低盈利因子", 0.0, 10.0, 2, "默认1.3；低于它是红线")
+        self.ev_r = _spin(form, "最低收益期望", -1.0, 5.0, 3, "默认0.12；低于它只给观察")
+        self.ev_calmar = _spin(form, "最低卡尔玛", 0.0, 20.0, 2, "默认1.0；低于0.8是红线")
+        self.ev_dd = _spin(form, "最大回撤(小数)", 0.0, 1.0, 3, "默认0.15=15%；超过0.20是红线")
+        self.ev_trades = _int_spin(form, "样本参考线(笔)", 0, 100000, "默认150；低于它只提示")
+        self.ev_observe = _int_spin(form, "样本观察线(笔)", 0, 100000, "默认100；低于它提示样本偏少")
+        self.ev_streak = _int_spin(form, "最大连亏(笔)", 0, 1000, "默认8；超过只给观察")
         card.body().addWidget(form)
         return card
 
@@ -1214,19 +1221,21 @@ def _form() -> Any:
     return FormGrid()
 
 
-def _spin(form: Any, label: str, low: float, high: float, decimals: int) -> QDoubleSpinBox:
+def _spin(
+    form: Any, label: str, low: float, high: float, decimals: int, hint: str = ""
+) -> QDoubleSpinBox:
     box = QDoubleSpinBox()
     box.setRange(low, high)
     box.setDecimals(decimals)
     box.setSingleStep(0.01)
-    form.add(label, box)
+    form.add(label, box, hint)
     return box
 
 
-def _int_spin(form: Any, label: str, low: int, high: int) -> QSpinBox:
+def _int_spin(form: Any, label: str, low: int, high: int, hint: str = "") -> QSpinBox:
     box = QSpinBox()
     box.setRange(low, high)
-    form.add(label, box)
+    form.add(label, box, hint)
     return box
 
 

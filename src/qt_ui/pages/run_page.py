@@ -782,6 +782,13 @@ class RunPage(QWidget):
                 f"{item.get('symbol') or '-'}  {side} {int(item.get('volume') or 0)} 手  "
                 f"均价 {float(item.get('entry_price') or 0):.2f}"
             )
+            # 和旧版状态卡一样带上止损位，持仓时能一眼看到这条腿的止损在哪。
+            try:
+                stop_price = float(item.get("stop_price") or 0)
+            except (TypeError, ValueError):
+                stop_price = 0.0
+            if stop_price > 0:
+                text += f"  止损 {stop_price:.2f}"
             lines.append(f'<span style="color:{color}">{text}</span>')
         if len(rows) > 4:
             lines.append(f"… 另有 {len(rows) - 4} 个合约")

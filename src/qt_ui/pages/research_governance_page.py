@@ -70,7 +70,7 @@ class GovernancePage(QWidget):
         intro = QLabel(
             "把研究过程留痕：假设先登记、再用实验验证，上线走评审单与变更冻结期。"
             "这里只做登记、体检和查询，不改交易配置、不启动回测、不下单；"
-            "容量估算会读取关注品种的 K 线，只做估算。"
+            "容量估算会读取启用合约的 K 线，只做估算。"
         )
         intro.setObjectName("CardNote")
         intro.setWordWrap(True)
@@ -107,7 +107,7 @@ class GovernancePage(QWidget):
 
         self.hyp_statement = QLineEdit()
         self.hyp_statement.setPlaceholderText("这条假设想说什么")
-        form.add("陈述", self.hyp_statement)
+        form.add("陈述", self.hyp_statement, "这条假设想说什么")
 
         self.hyp_symbol = QComboBox()
         self.hyp_symbol.setMinimumWidth(160)
@@ -115,11 +115,11 @@ class GovernancePage(QWidget):
 
         self.hyp_period = QLineEdit()
         self.hyp_period.setPlaceholderText("如 15 / D")
-        form.add("周期", self.hyp_period)
+        form.add("周期", self.hyp_period, "如 15 / D")
 
         self.hyp_params = QLineEdit()
         self.hyp_params.setPlaceholderText('JSON，如 {"fast":[5,20]}（可空）')
-        form.add("参数范围", self.hyp_params)
+        form.add("参数范围", self.hyp_params, "JSON，如 {\"fast\":[5,20]}（可空）")
 
         self.hyp_accept = QLineEdit()
         form.add("验收标准", self.hyp_accept)
@@ -254,7 +254,7 @@ class GovernancePage(QWidget):
         return card
 
     def _build_capacity_card(self) -> Card:
-        card = Card("⑦ 容量估算", "按关注品种取最近 K 线成交量估算容量；只做估算，不改配置。")
+        card = Card("⑦ 容量估算", "按启用合约取最近 K 线成交量估算容量；只做估算，不改配置。")
         form = FormGrid()
 
         self.cap_participation = QDoubleSpinBox()
@@ -262,17 +262,17 @@ class GovernancePage(QWidget):
         self.cap_participation.setDecimals(2)
         self.cap_participation.setValue(1.0)
         self.cap_participation.setToolTip("占同期均量的比例，默认 1.0")
-        form.add("单笔参与率(%)", self.cap_participation)
+        form.add("单笔参与率(%)", self.cap_participation, "占同期均量的比例，默认 1.0")
 
         self.cap_lookback = QSpinBox()
         self.cap_lookback.setRange(1, 5000)
         self.cap_lookback.setValue(20)
         self.cap_lookback.setToolTip("取最近多少根同周期 K 线，默认 20")
-        form.add("回看根数", self.cap_lookback)
+        form.add("回看根数", self.cap_lookback, "取最近多少根同周期 K 线，默认 20")
         card.body().addWidget(form)
 
         row = QHBoxLayout()
-        self.cap_btn = QPushButton("估算关注品种容量")
+        self.cap_btn = QPushButton("估算启用合约容量")
         self.cap_btn.setObjectName("Primary")
         self.cap_btn.clicked.connect(self._run_capacity)
         row.addWidget(self.cap_btn)
@@ -298,7 +298,7 @@ class GovernancePage(QWidget):
 
     def _refresh_symbols(self) -> None:
         symbols = [item for item in _symbols_from_cfg(self.context.cfg) if item]
-        # 和旧版一致：没有关注品种时放占位项，登记/查询时按空品种处理。
+        # 和旧版一致：没有启用合约时放占位项，登记/查询时按空品种处理。
         values = symbols or [PLACEHOLDER_SYMBOL]
         for combo in (self.hyp_symbol, self.trace_symbol):
             current = combo.currentText()
@@ -565,7 +565,7 @@ class GovernancePage(QWidget):
     # ------------------------------ 容量估算 ------------------------------
 
     def _run_capacity(self) -> None:
-        """按关注品种取最近 K 线成交量估算容量。取数在后台线程，界面只显示结果。"""
+        """按启用合约取最近 K 线成交量估算容量。取数在后台线程，界面只显示结果。"""
         if self._cap_running:
             return
         participation = float(self.cap_participation.value()) / 100.0
@@ -581,13 +581,13 @@ class GovernancePage(QWidget):
         symbols = [str(item).strip() for item in symbols if str(item).strip()]
         if not symbols:
             self.cap_output.setPlainText("关注列表为空，先在配置页加合约。")
-            self._set_status(self.cap_status, "没有关注品种", warn=True)
+            self._set_status(self.cap_status, "没有启用合约", warn=True)
             return
 
         self._cap_running = True
         self.cap_btn.setEnabled(False)
         self.cap_status.setText("正在取 K 线…")
-        self.cap_output.setPlainText(f"正在按 {len(symbols)} 个关注品种取最近 K 线估算容量…")
+        self.cap_output.setPlainText(f"正在按 {len(symbols)} 个启用合约取最近 K 线估算容量…")
         self.context.emit_log(f"研究治理：开始容量估算 {len(symbols)} 个品种")
         period = self._default_period()
 
@@ -612,7 +612,7 @@ class GovernancePage(QWidget):
         lookback: int,
         period: str,
     ) -> tuple[list[str], int, int]:
-        """逐个关注品种取 K 线并估算容量。阻塞调用，只在后台线程里用。"""
+        """逐个启用合约取 K 线并估算容量。阻塞调用，只在后台线程里用。"""
         from src.backtest.capacity import estimate_capacity, format_capacity_lines
         from src.data.kline import KlineProvider
         from src.domain.contracts import MARGIN_RATE

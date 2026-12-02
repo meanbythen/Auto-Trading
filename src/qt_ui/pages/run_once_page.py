@@ -105,7 +105,7 @@ class RunOncePage(QWidget):
         ]
         legs = ((cfg.get("strategy") or {}).get("legs") or [])
         self.summary_label.setText(
-            f"执行模式：{mode} · 策略腿 {len(legs)} 条 · 关注品种 "
+            f"执行模式：{mode} · 策略腿 {len(legs)} 条 · 启用合约 "
             + ("、".join(symbols) if symbols else "-")
         )
         color = tokens.WARN if not bool(cfg.get("dry_run", True)) else tokens.TEXT_SECONDARY

@@ -719,6 +719,13 @@ def format_rollover_lines(snap: dict[str, Any] | None) -> str:
         )
     if len(segments) > MAX_LISTED_SEGMENTS:
         lines.append(f"  …另 {len(segments) - MAX_LISTED_SEGMENTS} 段")
+    if len(segments) > 1:
+        total_trades = sum(int(row.get("trades") or 0) for row in segments)
+        total_pnl = sum(float(row.get("pnl") or 0) for row in segments)
+        lines.append(
+            f"  合计  {total_trades}笔 {total_pnl:+.0f}元"
+            "（各段相加，已扣手续费，与下方净盈亏同一口径）"
+        )
     if note:
         lines.append(f"  {note}")
     return "\n".join(lines)

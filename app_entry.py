@@ -15,15 +15,15 @@ if str(_ROOT) not in sys.path:
 
 
 def _want_legacy_ui(argv: list[str]) -> bool:
-    """旧 Tk 界面回退：--legacy-ui 或 AUTO_TRADING_UI=tk。"""
-    if "--legacy-ui" in argv:
+    """旧 Tk 界面回退：--legacy-ui、--view-only 或 AUTO_TRADING_UI=tk。"""
+    if "--legacy-ui" in argv or "--view-only" in argv:
         return True
     return str(os.environ.get("AUTO_TRADING_UI", "")).strip().lower() == "tk"
 
 
 def _want_gui(argv: list[str]) -> bool:
     """无参数或显式 --gui → 开界面；--once / --sim-test / tick 命令 → 命令行。"""
-    if "--gui" in argv or "--legacy-ui" in argv:
+    if "--gui" in argv or "--legacy-ui" in argv or "--view-only" in argv:
         return True
     cli_flags = (
         "--once",
@@ -63,9 +63,15 @@ def main() -> int:
         return 0
 
     # 真正会操作交易账户的入口才拦：同一时间只能有一个进程。
+    from src.utils.view_only import enable as enable_view_only, enabled as view_only
+
+    # 旧版只读预览不碰交易，允许和正在运行的新版并存，也就不占单实例锁。
+    if "--view-only" in argv:
+        enable_view_only()
+
     from src.utils.single_instance import acquire
 
-    if not acquire():
+    if not view_only() and not acquire():
         message = "程序已在运行：同一时间只能有一个实例操作交易账户，请先关闭另一个窗口。"
         print(message, file=sys.stderr)
         if _want_gui(argv):

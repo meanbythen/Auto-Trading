@@ -15,6 +15,7 @@ principle:
   - 止损均线（出厂 120）只用来算乖离率；SAR 关闭时 price_stop=sar 回退到它
   - 乖离率过滤：价格离止损均线超过设定倍数 ATR 就不追，等回调；0=关
   - 乖离率阈值可切 fixed（固定倍数）或 quantile（历史分位），默认 fixed
+  - 斜率门（开关 use_slope_filter，默认关）：看 slope_ema 的倾角，不够 slope_min_deg 就拦开仓；旧版口径 EMA20、5°
   - 空仓时日盘/夜盘收盘前若干分钟不开新仓（出厂 30，可改；午休不算）
   - 默认可拿到隔夜
 
@@ -33,6 +34,18 @@ defaults:
   bias_mode: fixed
   bias_quantile: 0.90
   bias_quantile_window: 500
+  # 斜率门：开关打开且阈值>0 才生效；slope_ema=0 表示跟止损均线。
+  use_slope_filter: false
+  slope_ema: 0
+  slope_min_deg: 3.0
+  slope_min_t: 0.0
+  slope_lookback: 20
+  slope_method: reg
+  slope_adaptive: false
+  slope_adaptive_quantile: 0.80
+  slope_adaptive_window: 500
+  slope_adaptive_daily: true
+  slope_exit: false
   # fixed=开仓固定止损（默认）；trail=旧移动止损，仅用于对照，不进界面。
   stop_style: fixed
   # 固定价格止损取线：atr=开仓价±stop_atr_mult 倍ATR（默认）；sar=开仓 SAR。

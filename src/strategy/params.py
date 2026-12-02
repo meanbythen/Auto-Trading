@@ -133,6 +133,18 @@ ENGINE_SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "max_entry_bias_atr": 2.5,
         "use_bias_filter": True,
         "bias_atr_period": 20,
+        # 斜率门：勾上才按均线倾角过滤开仓（旧版口径 5°）。0=不拦。
+        "use_slope_filter": False,
+        "slope_ema": 0,
+        "slope_min_deg": 3.0,
+        "slope_min_t": 0.0,
+        "slope_lookback": 20,
+        "slope_method": "reg",
+        "slope_adaptive": False,
+        "slope_adaptive_quantile": 0.8,
+        "slope_adaptive_window": 500,
+        "slope_adaptive_daily": True,
+        "slope_exit": False,
         # fixed=开仓固定止损；trail=旧移动止损（仅对照，不进界面）。
         "stop_style": "fixed",
         # 固定价格止损取哪条线：atr=开仓价±倍数ATR；sar=开仓 SAR。

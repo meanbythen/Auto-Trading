@@ -194,7 +194,7 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     # 容量估算：参与率默认 1.0(%)、回看 20 根，按钮可点。
     assert governance.cap_participation.value() == 1.0
     assert governance.cap_lookback.value() == 20
-    assert governance.cap_btn.text() == "估算关注品种容量"
+    assert governance.cap_btn.text() == "估算启用合约容量"
 
     # 再认证：只看不写不会落快照，结果仍要写进输出框。
     governance._run_certification(write=False)
@@ -422,8 +422,22 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     short_html = run_page._position_detail(
         [{"symbol": "fu2701", "side": "short", "volume": 1, "entry_price": 2500}]
     )
+    stop_html = run_page._position_detail(
+        [
+            {
+                "symbol": "fu2701",
+                "side": "long",
+                "volume": 2,
+                "entry_price": 4113,
+                "stop_price": 4033.8,
+            }
+        ]
+    )
     assert "#FF453A" in long_html and "多" in long_html
     assert "#30D158" in short_html and "空" in short_html
+    # 和旧版状态卡一致：有止损位就显示出来。
+    assert "止损 4033.80" in stop_html
+    assert "止损" not in long_html
 
     # 腿周期改完切页会自动落盘；策略引擎卡按腿显示「合约·策略·周期」。
     row.timeframe.setCurrentText("5分钟")
@@ -734,7 +748,7 @@ def test_other_test_tool_pages(qapp, tmp_path) -> None:
     assert "fu2701" in run_once.summary_label.text()
 
     order = OrderSimulatorPage(context)
-    assert order.symbol_edit.text() == "fu2701"
+    assert order.symbol_edit.currentText() == "fu2701"
     assert order.coord_btn.text() == "标定点击坐标"
     assert isinstance(order.read_request(), str)  # 价格为空时不发请求
     order.price_edit.setText("2400")
@@ -1294,6 +1308,154 @@ def test_accounts_page_stats_tab(qapp, tmp_path) -> None:
     assert panel._equity_checks["市值权益"].isChecked()
 
 
+def test_bias_limit_accepts_decimals_even_if_config_has_int(qapp) -> None:
+    """乖离率上限旧版可填 3.5；配置里临时是 0（整数）时也不能锁成整数框。"""
+    from PySide6.QtWidgets import QDoubleSpinBox, QSpinBox
+
+    from src.qt_ui.models.param_form import ParamForm
+
+    form = ParamForm()
+    form.load("ema_swing", {"ema_swing": {"max_entry_bias_atr": 0, "bias_atr_period": 20}})
+    bias = form._widgets[("max_entry_bias_atr",)]
+    assert isinstance(bias, QDoubleSpinBox)
+    bias.setValue(3.5)
+    assert form.values()["max_entry_bias_atr"] == 3.5
+    # ATR 根数仍然只能是整数。
+    assert isinstance(form._widgets[("bias_atr_period",)], QSpinBox)
+
+
+def test_setting_widgets_keep_old_free_inputs(qapp, tmp_path) -> None:
+    """旧版这些设置项都是自由填写：权益和保证金占用可带小数，上限也不该比旧版紧。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.backtest_page import BacktestPanel
+    from src.qt_ui.pages.config_page import ConfigPage
+    from src.qt_ui.pages.optimize_page import OptimizePanel
+    from src.qt_ui.pages.risk_page import RiskPage
+
+    context = AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG))
+
+    risk = RiskPage(context)
+    risk.margin_pct.setValue(62.5)
+    assert risk.margin_pct.value() == pytest.approx(62.5)
+
+    backtest = BacktestPanel(context)
+    backtest.capital.setValue(41857.8)
+    assert backtest.capital.value() == pytest.approx(41857.8)
+
+    optimize = OptimizePanel(context)
+    optimize.capital.setValue(41857.8)
+    assert optimize.capital.value() == pytest.approx(41857.8)
+
+    config = ConfigPage(context)
+    slip_atr = config._combo_widgets["max_entry_slip_atr"]
+    slip_points = config._combo_widgets["max_entry_slip_points"]
+    assert slip_atr.maximum() >= 100.0
+    assert slip_points.maximum() >= 100_000.0
+
+
+def test_form_grid_keeps_uniform_field_width(qapp) -> None:
+    """表单值框统一初始宽度，说明跟在右边；只有长文本才按内容放宽。"""
+    from PySide6.QtWidgets import QLineEdit, QSpinBox
+
+    from src.qt_ui.widgets.card import FIELD_WIDTH, FormGrid
+
+    form = FormGrid()
+    spin = QSpinBox()
+    form.add("单笔风险", spin, "止损越远开得越少")
+    assert form.grid.columnStretch(1) == 0
+    assert form.grid.columnStretch(2) == 1
+    assert spin.minimumWidth() >= FIELD_WIDTH
+
+    long_text = QLineEdit("config/" + "很长的路径/" * 30 + "品种与合约.xlsx")
+    form.add("品种与合约表", long_text)
+    assert long_text.minimumWidth() > FIELD_WIDTH
+    assert long_text.minimumWidth() <= 520
+
+
+def test_param_hints_show_factory_defaults(qapp) -> None:
+    """专业参数说明要带出厂参考值，改坏后能照原值改回来。"""
+    from PySide6.QtWidgets import QLabel
+
+    from src.qt_ui.models.param_form import ParamForm
+
+    form = ParamForm()
+    form.load("ema_swing", {"ema_swing": {}})
+    texts = [item.text() for item in form.findChildren(QLabel)]
+    # 斜率 t 值门槛：说明原本没有默认值，补上出厂 0。
+    assert any("斜率 t 值低于这个数当震荡" in text and "出厂 0" in text for text in texts)
+    # 方向选择器 / 信号发生器很常用，后面不加说明。
+    assert not any("出厂 60/120" in text for text in texts)
+    assert not any("出厂 5/10/30" in text for text in texts)
+    assert any("出厂 3" in text for text in texts)
+
+
+def test_ema_swing_params_grouped_by_series(qapp) -> None:
+    """均线波段参数按系列分组，乖离率设置集中在一起。"""
+    from PySide6.QtWidgets import QLabel
+
+    from src.qt_ui.models.param_form import ParamForm
+
+    form = ParamForm()
+    form.load("ema_swing", {"ema_swing": {}})
+    texts = [item.text() for item in form.findChildren(QLabel)]
+    for title in ("均线", "乖离率过滤", "斜率门", "止损与离场"):
+        assert title in texts
+    bias_labels = [text for text in texts if text.startswith("乖离率") and text != "乖离率过滤"]
+    assert bias_labels == [
+        "乖离率上限(×ATR)",
+        "乖离率ATR根数",
+        "乖离率阈值口径",
+        "乖离率分位",
+        "乖离率分位回看根数",
+    ]
+
+
+def test_symbol_combo_reads_enabled_universe_contracts(qapp, tmp_path) -> None:
+    """合约下拉读「品种与合约.xlsx」启用=是的合约；未启用的不进列表。"""
+    from src.qt_ui.models.catalog import symbol_combo, universe_symbols
+    from src.risk.universe_table import write_universe_table
+
+    xlsx = tmp_path / "config" / "品种与合约.xlsx"
+    write_universe_table(
+        xlsx,
+        [
+            {"symbol": "fu2701", "name": "燃油", "margin_rate_pct": 10, "multiplier": 10, "commission": 2, "enabled": True},
+            {"symbol": "lh2703", "name": "生猪", "margin_rate_pct": 13, "multiplier": 16, "commission": 3, "enabled": True},
+            {"symbol": "rb2601", "name": "螺纹", "margin_rate_pct": 9, "multiplier": 10, "commission": 2, "enabled": False},
+        ],
+    )
+    cfg = {"_project_root": str(tmp_path), "risk": {"universe_table": "config/品种与合约.xlsx"}}
+    assert universe_symbols(cfg) == ["fu2701", "lh2703"]
+    assert universe_symbols({}) == []
+
+    combo = symbol_combo("cu2601", cfg)
+    texts = [combo.itemText(index) for index in range(combo.count())]
+    assert "fu2701" in texts and "lh2703" in texts
+    assert "rb2601" not in texts
+    assert combo.currentText() == "cu2601"
+
+    from src.qt_ui.pages.backtest_page import symbols_from_cfg
+
+    merged = symbols_from_cfg({**cfg, "strategy": {"legs": [{"symbol": "cu2601"}]}})
+    assert merged[0] == "cu2601"
+    assert "fu2701" in merged and "lh2703" in merged
+
+
+def test_slope_gate_has_inline_toggle(qapp) -> None:
+    """斜率门和乖离率一样，在阈值行右边有「开仓」开关。"""
+    from PySide6.QtWidgets import QCheckBox
+
+    from src.qt_ui.models.param_form import ParamForm
+
+    form = ParamForm()
+    form.load("ema_swing", {"ema_swing": {"use_slope_filter": True}})
+    gate = [box for box in form.findChildren(QCheckBox) if "斜率门" in box.toolTip()]
+    assert len(gate) == 1
+    assert gate[0].isChecked()
+    gate[0].setChecked(False)
+    assert form.values()["use_slope_filter"] is False
+
+
 def test_ema_swing_panel_hides_legacy_param_keys(qapp) -> None:
     """均线波段面板只显示两个中文框，旧兼容键隐藏但保存时不丢。"""
     from PySide6.QtWidgets import QLabel
@@ -1344,6 +1506,8 @@ def test_ema_swing_ema_editors_are_free_numbers(qapp) -> None:
         "ema_swing",
         {"ema_swing": {"dir_ema_pair": "60/120", "sig_ema_triple": "5/10/30"}},
     )
+    # 旧版均线根数自由填写，别把上限锁在 500。
+    assert form._ema_editors["dir_ema_pair"]._spins[0].maximum() >= 1000
     form._ema_editors["dir_ema_pair"]._spins[0].setValue(21)
     form._ema_editors["dir_ema_pair"]._spins[1].setValue(122)
     for spin, value in zip(form._ema_editors["sig_ema_triple"]._spins, (8, 21, 55)):
@@ -2003,7 +2167,7 @@ def test_data_page_keeps_old_features(qapp, tmp_path) -> None:
     for text in (
         "查看本地K线库存",
         "删除本地K线",
-        "清除拼合K线（保留1分钟/tick）",
+        "清除拼合K线",
         "查看这根K线",
         "检查行情质量",
         "持仓量覆盖审计",
@@ -2011,7 +2175,7 @@ def test_data_page_keeps_old_features(qapp, tmp_path) -> None:
         "查看这段tick",
         "删除本地tick",
         "下载历史 tick",
-        "补齐历史 tick（按回看天数）",
+        "补齐历史 tick",
         "保存行情源",
     ):
         assert text in labels, f"缺少旧版按钮 {text}"

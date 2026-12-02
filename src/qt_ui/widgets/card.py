@@ -4,16 +4,31 @@ from __future__ import annotations
 
 
 from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
+    QCheckBox,
+    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QListWidget,
+    QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
+    QTableWidget,
+    QTextEdit,
+    QTreeWidget,
     QVBoxLayout,
     QWidget,
 )
+
+# 值输入框统一初始宽度；内容更长时按内容放宽，最多到上限。
+FIELD_WIDTH = 180
+FIELD_MAX_WIDTH = 520
 
 
 class Card(QFrame):
@@ -32,6 +47,7 @@ class Card(QFrame):
         self.note_label = QLabel(note)
         self.note_label.setObjectName("CardNote")
         self.note_label.setWordWrap(True)
+        self.note_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.header.addWidget(self.title_label)
         self.header.addWidget(self.note_label, 1)
         if title:
@@ -48,51 +64,117 @@ class Card(QFrame):
 
 
 class FormGrid(QWidget):
-    """两列表单：左标签、右控件。长文本自动换行。"""
+    """两列表单：左标签、中值控件、右说明。
+
+    值控件统一给一个初始宽度，内容更长时按内容自然放宽（有上限），
+    多出来的横向空间由右侧说明吃掉，不再让值框把整块铺满。
+    """
+
+    # 这些控件天生需要铺开，跨到说明列一起用剩余宽度。
+    WIDE_WIDGETS = (
+        QPlainTextEdit,
+        QTextEdit,
+        QListWidget,
+        QTreeWidget,
+        QTableWidget,
+        QScrollArea,
+    )
 
     def __init__(
         self,
         parent: QWidget | None = None,
         *,
         columns: int = 1,
-        hint_stretch: bool = False,
+        field_width: int = FIELD_WIDTH,
     ) -> None:
         super().__init__(parent)
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(0, 0, 0, 0)
         self.grid.setHorizontalSpacing(10)
         self.grid.setVerticalSpacing(8)
-        self.grid.setColumnStretch(1, 1)
+        # 值列不抢剩余宽度；第 2 列（说明/占位）负责吃掉空白。
+        self.grid.setColumnStretch(0, 0)
+        self.grid.setColumnStretch(1, 0)
+        self.grid.setColumnStretch(2, 1)
         self._row = 0
         self._columns = max(1, columns)
-        self._hint_stretch = hint_stretch
+        self._field_width = int(field_width)
 
     def add(self, label: str, widget: QWidget, hint: str = "") -> None:
         col = self._row % self._columns
         if self._columns == 1:
             self.grid.addWidget(self._label(label), self._row, 0)
-            self.grid.addWidget(widget, self._row, 1)
-            if hint:
-                note = QLabel(hint)
-                note.setObjectName("CardNote")
-                note.setWordWrap(True)
-                self.grid.addWidget(note, self._row, 2)
-                if self._hint_stretch:
-                    # 需要说明占剩余宽度的页面：控件保持自然宽度，说明不被挤成窄条。
-                    self.grid.setColumnStretch(1, 0)
-                    self.grid.setColumnStretch(2, 1)
+            if isinstance(widget, QCheckBox):
+                # 勾选框的文字长短不一，跨到说明列一起排，免得把值列整体撑宽。
+                host = QWidget()
+                row = QHBoxLayout(host)
+                row.setContentsMargins(0, 0, 0, 0)
+                row.setSpacing(8)
+                row.addWidget(widget)
+                if hint:
+                    note = QLabel(hint)
+                    note.setObjectName("CardNote")
+                    note.setWordWrap(True)
+                    # 说明文字可以被压缩到很窄，靠自动换行在块边缘折行，不能撑宽整块。
+                    note.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                    row.addWidget(note, 1)
                 else:
-                    note.setMinimumWidth(180)
+                    row.addStretch(1)
+                self.grid.addWidget(host, self._row, 1, 1, 2)
+            elif isinstance(widget, self.WIDE_WIDGETS):
+                # 多行文本/列表需要横向铺开，跨过说明列。
+                self.grid.addWidget(widget, self._row, 1, 1, 2)
+            else:
+                self._fit_field(widget)
+                self.grid.addWidget(widget, self._row, 1)
+                note = QLabel(hint) if hint else QWidget()
+                if hint:
+                    note.setObjectName("CardNote")
+                    note.setWordWrap(True)
+                    # 同上：只靠换行占剩余宽度，最小值归零。
+                    note.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                else:
+                    # 没说明也留一个空占位，值框才不会把整块宽度撑满。
+                    note.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+                self.grid.addWidget(note, self._row, 2)
         else:
             base = col * 2
+            if not isinstance(widget, self.WIDE_WIDGETS):
+                self._fit_field(widget)
             self.grid.addWidget(self._label(label), self._row, base)
             self.grid.addWidget(widget, self._row, base + 1)
-            self.grid.setColumnStretch(base + 1, 1)
         self._row += 1
 
     def add_full(self, widget: QWidget) -> None:
         self.grid.addWidget(widget, self._row, 0, 1, self._columns * 2 + 1)
         self._row += 1
+
+    def _fit_field(self, widget: QWidget) -> None:
+        """统一初始宽度；下拉项、长路径等按内容放宽，数值框固定统一宽度。"""
+        if isinstance(widget, QAbstractSpinBox):
+            # 数值框按最大范围算出来的首选宽度很宽（带千分位更宽），固定成统一宽度。
+            widget.setFixedWidth(min(self._field_width, widget.maximumWidth()))
+            return
+        if isinstance(widget, QLineEdit):
+            base_min = int(widget.property("_form_base_min") or widget.minimumWidth())
+            widget.setProperty("_form_base_min", base_min)
+
+            def _fit_text(*_args: object) -> None:
+                metrics = QFontMetrics(widget.font())
+                need = metrics.horizontalAdvance(widget.text()) + 28
+                width = min(max(self._field_width, need), FIELD_MAX_WIDTH)
+                width = min(width, widget.maximumWidth())
+                widget.setMinimumWidth(max(base_min, width))
+
+            widget.textChanged.connect(_fit_text)
+            _fit_text()
+            return
+        if not isinstance(widget, QComboBox):
+            return
+        natural = widget.sizeHint().width()
+        width = min(max(self._field_width, int(natural)), FIELD_MAX_WIDTH)
+        if widget.minimumWidth() < width:
+            widget.setMinimumWidth(width)
 
     @staticmethod
     def _label(text: str) -> QLabel:

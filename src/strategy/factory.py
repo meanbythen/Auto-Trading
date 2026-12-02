@@ -399,20 +399,6 @@ def sanitize_strategy_config(cfg: dict[str, Any]) -> dict[str, Any]:
         # 旧配置只有止损均线：多空分界线先跟它，拆开后行为不变。
         if "side_ema" not in ema_box:
             ema_box["side_ema"] = ema_box.get("stop_ema", 120)
-        # 倾角/斜率已从均线波段删除，旧配置残留的键清掉，避免误以为还在生效。
-        for dead in (
-            "slope_ema",
-            "slope_min_deg",
-            "slope_min_t",
-            "slope_adaptive",
-            "slope_adaptive_quantile",
-            "slope_adaptive_window",
-            "slope_adaptive_daily",
-            "slope_lookback",
-            "slope_method",
-            "slope_exit",
-        ):
-            ema_box.pop(dead, None)
 
     # 止损触发方式已从日内实体挪到 strategy 根，全策略共用；旧配置写在 daily_body 里，迁上来。
     legacy_stop_mode = body.pop("stop_mode", None)

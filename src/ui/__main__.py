@@ -24,8 +24,38 @@ def _ensure_project_root_on_path() -> None:
 
 _ensure_project_root_on_path()
 
-# 直接运行时没有包上下文，不能用相对导入 from .app
-from src.ui.app import main  # noqa: E402
+
+def _refuse_second_instance() -> None:
+    """已有实例在跑：不加载界面，直接提示并退出。"""
+    message = "程序已在运行：同一时间只能有一个实例操作交易账户，请先关闭另一个窗口。"
+    print(message, file=sys.stderr)
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror("Auto-Trading", message)
+        root.destroy()
+    except Exception:  # noqa: BLE001
+        pass
+
 
 if __name__ == "__main__":
+    from src.utils.view_only import enable as _enable_view_only, enabled as _view_only
+
+    if "--view-only" in sys.argv[1:]:
+        _enable_view_only()
+
+    # 旧版入口和 exe 入口共用同一把锁；只读预览不开交易，允许和新版并存。
+    if not _view_only():
+        from src.utils.single_instance import acquire
+
+        if not acquire():
+            _refuse_second_instance()
+            sys.exit(2)
+
+    # 直接运行时没有包上下文，不能用相对导入 from .app
+    from src.ui.app import main  # noqa: E402
+
     main()

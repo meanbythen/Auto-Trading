@@ -124,7 +124,9 @@ class RiskPage(QWidget):
 
         self.margin_pct = QDoubleSpinBox()
         self.margin_pct.setRange(0, 100)
-        self.margin_pct.setDecimals(0)
+        # 旧版保证金占用按 float 保存，这里也要能填 62.5 这类小数。
+        self.margin_pct.setDecimals(2)
+        self.margin_pct.setSingleStep(0.1)
         self.margin_pct.setSuffix(" %")
         self.margin_pct.valueChanged.connect(self.mark_dirty)
         form.add("保证金占用", self.margin_pct, "新仓最多占用资金配额的比例；0=按全部权益")

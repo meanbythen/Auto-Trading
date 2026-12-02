@@ -366,6 +366,8 @@ class RunTabMixin:
 
     def _on_ctp_probe(self) -> None:
         """打开 CTP 交易窗口。不改当前执行通道，也不碰交易软件。"""
+        if self._view_only_blocked("打开 CTP 交易窗口"):
+            return
         from src.ui.ctp_probe import open_ctp_probe
 
         open_ctp_probe(self)
@@ -496,6 +498,8 @@ class RunTabMixin:
     def _on_start(self) -> None:
         from tkinter import messagebox
 
+        if self._view_only_blocked("启动常驻"):
+            return
         if self._prep_busy:
             messagebox.showwarning("正在准备", "交易软件还在登录或改价格。这几步做完之前不会启动常驻。")
             return
@@ -633,6 +637,8 @@ class RunTabMixin:
 
     def _launch_resident(self) -> None:
         """真正启动常驻扫描。调用前，准备动作应该已经做完。"""
+        if self._view_only_blocked("启动常驻", quiet=True):
+            return
         try:
             self._launch_resident_inner()
         except Exception as exc:  # noqa: BLE001
@@ -728,10 +734,30 @@ class RunTabMixin:
         self._begin_prepare(automatic=automatic)
 
 
+    def _view_only_blocked(self, action: str, *, quiet: bool = False) -> bool:
+        """只读预览（--view-only）：会登录柜台或发单的动作一律不执行，也不改账本。"""
+        from src.utils.view_only import enabled
+
+        if not enabled():
+            return False
+        # 定时到点自动启动时不弹窗，只记一行；手动点的按钮才提示原因。
+        if not quiet:
+            from tkinter import messagebox
+
+            messagebox.showinfo(
+                "只读预览",
+                f"当前是 --view-only 只读预览，「{action}」已禁用。\n"
+                "需要交易请关掉预览，用新版或正常启动旧版。",
+            )
+        self._append_log(f"只读预览：已阻止「{action}」")
+        return True
+
     def _begin_prepare(self, *, automatic: bool) -> None:
         """在后台做同花顺准备。界面保持可点，但常驻要等准备结果回来才启动。"""
         from src.trader.base import capabilities_for
 
+        if self._view_only_blocked("准备交易软件并启动常驻", quiet=automatic):
+            return
         chosen_exec = str(self.exec_var.get() or "").strip() or "gui"
         if not capabilities_for(chosen_exec).window_driven:
             self._append_log(f"当前是 {chosen_exec} 通道，跳过同花顺准备。")
@@ -822,6 +848,10 @@ class RunTabMixin:
         """
         from datetime import datetime
 
+        from src.utils.view_only import enabled as _view_only
+
+        if _view_only():
+            return
         times = [str(item).strip() for item in ((self.cfg.get("schedule") or {}).get("login_times") or [])]
         now = datetime.now()
         current = now.strftime("%H:%M")
@@ -863,6 +893,8 @@ class RunTabMixin:
         )
         from src.trader.base import capabilities_for
 
+        if self._view_only_blocked("到点自动启动常驻", quiet=True):
+            return
         stage_now = normalize_stage(self.go_live_var.get())
         apply_stage_to_cfg(self.cfg, stage_now)
         self.cfg.setdefault("trade", {})["executor"] = chosen_exec
@@ -1150,6 +1182,8 @@ class RunTabMixin:
 
     def _on_test_tools(self) -> None:
         """打开测试工具：试跑一轮 / 点击下单 / 完整自检 / 仿真柜台。"""
+        if self._view_only_blocked("测试工具"):
+            return
         from src.ui.test_tools import open_test_tools
 
         open_test_tools(
@@ -1169,6 +1203,8 @@ class RunTabMixin:
 
 
     def _on_once(self) -> None:
+        if self._view_only_blocked("试跑一轮信号"):
+            return
         if self.worker.running:
             messagebox.showwarning(
                 "常驻还在跑",
@@ -1186,6 +1222,8 @@ class RunTabMixin:
 
 
     def _on_sim_test(self) -> None:
+        if self._view_only_blocked("完整自检"):
+            return
         script = self.root_dir / "tools" / "sim_full_test.py"
         self._append_log("开始完整自检…")
 
@@ -1206,6 +1244,9 @@ class RunTabMixin:
         from tkinter import messagebox
 
         import customtkinter as ctk
+
+        if self._view_only_blocked("手工单录入"):
+            return
 
         from src.account.signal_book import write_capital_to_config
         from src.risk.sizing import PositionSizer
@@ -1548,6 +1589,8 @@ class RunTabMixin:
         """打开下单模拟器。点击走启动常驻的同一套代码，价格按窗口里填的限价。"""
         from tkinter import messagebox
 
+        if self._view_only_blocked("下单模拟器"):
+            return
         if self.worker.running:
             messagebox.showwarning("请先停止", "请先停止常驻扫描，再打开下单模拟器，避免两处抢鼠标。")
             return

@@ -36,7 +36,12 @@ class BotWorker:
         return self.running
 
     def start(self, cfg: dict[str, Any], on_stopped: Callable[[], None] | None = None) -> None:
-        """启动常驻扫描。"""
+        """启动常驻扫描。只读预览模式下直接拒绝，避免误连柜台下单。"""
+        from src.utils.view_only import enabled as view_only
+
+        if view_only():
+            logger.warning("只读预览模式：不启动常驻")
+            return
         if self.running:
             logger.warning("机器人已在运行")
             return
@@ -109,6 +114,11 @@ class BotWorker:
 
         常驻已经在跑时不能再起一套，否则会重复下单。拦住时返回 False。
         """
+        from src.utils.view_only import enabled as view_only
+
+        if view_only():
+            logger.warning("只读预览模式：不执行单次扫描")
+            return False
         if self.running:
             logger.warning("常驻还在跑，不能再开一套试跑")
             return False

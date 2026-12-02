@@ -51,6 +51,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sim-test", action="store_true", help="运行模拟盘完整测试")
     parser.add_argument("--gui", action="store_true", help="启动图形控制台（默认 Qt）")
     parser.add_argument("--legacy-ui", action="store_true", help="回退旧 CustomTkinter 界面")
+    parser.add_argument(
+        "--view-only",
+        action="store_true",
+        help="旧版界面只读预览：不登录柜台、不启动常驻、不下单，可与新版同时打开",
+    )
     parser.add_argument("--tick-record", action="store_true", help="常驻采集天勤实时 tick 并入库")
     parser.add_argument("--tick-status", action="store_true", help="打印天勤 tick 采集心跳")
     parser.add_argument(
@@ -69,12 +74,20 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _run_gui() -> None:
+def _run_gui(view_only: bool = False) -> None:
     """默认 Qt 界面；--legacy-ui 或 AUTO_TRADING_UI=tk 回退旧 Tk 界面。"""
     import os
 
-    legacy = "--legacy-ui" in sys.argv or str(os.environ.get("AUTO_TRADING_UI", "")).strip().lower() == "tk"
+    legacy = (
+        "--legacy-ui" in sys.argv
+        or "--view-only" in sys.argv
+        or str(os.environ.get("AUTO_TRADING_UI", "")).strip().lower() == "tk"
+    )
     if legacy:
+        if view_only:
+            from src.utils.view_only import enable
+
+            enable()
         from src.ui import run_app
 
         run_app()
@@ -93,8 +106,8 @@ def main() -> None:
     """主函数。"""
     args = parse_args()
 
-    if args.gui or getattr(args, "legacy_ui", False):
-        _run_gui()
+    if args.gui or getattr(args, "legacy_ui", False) or getattr(args, "view_only", False):
+        _run_gui(view_only=bool(getattr(args, "view_only", False)))
         return
 
     if args.sim_test:

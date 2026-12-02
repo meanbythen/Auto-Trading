@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -27,7 +28,7 @@ from PySide6.QtWidgets import (
 
 from src.backtest.param_meta import PARAM_HINTS_CN, PARAM_LABELS_CN, PARAM_VALUE_LABELS_CN
 from src.strategy.factory import param_section
-from src.strategy.params import ENGINE_SECTION_DEFAULTS
+from src.strategy.params import ENGINE_SECTION_DEFAULTS, section_default
 
 _NUMBER_INT = (int,)
 _NUMBER_FLOAT = (float,)
@@ -49,6 +50,30 @@ HIDDEN_KEYS: dict[str, frozenset[str]] = {
     ),
 }
 
+# 均线波段：参数按系列分组显示，同系列的设置放在一起，组间用细分隔线隔开。
+SECTION_GROUPS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
+    "ema_swing": (
+        (
+            "均线",
+            ("dir_ema_pair", "sig_ema_triple", "stop_ema", "side_ema",
+             "sar_af_start", "sar_af_step", "sar_af_max"),
+        ),
+        (
+            "乖离率过滤",
+            ("max_entry_bias_atr", "bias_atr_period", "bias_mode",
+             "bias_quantile", "bias_quantile_window"),
+        ),
+        (
+            "斜率门",
+            ("slope_ema", "slope_min_deg", "slope_min_t", "slope_lookback",
+             "slope_method", "slope_adaptive", "slope_adaptive_quantile",
+             "slope_adaptive_window", "slope_adaptive_daily", "slope_exit"),
+        ),
+        ("止损与离场", ("stop_style", "price_stop", "stop_atr_mult")),
+        ("其他", ("no_open_before_close_min",)),
+    ),
+}
+
 # 均线波段：这些开关不再单独占一行，直接跟在对应参数右边。
 INLINE_FLAGS: frozenset[str] = frozenset(
     {
@@ -60,6 +85,7 @@ INLINE_FLAGS: frozenset[str] = frozenset(
         "exit_on_sar",
         "use_bias_filter",
         "logical_exit_boundary",
+        "use_slope_filter",
     }
 )
 
@@ -71,6 +97,40 @@ def _label(path: tuple[str, ...]) -> str:
     if path[-1] in PARAM_LABELS_CN:
         return PARAM_LABELS_CN[path[-1]]
     return path[-1].replace("_", " ")
+
+
+def _factory_value(section: str, path: tuple[str, ...]) -> Any:
+    """按参数路径取出厂缺省；嵌套分组（如 slope_gate.min_t）也能取到。"""
+    box: Any = ENGINE_SECTION_DEFAULTS.get(section) or {}
+    for key in path:
+        if not isinstance(box, dict) or key not in box:
+            return None
+        box = box[key]
+    return box
+
+
+def _fmt_factory(value: Any) -> str:
+    """出厂值显示成最短可读文本：开关写开/关，数组/字典写 JSON。"""
+    if isinstance(value, bool):
+        return "开" if value else "关"
+    if isinstance(value, float):
+        return f"{value:g}"
+    if isinstance(value, (list, tuple, dict)):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
+def _hint_with_factory(hint: str, section: str, path: tuple[str, ...] | None) -> str:
+    """在说明末尾补「出厂 X」，方便改坏后照原值改回来；已有默认/出厂就不再重复。"""
+    if not path:
+        return hint
+    value = _factory_value(section, path)
+    if value is None:
+        return hint
+    if "出厂" in hint or "默认" in hint:
+        return hint
+    tag = f"出厂 {_fmt_factory(value)}"
+    return f"{hint}；{tag}" if hint else tag
 
 
 def _deep_merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
@@ -96,7 +156,8 @@ class _EmaListEditor(QWidget):
         self._spins: list[QSpinBox] = []
         for index in range(count):
             spin = QSpinBox()
-            spin.setRange(2, 500)
+            # 旧版均线根数是自由填写的，这里只挡 0 和负数，上限放宽到 10000。
+            spin.setRange(1, 10000)
             spin.setValue(int(values[index]) if index < len(values) else 2)
             spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
             spin.setAlignment(Qt.AlignCenter)
@@ -175,9 +236,26 @@ class ParamForm(QWidget):
                 "dir_ema_pair": [("use_dir_filter", "开仓"), ("exit_on_dir", "止损")],
                 "sig_ema_triple": [("use_sig_filter", "开仓"), ("exit_on_sig", "止损")],
                 "max_entry_bias_atr": [("use_bias_filter", "开仓")],
+                "slope_min_deg": [("use_slope_filter", "开仓")],
                 "side_ema": [("logical_exit_boundary", "破线也平")],
             }
-        for key, value in values.items():
+        ordered_keys = [str(key) for key in values]
+        group_titles: dict[str, str] = {}
+        if not prefix and self.section in SECTION_GROUPS:
+            ordered_keys = []
+            for title, keys in SECTION_GROUPS[self.section]:
+                for name in keys:
+                    if name in values and name not in group_titles:
+                        group_titles[name] = title
+                        ordered_keys.append(name)
+            ordered_keys += [str(key) for key in values if str(key) not in group_titles]
+        last_group = ""
+        for key in ordered_keys:
+            value = values[key]
+            group_title = group_titles.get(key, "")
+            if group_title and group_title != last_group:
+                self._add_group_header(form, group_title)
+                last_group = group_title
             path = prefix + (str(key),)
             if (
                 self.section == "ema_swing"
@@ -200,7 +278,8 @@ class ParamForm(QWidget):
                 )
                 self._ema_editors[str(key)] = editor
                 self._connect_changed(editor)
-                wrapper = self._row_with_flags(editor, flags_map.get(str(key), []), values, path)
+                # 方向/信号均线很常用，后面不再跟说明，免得把这一行挤到下一行。
+                wrapper = self._row_with_flags(editor, flags_map.get(str(key), []), values, None)
                 form.addRow(self._form_label(path), wrapper)
                 continue
             if not prefix and str(key) in ("sar_af_start", "max_entry_bias_atr", "side_ema"):
@@ -235,7 +314,28 @@ class ParamForm(QWidget):
             widget = self._make_widget(path, value)
             self._widgets[path] = widget
             self._connect_changed(widget)
-            form.addRow(self._form_label(path), self._row_with_flags(widget, [], values, path))
+            form.addRow(
+                self._form_label(path),
+                self._row_with_flags(widget, flags_map.get(str(key), []), values, path),
+            )
+
+    @staticmethod
+    def _add_group_header(form: QFormLayout, title: str) -> None:
+        """组标题 + 细分隔线：卡片里用小标题切分段，比大片空白更容易找。"""
+        box = QWidget()
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(0, 6, 0, 2)
+        layout.setSpacing(3)
+        line = QFrame()
+        line.setObjectName("GroupDivider")
+        line.setFrameShape(QFrame.HLine)
+        line.setFrameShadow(QFrame.Plain)
+        line.setStyleSheet("color: #2A3444;")
+        layout.addWidget(line)
+        label = QLabel(title)
+        label.setStyleSheet("color: #B8C4D4; font-weight: 600; font-size: 12px;")
+        layout.addWidget(label)
+        form.addRow(box)
 
     @staticmethod
     def _form_label(path: tuple[str, ...]) -> QLabel:
@@ -259,7 +359,7 @@ class ParamForm(QWidget):
         for key, text in flags:
             box = QCheckBox(text)
             box.setChecked(bool(values.get(key, True)))
-            box.setToolTip(PARAM_HINTS_CN.get(key) or PARAM_LABELS_CN.get(key, key))
+            box.setToolTip(_hint_with_factory(PARAM_HINTS_CN.get(key) or "", self.section, (key,)))
             box.setStyleSheet("QCheckBox { spacing: 3px; }")
             box.toggled.connect(self.changed)
             self._flag_boxes[key] = box
@@ -283,7 +383,7 @@ class ParamForm(QWidget):
         for key, text in flags:
             box = QCheckBox(text)
             box.setChecked(bool(values.get(key, True)))
-            box.setToolTip(PARAM_HINTS_CN.get(key) or PARAM_LABELS_CN.get(key, key))
+            box.setToolTip(_hint_with_factory(PARAM_HINTS_CN.get(key) or "", self.section, (key,)))
             box.setStyleSheet("QCheckBox { spacing: 3px; }")
             box.toggled.connect(self.changed)
             self._flag_boxes[key] = box
@@ -291,6 +391,7 @@ class ParamForm(QWidget):
         hint = ""
         if path:
             hint = PARAM_HINTS_CN.get(".".join(path)) or PARAM_HINTS_CN.get(path[-1]) or ""
+            hint = _hint_with_factory(hint, self.section, path)
         if hint:
             note = QLabel(hint)
             note.setObjectName("CardNote")
@@ -341,6 +442,17 @@ class ParamForm(QWidget):
         elif isinstance(widget, QLineEdit):
             widget.textEdited.connect(self.changed)
 
+    @staticmethod
+    def _make_float_widget(value: float) -> QDoubleSpinBox:
+        """小数参数用双精度框：旧版的乖离率上限、斜率门槛都可能填 3.5。"""
+        widget = QDoubleSpinBox()
+        widget.setDecimals(4)
+        widget.setRange(-1_000_000.0, 1_000_000.0)
+        widget.setSingleStep(0.1)
+        widget.setValue(float(value))
+        widget.setFixedWidth(120)
+        return widget
+
     def _make_widget(self, path: tuple[str, ...], value: Any) -> QWidget:
         key = path[-1]
         dotted = ".".join(path)
@@ -349,19 +461,17 @@ class ParamForm(QWidget):
             widget.setChecked(value)
             return widget
         if isinstance(value, int) and not isinstance(value, bool):
+            # 以出厂缺省的类型为准：乖离率上限这类参数在旧版就是小数（3.5），
+            # 配置里临时写成 0 时 YAML 会存成整数，不能因此把它锁成整数框。
+            if isinstance(section_default(self.section, key, None), float):
+                return self._make_float_widget(float(value))
             widget = QSpinBox()
             widget.setRange(-1_000_000, 1_000_000)
             widget.setValue(value)
             widget.setFixedWidth(120)
             return widget
         if isinstance(value, float):
-            widget = QDoubleSpinBox()
-            widget.setDecimals(4)
-            widget.setRange(-1_000_000.0, 1_000_000.0)
-            widget.setSingleStep(0.1)
-            widget.setValue(float(value))
-            widget.setFixedWidth(120)
-            return widget
+            return self._make_float_widget(value)
         if isinstance(value, str):
             choices = PARAM_VALUE_LABELS_CN.get(dotted) or PARAM_VALUE_LABELS_CN.get(key)
             if choices:

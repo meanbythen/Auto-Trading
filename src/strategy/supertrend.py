@@ -9,6 +9,7 @@ SuperTrend 趋势跟随。
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, time as dtime
 from typing import Any
 
@@ -161,23 +162,31 @@ class SuperTrendStrategy(StrategyBase):
         if bars is None or len(bars) < need:
             return StrategyDecision(StrategyAction.HOLD, symbol, "K线不足，SuperTrend 还算不出来")
 
-        st_line, direction = calc_supertrend(
-            bars["high"],
-            bars["low"],
-            bars["close"],
-            period=self.atr_period,
-            multiplier=self.multiplier,
-        )
-        if len(st_line) < 2 or pd.isna(st_line.iloc[-1]) or pd.isna(direction.iloc[-1]):
-            return StrategyDecision(StrategyAction.HOLD, symbol, "SuperTrend 尚未稳定")
+        cached = self._prep_at(bars)
+        if cached is not None:
+            st_now, dir_now, dir_prev = (
+                float(cached["st"]),
+                int(cached["dir"]),
+                int(cached["dir_prev"]),
+            )
+        else:
+            st_line, direction = calc_supertrend(
+                bars["high"],
+                bars["low"],
+                bars["close"],
+                period=self.atr_period,
+                multiplier=self.multiplier,
+            )
+            if len(st_line) < 2 or pd.isna(st_line.iloc[-1]) or pd.isna(direction.iloc[-1]):
+                return StrategyDecision(StrategyAction.HOLD, symbol, "SuperTrend 尚未稳定")
+            st_now = float(st_line.iloc[-1])
+            dir_now = int(direction.iloc[-1])
+            dir_prev = int(direction.iloc[-2])
 
         bar = bars.iloc[-1]
         trigger_mode = forming is not None and len(forming) > 0
         bar_id = str(forming.index[-1]) if trigger_mode else str(bar.name)
         close = float(bar["close"])
-        st_now = float(st_line.iloc[-1])
-        dir_now = int(direction.iloc[-1])
-        dir_prev = int(direction.iloc[-2])
 
         if pos.side != "flat" and self.is_flatten_time(now):
             return self._close_decision(symbol, pos, now, bar_id, "收盘清仓时间到，SuperTrend 强制平仓")
@@ -265,6 +274,43 @@ class SuperTrendStrategy(StrategyBase):
                 return StrategyDecision(StrategyAction.HOLD, symbol, why, stop_price=st_now)
             return self._open(symbol, now, bar_id, close, "short", st_now)
         return StrategyDecision(StrategyAction.HOLD, symbol, "SuperTrend 方向未变")
+
+    def bind_history(
+        self,
+        bars: pd.DataFrame | None,
+        trend_bars: pd.DataFrame | None = None,
+    ) -> None:
+        """回测开始前整段算一次 SuperTrend。
+
+        逐根重算会重复跑 ATR 和通道判定，长区间按根数平方变慢；整段算完
+        与「只喂到这一根」逐根算出的值完全一致（都是只看历史的因果计算）。
+        """
+        _ = trend_bars
+        self._hist_index = None
+        self._hist_prep = None
+        if bars is None or len(bars) < self.atr_period + 5:
+            return
+        if not {"close", "high", "low"}.issubset(bars.columns):
+            return
+        st_line, direction = calc_supertrend(
+            bars["high"],
+            bars["low"],
+            bars["close"],
+            period=self.atr_period,
+            multiplier=self.multiplier,
+        )
+        st_v = st_line.to_numpy(dtype=float, copy=False)
+        dir_v = direction.to_numpy(dtype=float, copy=False)
+        n = len(bars)
+        prep: list[dict[str, Any] | None] = [None] * n
+        for i in range(self.atr_period + 4, n):
+            if math.isnan(st_v[i]) or math.isnan(dir_v[i]):
+                continue
+            dir_now = int(dir_v[i])
+            dir_prev = int(dir_v[i - 1])
+            prep[i] = {"st": float(st_v[i]), "dir": dir_now, "dir_prev": dir_prev}
+        self._hist_index = pd.DatetimeIndex(bars.index)
+        self._hist_prep = prep
 
     def _manage(
         self,

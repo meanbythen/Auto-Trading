@@ -32,6 +32,7 @@ from src.qt_ui.context import AppContext
 from src.qt_ui.models.catalog import engine_choices as _engine_choices
 from src.qt_ui.models.catalog import period_combo as _period_combo
 from src.qt_ui.models.catalog import read_period as _read_period
+from src.qt_ui.models.catalog import symbol_combo as _symbol_combo
 from src.qt_ui.models.config_model import STOP_MODE_LABELS, validate_legs
 from src.qt_ui.models.param_form import ParamForm
 from src.qt_ui.widgets.card import FormGrid
@@ -96,7 +97,7 @@ class RiskEditor(_Editor):
         super().__init__(parent)
         base = copy.deepcopy(defaults)
         base.update(value or {})
-        form = FormGrid(hint_stretch=True)
+        form = FormGrid()
         self.mode = QComboBox()
         for label, code in self.MODES:
             self.mode.addItem(label, code)
@@ -176,7 +177,7 @@ class StopEditor(_Editor):
         self._signal_tf = str(signal_timeframe or "15")
         self._auto_trail = not str(trail_timeframe or "").strip() or str(trail_timeframe) == self._signal_tf
 
-        form = FormGrid(hint_stretch=True)
+        form = FormGrid()
         self.trail = _period_combo(str(trail_timeframe or self._signal_tf))
         form.add("止损周期", self.trail, "策略自身止损和策略外止损都用这一档")
         self.stop_mode = QComboBox()
@@ -194,9 +195,9 @@ class StopEditor(_Editor):
         form.add("策略外止损", self.kind, "独立于策略自身止损，谁先触发就平；关闭=不加")
 
         self.lookback = _int(generic.get("lookback"), 20, low=1, high=500)
-        form.add("回看根数", self.lookback, "前高低点 / Chandelier 用")
+        form.add("回看根数", self.lookback, "前高低点 / Chandelier 用；出厂 20")
         self.atr_period = _int(generic.get("atr_period"), 14, low=1, high=500)
-        form.add("ATR根数", self.atr_period, "Chandelier 用")
+        form.add("ATR根数", self.atr_period, "Chandelier 用；出厂 14")
         self.atr_mult = _double(generic.get("atr_mult"), 3.0, decimals=2)
         form.add("ATR倍数", self.atr_mult, "Chandelier 用，默认 3.0")
         self.sar_start = _double(generic.get("sar_af_start"), 0.02)
@@ -206,7 +207,7 @@ class StopEditor(_Editor):
         self.sar_max = _double(generic.get("sar_af_max"), 0.2)
         form.add("SAR加速上限", self.sar_max, "SAR 用，默认 0.2")
         self.be_mult = _double(generic.get("be_atr_mult"), 1.0, decimals=2)
-        form.add("浮盈触发倍数", self.be_mult, "盈利1ATR后保本用，单位 ATR")
+        form.add("浮盈触发倍数", self.be_mult, "盈利1ATR后保本用，单位 ATR；出厂 1")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -277,7 +278,7 @@ class FlattenEditor(_Editor):
         base.update(value or {})
         times = value.get("flatten_times")
         text = ", ".join(str(x) for x in times) if isinstance(times, (list, tuple)) else str(times or "")
-        form = FormGrid(hint_stretch=True)
+        form = FormGrid()
         self.times = QLineEdit(text)
         self.times.setPlaceholderText("如 14:55, 22:55；留空=按品种表")
         form.add("清仓时刻", self.times, "只改这条腿，不改 Excel；留空用品种表，表里也没有才用全局兜底")
@@ -330,9 +331,13 @@ class LegRow(QFrame):
         row.setContentsMargins(10, 8, 10, 8)
         row.setSpacing(6)
 
-        self.symbol = QLineEdit(str(leg.get("symbol") or ""))
-        self.symbol.setPlaceholderText("如 fu2701")
-        self.symbol.setFixedWidth(_COL_SYMBOL)
+        cfg = getattr(getattr(self.page, "context", None), "cfg", None)
+        self.symbol = _symbol_combo(
+            str(leg.get("symbol") or ""),
+            cfg,
+            extra=[item.symbol_text() for item in getattr(self.page, "rows", [])],
+            width=_COL_SYMBOL,
+        )
         row.addWidget(self.symbol)
 
         self.engine = QComboBox()
@@ -383,7 +388,7 @@ class LegRow(QFrame):
         self.remove_btn.clicked.connect(lambda: self.page.remove_row(self))
         row.addWidget(self.remove_btn)
 
-        self.symbol.textEdited.connect(self._on_changed)
+        self.symbol.currentTextChanged.connect(self._on_changed)
         self.engine.currentIndexChanged.connect(self._on_engine_changed)
         self.timeframe.currentTextChanged.connect(self._on_timeframe_changed)
 
@@ -400,7 +405,7 @@ class LegRow(QFrame):
         return str(data) if data is not None else self.engine.currentText()
 
     def symbol_text(self) -> str:
-        return self.symbol.text().strip()
+        return self.symbol.currentText().strip()
 
     def timeframe_text(self) -> str:
         return _read_period(self.timeframe)
@@ -470,7 +475,9 @@ class LegRow(QFrame):
 
             try:
                 times = list(
-                    flatten_times_for_symbol(self.page.context.cfg, self.symbol.text().strip())
+                    flatten_times_for_symbol(
+                        self.page.context.cfg, self.symbol.currentText().strip()
+                    )
                 )
             except Exception:  # noqa: BLE001 - 界面显示失败不影响保存
                 times = []
@@ -625,14 +632,13 @@ class StrategyLegsPage(QWidget):
         left_layout.addStretch(1)
         left_scroll.setWidget(left)
 
-        right_scroll = QScrollArea()
-        right_scroll.setWidgetResizable(True)
-        right_scroll.setFrameShape(QFrame.NoFrame)
-        right_scroll.setMinimumWidth(420)
-        right = QWidget()
-        right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(8, 0, 0, 0)
-        right_layout.setSpacing(8)
+        # 标题和说明固定在滚动区外：参数面板往下翻时也能看到当前编辑的是哪条腿，
+        # 避免选错行改了别的腿却以为改动没生效。
+        right_host = QWidget()
+        right_host.setMinimumWidth(420)
+        right_host_layout = QVBoxLayout(right_host)
+        right_host_layout.setContentsMargins(8, 0, 0, 0)
+        right_host_layout.setSpacing(8)
 
         title_row = QHBoxLayout()
         self.panel_title = QLabel("策略腿")
@@ -644,12 +650,20 @@ class StrategyLegsPage(QWidget):
         self.remove_field_btn.clicked.connect(self.remove_active_field)
         self.remove_field_btn.hide()
         title_row.addWidget(self.remove_field_btn)
-        right_layout.addLayout(title_row)
+        right_host_layout.addLayout(title_row)
 
         self.panel_note = QLabel("先在左侧选中一条策略腿")
         self.panel_note.setObjectName("CardNote")
         self.panel_note.setWordWrap(True)
-        right_layout.addWidget(self.panel_note)
+        right_host_layout.addWidget(self.panel_note)
+
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setFrameShape(QFrame.NoFrame)
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(8)
 
         self.stack = QStackedWidget()
         self.param_form = ParamForm()
@@ -661,9 +675,10 @@ class StrategyLegsPage(QWidget):
         self.stack.addWidget(self.param_form)
         right_layout.addWidget(self.stack, 1)
         right_scroll.setWidget(right)
+        right_host_layout.addWidget(right_scroll, 1)
 
         splitter.addWidget(left_scroll)
-        splitter.addWidget(right_scroll)
+        splitter.addWidget(right_host)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
         splitter.splitterMoved.connect(self._on_splitter_moved)

@@ -21,13 +21,26 @@ from datetime import datetime
 import math
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from loguru import logger
 
 from .base import StrategyBase
-from .indicators import average_true_range, ema_series, parabolic_sar, parabolic_sar_last
+from .indicators import (
+    average_true_range,
+    ema_series,
+    parabolic_sar,
+    parabolic_sar_last,
+    parabolic_sar_series,
+)
 from .session_scope import scope_allows, scope_from_cfg
-from .slope import latest_atr
+from ..utils.trading_day import futures_trading_day
+from .slope import (
+    adaptive_threshold_from_bars,
+    latest_atr,
+    measure_slope,
+    slope_angle_series,
+)
 from .types import (
     STOP_MODE_TOUCH,
     PositionState,
@@ -119,6 +132,31 @@ class EmaSwingStrategy(StrategyBase):
         self.bias_quantile_window = _period(
             box.get("bias_quantile_window", 500), 500, 50, 5000
         )
+        # —— 斜率门（旧版口径，59.7.0 重写时丢失，这里恢复并用开关控制）——
+        # 开关关掉时完全不看倾角，方便和不过滤的版本对照。
+        self.use_slope_filter = config_flag(box.get("use_slope_filter", False), default=False)
+        # 看哪根均线的倾角；0 表示跟止损均线走（旧版默认）。
+        self.slope_ema = parse_ema_len(box.get("slope_ema", 0), 0) or self.stop_ema
+        self.slope_min_deg = _non_negative_float(box.get("slope_min_deg", 3.0), 3.0)
+        self.slope_min_t = _non_negative_float(box.get("slope_min_t", 0.0), 0.0)
+        self.slope_lookback = _period(box.get("slope_lookback", 20), 20, 2, 120)
+        slope_method = str(box.get("slope_method", "reg") or "reg").strip().lower()
+        self.slope_method = slope_method if slope_method in {"reg", "diff"} else "reg"
+        # 自适应阈值：过去 window 根 |倾角| 的分位，夹在基准 0.7~1.3 倍内。
+        self.slope_adaptive = config_flag(box.get("slope_adaptive", False), default=False)
+        self.slope_adaptive_quantile = min(
+            max(_non_negative_float(box.get("slope_adaptive_quantile", 0.80), 0.80), 0.05),
+            0.95,
+        )
+        self.slope_adaptive_window = _period(
+            box.get("slope_adaptive_window", 500), 500, 50, 5000
+        )
+        self.slope_adaptive_daily = config_flag(
+            box.get("slope_adaptive_daily", True), default=True
+        )
+        # 倾角不够就平仓：出厂关，只拦新开仓。
+        self.slope_exit = config_flag(box.get("slope_exit", False), default=False)
+        self._slope_cache: dict[str, tuple[str, float]] = {}
         # 尾盘空仓不开：填 0 等于关掉这一条。
         self.no_open_before_close_min = parse_close_guard_min(
             box.get("no_open_before_close_min", self.NO_OPEN_BEFORE_CLOSE_MIN),
@@ -145,9 +183,182 @@ class EmaSwingStrategy(StrategyBase):
         self._carry_volume: int = 1
 
     @property
+    def slope_gate_on(self) -> bool:
+        """斜率门是否真的生效：开关打开且有门槛（角度或 t 值）。"""
+        return self.use_slope_filter and (self.slope_min_deg > 0 or self.slope_min_t > 0)
+
+    @property
     def required_bars(self) -> int:
-        """均线最长根数 + 几根缓冲，少了算不热。"""
+        """均线最长根数 + 几根缓冲，少了算不热；斜率门开着时还要留出倾角回看。"""
+        if self.slope_gate_on:
+            return (
+                max(self.slow_ma, self.stop_ema, self.side_ema, self.slope_ema, self.sig_c)
+                + max(2, self.slope_lookback)
+                + 2
+            )
         return max(self.slow_ma, self.stop_ema, self.side_ema, self.sig_c) + 5
+
+    def bind_history(
+        self,
+        bars: pd.DataFrame | None,
+        trend_bars: pd.DataFrame | None = None,
+    ) -> None:
+        """回测开始前把整段指标算一遍。
+
+        逐根重算 7 条 EMA、整段 SAR（纯 Python 循环）和全历史交叉扫描，
+        总耗时按根数平方增长；这里一次算完，evaluate 只按位置取。
+        列不全或数据太短时不绑定，自动退回原来的单根计算。
+        """
+        _ = trend_bars
+        self._hist_index = None
+        self._hist_prep = None
+        if bars is None or len(bars) < self.required_bars:
+            return
+        if not {"close", "high", "low"}.issubset(bars.columns):
+            return
+        n = len(bars)
+        close = pd.to_numeric(bars["close"], errors="coerce")
+        high = bars["high"]
+        low = bars["low"]
+        ema_a = ema_series(close, self.sig_a)
+        ema_b = ema_series(close, self.sig_b)
+        ema_c = ema_series(close, self.sig_c)
+        ema_fast = ema_series(close, self.fast_ma)
+        ema_slow = ema_series(close, self.slow_ma)
+        ema_stop = ema_series(close, self.stop_ema)
+        ema_side = (
+            ema_stop if self.side_ema == self.stop_ema else ema_series(close, self.side_ema)
+        )
+        sar_s = sar_bull_s = None
+        if self.use_sar:
+            sar_s, sar_bull_s = parabolic_sar_series(
+                high,
+                low,
+                af_start=self.sar_af_start,
+                af_step=self.sar_af_step,
+                af_max=self.sar_af_max,
+            )
+
+        # 交叉方向：从第一根扫到最后，O(n)，不是每根再扫一遍。
+        fast_v = ema_fast.to_numpy(dtype=float, copy=False)
+        slow_v = ema_slow.to_numpy(dtype=float, copy=False)
+        sides: list[str] = [""] * n
+        side = ""
+        for i in range(1, n):
+            f0, f1 = fast_v[i - 1], fast_v[i]
+            s0, s1 = slow_v[i - 1], slow_v[i]
+            if not (math.isnan(f0) or math.isnan(f1) or math.isnan(s0) or math.isnan(s1)):
+                if f0 <= s0 and f1 > s1:
+                    side = "long"
+                elif f0 >= s0 and f1 < s1:
+                    side = "short"
+            sides[i] = side
+
+        # 乖离率：ATR 与 |收盘-止损均线| 的比值；止损接口也用这份 ATR。
+        atr_s = average_true_range(high, low, close, self.bias_atr_period)
+        atr_v = pd.to_numeric(atr_s, errors="coerce").ffill().fillna(0.0)
+        bias_s = (close - ema_stop).abs() / pd.to_numeric(atr_s, errors="coerce").where(
+            pd.to_numeric(atr_s, errors="coerce") > 0
+        )
+        bias_s = bias_s.replace([math.inf, -math.inf], float("nan"))
+        base = self.max_entry_bias_atr
+        if base > 0 and self.bias_mode == "quantile":
+            raw = bias_s.rolling(
+                self.bias_quantile_window, min_periods=50
+            ).quantile(self.bias_quantile)
+            usable = raw.notna() & (raw > 0)
+            limit_s = raw.clip(lower=base * 0.7, upper=base * 1.3).where(usable, base)
+        else:
+            usable = pd.Series(False, index=close.index)
+            limit_s = pd.Series(float(base), index=close.index)
+        bias_valid = bias_s.notna()
+        extra_v = usable.to_numpy(dtype=bool, copy=False)
+        limit_v = limit_s.to_numpy(dtype=float, copy=False)
+        bias_v = bias_s.to_numpy(dtype=float, copy=False)
+        bias_ok = bias_valid.to_numpy(dtype=bool, copy=False)
+
+        # 斜率门：均线倾角逐根预计算（整段一次算完），评估时按位置取。
+        slope_deg_v = slope_thr_v = None
+        slope_t_v = None
+        if self.slope_gate_on:
+            if self.slope_ema == self.stop_ema:
+                ema_slope = ema_stop
+            elif self.slope_ema == self.side_ema:
+                ema_slope = ema_side
+            else:
+                ema_slope = ema_series(close, self.slope_ema)
+            atr14 = pd.to_numeric(average_true_range(high, low, close, 14), errors="coerce")
+            ang_s = slope_angle_series(
+                ema_slope, atr14, lookback=self.slope_lookback, method=self.slope_method
+            )
+            base_deg = float(self.slope_min_deg)
+            thr_s = pd.Series(base_deg, index=close.index, dtype=float)
+            if self.slope_adaptive and base_deg > 0:
+                raw = ang_s.abs().rolling(
+                    self.slope_adaptive_window, min_periods=50
+                ).quantile(self.slope_adaptive_quantile)
+                usable = raw.notna() & (raw > 0)
+                thr_s = raw.clip(lower=base_deg * 0.7, upper=base_deg * 1.3).where(
+                    usable, base_deg
+                )
+                if self.slope_adaptive_daily:
+                    # 同一交易日只用当日第一根算出的阈值（旧版按交易日冻结）。
+                    days = pd.Series(
+                        [
+                            futures_trading_day(pd.Timestamp(t).to_pydatetime()).isoformat()
+                            for t in bars.index
+                        ],
+                        index=close.index,
+                    )
+                    thr_s = thr_s.groupby(days).transform("first")
+            slope_deg_v = ang_s.to_numpy(dtype=float, copy=False)
+            slope_thr_v = thr_s.to_numpy(dtype=float, copy=False)
+            if self.slope_min_t > 0:
+                slope_t_v = _slope_t_series(ema_slope, self.slope_lookback).to_numpy(
+                    dtype=float, copy=False
+                )
+
+        close_v = close.to_numpy(dtype=float, copy=False)
+        a_v = ema_a.to_numpy(dtype=float, copy=False)
+        b_v = ema_b.to_numpy(dtype=float, copy=False)
+        c_v = ema_c.to_numpy(dtype=float, copy=False)
+        f_v = fast_v
+        l_v = slow_v
+        st_v = ema_stop.to_numpy(dtype=float, copy=False)
+        sd_v = ema_side.to_numpy(dtype=float, copy=False)
+        sar_v = None if sar_s is None else sar_s.to_numpy(dtype=float, copy=False)
+        bull_v = None if sar_bull_s is None else sar_bull_s.to_numpy(dtype=bool, copy=False)
+
+        prep: list[dict[str, Any] | None] = [None] * n
+        for i in range(self.required_bars - 1, n):
+            if math.isnan(f_v[i]) or math.isnan(l_v[i]) or math.isnan(st_v[i]):
+                continue
+            prep[i] = {
+                "close": float(close_v[i]),
+                "e_fast": float(f_v[i]),
+                "e_fast_p": float(f_v[i - 1]),
+                "e_slow": float(l_v[i]),
+                "e_slow_p": float(l_v[i - 1]),
+                "e_stop": float(st_v[i]),
+                "e_side": float(sd_v[i]),
+                "va": float(a_v[i]),
+                "vb": float(b_v[i]),
+                "vc": float(c_v[i]),
+                "last_cross": sides[i],
+                "cross_up": bool(f_v[i - 1] <= l_v[i - 1] and f_v[i] > l_v[i]),
+                "cross_down": bool(f_v[i - 1] >= l_v[i - 1] and f_v[i] < l_v[i]),
+                "sar_now": None if sar_v is None else float(sar_v[i]),
+                "sar_bull": None if bull_v is None else bool(bull_v[i]),
+                "atr": float(atr_v.iloc[i]),
+                "bias": float(bias_v[i]) if bias_ok[i] else None,
+                "bias_limit": float(limit_v[i]),
+                "bias_extra": bool(extra_v[i]),
+                "slope_deg": None if slope_deg_v is None else float(slope_deg_v[i]),
+                "slope_limit": None if slope_thr_v is None else float(slope_thr_v[i]),
+                "slope_t": None if slope_t_v is None else float(slope_t_v[i]),
+            }
+        self._hist_index = pd.DatetimeIndex(bars.index)
+        self._hist_prep = prep
 
     def set_rollover_carry(self, side: str, volume: int = 1) -> None:
         """回测换月：下一根空仓时按这个方向在新主力开仓。"""
@@ -240,7 +451,7 @@ class EmaSwingStrategy(StrategyBase):
         _ = trail_bars
         now = now or datetime.now()
         pos = self.positions.setdefault(symbol, PositionState(symbol=symbol))
-        need = max(self.slow_ma, self.stop_ema, self.side_ema, self.sig_c) + 5
+        need = self.required_bars
         if bars is None or len(bars) < need:
             return StrategyDecision(
                 StrategyAction.HOLD,
@@ -250,51 +461,109 @@ class EmaSwingStrategy(StrategyBase):
         if "close" not in bars.columns:
             return StrategyDecision(StrategyAction.HOLD, symbol, "K线没有收盘价")
 
-        close_s = pd.to_numeric(bars["close"], errors="coerce")
-        ema_a = ema_series(close_s, self.sig_a)
-        ema_b = ema_series(close_s, self.sig_b)
-        ema_c = ema_series(close_s, self.sig_c)
-        ema_fast = ema_series(close_s, self.fast_ma)
-        ema_slow = ema_series(close_s, self.slow_ma)
-        ema_stop = ema_series(close_s, self.stop_ema)
-        ema_side = ema_stop if self.side_ema == self.stop_ema else ema_series(close_s, self.side_ema)
-        series_ok = (ema_a, ema_b, ema_c, ema_fast, ema_slow, ema_stop, ema_side)
-        if any(pd.isna(s.iloc[i]) for s in series_ok for i in (-1, -2)):
-            return StrategyDecision(StrategyAction.HOLD, symbol, "均线还没算稳")
-
         bar = bars.iloc[-1]
         bar_id = str(bar.name)
-        close = float(close_s.iloc[-1])
-        e_fast, e_fast_p = float(ema_fast.iloc[-1]), float(ema_fast.iloc[-2])
-        e_slow, e_slow_p = float(ema_slow.iloc[-1]), float(ema_slow.iloc[-2])
-        e_stop = float(ema_stop.iloc[-1])
-        e_side = float(ema_side.iloc[-1])
-        va, vb, vc = float(ema_a.iloc[-1]), float(ema_b.iloc[-1]), float(ema_c.iloc[-1])
-        last_cross = _last_cross_side(ema_fast, ema_slow)
-        cross_up = e_fast_p <= e_slow_p and e_fast > e_slow
-        cross_down = e_fast_p >= e_slow_p and e_fast < e_slow
-        sar_now: float | None = None
-        sar_bull: bool | None = None
-        if self.use_sar:
-            if "high" not in bars.columns or "low" not in bars.columns:
-                return StrategyDecision(StrategyAction.HOLD, symbol, "K线没有高低价，算不出 SAR")
-            sar_state = parabolic_sar_last(
-                bars["high"],
-                bars["low"],
-                af_start=self.sar_af_start,
-                af_step=self.sar_af_step,
-                af_max=self.sar_af_max,
+        # 回测已 bind_history 预计算整段指标时按位置取；实盘/单根调用返回 None，走下面重算。
+        prep = self._prep_at(bars)
+        if prep is not None:
+            close = float(prep["close"])
+            e_fast, e_fast_p = float(prep["e_fast"]), float(prep["e_fast_p"])
+            e_slow, e_slow_p = float(prep["e_slow"]), float(prep["e_slow_p"])
+            e_stop = float(prep["e_stop"])
+            e_side = float(prep["e_side"])
+            va, vb, vc = float(prep["va"]), float(prep["vb"]), float(prep["vc"])
+            last_cross = str(prep["last_cross"])
+            cross_up = bool(prep["cross_up"])
+            cross_down = bool(prep["cross_down"])
+            sar_now = prep["sar_now"]
+            sar_bull = prep["sar_bull"]
+            atr_now = float(prep["atr"])
+            slope_deg = prep.get("slope_deg")
+            slope_limit = prep.get("slope_limit")
+            slope_t = prep.get("slope_t")
+        else:
+            close_s = pd.to_numeric(bars["close"], errors="coerce")
+            ema_a = ema_series(close_s, self.sig_a)
+            ema_b = ema_series(close_s, self.sig_b)
+            ema_c = ema_series(close_s, self.sig_c)
+            ema_fast = ema_series(close_s, self.fast_ma)
+            ema_slow = ema_series(close_s, self.slow_ma)
+            ema_stop = ema_series(close_s, self.stop_ema)
+            ema_side = (
+                ema_stop
+                if self.side_ema == self.stop_ema
+                else ema_series(close_s, self.side_ema)
             )
-            if sar_state is None:
-                return StrategyDecision(StrategyAction.HOLD, symbol, "SAR 还没算稳")
-            sar_now, sar_bull = sar_state
+            series_ok = (ema_a, ema_b, ema_c, ema_fast, ema_slow, ema_stop, ema_side)
+            if any(pd.isna(s.iloc[i]) for s in series_ok for i in (-1, -2)):
+                return StrategyDecision(StrategyAction.HOLD, symbol, "均线还没算稳")
+
+            close = float(close_s.iloc[-1])
+            e_fast, e_fast_p = float(ema_fast.iloc[-1]), float(ema_fast.iloc[-2])
+            e_slow, e_slow_p = float(ema_slow.iloc[-1]), float(ema_slow.iloc[-2])
+            e_stop = float(ema_stop.iloc[-1])
+            e_side = float(ema_side.iloc[-1])
+            va, vb, vc = float(ema_a.iloc[-1]), float(ema_b.iloc[-1]), float(ema_c.iloc[-1])
+            last_cross = _last_cross_side(ema_fast, ema_slow)
+            cross_up = e_fast_p <= e_slow_p and e_fast > e_slow
+            cross_down = e_fast_p >= e_slow_p and e_fast < e_slow
+            sar_now, sar_bull = None, None
+            if self.use_sar:
+                if "high" not in bars.columns or "low" not in bars.columns:
+                    return StrategyDecision(
+                        StrategyAction.HOLD, symbol, "K线没有高低价，算不出 SAR"
+                    )
+                sar_state = parabolic_sar_last(
+                    bars["high"],
+                    bars["low"],
+                    af_start=self.sar_af_start,
+                    af_step=self.sar_af_step,
+                    af_max=self.sar_af_max,
+                )
+                if sar_state is None:
+                    return StrategyDecision(StrategyAction.HOLD, symbol, "SAR 还没算稳")
+                sar_now, sar_bull = sar_state
+            atr_now = None
+            slope_deg = slope_limit = slope_t = None
+            if self.slope_gate_on:
+                if self.slope_ema == self.stop_ema:
+                    ema_slope = ema_stop
+                elif self.slope_ema == self.side_ema:
+                    ema_slope = ema_side
+                else:
+                    ema_slope = ema_series(close_s, self.slope_ema)
+                measure = measure_slope(
+                    ema_slope,
+                    latest_atr(bars, close_s),
+                    lookback=self.slope_lookback,
+                    method=self.slope_method,
+                )
+                if measure is not None:
+                    slope_deg = measure.angle_deg
+                    slope_t = measure.t_stat
+                slope_limit = float(self.slope_min_deg)
+                if self.slope_adaptive and self.slope_min_deg > 0:
+                    slope_limit = adaptive_threshold_from_bars(
+                        bars,
+                        ema_slope,
+                        base_deg=self.slope_min_deg,
+                        lookback=self.slope_lookback,
+                        method=self.slope_method,
+                        quantile=self.slope_adaptive_quantile,
+                        window=self.slope_adaptive_window,
+                        daily=self.slope_adaptive_daily,
+                        cache=self._slope_cache,
+                        key=symbol,
+                    )
 
         def entry_stop(side: str) -> float:
             """固定价格止损：开仓时定死，之后不移动。ATR 或开仓 SAR。"""
             if self.price_stop == "atr":
-                atr_now = latest_atr(bars, close_s, self.bias_atr_period)
-                if atr_now > 0:
-                    mult = self.stop_atr_mult * atr_now
+                atr_v = atr_now if atr_now is not None else latest_atr(
+                    bars, pd.to_numeric(bars["close"], errors="coerce"), self.bias_atr_period
+                )
+                if atr_v > 0:
+                    mult = self.stop_atr_mult * atr_v
                     return close - mult if side == "long" else close + mult
             return sar_now if (self.use_sar and sar_now is not None) else e_stop
 
@@ -317,6 +586,9 @@ class EmaSwingStrategy(StrategyBase):
                 stacked=_fast_stacked(pos.side, va, vb, vc),
                 sar_now=sar_now,
                 sar_bull=sar_bull,
+                slope_deg=slope_deg,
+                slope_limit=slope_limit,
+                slope_t=slope_t,
             )
 
         # 换月移仓：方向、分界线、三线排列、SAR 同向都要满足；乖离率仍不拦移仓。
@@ -408,9 +680,20 @@ class EmaSwingStrategy(StrategyBase):
                     "大方向空，但 SAR 还是红点（价在 SAR 上方），等翻绿再做空",
                 )
         if self.use_bias_filter:
-            blocked, bias_msg = self._bias_blocks(close, e_stop, bars, close_s, ema_stop)
+            blocked, bias_msg = self._bias_blocks(
+                close,
+                e_stop,
+                bars,
+                None if prep is not None else close_s,
+                None if prep is not None else ema_stop,
+                precomputed=prep,
+            )
             if blocked:
                 return StrategyDecision(StrategyAction.HOLD, symbol, bias_msg)
+        if self.slope_gate_on:
+            blocked, slope_msg = self._slope_blocks(side, slope_deg, slope_limit, slope_t)
+            if blocked:
+                return StrategyDecision(StrategyAction.HOLD, symbol, slope_msg)
         return self._open(
             symbol, now, bar_id, close, side, entry_stop(side), va, vb, vc
         )
@@ -446,48 +729,97 @@ class EmaSwingStrategy(StrategyBase):
             return last_cross, ""
         return "", "开仓条件全关，无法确定方向"
 
+    def _slope_blocks(
+        self,
+        side: str,
+        deg: float | None,
+        limit: float | None,
+        t_stat: float | None,
+    ) -> tuple[bool, str]:
+        """斜率门：均线倾角不够陡就往震荡处理，拦下这一笔开仓。"""
+        n = int(self.slope_lookback)
+        period = int(self.slope_ema)
+        want = "多" if side == "long" else "空"
+        if deg is None or not math.isfinite(float(deg)):
+            return True, f"EMA{period} 倾角还没算稳，先不开{want}"
+        ang = float(deg)
+        thr = float(limit) if limit is not None else float(self.slope_min_deg)
+        note = ""
+        if self.slope_adaptive and self.slope_min_deg > 0 and abs(thr - self.slope_min_deg) > 1e-9:
+            note = f"（自适应阈值 {thr:.1f}°，基准 {self.slope_min_deg:g}°）"
+        if self.slope_min_deg > 0:
+            if side == "long" and ang < thr:
+                return True, (
+                    f"EMA{period} 近 {n} 根倾角 {ang:.1f}°，不够往上（要 ≥ {thr:g}°），"
+                    f"走平或在往下，当震荡不开多{note}"
+                )
+            if side == "short" and ang > -thr:
+                return True, (
+                    f"EMA{period} 近 {n} 根倾角 {ang:.1f}°，不够往下（要 ≤ -{thr:g}°），"
+                    f"走平或在往上，当震荡不开空{note}"
+                )
+        if self.slope_min_t > 0:
+            if t_stat is None or math.isnan(float(t_stat)):
+                return True, (
+                    f"EMA{period} 近 {n} 根斜率 t 值算不出（{self.slope_method} 口径），"
+                    f"这条线不够可信，当震荡不开{want}"
+                )
+            if abs(float(t_stat)) < self.slope_min_t:
+                return True, (
+                    f"EMA{period} 近 {n} 根斜率 t 值 {float(t_stat):.2f}，"
+                    f"绝对值低于 {self.slope_min_t:g}，这条线不够可信，当震荡不开{want}"
+                )
+        return False, ""
+
     def _bias_blocks(
         self,
         close: float,
         stop_ma: float,
         bars: pd.DataFrame,
-        close_s: pd.Series,
-        ema_stop: pd.Series,
+        close_s: pd.Series | None = None,
+        ema_stop: pd.Series | None = None,
+        *,
+        precomputed: dict[str, Any] | None = None,
     ) -> tuple[bool, str]:
         """价格离止损均线超过阈值就不追，等回调。0=关掉；quantile 用历史分位。"""
         base = self.max_entry_bias_atr
         if base <= 0:
             return False, ""
-        if "high" not in bars.columns or "low" not in bars.columns:
-            return False, ""
-        atr_s = average_true_range(
-            bars["high"], bars["low"], bars["close"], self.bias_atr_period
-        )
-        if len(atr_s) != len(close_s):
-            return False, ""
-        atr_s = pd.to_numeric(atr_s, errors="coerce")
-        bias_s = (pd.to_numeric(close_s, errors="coerce") - pd.to_numeric(ema_stop, errors="coerce")).abs()
-        bias_s = bias_s / atr_s.where(atr_s > 0)
-        bias_s = bias_s.replace([math.inf, -math.inf], float("nan"))
-        current = bias_s.iloc[-1]
-        if not math.isfinite(float(current)):
-            return False, ""
-        bias = float(current)
-        limit = base
-        extra = ""
-        if self.bias_mode == "quantile":
-            hist = bias_s.dropna().iloc[-self.bias_quantile_window :]
-            if len(hist) >= 50:
-                raw = float(hist.quantile(self.bias_quantile))
-                if math.isfinite(raw) and raw > 0:
-                    limit = min(max(raw, base * 0.7), base * 1.3)
-                    extra = f"（{self.bias_quantile:.0%}分位，基准{base:g}倍）"
-        if bias > limit:
-            return True, (
-                f"乖离率 {bias:.2f} 倍ATR 超过上限 {limit:.2f}{extra}，"
-                f"离止损均线 EMA{self.stop_ema}={stop_ma:.2f} 太远，不追，等回调"
+        if precomputed is not None:
+            bias = float(precomputed["bias"]) if precomputed.get("bias") is not None else float("nan")
+            limit = float(precomputed["bias_limit"])
+            extra = f"（{self.bias_quantile:.0%}分位，基准{base:g}倍）" if precomputed.get("bias_extra") else ""
+        else:
+            if close_s is None or ema_stop is None or "high" not in bars.columns or "low" not in bars.columns:
+                return False, ""
+            atr_s = average_true_range(
+                bars["high"], bars["low"], bars["close"], self.bias_atr_period
             )
-        return False, ""
+            if len(atr_s) != len(close_s):
+                return False, ""
+            atr_s = pd.to_numeric(atr_s, errors="coerce")
+            bias_s = (pd.to_numeric(close_s, errors="coerce") - pd.to_numeric(ema_stop, errors="coerce")).abs()
+            bias_s = bias_s / atr_s.where(atr_s > 0)
+            bias_s = bias_s.replace([math.inf, -math.inf], float("nan"))
+            current = bias_s.iloc[-1]
+            if not math.isfinite(float(current)):
+                return False, ""
+            bias = float(current)
+            limit = base
+            extra = ""
+            if self.bias_mode == "quantile":
+                hist = bias_s.dropna().iloc[-self.bias_quantile_window :]
+                if len(hist) >= 50:
+                    raw = float(hist.quantile(self.bias_quantile))
+                    if math.isfinite(raw) and raw > 0:
+                        limit = min(max(raw, base * 0.7), base * 1.3)
+                        extra = f"（{self.bias_quantile:.0%}分位，基准{base:g}倍）"
+        if not math.isfinite(bias) or bias <= limit:
+            return False, ""
+        return True, (
+            f"乖离率 {bias:.2f} 倍ATR 超过上限 {limit:.2f}{extra}，"
+            f"离止损均线 EMA{self.stop_ema}={stop_ma:.2f} 太远，不追，等回调"
+        )
 
     def adopt_position(
         self,
@@ -567,6 +899,9 @@ class EmaSwingStrategy(StrategyBase):
         stacked: bool | None = None,
         sar_now: float | None = None,
         sar_bull: bool | None = None,
+        slope_deg: float | None = None,
+        slope_limit: float | None = None,
+        slope_t: float | None = None,
     ) -> StrategyDecision:
         # 固定价格止损：只认开仓时的快照；旧仓没有快照时用当前线补一次，之后不再移动。
         # stop_style=trail 仅用于对照旧行为：每根把止损线往上/往下推。
@@ -642,6 +977,17 @@ class EmaSwingStrategy(StrategyBase):
                 f"碰到{stop_word} {self._stop_label()} 止损 {judge_stop:.2f}，平仓",
                 stop_price=judge_stop,
             )
+
+        if self.slope_gate_on and self.slope_exit:
+            blocked, slope_msg = self._slope_blocks(pos.side, slope_deg, slope_limit, slope_t)
+            if blocked:
+                return self._close_decision(
+                    symbol,
+                    pos,
+                    now,
+                    bar_id,
+                    f"倾角不够就平仓：{slope_msg}",
+                )
 
         return StrategyDecision(
             StrategyAction.HOLD,
@@ -754,6 +1100,44 @@ def parse_positive_float(value: Any, default: float) -> float:
     if not math.isfinite(out) or out <= 0:
         return float(default)
     return out
+
+
+def _non_negative_float(value: Any, default: float) -> float:
+    """非负浮点参数（倾角阈值、t 值门槛）。写错或负数用默认；0 保留表示关闭。"""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(out):
+        return float(default)
+    return max(0.0, out)
+
+
+def _slope_t_series(ema: pd.Series, lookback: int) -> pd.Series:
+    """逐根算斜率 t 值，口径与 measure_slope 的 reg 完全一致（diff 口径没 t 值）。
+
+    滑动窗口一次算完，避免回测里每根重算一遍回归。
+    """
+    n = max(2, int(lookback))
+    y = pd.to_numeric(ema, errors="coerce").to_numpy(dtype=float)
+    out = np.full(len(y), np.nan, dtype=float)
+    m = n + 1
+    if len(y) < m:
+        return pd.Series(out, index=ema.index)
+    x = np.arange(m, dtype=float)
+    dx = x - (m - 1) / 2.0
+    sxx = float((dx**2).sum())
+    windows = np.lib.stride_tricks.sliding_window_view(y, m)
+    mean_y = windows.mean(axis=1)
+    slope = ((windows - mean_y[:, None]) @ dx) / sxx
+    resid = windows - (mean_y[:, None] + slope[:, None] * dx)
+    ss_res = (resid**2).sum(axis=1)
+    se = np.sqrt((ss_res / (m - 2)) / sxx)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t_vals = np.where(se > 0, slope / se, np.where(np.abs(slope) > 0, np.inf, 0.0))
+    t_vals = np.where(np.isfinite(mean_y), t_vals, np.nan)
+    out[n:] = t_vals
+    return pd.Series(out, index=ema.index)
 
 
 def parse_bias_atr(value: Any, default: float = 2.5) -> float:

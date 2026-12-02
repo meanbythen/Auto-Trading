@@ -101,6 +101,24 @@ def test_add_and_apply_keeps_switches_and_drops_password(tmp_path: Path) -> None
     assert "日内实体" in text
 
 
+def test_apply_preset_restores_live_and_data_source() -> None:
+    """多品种放行和数据源也随存档恢复；data 里其它设置仍用当前值。"""
+    saved = {
+        "data": {"source": "tq", "factor_backfill": {"enabled": True}},
+        "live": {"multi_symbol": {"enabled": True, "symbols": ["fu2701"], "allow_live": True}},
+    }
+    current = {
+        "data": {"source": "akshare", "factor_backfill": {"enabled": False}, "keep": 1},
+        "live": {"multi_symbol": {"enabled": False, "symbols": [], "allow_live": False}},
+    }
+    applied = apply_preset_to_config(current, saved)
+    assert applied["data"]["source"] == "tq"
+    assert applied["data"]["factor_backfill"]["enabled"] is False
+    assert applied["data"]["keep"] == 1
+    assert applied["live"]["multi_symbol"]["allow_live"] is True
+    assert applied["live"]["multi_symbol"]["symbols"] == ["fu2701"]
+
+
 def test_delete_preset_removes_only_the_selected_one(tmp_path: Path) -> None:
     """删掉一份存档时，另一份还在，当前配置文件不受这个函数影响。"""
     first = add_preset(

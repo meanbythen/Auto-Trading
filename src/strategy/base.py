@@ -6,6 +6,8 @@ import math
 from datetime import datetime
 from typing import Any
 
+import pandas as pd
+
 
 def same_signal_bar(left: Any, right: Any) -> bool:
     """两根信号K线是不是同一根。各策略写法可能略有差别，比较时只认字符串。"""
@@ -20,6 +22,33 @@ class StrategyBase:
     def __init__(self) -> None:
         self._signaled_bar: dict[str, str] = {}
         self._last_entry_bar: dict[str, str] = {}
+        # 回测预计算表：整段指标算一次，逐根按索引取，避免按根数平方变慢。
+        # 未绑定时为 None，全部走逐根重算（实盘路径）。
+        self._hist_index: pd.DatetimeIndex | None = None
+        self._hist_prep: list[dict[str, Any] | None] | None = None
+
+    def bind_history(
+        self,
+        bars: pd.DataFrame | None,
+        trend_bars: pd.DataFrame | None = None,
+    ) -> None:
+        """把整段 K 线预计算成逐根可查的表。子类覆盖；默认不预计算。"""
+        _ = trend_bars
+        self._hist_index = None
+        self._hist_prep = None
+
+    def _prep_at(self, bars: pd.DataFrame) -> dict[str, Any] | None:
+        """按当前长度取预计算结果；没绑定或对不上（实盘换窗）时返回 None。"""
+        prep = self._hist_prep
+        index = self._hist_index
+        if prep is None or index is None or bars is None:
+            return None
+        n = len(bars)
+        if n == 0 or n > len(prep):
+            return None
+        if index[n - 1] != bars.index[-1]:
+            return None
+        return prep[n - 1]
 
     def get_signaled_bar(self, symbol: str) -> str:
         """读这个品种已处理的信号 K 线；没有时返回空字符串。"""

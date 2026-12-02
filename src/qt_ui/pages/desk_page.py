@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 
 from src.domain import trading_account as ta
 from src.qt_ui.context import AppContext
+from src.qt_ui.models.catalog import symbol_combo
 from src.qt_ui.theme import tokens as T
 from src.qt_ui.widgets.card import Card
 from src.trader.ctp_display import (
@@ -87,7 +88,7 @@ ACTION_BUTTONS: tuple[tuple[str, str], ...] = (
 
 
 def watch_seed(cfg: dict[str, Any]) -> list[str]:
-    """盘口初始清单：当前交易合约排第一，后面跟配置关注品种，去重保序。"""
+    """盘口初始清单：当前交易合约排第一，后面跟「品种与合约.xlsx」启用的合约，去重保序。"""
     trade = cfg.get("trade") or {}
     strategy = cfg.get("strategy") or {}
     first = str(trade.get("symbol") or "").strip()
@@ -199,11 +200,13 @@ class DeskPage(QWidget):
         form = QHBoxLayout()
         form.setSpacing(8)
         form.addWidget(QLabel("合约"))
-        self.symbol_edit = QLineEdit()
+        self.symbol_edit = symbol_combo(
+            self._watch[0] if self._watch else "",
+            self.context.cfg,
+            extra=list(self._watch or []),
+            placeholder="如 rb2601",
+        )
         self.symbol_edit.setMinimumWidth(110)
-        self.symbol_edit.setPlaceholderText("如 rb2601")
-        if self._watch:
-            self.symbol_edit.setText(self._watch[0])
         form.addWidget(self.symbol_edit)
         form.addWidget(QLabel("价格"))
         self.price_edit = QLineEdit()
@@ -543,8 +546,8 @@ class DeskPage(QWidget):
             if not watch:
                 symbols = list(getattr(bot, "scan_symbols", None) or [])
                 watch = str(symbols[0]).strip() if symbols else ""
-        if watch and not self.symbol_edit.text().strip():
-            self.symbol_edit.setText(watch)
+        if watch and not self.symbol_edit.currentText().strip():
+            self.symbol_edit.setCurrentText(watch)
         self._ensure_top_row()
         self._say(
             "已接到常驻正在用的柜台，不再重新登录。资金、持仓、委托、成交跟这一条连接。"
@@ -596,7 +599,7 @@ class DeskPage(QWidget):
         counted = len(getattr(getattr(trader.gateway, "table", None), "orders", {}) or {})
         trader.gateway.activity.sync_from_broker_count(counted)
         self._ensure_top_row()
-        symbol = self.symbol_edit.text().strip()
+        symbol = self.symbol_edit.currentText().strip()
         symbols = self._watch_symbols()
 
         def work() -> None:
@@ -637,7 +640,7 @@ class DeskPage(QWidget):
         if trader is None:
             return
         self._ensure_top_row()
-        symbol = self.symbol_edit.text().strip()
+        symbol = self.symbol_edit.currentText().strip()
         symbols = self._watch_symbols()
         self._say(f"准备用{self._mode_label(self._settings_mode(trader))}登录 {trader.settings.user_id}")
 
@@ -688,7 +691,7 @@ class DeskPage(QWidget):
         if trader is None:
             return
         self._ensure_top_row()
-        symbol = self.symbol_edit.text().strip()
+        symbol = self.symbol_edit.currentText().strip()
         symbols = self._watch_symbols()
 
         def work() -> None:
@@ -732,13 +735,13 @@ class DeskPage(QWidget):
             if text and key and key not in seen:
                 seen.add(key)
                 symbols.append(text)
-        top = self.symbol_edit.text().strip()
+        top = self.symbol_edit.currentText().strip()
         if top and symbol_key(top) not in seen:
             symbols.append(top)
         return symbols
 
     def _ensure_top_row(self) -> bool:
-        top = self.symbol_edit.text().strip()
+        top = self.symbol_edit.currentText().strip()
         if not top:
             return False
         key = symbol_key(top)
@@ -834,7 +837,7 @@ class DeskPage(QWidget):
 
     def _paint_watch_line(self) -> None:
         shown = min(len(self._watch), QUOTE_ROWS)
-        line = f"盘口 {shown} 行来自配置关注品种（当前交易合约排第一）。"
+        line = f"盘口 {shown} 行来自「品种与合约.xlsx」启用的合约（当前交易合约排第一）。"
         if len(self._watch) > QUOTE_ROWS:
             line += (
                 f"配置关注共 {len(self._watch)} 个，其余 {len(self._watch) - QUOTE_ROWS} 个未订阅；"
@@ -890,7 +893,7 @@ class DeskPage(QWidget):
         name = PRICE_COLUMN_NAMES.get(col, "价格")
         if text and text != "—":
             if symbol:
-                self.symbol_edit.setText(symbol)
+                self.symbol_edit.setCurrentText(symbol)
             self.price_edit.setText(text)
             self.price_mode.setCurrentText("手动")
             self._say(f"已切到 {symbol or '当前合约'}，并把{name} {text} 填进价格框。")
@@ -996,7 +999,7 @@ class DeskPage(QWidget):
         trader = self._need_login()
         if trader is None:
             return
-        name = symbol_key(self.symbol_edit.text().strip())
+        name = symbol_key(self.symbol_edit.currentText().strip())
         view = trader.gateway.positions.get(name)
         steps = flatten_order_steps(view)
         if not steps:
@@ -1008,7 +1011,7 @@ class DeskPage(QWidget):
         trader = self._need_login()
         if trader is None:
             return
-        name = symbol_key(self.symbol_edit.text().strip())
+        name = symbol_key(self.symbol_edit.currentText().strip())
         view = trader.gateway.positions.get(name)
         error, steps = reverse_order_steps(view)
         if error:
@@ -1020,7 +1023,7 @@ class DeskPage(QWidget):
         self._place_chain([{"side": side, "position_side": position_side}])
 
     def _block_symbol(self) -> None:
-        self.symbol_edit.setText("XXXX")
+        self.symbol_edit.setCurrentText("XXXX")
         if not self.price_edit.text().strip():
             self.price_edit.setText("1")
         self._say("将用错误合约报单，应被本机拦住，不会发到柜台。")
@@ -1157,7 +1160,7 @@ class DeskPage(QWidget):
             return
         self._ensure_top_row()
         followed = self._watch_symbols()
-        symbol = self.symbol_edit.text().strip()
+        symbol = self.symbol_edit.currentText().strip()
         quotes = self._quote_prices(symbol)
         mode = self.price_mode.currentText()
         price_text = self.price_edit.text()

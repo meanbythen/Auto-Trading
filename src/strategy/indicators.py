@@ -481,7 +481,7 @@ def _parabolic_sar_state(
     af_start: float = 0.02,
     af_step: float = 0.02,
     af_max: float = 0.2,
-) -> tuple[np.ndarray, bool, float, float]:
+) -> tuple[np.ndarray, bool, float, float, np.ndarray]:
     """算完整段 SAR，并带回最后一根之后的状态（供推算下一根的止损位）。
 
     口径按同花顺内置 SAR（2026-11-30 夜盘燃油 15 分钟逐根核对）：
@@ -500,13 +500,16 @@ def _parabolic_sar_state(
     """
     n = len(high)
     if n == 0:
-        return np.zeros(0, dtype=float), True, af_start, 0.0
+        return np.zeros(0, dtype=float), True, af_start, 0.0, np.zeros(0, dtype=bool)
 
     sar = np.zeros(n, dtype=float)
+    # 每根自己的多空状态：翻向那根收盘价可能还在 SAR 另一侧，方向只能看状态。
+    bulls = np.zeros(n, dtype=bool)
     bull = True
     af = af_start
     trend_extreme = float(high.iloc[0])  # 本段最高/最低点，翻向时用来定 SAR
     sar[0] = float(low.iloc[0])
+    bulls[0] = bull
 
     for i in range(1, n):
         hi = float(high.iloc[i])
@@ -543,10 +546,11 @@ def _parabolic_sar_state(
             af = af_start
             flipped = True
         sar[i] = value
+        bulls[i] = bull
         if not flipped:
             af = min(af + af_step, af_max)
 
-    return sar, bull, af, trend_extreme
+    return sar, bull, af, trend_extreme, bulls
 
 
 def parabolic_sar(
@@ -565,10 +569,30 @@ def parabolic_sar(
     """
     if len(high) == 0:
         return pd.Series(dtype=float)
-    sar, _, _, _ = _parabolic_sar_state(
+    sar, _, _, _, _ = _parabolic_sar_state(
         high, low, af_start=af_start, af_step=af_step, af_max=af_max
     )
     return pd.Series(sar, index=high.index, name="sar")
+
+
+def parabolic_sar_series(
+    high: pd.Series,
+    low: pd.Series,
+    *,
+    af_start: float = 0.02,
+    af_step: float = 0.02,
+    af_max: float = 0.2,
+) -> tuple[pd.Series, pd.Series]:
+    """整段 SAR 和每根自己的多空状态（回测预计算用，避免逐根重算）。"""
+    if len(high) == 0:
+        return pd.Series(dtype=float), pd.Series(dtype=bool)
+    sar, _, _, _, bulls = _parabolic_sar_state(
+        high, low, af_start=af_start, af_step=af_step, af_max=af_max
+    )
+    return (
+        pd.Series(sar, index=high.index, name="sar"),
+        pd.Series(bulls, index=high.index, name="sar_bull"),
+    )
 
 
 def parabolic_sar_last(
@@ -586,7 +610,7 @@ def parabolic_sar_last(
     """
     if len(high) == 0:
         return None
-    sar, bull, _, _ = _parabolic_sar_state(
+    sar, bull, _, _, _ = _parabolic_sar_state(
         high, low, af_start=af_start, af_step=af_step, af_max=af_max
     )
     value = float(sar[-1])
@@ -613,7 +637,7 @@ def parabolic_sar_next_state(
     """
     if len(high) == 0:
         return None
-    sar, bull, _, _ = _parabolic_sar_state(
+    sar, bull, _, _, _ = _parabolic_sar_state(
         high, low, af_start=af_start, af_step=af_step, af_max=af_max
     )
     return float(sar[-1]), bull

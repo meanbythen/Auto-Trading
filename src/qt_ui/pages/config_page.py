@@ -186,7 +186,7 @@ class ConfigPage(QWidget):
 
     def _build_source_card(self) -> Card:
         card = Card("行情与运行", "行情源、扫描间隔与多品种实盘放行；所有策略共用")
-        form = FormGrid(hint_stretch=True)
+        form = FormGrid()
         from src.data.quote_check import SOURCE_LABELS, normalize_source
 
         self._combo_widgets["source"] = combo = QComboBox()
@@ -206,17 +206,17 @@ class ConfigPage(QWidget):
 
     def _build_shared_card(self) -> Card:
         card = Card("各策略共用的开仓、时段与仓位", "策略腿只选合约、策略和周期；这里决定怎么开、什么时候开、开多少")
-        form = FormGrid(hint_stretch=True)
+        form = FormGrid()
 
         self._combo_widgets["max_entry_slip_atr"] = slip_atr = _double(0.5, 0.5, decimals=2)
         slip_atr.setSingleStep(0.1)
-        slip_atr.setRange(0.0, 10.0)
+        slip_atr.setRange(0.0, 1000.0)
         slip_atr.setToolTip("信号价和现价差超过它就不开这一根，等下一根；0=关闭")
         form.add("开仓滑点上限(×ATR)", slip_atr, "信号价和现价差超过它就不开这一根，等下一根；0=关闭")
 
         self._combo_widgets["max_entry_slip_points"] = slip_points = _double(0.0, 0.0, decimals=1)
         slip_points.setSingleStep(1.0)
-        slip_points.setRange(0.0, 1000.0)
+        slip_points.setRange(0.0, 1_000_000.0)
         form.add(
             "开仓滑点上限(点)",
             slip_points,
@@ -282,7 +282,7 @@ class ConfigPage(QWidget):
         self._combo_widgets["universe_table"] = self.universe_path = QLineEdit()
         self.universe_path.setPlaceholderText("config/品种与合约.xlsx")
         self.universe_path.setMinimumWidth(240)
-        row.addWidget(self.universe_path, 1)
+        row.addWidget(self.universe_path)
         open_btn = QPushButton("打开表格")
         open_btn.setObjectName("Ghost")
         open_btn.clicked.connect(self.open_universe_table)
@@ -295,11 +295,12 @@ class ConfigPage(QWidget):
         refresh_btn.setObjectName("Primary")
         refresh_btn.clicked.connect(self.refresh_universe_from_tq)
         row.addWidget(refresh_btn)
+        row.addStretch(1)
         return host
 
     def _build_entry_card(self) -> Card:
         card = Card("开仓设置（所有策略共用）", "决定这一根 K 线收线前还是收线后才进")
-        form = FormGrid(hint_stretch=True)
+        form = FormGrid()
         self._combo_widgets["entry_mode"] = entry = QComboBox()
         for code, label in ENTRY_MODE_LABELS.items():
             entry.addItem(label, code)
@@ -326,7 +327,7 @@ class ConfigPage(QWidget):
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(8)
-        left_form = FormGrid(hint_stretch=True)
+        left_form = FormGrid()
         self._combo_widgets["stop_mode"] = stop_mode = QComboBox()
         for code, label in STOP_MODE_LABELS.items():
             stop_mode.addItem(label, code)
@@ -377,7 +378,7 @@ class ConfigPage(QWidget):
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
-        form = FormGrid(hint_stretch=True)
+        form = FormGrid()
         layout.addWidget(form)
         self._stop_panels[kind] = panel
         self._stop_kind_order.append(kind)

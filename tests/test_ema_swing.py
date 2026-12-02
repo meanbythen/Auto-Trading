@@ -684,11 +684,27 @@ def test_old_stop_ema_only_config_keeps_side_synced() -> None:
     sanitize_strategy_config(cfg)
     box = cfg["strategy"]["ema_swing"]
     assert box["side_ema"] == 60
-    # 旧斜率键必须被清掉，避免以为还在生效。
-    assert "slope_ema" not in box
+    # 斜率门已恢复（59.7.0 重写时丢失）：旧配置没写这些键时按默认补上，开关默认关。
+    assert box["use_slope_filter"] is False
+    assert box["slope_ema"] == 0  # 0=跟止损均线
     s = create_strategy(cfg)
     assert s.side_ema == 60
     assert s.stop_ema == 60
+
+
+def test_slope_gate_switch() -> None:
+    """斜率门：打开才拦开仓，角度不够就 HOLD；关掉时完全不看倾角。"""
+    on = EmaSwingStrategy(
+        _cfg(use_slope_filter=True, slope_min_deg=5.0, slope_ema=20, slope_lookback=20)
+    )
+    assert on.slope_gate_on is True
+    assert on._slope_blocks("long", 1.0, 5.0, 0.0)[0] is True
+    assert on._slope_blocks("long", 6.0, 5.0, 0.0)[0] is False
+    assert on._slope_blocks("short", -6.0, 5.0, 0.0)[0] is False
+    assert on._slope_blocks("short", 6.0, 5.0, 0.0)[0] is True
+
+    off = EmaSwingStrategy(_cfg(use_slope_filter=False, slope_min_deg=5.0))
+    assert off.slope_gate_on is False
 
 
 def test_flatten_switch_follows_root() -> None:

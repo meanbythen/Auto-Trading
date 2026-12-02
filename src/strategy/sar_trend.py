@@ -9,6 +9,7 @@ SAR 波段趋势（抛物线转向 + MA20 方向过滤）
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import pandas as pd
@@ -35,7 +36,57 @@ class SarTrendStrategy(TrendStrategyBase):
     def need_bars(self) -> int:
         return max(self.ma_filter, self.atr_period) + 5
 
+    def bind_history(
+        self,
+        bars: pd.DataFrame | None,
+        trend_bars: pd.DataFrame | None = None,
+    ) -> None:
+        """回测开始前算一遍整段 SAR 和均线。
+
+        SAR 是逐根递推的纯 Python 循环，逐根重算会按根数平方变慢；
+        这里一次算完，prepare 只按位置取，数值与原算法完全一致。
+        """
+        _ = trend_bars
+        self._hist_index = None
+        self._hist_prep = None
+        if bars is None or len(bars) < self.required_bars:
+            return
+        if not {"close", "high", "low"}.issubset(bars.columns):
+            return
+        close = pd.to_numeric(bars["close"], errors="coerce")
+        sar = parabolic_sar(
+            bars["high"],
+            bars["low"],
+            af_start=self.af_start,
+            af_step=self.af_step,
+            af_max=self.af_max,
+        )
+        ma = ema_series(close, self.ma_filter)
+        close_v = close.to_numpy(dtype=float, copy=False)
+        sar_v = sar.to_numpy(dtype=float, copy=False)
+        ma_v = ma.to_numpy(dtype=float, copy=False)
+        n = len(bars)
+        prep: list[dict[str, Any] | None] = [None] * n
+        for i in range(self.required_bars - 1, n):
+            if math.isnan(sar_v[i]) or math.isnan(ma_v[i]):
+                continue
+            bull_now = close_v[i] > sar_v[i]
+            bull_prev = close_v[i - 1] > sar_v[i - 1]
+            prep[i] = {
+                "sar": float(sar_v[i]),
+                "sar_prev": float(sar_v[i - 1]),
+                "ma": float(ma_v[i]),
+                "bull": bull_now,
+                "flipped_up": bull_now and not bull_prev,
+                "flipped_down": (not bull_now) and bull_prev,
+            }
+        self._hist_index = pd.DatetimeIndex(bars.index)
+        self._hist_prep = prep
+
     def prepare(self, bars: pd.DataFrame) -> dict[str, Any] | None:
+        cached = self._prep_at(bars)
+        if cached is not None:
+            return cached
         close = pd.to_numeric(bars["close"], errors="coerce")
         sar = parabolic_sar(
             bars["high"],

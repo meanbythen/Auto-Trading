@@ -168,15 +168,21 @@ def apply_preset_to_config(current: dict[str, Any], saved: dict[str, Any]) -> di
     """
     用存档盖住当前配置里对应的页面内容。
 
-    策略、风控、软件路径、开关都会换成存档里的。
+    策略、风控、软件路径、开关、多品种放行、数据源都会换成存档里的。
     存档里如果混进了密码字段，这里会丢掉，避免写进主配置。
     若存档里的策略引擎已经从程序删除，写盘前改成日内实体，避免界面和文件不一致。
     """
     out = copy.deepcopy(current)
     cleaned = clean_config(saved)
-    for key in ("dry_run", "strategy", "trade", "risk", "app", "schedule", "runtime"):
+    for key in ("dry_run", "strategy", "trade", "risk", "app", "schedule", "runtime", "live"):
         if key in cleaned:
             out[key] = copy.deepcopy(cleaned[key])
+    # 数据只跟存档里的来源走；下载/回补等其它设置仍用当前值，避免存档冲掉本机数据配置。
+    saved_data = cleaned.get("data")
+    if isinstance(saved_data, dict) and saved_data.get("source"):
+        data = out.setdefault("data", {})
+        if isinstance(data, dict):
+            data["source"] = saved_data["source"]
     account = cleaned.get("account")
     if isinstance(account, dict):
         dest = out.setdefault("account", {})

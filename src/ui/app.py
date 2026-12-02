@@ -115,7 +115,10 @@ class AutoTradingApp(
 
     def __init__(self) -> None:
         super().__init__()
-        self.title(f"Auto-Trading {__version__}  ·  期货自动交易台")
+        from src.utils.view_only import enabled as view_only
+
+        suffix = "· 只读预览" if view_only() else "· 期货自动交易台"
+        self.title(f"Auto-Trading {__version__}  ·  {suffix}")
         self.geometry("1240x820")
         self.minsize(1020, 700)
 
@@ -200,10 +203,14 @@ class AutoTradingApp(
     def _build(self) -> None:
         hero = ctk.CTkFrame(self, fg_color=T.BG)
         hero.pack(fill="x", padx=28, pady=(20, 4))
+        from src.utils.view_only import enabled as view_only
+
+        hero_title = f"Auto-Trading {__version__}"
+        if view_only():
+            hero_title += "  ·  只读预览"
         ctk.CTkLabel(
-            hero, text=f"Auto-Trading {__version__}", font=T.FONT_DISPLAY, text_color=T.ACCENT, anchor="w"
-        ).pack(anchor="w")
-        # 副标题按当前券商、关注品种和模拟开关生成，不再写死某几个品种。
+            hero, text=hero_title, font=T.FONT_DISPLAY, text_color=T.ACCENT, anchor="w"
+        ).pack(anchor="w")        # 副标题按当前券商、关注品种和模拟开关生成，不再写死某几个品种。
         self.hero_sub = ctk.CTkLabel(
             hero,
             text="-",
@@ -339,8 +346,43 @@ class AutoTradingApp(
         self._post_to_main(lambda: self._append_log(f"交叉测试失败: {message}"))
 
 
+def _acquire_single_instance(show_dialog: bool = True) -> bool:
+    """
+    旧版入口也拿同一把单实例锁。
+
+    新版 exe（app_entry）和 `python -m src.ui` 走的是两条启动路径，以前旧版这条没拿锁，
+    点「打开旧版界面」就能和新版同时连柜台、各开一单。这里统一拦成同一个进程。
+    同一进程里已经拿过锁（从 app_entry 进来）时 acquire 直接返回 True，不会误拦自己。
+    """
+    from src.utils.single_instance import acquire
+
+    if acquire():
+        return True
+    message = "程序已在运行：同一时间只能有一个实例操作交易账户，请先关闭另一个窗口。"
+    print(message, file=sys.stderr)
+    if show_dialog:
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror("Auto-Trading", message)
+            root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+    return False
+
+
 def main() -> None:
     """GUI 入口。"""
+    from src.utils.view_only import enabled as view_only
+
+    # 只读预览不开交易，不占单实例锁，可以和正在运行的新版并存。
+    if view_only():
+        logger.info("旧版界面以只读预览模式启动：不登录柜台、不启动常驻、不下单")
+    if not view_only() and not _acquire_single_instance():
+        return
     try:
         app = AutoTradingApp()
         app.mainloop()

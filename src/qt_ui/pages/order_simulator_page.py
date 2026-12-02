@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.qt_ui.context import AppContext
+from src.qt_ui.models.catalog import symbol_combo
 from src.qt_ui.widgets.card import Card, FormGrid
 from src.qt_ui.widgets.dialogs import confirm, error, warn
 
@@ -58,7 +59,11 @@ class OrderSimulatorPage(QWidget):
         card.body().addWidget(self.symbol_note)
 
         form = FormGrid()
-        self.symbol_edit = QLineEdit(self._default_symbol())
+        self.symbol_edit = symbol_combo(
+            self._default_symbol(),
+            self.context.cfg,
+            placeholder="如 fu2701",
+        )
         self.symbol_edit.setMaximumWidth(220)
         form.add("品种", self.symbol_edit)
         self.volume_edit = QLineEdit("1")
@@ -128,7 +133,7 @@ class OrderSimulatorPage(QWidget):
         from src.ui.order_simulator import parse_simulator_order
 
         return parse_simulator_order(
-            self.symbol_edit.text(),
+            self.symbol_edit.currentText(),
             self.volume_edit.text(),
             self.price_edit.text(),
             self.side_combo.currentText(),

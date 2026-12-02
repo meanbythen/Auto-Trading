@@ -2017,6 +2017,12 @@ class TradingBot(
                     "side": str(getattr(pos, "side", "flat") or "flat"),
                     "volume": int(getattr(pos, "volume", 0) or 0),
                     "entry_price": float(getattr(pos, "entry_price", 0.0) or 0.0),
+                    # 止损位和旧版状态卡一致：优先当前移动止损，没移动过就用开仓止损。
+                    "stop_price": float(
+                        getattr(pos, "trail_stop", 0.0)
+                        or getattr(pos, "initial_stop", 0.0)
+                        or 0.0
+                    ),
                     "opened_at": str(getattr(pos, "opened_at", "") or ""),
                 }
                 for symbol, pos in rows.items()

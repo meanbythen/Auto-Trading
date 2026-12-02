@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -36,7 +37,7 @@ from PySide6.QtWidgets import (
 
 from src.qt_ui.context import AppContext
 from src.qt_ui.pages.backtest_page import date_edit, date_text, symbols_from_cfg
-from src.qt_ui.models.catalog import period_combo
+from src.qt_ui.models.catalog import period_combo, symbol_combo
 from src.qt_ui.theme import tokens as T
 from src.qt_ui.widgets.card import Card, FormGrid
 from src.qt_ui.widgets.dialogs import confirm, error, info, warn
@@ -150,7 +151,9 @@ class DataPage(QWidget):
         card = Card("从同花顺读取K线", "打开合约 K 线主图并选好同一合约、同一周期")
         form = FormGrid()
         self.symbol_combo = QComboBox()
+        self.symbol_combo.setEditable(True)
         self.symbol_combo.setMinimumWidth(160)
+        self.symbol_combo.setMaximumWidth(240)
         form.add("合约", self.symbol_combo)
         self.period_combo = period_combo(str(((self.context.cfg.get("strategy") or {}).get("timeframe") or "15")))
         self.period_combo.setMinimumWidth(140)
@@ -165,7 +168,7 @@ class DataPage(QWidget):
         card.body().addWidget(form)
 
         hint = QLabel(
-            "和配置页的关注品种是同一份。期货通主图请先点成同一个合约，"
+            "下拉读取「品种与合约.xlsx」启用=是的合约，也可手填。期货通主图请先点成同一个合约，"
             "周期也要点成同一档；程序读完会校验，不一致时不存库。"
         )
         hint.setObjectName("CardNote")
@@ -270,8 +273,9 @@ class DataPage(QWidget):
         download.clicked.connect(self._on_download_history_tick)
         card.body().addWidget(download)
 
-        backfill = QPushButton("补齐历史 tick（按回看天数）")
+        backfill = QPushButton("补齐历史 tick")
         backfill.setObjectName("Ghost")
+        backfill.setToolTip("按上面填的回看天数补齐历史 tick")
         backfill.clicked.connect(self._on_backfill_history_tick)
         card.body().addWidget(backfill)
 
@@ -303,7 +307,7 @@ class DataPage(QWidget):
         card.body().addWidget(self.tick_inventory_label)
 
         note = QLabel(
-            "合约名单空，自动用配置页关注品种。打开上面的「启动程序时自动采集」"
+            "合约名单空，自动用「品种与合约.xlsx」启用的合约。打开上面的「启动程序时自动采集」"
             "（写入 data.tick.enabled）后，程序启动会自动采集："
             "开盘前几十秒连接、收盘后断开并合成K线，非交易时段不占天勤连接。"
             "「补齐历史tick」按回看天数一键补，自动暂停实时采集、可断点续传；"
@@ -367,8 +371,9 @@ class DataPage(QWidget):
         row.addWidget(purge)
         card.body().addLayout(row)
 
-        clear = QPushButton("清除拼合K线（保留1分钟/tick）")
+        clear = QPushButton("清除拼合K线")
         clear.setObjectName("Ghost")
+        clear.setToolTip("只清拼合K线，保留 1 分钟和 tick 数据")
         clear.clicked.connect(self._on_clear_rebuilt_klines)
         card.body().addWidget(clear)
 
@@ -402,26 +407,28 @@ class DataPage(QWidget):
         form.add("数据目录", self.catalog_status)
         card.body().addWidget(form)
 
-        row = QHBoxLayout()
-        row.setSpacing(8)
+        row = QGridLayout()
+        row.setHorizontalSpacing(8)
+        row.setVerticalSpacing(6)
         refresh = QPushButton("刷新概况")
         refresh.setObjectName("Ghost")
         refresh.clicked.connect(self.refresh)
-        row.addWidget(refresh)
+        row.addWidget(refresh, 0, 0)
         clear = QPushButton("清空缓存")
         clear.setObjectName("Danger")
         clear.clicked.connect(self._clear_cache)
-        row.addWidget(clear)
+        row.addWidget(clear, 0, 1)
         update = QPushButton("刷新数据目录")
         update.setObjectName("Ghost")
         update.clicked.connect(self._refresh_catalog)
-        row.addWidget(update)
-        for label, rel in (("数据目录", "data"), ("配置目录", "config"), ("日志目录", "logs")):
+        row.addWidget(update, 0, 2)
+        for index, (label, rel) in enumerate(
+            (("数据目录", "data"), ("配置目录", "config"), ("日志目录", "logs"))
+        ):
             button = QPushButton(label)
             button.setObjectName("Ghost")
             button.clicked.connect(lambda _checked=False, r=rel: self._open_dir(r))
-            row.addWidget(button)
-        row.addStretch(1)
+            row.addWidget(button, 1, index)
         card.body().addLayout(row)
         return card
 
@@ -625,7 +632,7 @@ class DataPage(QWidget):
 
         symbol = self.symbol_combo.currentText().strip()
         if not symbol or symbol == PLACEHOLDER_SYMBOL:
-            warn(self, "还没有品种", "请先在配置页的关注品种里添加合约。")
+            warn(self, "还没有品种", "请先在「品种与合约.xlsx」里把要用的合约启用。")
             return
         if self._dm_scraping:
             info(self, "正在读图", "正在读同花顺图。要停请按 ESC 或点「停止读图」。")
@@ -983,7 +990,7 @@ class DataPage(QWidget):
             str(item).strip() for item in (settings.get("symbols") or []) if str(item).strip()
         ]
         if not symbols:
-            warn(self, "还不能补齐", "配置页还没有关注品种。")
+            warn(self, "还不能补齐", "「品种与合约.xlsx」还没有启用的合约。")
             return
 
         auto = bool(settings.get("auto_resume", True))
@@ -1006,7 +1013,7 @@ class DataPage(QWidget):
             mains = main_cont_list_from_symbols(symbols)
         settings["main_cont_list"] = mains
         if not mains:
-            warn(self, "还不能补齐", "关注品种转不出天勤主连代码，无法查历史主力。")
+            warn(self, "还不能补齐", "启用的合约转不出天勤主连代码，无法查历史主力。")
             return
 
         recorder = self._tick_recorder
@@ -1065,7 +1072,7 @@ class DataPage(QWidget):
             str(item) for item in symbols_from_cfg(self.context.cfg) if str(item).strip()
         ]
         if not symbols:
-            warn(self, "还不能合成", "配置页还没有关注品种。")
+            warn(self, "还不能合成", "「品种与合约.xlsx」还没有启用的合约。")
             return
         settings = tick_settings(self.context.cfg)
         self._tick_synth_busy = True
@@ -1126,7 +1133,7 @@ class DataPage(QWidget):
         box.addWidget(
             _note(
                 "需要天勤专业版或试用权限。先选一小段日期验证，成功后再拉长区间。\n"
-                "合约用配置页关注品种转成主连。已下过的天会跳过，可断点续传。\n"
+                "合约用启用合约转成主连。已下过的天会跳过，可断点续传。\n"
                 "盘中开始会先排队，收盘后自动继续；下载中再点一次按钮可停止。"
             )
         )
@@ -1162,7 +1169,7 @@ class DataPage(QWidget):
                 )
             settings["main_cont_list"] = mains
             if not mains:
-                warn(dialog, "还不能下载", "配置页还没有关注品种，也无法从配置读到主连名单。")
+                warn(dialog, "还不能下载", "「品种与合约.xlsx」还没有启用的合约，也无法从配置读到主连名单。")
                 return
             dry = dry_check.isChecked()
             dialog.accept()
@@ -1282,11 +1289,12 @@ class DataPage(QWidget):
         box.addWidget(source_combo)
 
         box.addWidget(_dim("合约（如 fu2701，留空=该数据源全部合约）"))
-        symbol_edit = QLineEdit()
-        symbol_edit.setPlaceholderText("fu2701")
         current = self.symbol_combo.currentText().strip()
-        if current and current != PLACEHOLDER_SYMBOL:
-            symbol_edit.setText(current)
+        symbol_edit = symbol_combo(
+            current if current != PLACEHOLDER_SYMBOL else "",
+            self.context.cfg,
+            placeholder="fu2701",
+        )
         box.addWidget(symbol_edit)
 
         box.addWidget(_dim("周期"))
@@ -1423,11 +1431,12 @@ class DataPage(QWidget):
         box.addWidget(source_combo)
 
         box.addWidget(_dim("合约（如 fu2701）"))
-        symbol_edit = QLineEdit()
-        symbol_edit.setPlaceholderText("fu2701")
         current = self.symbol_combo.currentText().strip()
-        if current and current != PLACEHOLDER_SYMBOL:
-            symbol_edit.setText(current)
+        symbol_edit = symbol_combo(
+            current if current != PLACEHOLDER_SYMBOL else "",
+            self.context.cfg,
+            placeholder="fu2701",
+        )
         box.addWidget(symbol_edit)
 
         box.addWidget(_dim("周期"))
@@ -1634,11 +1643,12 @@ class DataPage(QWidget):
             )
         )
         box.addWidget(_dim("合约（fu2701 或 SHFE.fu2701）"))
-        symbol_edit = QLineEdit()
-        symbol_edit.setPlaceholderText("fu2701")
         current = self.symbol_combo.currentText().strip()
-        if current and current != PLACEHOLDER_SYMBOL:
-            symbol_edit.setText(current)
+        symbol_edit = symbol_combo(
+            current if current != PLACEHOLDER_SYMBOL else "",
+            self.context.cfg,
+            placeholder="fu2701 或 SHFE.fu2701",
+        )
         box.addWidget(symbol_edit)
         box.addWidget(_dim("从（可空）"))
         from_widget = OptionalDateTime(default=QDate.currentDate().addDays(-1))
@@ -1714,11 +1724,12 @@ class DataPage(QWidget):
             )
         )
         box.addWidget(_dim("合约（fu2701 或 SHFE.fu2701，必填）"))
-        symbol_edit = QLineEdit()
-        symbol_edit.setPlaceholderText("fu2701")
         current = self.symbol_combo.currentText().strip()
-        if current and current != PLACEHOLDER_SYMBOL:
-            symbol_edit.setText(current)
+        symbol_edit = symbol_combo(
+            current if current != PLACEHOLDER_SYMBOL else "",
+            self.context.cfg,
+            placeholder="fu2701 或 SHFE.fu2701",
+        )
         box.addWidget(symbol_edit)
         box.addWidget(_dim("从（可空）"))
         from_widget = OptionalDateTime(default=QDate.currentDate().addDays(-1))

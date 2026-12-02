@@ -201,7 +201,7 @@ class OptimizePanel(QWidget):
                 "默认不改实盘。写入前会备份这一套策略的参数版本；需要整页还原时再留配置存档。"
             )
         )
-        form = FormGrid(hint_stretch=True)
+        form = FormGrid()
 
         self.engine = QComboBox()
         for label, code in engine_choices():
@@ -219,8 +219,8 @@ class OptimizePanel(QWidget):
         form.add("策略优化品种", self.symbol)
         card.body().addWidget(
             self._note(
-                "和配置页的关注品种是同一份。要改成配置页当前选中的合约，"
-                "或在历史回测页点「把条件同步到策略优化页」。"
+                "下拉读取「品种与合约.xlsx」启用=是的合约，也可手填。"
+                "改了回测条件后，可在历史回测页点「把条件同步到策略优化页」。"
             )
         )
 
@@ -257,7 +257,8 @@ class OptimizePanel(QWidget):
         )
 
         self.trials = QSpinBox()
-        self.trials.setRange(5, 500)
+        # 旧版只要求至少 5 组，不设上限；这里也放宽到实际跑不动的量级。
+        self.trials.setRange(5, 100_000)
         self.trials.setValue(80)
         form.add("最多试几组", self.trials, "理论组合超过这个数就随机抽；没超过就全跑")
 
@@ -293,7 +294,7 @@ class OptimizePanel(QWidget):
                 "一次切断：按比例切一刀。滚动前进：把检验段拆成多段，走一步再验一步。"
                 "打开「冻结最后半年」时，最后这段永远不参与挑参数；过关后再验收一次，"
                 "看过就不能用同一段再调参。优化结束后还会把检验成交打乱，分不清规则还是运气时不写入。"
-                "其它关注品种会用同一组参数再跑一遍（不再重搜）。开仓限制跟下面的限制卡共用，"
+                "其它启用的合约会用同一组参数再跑一遍（不再重搜）。开仓限制跟下面的限制卡共用，"
                 "点开始不会被交易配置改回去。"
             )
         )
@@ -314,17 +315,18 @@ class OptimizePanel(QWidget):
         form.add("仓位模式", self.sizing)
         self.capital = QDoubleSpinBox()
         self.capital.setRange(0.0, 1e9)
-        self.capital.setDecimals(0)
+        # 旧版权益可填 41857.8 这类小数，不能用整数框四舍五入。
+        self.capital.setDecimals(2)
         self.capital.setGroupSeparatorShown(True)
         self.capital.setValue(100000.0)
-        form.add("账户权益(元)", self.capital)
-        self.risk_pct = self._double_spin(form, "每笔风险%", 0.0, 100.0, 2)
-        self.margin_usage = self._double_spin(form, "仓位上限%", 0.0, 100.0, 1)
-        self.volume_ro = self._int_spin(form, "固定手数", 1, 1000)
-        self.min_volume = self._int_spin(form, "最少手数", 1, 1000)
-        self.max_loss = self._double_spin(form, "日最大亏损(元)", 0.0, 1e9, 0)
-        self.interval = self._int_spin(form, "开盘最小间隔秒", 0, 3600)
-        self.max_orders = self._int_spin(form, "每天最多开仓", 1, 1000)
+        form.add("账户权益(元)", self.capital, "可改成准备投入的资金；只影响本次优化副本")
+        self.risk_pct = self._double_spin(form, "每笔风险%", 0.0, 100.0, 2, "跟配置页一致，2 表示权益的 2%")
+        self.margin_usage = self._double_spin(form, "仓位上限%", 0.0, 100.0, 1, "跟配置页一致；权益×此比例内交保证金")
+        self.volume_ro = self._int_spin(form, "固定手数", 1, 1000, "跟配置页一致")
+        self.min_volume = self._int_spin(form, "最少手数", 1, 1000, "跟配置文件 risk.min_volume 一致")
+        self.max_loss = self._double_spin(form, "日最大亏损(元)", 0.0, 1e9, 2, "当天亏到这里就停开；0=不限")
+        self.interval = self._int_spin(form, "开盘最小间隔秒", 0, 86400, "跟配置页一致")
+        self.max_orders = self._int_spin(form, "每天最多开仓", 1, 10000, "跟配置页一致，次数换日清零")
         card.body().addWidget(form)
 
         switch_form = FormGrid()
@@ -337,11 +339,11 @@ class OptimizePanel(QWidget):
         self.mirror = QCheckBox("过期K、追价过大的根放弃开仓")
         switch_form.add("实盘镜像闸门", self.mirror)
         self.slippage = QDoubleSpinBox()
-        self.slippage.setRange(0.0, 50.0)
+        self.slippage.setRange(0.0, 1000.0)
         self.slippage.setDecimals(1)
         self.slippage.setSingleStep(0.5)
         self.slippage.setSuffix(" 跳")
-        switch_form.add("滑点", self.slippage)
+        switch_form.add("滑点", self.slippage, "0=不加滑点；每跳价格优先用品种表的「每跳价格」")
         card.body().addWidget(switch_form)
         card.body().addWidget(self._note("以上开关只写进本次优化副本，不改交易配置。"))
         return card
@@ -372,7 +374,8 @@ class OptimizePanel(QWidget):
         pick = QHBoxLayout()
         pick.addWidget(self._note("写入第几组"))
         self.write_index = QSpinBox()
-        self.write_index.setRange(1, 500)
+        # 旧版是自由填写，这里只挡住 0 和负数。
+        self.write_index.setRange(1, 100_000)
         self.write_index.setValue(1)
         self.write_index.setFixedWidth(70)
         pick.addWidget(self.write_index)
@@ -464,19 +467,21 @@ class OptimizePanel(QWidget):
         return card
 
     @staticmethod
-    def _double_spin(form: FormGrid, label: str, low: float, high: float, decimals: int) -> QDoubleSpinBox:
+    def _double_spin(
+        form: FormGrid, label: str, low: float, high: float, decimals: int, hint: str = ""
+    ) -> QDoubleSpinBox:
         box = QDoubleSpinBox()
         box.setRange(low, high)
         box.setDecimals(decimals)
         box.setSingleStep(0.01)
-        form.add(label, box)
+        form.add(label, box, hint)
         return box
 
     @staticmethod
-    def _int_spin(form: FormGrid, label: str, low: int, high: int) -> QSpinBox:
+    def _int_spin(form: FormGrid, label: str, low: int, high: int, hint: str = "") -> QSpinBox:
         box = QSpinBox()
         box.setRange(low, high)
-        form.add(label, box)
+        form.add(label, box, hint)
         return box
 
     # ---------- 打开页面时填充 ----------
@@ -1256,7 +1261,7 @@ class OptimizePanel(QWidget):
                 f"这次写入的是刚才策略优化的{name}。\n\n"
             )
         period_note = (
-            "若参数里带有信号周期或 ETH 分钟数，这两项会一并写入；正在用的策略名和关注品种仍不改。\n"
+            "若参数里带有信号周期或 ETH 分钟数，这两项会一并写入；正在用的策略名和启用合约仍不改。\n"
             if engine in ("daily_body",)
             else "正在用的策略、品种、周期不会改。另外几套的参数也不会改。\n"
         )

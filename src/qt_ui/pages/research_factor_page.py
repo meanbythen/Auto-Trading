@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
@@ -160,17 +161,19 @@ class FactorMiningPage(QWidget):
         self.light_summary.setWordWrap(True)
         card.body().addWidget(self.light_summary)
 
-        lights = QHBoxLayout()
-        lights.setSpacing(5)
-        for key, label in LIGHT_KEYS:
+        lights = QGridLayout()
+        lights.setHorizontalSpacing(5)
+        lights.setVerticalSpacing(4)
+        for index, (key, label) in enumerate(LIGHT_KEYS):
             chip = QLabel(f"{label} —")
             chip.setStyleSheet(
                 "background-color: #374151; color: #D1D5DB;"
                 " border-radius: 8px; padding: 2px 8px;"
             )
-            lights.addWidget(chip)
+            # 三盏一行，窄窗口下也不会把左侧整块撑出横向滚动条。
+            lights.addWidget(chip, index // 3, index % 3)
             self.light_labels[key] = chip
-        lights.addStretch(1)
+        lights.setColumnStretch(2, 1)
         card.body().addLayout(lights)
 
         form = FormGrid()
@@ -185,13 +188,13 @@ class FactorMiningPage(QWidget):
         self.mode.setCurrentText(MODE_LABELS.get("standard", self.mode.itemText(0)))
         form.add("研究模式", self.mode)
 
-        self.require_oi = QCheckBox("把持仓量/成交量因子也算进去")
+        self.require_oi = QCheckBox("也算进去")
         self.require_oi.setChecked(True)
-        form.add("研究持仓量", self.require_oi)
+        form.add("研究持仓量", self.require_oi, "把持仓量/成交量因子也纳入扫描")
 
-        self.offhours = QCheckBox("交易时段先等待，不抢实盘连接")
+        self.offhours = QCheckBox("非交易时段才补")
         self.offhours.setChecked(True)
-        form.add("补齐只在非交易时段", self.offhours)
+        form.add("补齐只在非交易时段", self.offhours, "交易时段先等待，不抢实盘连接")
         card.body().addWidget(form)
 
         buttons = QHBoxLayout()
@@ -235,7 +238,9 @@ class FactorMiningPage(QWidget):
         form.add("行情数据源", self.source)
 
         self.symbol = QComboBox()
+        self.symbol.setEditable(True)
         self.symbol.setMinimumWidth(150)
+        self.symbol.setMaximumWidth(240)
         form.add("品种", self.symbol)
 
         self.scope = QComboBox()
@@ -252,17 +257,17 @@ class FactorMiningPage(QWidget):
         today = QDate.currentDate()
         self.start = date_edit(QDate(today.year(), 1, 1))
         self.start.setToolTip("点日历选择，默认当年1月1日；只在「时间段=自定义」时使用")
-        form.add("开始日期", self.start)
+        form.add("开始日期", self.start, "点日历选择，默认当年1月1日；只在「时间段=自定义」时使用")
 
         self.end = date_edit(today)
         self.end.setToolTip("点日历选择，默认今天；只在「时间段=自定义」时使用")
-        form.add("结束日期", self.end)
+        form.add("结束日期", self.end, "点日历选择，默认今天；只在「时间段=自定义」时使用")
 
-        self.night = QCheckBox("含当晚夜盘（只对本次结束日往后推一天）")
-        form.add("含当晚夜盘", self.night)
+        self.night = QCheckBox("含当晚夜盘")
+        form.add("含当晚夜盘", self.night, "只对本次结束日往后推一天")
 
-        self.cross = QCheckBox("多个品种时，至少两个合约都过关才进池")
-        form.add("跨品种", self.cross)
+        self.cross = QCheckBox("至少两合约过关")
+        form.add("跨品种", self.cross, "多个品种时，至少两个合约都过关才进池")
 
         card.body().addWidget(form)
         return card
@@ -314,6 +319,9 @@ class FactorMiningPage(QWidget):
         self.symbol.addItems(symbols)
         if current and self.symbol.findText(current) >= 0:
             self.symbol.setCurrentText(current)
+        elif current:
+            self.symbol.insertItem(0, current)
+            self.symbol.setCurrentIndex(0)
         elif symbols:
             self.symbol.setCurrentIndex(0)
         self._refresh_picks()
@@ -437,7 +445,7 @@ class FactorMiningPage(QWidget):
             return
         symbols = self._target_symbols()
         if not symbols:
-            warn(self, "还没有品种", "请先在配置页的关注品种里添加合约。")
+            warn(self, "还没有品种", "请先在「品种与合约.xlsx」里启用要挖因子的合约。")
             return
         period = self._factor_period()
         mode = self._mode_by_label.get(self.mode.currentText(), "standard")
@@ -588,7 +596,7 @@ class FactorMiningPage(QWidget):
 
         symbols = self._target_symbols()
         if not symbols:
-            warn(self, "还没有品种", "请先在配置页的关注品种里添加合约。")
+            warn(self, "还没有品种", "请先在「品种与合约.xlsx」里启用要挖因子的合约。")
             return
 
         # 旧版每次开始前再查一次；红灯弹警告并中止。

@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -149,12 +150,12 @@ class CrossTestPage(QWidget):
         self.date_start = _date_edit(QDate(today.year(), 1, 1))
         self.date_start.setToolTip("改这里会自动把上面的「日期」切到自定义")
         self.date_start.dateChanged.connect(self._on_date_edited)
-        form.add("开始日期", self.date_start)
+        form.add("开始日期", self.date_start, "点日历选择，默认当年1月1日")
 
         self.date_end = _date_edit(today)
         self.date_end.setToolTip("改这里会自动把上面的「日期」切到自定义")
         self.date_end.dateChanged.connect(self._on_date_edited)
-        form.add("结束日期", self.date_end)
+        form.add("结束日期", self.date_end, "点日历选择，默认今天；只算到当天 20:59")
 
         risk = self.context.cfg.get("risk") or {}
         strategy = self.context.cfg.get("strategy") or {}
@@ -166,30 +167,30 @@ class CrossTestPage(QWidget):
         self.capital.setSingleStep(1000.0)
         self.capital.setSuffix(" 元")
         self.capital.setValue(_as_float(risk.get("capital"), 0.0))
-        form.add("账户权益", self.capital)
+        form.add("账户权益", self.capital, "可改成准备投入的资金；点「按配置页重新填入」抄回当前余额")
 
         self.volume = QSpinBox()
         self.volume.setRange(1, 10000)
         self.volume.setValue(max(1, _as_int(trade.get("volume"), 1)))
-        form.add("手数", self.volume)
+        form.add("手数", self.volume, "本页显示值；各组合同手数")
 
         self.risk_pct = QDoubleSpinBox()
         self.risk_pct.setRange(0.0, 100.0)
         self.risk_pct.setDecimals(2)
         self.risk_pct.setSuffix(" %")
         self.risk_pct.setValue(_as_float(risk.get("risk_per_trade_pct"), 0.0))
-        form.add("每笔风险", self.risk_pct)
+        form.add("每笔风险", self.risk_pct, "本页显示值；点「按配置页重新填入」才从交易配置抄来")
 
         self.interval = QSpinBox()
         self.interval.setRange(0, 86400)
         self.interval.setSuffix(" 秒")
         self.interval.setValue(max(0, _as_int(risk.get("min_order_interval_sec"), 0)))
-        form.add("开仓间隔", self.interval)
+        form.add("开仓间隔", self.interval, "本页显示值")
 
         self.max_orders = QSpinBox()
         self.max_orders.setRange(1, 10000)
         self.max_orders.setValue(max(1, _as_int(risk.get("max_orders_per_day"), 1)))
-        form.add("每天最多开仓", self.max_orders)
+        form.add("每天最多开仓", self.max_orders, "本页显示值")
 
         self.flatten = QCheckBox("收盘前清仓")
         self.flatten.setChecked(bool(strategy.get("flatten_at_close")))
@@ -220,7 +221,7 @@ class CrossTestPage(QWidget):
             if normalize_source(self.source.itemText(index)) == current_source:
                 self.source.setCurrentIndex(index)
                 break
-        form.add("行情源", self.source)
+        form.add("行情源", self.source, "K线按这里选的来源下载；同一品种、周期下载一次后，后面的策略接着用")
 
         card.body().addWidget(form)
 
@@ -241,29 +242,33 @@ class CrossTestPage(QWidget):
         row.addStretch(1)
         card.body().addLayout(row)
 
-        tools = QHBoxLayout()
+        tools = QGridLayout()
+        tools.setHorizontalSpacing(8)
+        tools.setVerticalSpacing(6)
         self.check_all_btn = QPushButton("全选")
         self.check_all_btn.setObjectName("Ghost")
         self.check_all_btn.clicked.connect(lambda: self._check_all(True))
-        tools.addWidget(self.check_all_btn)
+        tools.addWidget(self.check_all_btn, 0, 0)
         self.check_none_btn = QPushButton("全不选")
         self.check_none_btn.setObjectName("Ghost")
         self.check_none_btn.clicked.connect(lambda: self._check_all(False))
-        tools.addWidget(self.check_none_btn)
+        tools.addWidget(self.check_none_btn, 0, 1)
+        # 长按钮单独占一行，窄窗口下也不会把左侧整块撑出横向滚动条。
         self.opt_cross_btn = QPushButton("用最近优化参数做多品种验收")
         self.opt_cross_btn.setObjectName("Ghost")
         self.opt_cross_btn.setToolTip("先在策略优化页跑完一轮；这里把当时挑出的参数，原样拿到勾选品种上再跑一遍，不再重新搜参数")
         self.opt_cross_btn.clicked.connect(self.opt_cross_validate)
-        tools.addWidget(self.opt_cross_btn)
+        tools.addWidget(self.opt_cross_btn, 1, 0, 1, 2)
         self.portfolio_btn = QPushButton("组合回测（勾选的品种）")
         self.portfolio_btn.setObjectName("Ghost")
         self.portfolio_btn.clicked.connect(self.portfolio_backtest)
-        tools.addWidget(self.portfolio_btn)
+        tools.addWidget(self.portfolio_btn, 2, 0, 1, 2)
         self.export_btn = QPushButton("导出本次交叉测试")
         self.export_btn.setObjectName("Ghost")
         self.export_btn.clicked.connect(self.export_cross)
-        tools.addWidget(self.export_btn)
-        tools.addStretch(1)
+        tools.addWidget(self.export_btn, 3, 0, 1, 2)
+        tools.setColumnStretch(0, 0)
+        tools.setColumnStretch(1, 1)
         card.body().addLayout(tools)
 
         self.status = QLabel("勾选条件后点「开始交叉测试」。")
@@ -643,7 +648,7 @@ class CrossTestPage(QWidget):
                     self,
                     "策略腿不够",
                     "配置里的 strategy.legs 至少要有 2 条腿（合约 + 策略 + 周期各不相同）。\n"
-                    "没写 legs 时，会按关注品种各生成一条腿。",
+                    "没写 legs 时，会按「品种与合约.xlsx」启用的合约各生成一条腿。",
                 )
                 return
             symbols = [str(item["symbol"]) for item in legs]

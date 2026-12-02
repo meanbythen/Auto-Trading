@@ -156,10 +156,12 @@ class ReviewPage(QWidget):
 
         self.date_edit = date_edit(QDate.currentDate())
         self.date_edit.setToolTip("点日历选择，默认今天")
-        form.add("复盘日期", self.date_edit)
+        form.add("复盘日期", self.date_edit, "点日历选择，默认今天")
 
         self.symbol = QComboBox()
+        self.symbol.setEditable(True)
         self.symbol.setMinimumWidth(160)
+        self.symbol.setMaximumWidth(240)
         symbols = list(dict.fromkeys(_symbols_from_cfg(self.context.cfg))) or [EMPTY_SYMBOL]
         self.symbol.addItems(symbols)
         self.symbol.currentTextChanged.connect(lambda _text: self._refresh_sources_hint())
@@ -265,7 +267,7 @@ class ReviewPage(QWidget):
 
     # ---------- 页面生命周期 ----------
     def on_show(self) -> None:
-        """按配置刷新关注品种，保留当前选择；不自动生成。"""
+        """按全局合约列表刷新品种，保留当前选择；不自动生成。"""
         symbols = list(dict.fromkeys(_symbols_from_cfg(self.context.cfg))) or [EMPTY_SYMBOL]
         current = self.symbol.currentText()
         self.symbol.blockSignals(True)
@@ -274,6 +276,9 @@ class ReviewPage(QWidget):
         index = self.symbol.findText(current)
         if index >= 0:
             self.symbol.setCurrentIndex(index)
+        elif current:
+            self.symbol.insertItem(0, current)
+            self.symbol.setCurrentIndex(0)
         self.symbol.blockSignals(False)
         self._refresh_sources_hint()
 
@@ -282,7 +287,7 @@ class ReviewPage(QWidget):
         """按当前品种刷新「推荐手动来源」小字，避免一直显示上一个品种的网站。"""
         symbol = self._current_symbol()
         if not symbol:
-            self.sources_label.setText("请先在配置页关注品种里选一个合约，再看推荐来源。")
+            self.sources_label.setText("请先在「品种与合约.xlsx」启用要复盘的合约，再看推荐来源。")
             return
         from src.review.sources import sources_hint_lines
 
@@ -645,7 +650,7 @@ class ReviewPage(QWidget):
 
         symbol = self._current_symbol()
         if not symbol:
-            warn(self, "还没有合约", "请先到交易配置页的关注品种里添加要复盘的合约。")
+            warn(self, "还没有合约", "请先在「品种与合约.xlsx」里启用要复盘的合约。")
             return None
 
         label = self.engine.currentText().strip()
