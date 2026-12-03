@@ -4,6 +4,7 @@
 纯 pandas/numpy，零外部依赖。每个函数接收 Series 返回 Series，全纯函数。
 """
 
+# ruff: noqa: E741  # o/h/l/c/v 单字母变量是量化标准命名
 from __future__ import annotations
 
 import numpy as np

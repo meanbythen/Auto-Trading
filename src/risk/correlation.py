@@ -118,7 +118,7 @@ def _single_linkage(dist: np.ndarray) -> list[tuple[int, int]]:
     # active_mask[i] = True 表示簇 i 还没被合并掉
     active = np.ones(n, dtype=bool)
     # 每个元素属于哪个簇（初始 i 属于簇 i）
-    cluster_of = np.arange(n)
+    np.arange(n)
     # 每个簇的成员列表（list[list[int]]）
     members: list[list[int]] = [[i] for i in range(n)]
     # 簇间距离
@@ -207,15 +207,16 @@ def hrp_weights(
     # HRP 本体：按 merges 顺序给每个簇算 ERP，再按"父节点在左/右簇的权重 × ERP 归一化"组合
     # 更直接的实现：构建 dendrogram leaves 顺序 → 按顺序对每个二元切分递归
     # 这里用树构建法：每个节点存 members + weights
-    nodes: list[dict[str, Any]] = [{"members": [i], "w": np.array([1.0])} for i in range(n)]
+    nodes: list[dict[str, Any] | None] = [{"members": [i], "w": np.array([1.0])} for i in range(n)]
 
     for left_id, right_id in merges:
         left = nodes[left_id]
         right = nodes[right_id]
+        assert left is not None and right is not None  # 循环中两个节点尚未被标记
 
         # 分别算两个子簇的 ERP 权重（在各自成员内部）
-        left_erp = _recursive_erp(left["members"])
-        right_erp = _recursive_erp(right["members"])
+        _recursive_erp(left["members"])
+        _recursive_erp(right["members"])
 
         # 把两个子簇拼成一个新节点
         new_members = left["members"] + right["members"]
@@ -229,7 +230,7 @@ def hrp_weights(
         new_w = _recursive_erp(new_members)
 
         # 标记 right_id 节点为已合并
-        nodes[right_id] = None  # type: ignore[assignment]
+        nodes[right_id] = None
         nodes[left_id] = {"members": new_members, "w": new_w}
 
     # 找最后剩下的那个节点

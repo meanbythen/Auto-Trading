@@ -136,7 +136,6 @@ class SpreadEngine:
         # 状态机：flat → long/short → flat
         state = pd.Series(0, index=z.index, dtype=int)
         current = 0
-        last_z = np.nan
 
         for i, z_val in z.items():
             if pd.isna(z_val):
@@ -165,7 +164,6 @@ class SpreadEngine:
                     elif exit_on_reverse and z_val < 0:
                         current = 0
             state[i] = current
-            last_z = z_val
 
         return StatArbSignal(
             signals=state,

@@ -4,6 +4,7 @@ Stochastic Oscillator (KDJ)。
 纯 pandas/numpy，零外部依赖。口径与 TA-Lib 一致。
 """
 
+# ruff: noqa: E741  # h/l/c 单字母变量是KDJ标准命名
 from __future__ import annotations
 
 import numpy as np

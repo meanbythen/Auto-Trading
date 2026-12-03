@@ -85,4 +85,7 @@ __all__ = [
     "parametric_var",
     "rolling_cvar",
     "rolling_var",
+    "max_drawdown_duration",
+    "tail_risk_budget",
+    "ulcer_index",
 ]

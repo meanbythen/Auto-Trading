@@ -30,7 +30,7 @@ def risk_contribution(
     w = np.asarray(weights, dtype=float)
     Sigma = np.asarray(covariance, dtype=float)
     port_var = w @ Sigma @ w
-    port_std = np.sqrt(max(port_var, 0.0))
+    port_std = float(np.sqrt(max(float(port_var), 0.0)))  # type: ignore[call-overload]
     if port_std < 1e-12:
         return np.zeros_like(w)
     marginal = Sigma @ w / port_std  # 边际风险贡献
@@ -160,7 +160,7 @@ def cvar_risk_contribution(
     绝对贡献 = w_i * 边际贡献
     """
     n = weights.shape[0]
-    names = returns_frame.columns.tolist()
+    returns_frame.columns.tolist()
     port_ret = returns_frame.to_numpy(dtype=float) @ weights
     threshold = np.quantile(port_ret, 1.0 - alpha)  # VaR 点（下尾）
     tail_mask = port_ret <= threshold

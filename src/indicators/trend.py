@@ -4,6 +4,7 @@
 纯 pandas/numpy，零外部依赖。ADX 用 Wilder 递归平滑，口径与 TA-Lib 一致。
 """
 
+# ruff: noqa: E741  # h/l/c 单字母变量是趋势指标标准命名
 from __future__ import annotations
 
 import numpy as np

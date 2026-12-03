@@ -5,6 +5,7 @@ K线形态识别：吞没、十字星、锤子、射击之星、早晨/黄昏之
 和 Auto-Trading 已有的 detect_pinbar 风格一致。
 """
 
+# ruff: noqa: E741  # o/h/l/c/v 单字母变量是K线标准命名
 from __future__ import annotations
 
 import pandas as pd

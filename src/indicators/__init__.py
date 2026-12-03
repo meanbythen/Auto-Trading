@@ -116,6 +116,7 @@ __all__ = [
     # channel
     "bollinger_bands", "bollinger_bands_df", "bollinger_bandwidth", "bollinger_position",
     "donchian_channel", "donchian_position", "keltner_channel", "channel_position",
+    "ichimoku", "IchimokuResult", "mass_index",
     # trend
     "adx", "adx_three", "plus_di", "minus_di", "dx", "cci",
     # stochastic

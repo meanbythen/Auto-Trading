@@ -109,22 +109,18 @@ class SpreadRuleStrategy(TrendStrategyBase):
         # hedge_ratio 确定
         if self.hedge_ratio is not None:
             ratio = float(self.hedge_ratio)
-            constant = 0.0
         elif self.cointegrate:
             try:
                 # 单一品种场景：close 自己和 ts_delay(close, 1) 做协整？
                 # 更合理：如果有 leg2_symbol，拉两个品种 close 做协整
                 # 当前版本简化：ratio=1.0，后续扩展双品种时改这里
                 ratio = 1.0
-                constant = 0.0
                 logger.info("[spread_rule] cointegrate=True 但未指定 leg2_symbol，用 ratio=1.0")
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[spread_rule] cointegration_test 失败: {}，回退 ratio=1.0", exc)
                 ratio = 1.0
-                constant = 0.0
         else:
             ratio = 1.0
-            constant = 0.0
 
         # 单一品种场景：spread = close - ts_mean(close, spread_window)（偏离均线）
         # 真正的双品种价差等 leg2 K 线拉取接口接好再改

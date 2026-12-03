@@ -4,7 +4,7 @@
 全部是薄包装，底层实现在 _base.py。这里只做函数签名适配 + 统一命名空间，
 方便 factor/expression.py 直接 `from src.indicators.timeseries import ts_rank`。
 
-设计说明：VnPy 用 polars + sliding_window_view 做向量化；我们用纯 pandas 
+设计说明：VnPy 用 polars + sliding_window_view 做向量化；我们用纯 pandas
 rolling.apply。rolling.apply 在大窗口上慢，正确性优先，后续瓶颈再优化。
 """
 

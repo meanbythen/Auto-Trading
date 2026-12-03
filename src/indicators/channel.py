@@ -4,6 +4,7 @@
 纯 pandas/numpy，零外部依赖。
 """
 
+# ruff: noqa: E741  # m/u/l 单字母变量是通道指标标准命名
 from __future__ import annotations
 
 from dataclasses import dataclass

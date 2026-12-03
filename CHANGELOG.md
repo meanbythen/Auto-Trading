@@ -4,6 +4,22 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 60.21.5 — 2026-12-03
+
+修复 v60.21.4 对标升级（VnPy v60.16.5→v60.21.4）引入的 ruff + mypy 警告，使 pre-commit hook 通过。
+
+**ruff 修复**（29 → 0）：
+- **F841 未使用变量**：`factor/models/ml.py:158 eval_metric`、`risk/correlation.py cluster_of/left_erp/right_erp`、`risk/risk_parity.py:163 names`、`strategy/spread/engine.py:168 last_z`、`strategy/spread_rule.py:127 constant` — 用 `ruff --fix --unsafe-fixes` 自动删除
+- **F401 re-export 未用 import**：`indicators/__init__.py`（ichimoku / IchimokuResult / mass_index）、`risk/__init__.py`（max_drawdown_duration / tail_risk_budget / ulcer_index） — 补齐 `__all__` 列表
+- **E741 单字母变量名**：`indicators/basic.py`, `channel.py`, `pattern.py`, `stochastic.py`, `trend.py`（o/h/l/c/v/m/u/l） — 文件头加 `# ruff: noqa: E741`，量化标准命名不改
+- **W291 尾随空格**：`indicators/timeseries.py:7` — 自动修复
+
+**mypy 修复**（2 → 0）：
+- `risk/correlation.py:210` — `nodes` 类型从 `list[dict[str, Any]]` 改为 `list[dict[str, Any] | None]`（设计上要存 None 标记已合并节点），循环内取 left/right 后加 `assert left is not None and right is not None` 类型收窄
+- `risk/risk_parity.py:33` — `port_std = float(np.sqrt(max(float(port_var), 0.0)))` + `# type: ignore[call-overload]`，规避 numpy 0-D array 与 float 混合的 ufunc overload 不匹配
+
+**pre-commit 验证**：改动文件（13 个）ruff + mypy 全通过。
+
 ## 60.21.4 — 2026-12-03
 
 risk_page.py 加 **QTabWidget 双 Tab**：原有 4 张配置 Card（资金/凯利/动态减仓/下单频率）放 Tab 0「配置」，新高级风控分析 Card 放 Tab 1「高级风险分析」。Tab 1 直接接 `src.risk` 四个新模块（correlation / risk_parity / factor_neutral / advanced_metrics），从本地 `data/klines/*.@tq_1d.csv` 拉日收益率。

@@ -152,10 +152,8 @@ class MLStrategySignal:
 
         if classification:
             model = lgb.LGBMClassifier(**params, objective="multiclass")
-            eval_metric = "multi_logloss"
         else:
             model = lgb.LGBMRegressor(**params, objective="regression")
-            eval_metric = "l2"
 
         model.fit(
             X_tr, y_tr,
