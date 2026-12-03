@@ -27,7 +27,9 @@ from .kelly_break import KellyBreakStrategy
 from .liq_stop import LiquidityStopStrategy
 from .dual_ma import DualMaStrategy
 from .ema_swing import EmaSwingStrategy
+from .expr_rule import ExprRuleStrategy
 from .multi_factor import MultiFactorStrategy
+from .spread_rule import SpreadRuleStrategy
 from .option_hedge import OptionHedgeStrategy
 from .option_long import OptionLongStrategy
 from .params import DEFAULT_ENGINE, ENGINE_SECTION_DEFAULTS, StrategyParams
@@ -173,6 +175,8 @@ _ENGINE_ALIASES = {
     "multi": "multi_factor",
     "cta": "multi_factor",
     "macd_swing": "ema_swing",
+    "factor_expr": "expr_rule",
+    "spread": "spread_rule",
 }
 
 # 对外公开的别名表：界面、回测、复盘、交叉测试统一从这里取，不再各写一份。
@@ -199,6 +203,8 @@ ENGINE_LABELS: dict[str, str] = {
     "dual_donchian": "双周期通道突破",
     "dual_fractal": "双周期回调分型",
     "rule_dsl": "自定义规则（DSL）",
+    "expr_rule": "表达式因子规则",
+    "spread_rule": "价差均值回归",
     "option_long": "末日期权买方",
     "option_hedge": "期权黑天鹅对冲",
 }
@@ -249,6 +255,8 @@ ENGINE_MARKET_FILTER_MODES: dict[str, MarketFilterMode | None] = {
     "dual_donchian": None,  # ADX 写在大周期自己里
     "dual_fractal": None,
     "rule_dsl": None,  # 过滤条件写在用户规则文件里
+    "expr_rule": None,  # 过滤条件写在表达式里（expr 本身就是择时/择方向）
+    "spread_rule": None,  # 价差均值回归用 zscore 自己判 entry/exit
     "option_long": None,  # 期权买方只做权利金突破，不接期货趋势过滤
     "option_hedge": None,
 }
@@ -290,6 +298,10 @@ REGISTRY: dict[str, StrategyFactory] = {
     "dual_fractal": DualFractalStrategy,
     # 用户自己写的指标条件组合（rules/*.yaml），不写代码就能加策略
     "rule_dsl": RuleStrategy,
+    # 因子表达式直接驱动：scan.py 过门的表达式 → 开平仓规则
+    "expr_rule": ExprRuleStrategy,
+    # 价差均值回归：SpreadEngine 算 spread/zscore/statarb 信号
+    "spread_rule": SpreadRuleStrategy,
     # 期权买方：末日期权投机 / 期货黑天鹅保护
     "option_long": OptionLongStrategy,
     "option_hedge": OptionHedgeStrategy,

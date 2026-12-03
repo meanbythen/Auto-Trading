@@ -49,6 +49,13 @@ if _missing:
 
 datas = [
     (str(ROOT / "config" / "config.example.yaml"), "config"),
+    # === 自用版完整配置（含账号密码） ===
+    (str(ROOT / "config" / "config.yaml"), "config"),
+    (str(ROOT / "config" / "accounts.yaml"), "config"),
+    (str(ROOT / "config" / "secrets.local.yaml"), "config"),
+    (str(ROOT / "config" / "secrets.dpapi.json"), "config"),
+    (str(ROOT / "config" / "gui_coords.yaml"), "config"),
+    # === 自用版完整配置 END ===
     (str(ROOT / "README.md"), "."),
     (str(ROOT / "CHANGELOG.md"), "."),
     (str(ROOT / "VERSION"), "."),

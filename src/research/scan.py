@@ -227,9 +227,17 @@ def _evidence(first: HalfStats, second: HalfStats, horizon: int, symbols: list[s
     )
 
 
-def scan_one_symbol(df: pd.DataFrame, symbol: str) -> dict[str, SymbolHit]:
+def scan_one_symbol(
+    df: pd.DataFrame,
+    symbol: str,
+    extra_factors: dict[str, tuple[Callable[[pd.DataFrame], pd.Series], Any]] | None = None,
+) -> dict[str, SymbolHit]:
     """
-    扫一个品种上目录里的单因子和双因子。
+    扫一个品种上目录里的单因子、双因子，以及（可选）用户提供的表达式因子。
+
+    extra_factors 结构: {"expr_01": (callable, spec), ...}，
+    其中 callable: df -> Series，spec 是 ExprFactorSpec（或任何有 title/logic/group 属性的对象）。
+    扫描门控逻辑（两半显著 / window agreement / FDR）和硬编码因子完全一样。
 
     返回 {假设编号: 命中}，假设编号含周期，例如 ret_5|h6。
     """
@@ -299,6 +307,33 @@ def scan_one_symbol(df: pd.DataFrame, symbol: str) -> dict[str, SymbolHit]:
                 windows_total=win_total,
                 **stats,
             )
+
+    # ── 用户表达式因子（追加，门控完全一样） ────────────────────────────────
+    if extra_factors:
+        for expr_id, (compute_fn, _spec) in extra_factors.items():
+            try:
+                series = compute_fn(work)
+            except Exception:  # noqa: BLE001 - 单条失败不拖垮整次扫描
+                continue
+            for horizon in HORIZONS:
+                got = _eval_series(series, close, horizon)
+                if got is None:
+                    continue
+                first, second = got
+                key = f"{expr_id}|h{horizon}"
+                sign_ref = (first.t + second.t) / 2.0
+                fwd = forward_return(close, horizon)
+                win_ok, win_total = _window_agreement(series, fwd, sign_ref)
+                stats = _stats(series, horizon)
+                hits[key] = SymbolHit(
+                    symbol=symbol,
+                    first=first,
+                    second=second,
+                    windows_ok=win_ok,
+                    windows_total=win_total,
+                    **stats,
+                )
+
     return hits
 
 
@@ -360,6 +395,7 @@ def scan_regularities(
     record: bool = False,
     alpha: float = 0.05,
     diagnostics: dict[str, Any] | None = None,
+    extra_factors: dict[str, tuple[Callable[[pd.DataFrame], pd.Series], Any]] | None = None,
 ) -> list[Regularity]:
     """
     扫多个品种，把过关的规律收成列表。
@@ -368,6 +404,7 @@ def scan_regularities(
     只扫一个品种时仍然可以进池，但会在证据里标明「仅单品种」。
     previous 用来保留你上次勾选过的编号。
     record 为真且给了 cfg 时，把这次扫描的运行清单写进 research_runs。
+    extra_factors 是用户写的表达式因子，结构见 scan_one_symbol。
     """
     import time
     from datetime import datetime
@@ -379,7 +416,7 @@ def scan_regularities(
     for symbol, df in bars_by_symbol.items():
         if df is None or len(df) == 0:
             continue
-        for key, hit in scan_one_symbol(df, symbol).items():
+        for key, hit in scan_one_symbol(df, symbol, extra_factors=extra_factors).items():
             per_key.setdefault(key, []).append(hit)
 
     scanned = [name for name, df in bars_by_symbol.items() if df is not None and len(df) > 0]
@@ -411,15 +448,23 @@ def scan_regularities(
             logic = spec.logic
             kind = "单因子"
             group = spec.group
-        else:
+        elif base in {p.id for p in PAIRS}:
             pair = next((item for item in PAIRS if item.id == base), None)
-            if pair is None:
-                continue
             title = pair.title
             logic = pair.logic
             kind = "双因子"
             left = FACTOR_BY_ID.get(pair.left)
             group = left.group if left is not None else ""
+        elif extra_factors and base in extra_factors:
+            # 用户表达式因子
+            _callable, spec = extra_factors[base]
+            title = getattr(spec, "title", base)
+            logic = getattr(spec, "logic", f"用户表达式：{base}")
+            kind = "表达式"
+            group = getattr(spec, "group", "expr")
+            expr_str = getattr(spec, "expr", "")
+        else:
+            continue
         item = Regularity(
             id=key,
             title=title,
@@ -439,6 +484,7 @@ def scan_regularities(
                 "cross_symbol": len(symbols) >= 2,
                 "windows_ok": win_ok,
                 "windows_total": win_total,
+                **({"expr": expr_str} if kind == "表达式" and expr_str else {}),
                 **stats,
             },
             group=group,

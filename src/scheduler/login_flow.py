@@ -163,6 +163,49 @@ class LoginFlowMixin:
                 nets[str(sym)] = 0
         return nets
 
+    def _maybe_broker_heartbeat(self) -> None:
+        """非交易时段轻量刷新柜台权益：只查资金快照，不做持仓对账。
+
+        活跃交易时段由 scan_once 里的 _reconcile_ctp() 全量覆盖；
+        这里是为了让「当日盈亏」「算手数资金」在盘前/午休/盘后也能跟心跳更新，
+        不至于冻结在最后一次交易时段的快照上。
+        """
+        import time as _time
+
+        gap = getattr(self, "_broker_heartbeat_gap_sec", 30.0) or 30.0
+        last = getattr(self, "_broker_heartbeat_at", 0.0) or 0.0
+        now = _time.time()
+        if now - last < gap:
+            return  # 节流：和 gateway.query_interval_sec 协同，不重复查柜台
+        if not self.trader_capabilities.can_query_positions or not hasattr(self.trader, "gateway"):
+            return
+        trader = self.trader
+        gateway = getattr(trader, "gateway", None)
+        if gateway is None or not bool(getattr(gateway, "session", None) and gateway.session.ready):
+            return
+        # 让 gateway.refresh() 自己管 query_interval_sec 节流；
+        # 已经在 throttle 窗口内就不真查柜台，只做本地 sync。
+        refresh_ok = True
+        try:
+            _settings = getattr(gateway, "settings", None)
+            interval = float(getattr(_settings, "query_interval_sec", 30.0) or 30.0)
+            last_query = float(getattr(trader, "_last_query", 0.0) or 0.0)
+            if now - last_query >= interval:
+                refresh_ok = bool(gateway.refresh())
+        except Exception:  # noqa: BLE001 - 心跳不阻断任何流程
+            refresh_ok = False
+        try:
+            trader._capture_broker_equity()
+        except Exception:  # noqa: BLE001
+            pass
+        if refresh_ok:
+            self._broker_heartbeat_at = now
+            # 把刚查到的权益同步到 sizer / risk（即 broker_day_pnl 那条链）
+            try:
+                self._apply_broker_equity()
+            except Exception:  # noqa: BLE001
+                pass
+
     def _reconcile_ctp(self) -> None:
         """扫描前向柜台对一次账。持仓对不上才拦开仓；资金按期货公司数字改本地。"""
         if not self.trader_capabilities.can_query_positions or not hasattr(self.trader, "reconcile"):

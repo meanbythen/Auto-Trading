@@ -181,16 +181,28 @@ def main() -> int:
     elif not cfg_dst.exists() and example_dst.exists():
         shutil.copy2(example_dst, cfg_dst)
 
-    # 标定坐标（若本机有）一起带走，换电脑仍可点同花顺；密钥文件绝不拷贝
+    # 标定坐标（若本机有）一起带走，换电脑仍可点同花顺
     coords = ROOT / "config" / "gui_coords.yaml"
     if coords.exists():
         shutil.copy2(coords, DIST / "config" / "gui_coords.yaml")
         print("已复制 gui_coords.yaml")
 
-    secrets = DIST / "config" / "secrets.local.yaml"
-    if secrets.exists():
-        secrets.unlink()
-        print("已从发布包删除 secrets.local.yaml（避免把密码带走）")
+    # === 自用版：完整账号密码配置一并打包 ===
+    accounts_src = ROOT / "config" / "accounts.yaml"
+    if accounts_src.exists():
+        shutil.copy2(accounts_src, DIST / "config" / "accounts.yaml")
+        print("已复制 accounts.yaml")
+
+    secrets_local_src = ROOT / "config" / "secrets.local.yaml"
+    if secrets_local_src.exists():
+        shutil.copy2(secrets_local_src, DIST / "config" / "secrets.local.yaml")
+        print("已复制 secrets.local.yaml")
+
+    secrets_dpapi_src = ROOT / "config" / "secrets.dpapi.json"
+    if secrets_dpapi_src.exists():
+        shutil.copy2(secrets_dpapi_src, DIST / "config" / "secrets.dpapi.json")
+        print("已复制 secrets.dpapi.json")
+    # === 自用版配置 END ===
 
     # 策略说明：只拷当前还在用的，已删策略的 yaml 不带进发布包
     _ACTIVE_STRATEGY_DOCS = {

@@ -6,6 +6,33 @@
 
 from __future__ import annotations
 
+# ── vNext 兼容层：从新 indicators 包 re-export 通用指标 ──────────────────
+# 原有 EMA/ATR/SAR/SuperTrend/Pinbar/MACD 等 strategy 特有实现保持不动。
+try:
+    from src.indicators.basic import (
+        rsi, rsi_rolling_mean, momentum, rate_of_change, obv, obv_slope,
+        williams_r, chaikin_ad, typical_price,
+    )
+    from src.indicators.channel import (
+        bollinger_bands, bollinger_bands_df, bollinger_bandwidth, bollinger_position,
+        donchian_channel, donchian_position, keltner_channel, channel_position,
+    )
+    from src.indicators.trend import adx, adx_three, plus_di, minus_di, dx, cci
+    from src.indicators.stochastic import stochastic, stoch_fast, stochrsi, kdj
+    from src.indicators.timeseries import (
+        ts_delay, ts_min, ts_max, ts_rank, ts_mean, ts_std, ts_var,
+        ts_slope, ts_rsquare, ts_resi, ts_corr, ts_cov, ts_delta,
+        ts_decay_linear, ts_product, ts_argmax, ts_argmin, ts_quantile, ts_sum,
+        rank, log, abs_, sign, delta,
+    )
+    from src.indicators.pattern import (
+        is_bullish_engulfing, is_bearish_engulfing, is_doji, is_hammer,
+        is_shooting_star, is_morning_star, is_evening_star,
+        is_three_white_soldiers, is_three_black_crows,
+    )
+except ImportError:
+    pass  # 新包不存在时静默跳过，旧代码不受影响
+
 import math
 from dataclasses import dataclass
 from typing import Any, Literal

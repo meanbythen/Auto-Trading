@@ -33,6 +33,9 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from src.indicators import ichimoku as _ichimoku
+from src.indicators import mass_index as _mass_index
+
 from .base import StrategyBase
 from .indicators import average_true_range, ema_series, macd_lines, parabolic_sar, supertrend
 from .market_state import adx_series
@@ -104,6 +107,8 @@ _INDICATOR_KINDS = frozenset(
         "vol_sma",
         "supertrend",
         "psar",
+        "ichimoku",
+        "mass_index",
         "vwap",
         "day_open",
         "prev_day_high",
@@ -1116,6 +1121,36 @@ def _compute_indicator(
     if spec.kind == "expr":
         assert spec.expr is not None
         return _eval_expr(spec.expr, values, index)
+    if spec.kind == "ichimoku":
+        assert high is not None and low is not None and close is not None
+        ichi = _ichimoku(
+            high, low, close,
+            tenkan_period=int(spec.params["tenkan"]),
+            kijun_period=int(spec.params["kijun"]),
+            senkou_b_period=int(spec.params["senkou_b"]),
+        )
+        output = str(spec.params.get("output", "cloud_top")).strip().lower()
+        output_map = {
+            "tenkan": ichi.tenkan,
+            "kijun": ichi.kijun,
+            "senkou_a": ichi.senkou_a,
+            "senkou_b": ichi.senkou_b,
+            "cloud_top": ichi.cloud_top,
+            "cloud_bottom": ichi.cloud_bottom,
+            "chikou": ichi.chikou,
+        }
+        if output not in output_map:
+            raise RuleConfigError(
+                f"ichimoku.output 必须是 {', '.join(sorted(output_map))} 之一，收到 {output!r}"
+            )
+        return output_map[output]
+    if spec.kind == "mass_index":
+        assert high is not None and low is not None
+        return _mass_index(
+            high, low,
+            rma_period=int(spec.params["rma_period"]),
+            sum_period=int(spec.params["sum_period"]),
+        )
     raise RuleConfigError(f"内部错误：未知指标 {spec.kind!r}")
 
 
@@ -1226,6 +1261,33 @@ def _parse_indicators(raw: Any) -> dict[str, IndicatorSpec]:
             )
         elif kind in {"day_open", "prev_day_high", "prev_day_low", "prev_day_close", "vwap", "obv"}:
             specs[name] = IndicatorSpec(kind)
+        elif kind == "ichimoku":
+            allowed |= {"tenkan", "kijun", "senkou_b", "output"}
+            valid_outputs = {"tenkan", "kijun", "senkou_a", "senkou_b", "cloud_top", "cloud_bottom", "chikou"}
+            raw_out = str(spec.get("output", "cloud_top")).strip().lower()
+            if raw_out not in valid_outputs:
+                raise _fail(
+                    f"{where}.output",
+                    f"只能取 {', '.join(sorted(valid_outputs))}，收到 {raw_out!r}",
+                )
+            specs[name] = IndicatorSpec(
+                kind,
+                params={
+                    "tenkan": _require_int(spec.get("tenkan", 9), f"{where}.tenkan", minimum=2),
+                    "kijun": _require_int(spec.get("kijun", 26), f"{where}.kijun", minimum=2),
+                    "senkou_b": _require_int(spec.get("senkou_b", 52), f"{where}.senkou_b", minimum=2),
+                    "output": raw_out,
+                },
+            )
+        elif kind == "mass_index":
+            allowed |= {"rma_period", "sum_period"}
+            specs[name] = IndicatorSpec(
+                kind,
+                params={
+                    "rma_period": _require_int(spec.get("rma_period", 9), f"{where}.rma_period", minimum=2),
+                    "sum_period": _require_int(spec.get("sum_period", 25), f"{where}.sum_period", minimum=2),
+                },
+            )
         elif kind == "expr":
             allowed |= {"formula"}
             available = frozenset(_BAR_FIELDS) | frozenset(specs)
@@ -1737,6 +1799,28 @@ INDICATOR_LIBRARY: list[dict[str, Any]] = [
         "example": "  sar: { kind: psar, af_start: 0.02, af_step: 0.02, af_max: 0.2 }",
     },
     {
+        "kind": "ichimoku",
+        "label": "一目均衡表（指定输出线）",
+        "formula": "一目云 7 条线，用 output 选哪条输出。output 可用值：tenkan / kijun / senkou_a / senkou_b / cloud_top / cloud_bottom / chikou",
+        "params": [
+            {"name": "tenkan", "default": 9, "desc": "转换线周期（日线=9，周线=3）"},
+            {"name": "kijun", "default": 26, "desc": "基准线周期（日线=26，周线=9）"},
+            {"name": "senkou_b", "default": 52, "desc": "先行带 B 周期（日线=52，周线=26）"},
+            {"name": "output", "default": "cloud_top", "desc": "选输出哪条线：tenkan/kijun/senkou_a/senkou_b/cloud_top/cloud_bottom/chikou"},
+        ],
+        "example": "  cloud_up: { kind: ichimoku, output: cloud_top }\n  kijun:    { kind: ichimoku, output: kijun }",
+    },
+    {
+        "kind": "mass_index",
+        "label": "质量指数 Mass Index",
+        "formula": "9 周期 RMA 归一化的 (high-low) 25 根滚动求和。经典反转信号：从上方穿越 26.5 后又跌破",
+        "params": [
+            {"name": "rma_period", "default": 9, "desc": "Wilder 平滑周期"},
+            {"name": "sum_period", "default": 25, "desc": "滚动求和窗口"},
+        ],
+        "example": "  mi: { kind: mass_index, rma_period: 9, sum_period: 25 }",
+    },
+    {
         "kind": "vwap",
         "label": "当日 VWAP",
         "formula": "VWAP = 当日累计(典型价 × 成交量) ÷ 当日累计成交量",
@@ -1823,6 +1907,12 @@ _PARAM_TYPES = {
     "af_start": "float",
     "af_step": "float",
     "af_max": "float",
+    "tenkan": "int",
+    "kijun": "int",
+    "senkou_b": "int",
+    "output": "str",
+    "rma_period": "int",
+    "sum_period": "int",
 }
 
 _NAME_HINTS = {
@@ -1856,6 +1946,8 @@ _NAME_HINTS = {
     "vol_sma": "vma",
     "supertrend": "st",
     "psar": "sar",
+    "ichimoku": "ichi",
+    "mass_index": "mi",
     "vwap": "vwap",
     "day_open": "d_open",
     "prev_day_high": "pdh",

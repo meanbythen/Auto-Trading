@@ -103,6 +103,9 @@ forbidden_modules = [
     "src.login",
     "src.scheduler",
     "src.ui",
+    "src.indicators",
+    "src.factor",
+    "src.distributed",
 ]
 
 [[tool.importlinter.contracts]]
@@ -124,6 +127,9 @@ source_modules = [
     "src.screen",
     "src.research",
     "src.login",
+    "src.indicators",
+    "src.factor",
+    "src.distributed",
 ]
 forbidden_modules = [
     "src.scheduler",

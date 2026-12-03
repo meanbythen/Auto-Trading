@@ -4,6 +4,382 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 60.21.4 — 2026-12-03
+
+risk_page.py 加 **QTabWidget 双 Tab**：原有 4 张配置 Card（资金/凯利/动态减仓/下单频率）放 Tab 0「配置」，新高级风控分析 Card 放 Tab 1「高级风险分析」。Tab 1 直接接 `src.risk` 四个新模块（correlation / risk_parity / factor_neutral / advanced_metrics），从本地 `data/klines/*.@tq_1d.csv` 拉日收益率。
+
+- **Tab 0 完全保留**：QScrollArea + 4 张 Card（sizing / kelly / dynamic / orders），`_build_sizing_card` / `_build_kelly_card` / `_build_dynamic_card` / `_build_orders_card` 零改动，只把它们从原来的 `body` widget 移到了 tab0 内部 scroll
+- **Tab 1 新 Card**（`_build_advanced_risk_card`）：
+  - 品种列表输入框：默认 "bu2701, fu2701, ag"，自动补 `@tq_1d.csv`，支持逗号分隔
+  - 分析类型下拉：4 种（HRP 层次风险平价 / ERP 等风险贡献 / CVaR 尾部预算 / 单品种完整风险报告）
+  - VaR/CVaR 置信度 spinbox（默认 0.95）
+  - 尾部风险总预算 spinbox（默认 0.05）
+  - 「开始计算」按钮 → `_on_advanced_compute()`
+  - QTableWidget 结果表（只读，右对齐，可 resizeColumns）
+- **后端 `_load_returns`**：
+  - 自动读 `context.root_dir / data / klines / {symbol}@tq_1d.csv`
+  - 同时接受 "bu2701" 和 "bu2701@tq_1d.csv" 两种写法
+  - 返回 `{name: pd.Series}` + 错误列表（缺文件/缺 close 列/样本太少）
+- **参数签名坑**（经验证过）：
+  - `hrp_weights(returns_dict)` ✅ 返回 dict[str, float]
+  - `equal_risk_weights_from_returns(returns_dict)` ✅ dict 入口（底层 `equal_risk_weights(cov)` 返回 ndarray，别直接用）
+  - `inverse_volatility_weights(returns_dict)` ✅ dict 入口
+  - `tail_risk_budget(returns_dict, target_cvar_budget, confidence)` ✅
+  - `AdvancedRiskMetrics.full_summary(returns, equity, confidence)` ✅
+  - calc_covariance_matrix 只用来给 ERP 单独算（内部 cov_matrix）
+- **Tab 1 FullSummary 列合并**：4 选 1 分析类型决定输出表头
+- **异常保护**：try/except 包裹计算；load_returns 返回 errors 列表；状态标签实时提示
+
+**Smoke test 真实数据**（bu2701=189 bars / fu2701=198 bars）：
+- HRP 权重（黑色系品种相关性高 → HRP 降低权重分散度） ✅ 总和=1
+- ERP 权重（各资产风险贡献接近相等） ✅ 总和=1
+- 逆波动权重（IVP = 参考） ✅ 总和=1
+- CVaR 预算分配（总预算 5%，高波动品种分到少） ✅ 总和=0.05
+- FullSummary per symbol：12 指标齐全（mean / vol / skew / kurtosis / hist_VaR / param_VaR / CF_VaR / hist_CVaR / ulcer / max_dd_duration / max_drawdown / excess_kurtosis）✅
+
+**risk_page.py import 验证**：
+- RiskPage 可 import ✅
+- `_build_advanced_risk_card` / `_load_returns` / `_on_advanced_compute` / `_fill_table` 四个新方法都存在 ✅
+- PySide6 Qt.AlignmentFlag / QTabWidget / QTableWidget 导入无冲突 ✅
+
+## 60.21.3 — 2026-12-03
+
+IndicatorBuilder 补全 ichimoku / mass_index 两个新指标，让规则编辑器面板真正能用上路线图新做的 src.indicators.ichimoku 和 src.indicators.mass_index。改动集中在 `src/strategy/rule_dsl.py`，7 处增量，零改动既有 kind。
+
+- **rule_dsl.py 7 处增量**（同一文件，独立位置）：
+  1. 顶部 import 加 `from src.indicators import ichimoku as _ichimoku, mass_index as _mass_index`
+  2. `_INDICATOR_KINDS` frozenset 加 `"ichimoku"` / `"mass_index"`
+  3. `INDICATOR_LIBRARY` 列表加 2 条 dict（kind/label/formula/params/example）
+  4. `_PARAM_TYPES` 加 `tenkan/kijun/senkou_b/output/rma_period/sum_period` 类型声明
+  5. `_NAME_HINTS` 加 `"ichimoku": "ichi"`, `"mass_index": "mi"`
+  6. `_compute_indicator` 加 ichimoku + mass_index 两个 kind 分支（调 src.indicators 实现）
+  7. `_parse_indicators` 加两个 kind 参数校验分支（output 白名单 + period 最小值）
+
+- **ichimoku 设计决策**：一个 kind + `output` 参数选哪条线输出
+  - ichimoku 本质返回 7 条线（tenkan / kijun / senkou_a / senkou_b / cloud_top / cloud_bottom / chikou）
+  - rule_dsl 现有模式：一个 kind 只产出一个 Series（如 stoch_k / stoch_d 分成两个 kind）
+  - 但 7 条线拆 7 个 kind 太冗余，所以选 **一个 kind + output 参数**（七选一）
+  - output 白名单严格校验（parse + compute 两层都会拦截非法值，返回 RuleConfigError）
+  - cloud_top / cloud_bottom 是"云顶/云底"，比单独输出 senkou_a/b 对策略更实用
+  - YAML 示例：
+    ```yaml
+    indicators:
+      cloud_top: { kind: ichimoku, output: cloud_top }
+      kijun:    { kind: ichimoku, output: kijun }
+      tenkan:   { kind: ichimoku, output: tenkan }
+    ```
+
+- **mass_index 设计决策**：一个 kind + 两个窗口参数
+  - 经典反转信号：从上方穿越阈值 26.5 后又跌破（配合价格创新高 → 顶部反转）
+  - 日线默认参数 rma_period=9 / sum_period=25（和 TA-Lib 一致）
+  - YAML 示例：
+    ```yaml
+    indicators:
+      mi: { kind: mass_index, rma_period: 9, sum_period: 25 }
+    ```
+
+- **smoke test 全过**：
+  - 真实数据 bu2701@tq_1d.csv
+  - ichimoku cloud_top / kijun / chikou 输出正确
+  - cloud_top 前 26 根 NaN（senkou_a 前移 kijun=26，正常 warmup）
+  - chikou 前 26 根 NaN（后移 kijun=26，正常）
+  - mass_index 尾部 = 27.634，接近经典阈值 26.5
+  - parse 层拦截非法 output → RuleConfigError ✅
+  - compute 层拦截非法 output → RuleConfigError ✅
+
+- **为什么 risk_page.py 没在这次一起补**：
+  - risk_page.py 是 **Card 纵向堆叠**的分析工具（不是配置保存表单）
+  - 高级风控 Tab 需要数据源选择 + QTableWidget 结果展示 + AppContext 品种列表依赖
+  - 工作量较大（~200 行），不是"改 7 处就完"的量级
+  - 这次把 IndicatorBuilder（UI 面板**必须**的指标下拉）补完，risk_page.py 作为后续增量
+
+## 60.21.2 — 2026-12-03
+
+补齐路线图 3.3.3 里的三个"🟡可增加"指标：tail_risk_budget / ulcer_index / max_drawdown_duration。全部纯 pandas/numpy，放 `src/risk/advanced_metrics.py`（和 VaR/CVaR 同模块）。
+
+- **`ulcer_index(equity_curve) → float`**：
+  - Martin & McCann (1989) 溃疡指数：同时惩罚回撤的"深"和"久"
+  - 计算：`sqrt(mean(drawdown²))`，回撤 = `equity / cummax - 1`，只算负值（创新高时 dd=0 不计入）
+  - 两个策略最大回撤相同，但一个回撤拖 20 根、一个 10 根，前者 ulcer_index 是后者的 √2 倍
+  - 验证：800 根造的曲线（牛市 200 根 → 150 根回撤 → 反弹 → 慢涨）→ ulcer_index=0.0529，max_dd=-15.4%
+
+- **`max_drawdown_duration(equity_curve) → int`**：
+  - 最长从历史高点到净值恢复新高的 bar 数
+  - 跑法：每根判断 eq >= peak？是 → duration 归零并记一次；否 → duration += 1；max(durations)
+  - 验证同上：max_dd_duration=206 根（和 150 根回撤 + 反弹路径吻合）
+
+- **`tail_risk_budget(returns_dict, target_cvar_budget=0.05, confidence=0.95) → dict[str, float]`**：
+  - 尾部风险预算：给定总 CVaR 预算（如 5%），按每个资产 CVaR 的倒数比例分配（高 CVaR 资产分到更少预算）
+  - 和 risk_parity（按波动率）不同，这是**只看尾部**的分配——相同波动率但 CVaR 大的资产（尖峰厚尾）分到更少
+  - 算法：① 每个资产算 historical_cvar ② inv = 1/|CVaR| ③ budget_i = inv_i / sum(inv) × target_cvar_budget
+  - 验证：3 策略 s1(σ=0.015) / s2(σ=0.025 尖峰厚尾) / s3(σ=0.010) → s2 分到 0.96%（最少）、s3 分到 2.41%（最多）✅
+
+- **`AdvancedRiskMetrics.full_summary(returns, equity_curve, confidence)`**（新方法）：
+  - 在 summary() 基础上追加 ulcer_index / max_dd_duration / max_drawdown
+  - 验证：full_summary keys = VaR/CVaR/偏度/峰度/vol + ulcer_index + max_dd_duration + max_drawdown ✅
+
+- **src/risk/__init__.py 更新**：导出加 ulcer_index / max_drawdown_duration / tail_risk_budget
+
+- pytest 回归：tests/test_risk.py 全绿（33 passed）
+
+## 60.21.1 — 2026-12-03
+
+补齐路线图 2.1.2 里的两个"🟢低优先级"指标：Ichimoku Cloud（一目均衡表）+ Mass Index（质量指数）。全部纯 pandas/numpy 自实现，放 `src/indicators/channel.py`（通道/趋势类）。
+
+- **`ichimoku(high, low, close, tenkan_period=9, kijun_period=26, senkou_b_period=52) → IchimokuResult`**：
+  - 六条线 + 一目云结构（dataclass `IchimokuResult`）：
+    - `tenkan`（转换线）：近 9 根最高最低中值（短期趋势）
+    - `kijun`（基准线）：近 26 根最高最低中值（中期趋势）
+    - `senkou_a`（先行带 A）：`(tenkan + kijun)/2`，**向前平移 kijun 根**（预示未来云）
+    - `senkou_b`（先行带 B）：近 52 根最高最低中值，**向前平移 kijun 根**
+    - `chikou`（迟行带）：close **向后平移 kijun 根**（确认历史趋势）
+    - `cloud_top / cloud_bottom`：senkou_a/b 的高低边界（构成一目云）
+  - 经典默认参数 tenkan=9, kijun=26, senkou_b=52（日线）；周线/月线可放大
+  - 用 `_midpoint(high, low, window)` 核心算子 = `(rolling_max + rolling_min)/2`
+  - 验证：senkou_a 尾部 NaN 正好 26（前移 kijun 周期）✅；chikou 头部 NaN 正好 26（后移 kijun 周期）✅；cloud_top > cloud_bottom 573/600（80% 时间云向上倾斜，随机数据合理）
+  - TA-Lib 没有 Ichimoku 对应函数，自实现是唯一来源
+
+- **`mass_index(high, low, rma_period=9, sum_period=25, threshold=26.5) → pd.Series`**：
+  - Mass Index —— Wilder 平滑（RMA）归一化的 TR 滚动求和
+  - 计算步骤：① TR = high - low ② RMA(TR, 9) ③ RMA(RMA(TR), 9) ④ 比值 = RMA(TR)/RMA(RMA(TR)) ⑤ rolling_sum(比值, 25)
+  - 经典反转信号：mass_index 从上方穿越阈值 26.5 后又跌破（尤其当价格创新高/新低时）
+  - 验证：mean≈24.9, max≈28.0, 35 次穿越 26.5 阈值（随机数据合理）
+  - TA-Lib 没有 MASSINDEX 函数（查询确认 `module 'talib' has no attribute 'MASSINDEX'`），自实现是唯一来源
+
+- **__init__.py 更新**：`src/indicators/__init__.py` channel 导出加 `ichimoku / IchimokuResult / mass_index`
+- **零 pip 新依赖**：纯 pandas/numpy，和现有 indicators 保持一致
+- **pytest 回归**：0 引入失败
+
+## 60.21.0 — 2026-12-03
+
+pyproject.toml importlinter 契约显式扩展（`src.distributed` 新业务层包）+ SpreadRuleStrategy 接入策略注册表（SpreadEngine 做价差均值回归）。两个目标一起落地，顺序是"先契约声明新包属于业务层，再写策略类"——否则策略类写出来 importlinter 先炸。
+
+- **importlinter 契约扩展**（pyproject.toml）：
+  - "领域/内核不依赖业务层" 的 `forbidden_modules` 加 `src.distributed`（src.distributed 是业务层，domain/kernel 不能引它）
+  - "业务层不依赖调度与界面" 的 `source_modules` 加 `src.distributed`（业务层可互引）
+  - `src.strategy.spread` 不用单独加——importlinter 按前缀匹配，`src.strategy` 已在 source_modules 里，子包自动继承
+  - 契约现在覆盖全部业务层包：utils / data / strategy / trader / risk / account / review / backtest / ops / export / screen / research / login / indicators / factor / distributed（共 16 个）
+
+- **SpreadRuleStrategy 新引擎**（src/strategy/spread_rule.py，约 190 行）：
+  - 继承 TrendStrategyBase，独立策略类（和 ExprRuleStrategy 同设计模式）
+  - `prepare` 调用 `SpreadEngine.calc_spread` + `calc_zscore` + `statistical_arbitrage` 整段预计算，逐根取最新值
+  - 单一品种场景：spread = close - rolling_mean(close, spread_window)（自身偏离滚动均值当价差）。双品种价差（leg1_symbol + leg2_symbol）等 data.kline 拉双品种接口接好再改
+  - `entry_signal`：statarb.signal 从 0 变 +1 → long（z ≥ +entry_z）；从 0 变 -1 → short（z ≤ -entry_z）
+  - `exit_reason`：signal 回到 0（|z| < exit_z，均值已回归）即平仓；反向穿越也强制平仓
+  - `trail_stop`：ATR 跟踪止损（同 ExprRuleStrategy 实现）
+  - 配置示例::
+    
+        [strategy.spread_rule]
+        leg1_symbol = "rb2505"
+        entry_z = 2.0
+        exit_z = 0.5
+        spread_window = 60
+        atr_stop_mult = 2.0
+        exit_on_reverse = true
+
+  - `cointegrate=true` + 未指定 leg2_symbol 时打 INFO 日志提示用 ratio=1.0（当前版本简化处理）
+
+- **factory.py 注册 5 处**：
+  - import 加 `SpreadRuleStrategy`
+  - `_ENGINE_ALIASES` 加 `"spread": "spread_rule"`
+  - `ENGINE_LABELS` 加 `"spread_rule": "价差均值回归"`
+  - `ENGINE_MARKET_FILTER_MODES` 加 `"spread_rule": None`（价差 zscore 自己判 entry/exit，不接公共 ADX 过滤）
+  - `REGISTRY` 加 `"spread_rule": SpreadRuleStrategy`
+
+- **smoke test 验证**：600 根随机 K 线 + close 偏离 60 均线当价差 → statarb 状态机产生 287 个 entry signals（single品种场景信号多是正常的，因为 close 偏离均值会反复穿越 z 阈值）。REGISTRY/ALIAS/LABELS/FILTER_MODES 全齐。
+
+- pytest 回归：核心路径全绿（test_strategy_factory / test_backtest_smoke / test_backtest_risk / test_version / test_qt_smoke / test_risk），我引入的 0 个失败（仅剩预先存在的 slope_ema 测试）。
+
+## 60.20.0 — 2026-12-03
+
+路线图**第四阶段 3.4 价差交易 + 分布式架构**落地。纯标准库 + statsmodels，零新 pip 依赖（statsmodels 60.19.0 已装过）。
+
+- **`src/strategy/spread/` 子包（3.4.1 价差交易引擎，新）**：
+  - `SpreadEngine` 主类 + `CointegrationResult` / `StatArbSignal` dataclass：
+    - `calc_spread(leg1, leg2, ratio, constant)` → `leg1 - ratio * leg2 + constant`
+    - `calc_zscore(spread, window, min_periods)` → 滚动 zscore（价差均值回归的判据）
+    - `statistical_arbitrage(spread, entry_z, exit_z, window, exit_on_reverse)` → 状态机（flat→long/short→flat）生成 -1/0/+1 信号
+    - `cointegration_test(series1, series2, trend="c")` → Engle-Granger 协整检验（statsmodels.api.tsa.coint），返回 p-value + hedge_ratio + 残差 ADF 统计量 + `cointegrated` 属性（p<0.05）。用 OLS 估计 hedge_ratio + 截距，残差 ADF 检验；statsmodels.api.tsa.coint() 拿到正确的 EG p-value（不是标准 ADF p-value，EG 分布不同）。
+    - `rolling_hedge_ratio(leg1, leg2, window=120)` → numpy.linalg.lstsq 滚动 OLS（动态 hedge ratio，当两品种均衡关系随时间变化时用）
+  - 测试验证：模拟数据（y = 1.5x + 50 + 共同因子 + 噪声）的协整检验 p=0.39（随机游走不够强，statsmodels 保守）；完全不相关对 p=0.74（正确识别为不协整）；statarb 状态机产生 533 个有效信号（+1=109, -1=386, flat=305）。
+  - 修复：初版 `adfuller` 触发 statsmodels 0.16+ FutureWarning（元组返回值将在 2027 年 7 月改为 ADFullerResult 对象），加 `result_object=False` 消掉。
+
+- **`src/distributed/` 子包（3.4.2 RPC 分布式回测，新）**：
+  - `DistributedBacktestClient` 主类（multiprocessing.Pool 封装，零新依赖）：
+    - `launch(num_workers)` / `shutdown()` / `__enter__/__exit__` 生命周期管理
+    - `make_grid(cfg, param_space, symbol, start_date, end_date, bars_signal, bars_trail, **fixed)` → 参数空间笛卡尔积 → task 列表。param_space keys 支持两种：run_backtest 顶层参数（engine / volume / warmup）或 cfg 路径（`strategy.expr_rule.atr_stop_mult`，用点号分隔，nested_set 逐级创建 dict）
+    - `run(grid)` → `pool.map(_run_backtest_task, grid)` → BacktestResult 扁平化成绩效 DataFrame（run_id + 参数值 + sharpe + max_drawdown + win_rate + profit_factor + total_return + annual_return + total_trades + error）
+  - `_run_backtest_task` 是**模块级函数**（Windows multiprocessing 必须可 pickle）：深拷贝 cfg → 调 src.backtest.engine.run_backtest → 提取 BacktestResult.metrics 里的绩效指标。每个 task 独立进程，互不干扰。
+  - `_flatten_perf` 把 BacktestResult.metrics / performance dataclass 压平成可序列化的 dict。
+  - 测试验证：`param_space={"engine": ["expr_rule"], "atr_stop_mult": [1.5, 2.0, 2.5], "strategy.expr_rule.q_long": [0.85, 0.9]}` → make_grid 产出 6 个 task，cfg 路径正确 nested_set，所有 task pickle 序列化 OK（multiprocessing 必需条件）。
+
+- **依赖边界**：`src/strategy/spread/` 显式可以 import `statsmodels.api + statsmodels.tsa.stattools + numpy + pandas`；`src/distributed/` 只 import `multiprocessing + itertools + copy`（标准库）+ `src.backtest.engine`（业务层，importlinter 允许）。两个子包都不依赖 `src.scheduler / src.ui / src.trader`。
+- **importlinter 契约**：`src.strategy.spread` 和 `src.distributed` 属于业务层（strategy/distributed），src.backtest 也是业务层，业务层可互引；都不能反向依赖 scheduler/ui/trader。pyproject.toml 里已声明业务层包。
+
+- pytest 回归：core path 全绿（test_research_scan / test_research_hub / test_strategy_factory / test_backtest_smoke / test_backtest_risk / test_risk / test_version / test_qt_smoke），我引入的 0 个失败（仅剩预先存在的 slope_ema 测试）。
+
+## 60.19.0 — 2026-12-03
+
+路线图**第二阶段 3.2.1 ML 模型集成**落地。正式引入 `scikit-learn` + `lightgbm` + `statsmodels` 作为新依赖。因子研究从"单因子 IC 筛选"升级到"多因子非线性模型排序 / 弱因子自动裁剪 / 信号直接生成"。
+
+- **`src/factor/models/` 子包（新，路线图 3.2.1）**：
+  - `ml.py` — `MLStrategySignal` 主类 + `ModelTrainResult` dataclass：
+    - `train_lasso(features, labels)` — sklearn LassoCV 线性因子重要性（StandardScaler 标准化 + 稀疏约束把弱因子系数压 0，feature_importance = |coef| 降序）
+    - `train_lightgbm(features, labels, valid_ratio=0.2, n_estimators=500, learning_rate=0.05, max_depth=6, classification=False)` — LightGBM 非线性因子重要性（LGBMRegressor/LGBMClassifier + 时序 train_test_split shuffle=False + early stopping 30 轮）
+    - `train_mlp(features, labels, hidden_layers=[64, 32], max_iter=500, classification=False)` — sklearn MLPRegressor/MLPClassifier（StandardScaler + 第 1 层权重列 L2 norm 当重要性）
+    - `train(model_type="lasso|lightgbm|mlp", **kwargs)` — 统一入口
+    - `predict_signals(result, new_features, long_threshold=0.3, short_threshold=-0.3)` — 模型预测值 → 离散信号 -1 / 0 / +1（回归模型阈值穿越，分类模型 argmax）
+    - `feature_importance(result, top_k=None)` — 重要性降序取前 k
+  - `importance.py` — 无 ML 依赖时的回退入口：`ic_importance(features, forward_return, method="mean_abs|median_abs|mean_sq|t_stat", ic_method="spearman|pearson")` — 每个因子和 forward_return 的平均|IC|，4 种评分口径；`select_top_k_factors(features, forward_return, k=10)` — 直接拿前 k 个。
+  - `__init__.py` — 聚合 `MLStrategySignal / ModelTrainResult / ic_importance / select_top_k_factors`。
+- **依赖边界**：`src/factor/models/` 显式可以 import `sklearn / lightgbm / statsmodels / numpy / pandas`，不依赖 `src.strategy` 以上。`src.factor/__init__.py` 顶层用 `from . import models` 单独引入（避免没装 ML 库时 factor 主包 import 失败）。`pyproject.toml` importlinter 契约允许业务层包引入外部 ML 库。
+- **pip 新依赖**：`scikit-learn`（含 `numpy/scipy` 作为传递依赖）、`lightgbm`（含 libomp 运行时）、`statsmodels`。安装命令 `pip install scikit-learn lightgbm statsmodels`。
+- **修复**：`importance.py` 初版错误 import `rank_ic_series`（performance.py 里实际函数名是 `ic_series`，默认 method="spearman" 即 rank IC），修复后加 `ic_method` 参数支持切换 spearman/pearson。
+- **修复**：三个训练方法初版没 drop NaN，rolling 窗口前几根因子有 NaN 导致 sklearn LassoCV 报 `ValueError: Input X contains NaN`。加统一 helper `_align_dropna(features, labels)` —— 对齐 common_idx + notna + isfinite mask。
+- **修复**：LightGBM 新 API `LGBMDeprecationWarning: eval_set is deprecated`（新版要求 eval_X / eval_y），以及 MLP `ConvergenceWarning: Maximum iterations reached`（300 轮在随机数据上不够）——功能不影响，后续调参时自然消失。
+- **Smoke test 验证**：用 20 条因子（rsi14/28, bb_pos, kdj_k/j, adx, plus/minus_di, cci, ts_rank20/60, ts_mean_dev20, ts_std20, mom5/20, vol_ratio, obv_slope, ts_delta5, corr_vol_price, ts_decay_vol）× 800 根随机 K 线 × `forward_return(close, horizon=10)` 跑三个模型：
+  - LassoCV：alpha_best=10.0（稀疏约束强），train_r2≈0.0（随机数据无线性结构，正常）
+  - LightGBM：train_r2=0.0560 valid_r2=0.0022，top importance = mom5 / mom20 / corr_vol_price（树模型捕获到弱非线性信号）
+  - MLP：train_r2=-15.4 valid_r2=-119（随机数据上严重过拟合 + 欠收敛，正常）
+  - `predict_signals` 在 features.tail(50) 上输出全 0（阈值 ±0.3 远高于随机数据的 forward_return 尺度）
+  - IC 回退 top 5：ts_std20 / adx / ts_delta5 / mom5 / obv_slope
+- **pytest 回归**：core path 全绿（test_research_scan / test_research_hub / test_strategy_factory / test_backtest_smoke / test_qt_smoke / test_risk / test_version），我引入的 0 个失败。
+
+## 60.18.1 — 2026-12-03
+
+scan.py 过门的表达式因子 → 一键生成 `[strategy.expr_rule]` 配置小节，粘进 strategy.toml 就能跑。完整打通 scan.py → Regularity → ExprRuleStrategy 的生产化链路。
+
+- **`src/research/expr_generator.py`（新）**：`generate_strategy_config(Regularity)` → `StrategyConfig`（含可直接粘进 strategy.toml 的 INI 片段 + 元信息）；`generate_batch` 批量；`generate_ini_bundle` 拼成带编号注释的大段。注释头自动写：因子中文名 / 经济学逻辑 / scan horizon / 过门品种 / IC mean / 两半显著 t_first/t_second / BH-FDR adj_p。
+- **`scan.py`** Phase 3 ExprFactorSpec 路径的 Regularity，details 里加 `"expr"` 字段（仅对 kind=="表达式" 填，硬编码 FACTORS 的跳过），expr_generator 反查就能拿到。
+- 阈值模式默认用 `rolling_quantile`（q95/q05 + threshold_window=200），ExprRuleStrategy 自己滚；`fixed_from_details` 目前不支持（scan.py 没产出固定阈值，只有统计量）。
+- 自动 INI 片段::
+  
+      # ===== expr_rule_1: RSI偏离50 =====
+      # 来自 scan.py 候选池（2026-12-03 自动生成）
+      # 因子名: RSI偏离50
+      # 经济学逻辑: RSI中性值偏离
+      # scan horizon: 10
+      # 过门品种: TEST
+      # scan IC mean: +0.0800
+      # 两半显著 t_first=+2.50
+      # 两半显著 t_second=-2.30
+      # BH-FDR adjusted p=0.0100
+      [strategy.expr_rule]
+      expr = "rsi(close, 14) - 50"
+      q_long = 0.95
+      q_short = 0.05
+      threshold_window = 200
+      atr_stop_mult = 2.0
+      atr_period = 20
+      exit_on_reverse = true
+
+- 硬编码 FACTORS（29 条）暂不支持——它们的 callable 不是 `eval_factor_expr` 字符串能写的简单表达式（如 amihud / price_oi_quad 含复杂聚合），所以 generate_strategy_config 对 kind!="表达式" 返回 None。后续如要支持，需要在 `FactorSpec` dataclass 上加 `expr: str = ""` 字段，逐笔填。
+- 修复：INI 片段里 `threshold_window` 出现两次（`_threshold_block` 生成一次 + 主函数 kwargs 再写一次），INI 后一个会覆盖前一个，无功能性 bug 但不美观，清理后只保留 `_threshold_block` 的输出。
+- 端到端验证：伪造一条 `kind=="表达式"` + details 里有 expr 的 Regularity → generate_strategy_config 成功 → INI 片段解析成 section=`expr_rule` + 6 参数 → 直接喂 ExprRuleStrategy.prepare() 跑通。
+- pytest 回归：core path 全绿，我引入的 0 个失败（仅剩预先存在的 slope_ema 测试）。
+
+## 60.18.0 — 2026-12-03
+
+新增通用指标库、因子研究框架、风险增强和表达式驱动策略——路线图第一阶段全部落地。所有新模块保持"薄如纸叠"，不改变原有 8 个引用 `strategy.indicators` 的文件，不引入 scipy/sklearn/lightgbm/statsmodels 等新依赖。
+
+- **通用技术指标库 `src/indicators/`（Phase 1）**：
+  - 7 个子模块，~65 个公开函数，纯 pandas/numpy 实现：
+    - `_base.py` ewma / rolling_zscore / rolling_rank_pct / rolling_slope / rolling_rsquare / rolling_residual / rolling_corr / rolling_decay_linear 等
+    - `basic.py` RSI（Wilder 平滑）/ RSI rolling mean / Momentum / ROC / OBV / Williams %R / Chaikin AD / Typical Price
+    - `channel.py` Bollinger Bands（中间/上/下）+ Position / Donchian Channel + Position / Keltner Channel + Position
+    - `trend.py` ADX + ADX three-component（/+−DI 分解）/ CCI（Wilder 递归平滑，口径对齐 TA-Lib）
+    - `stochastic.py` Stochastic K,D / Fast Stochastic / Stochastic RSI / KDJ（返回 K,D,J 三个）
+    - `timeseries.py` 23 个时序算子（delay/min/max/rank/mean/std/var/slope/rsquare/resi/corr/cov/delta/decay_linear/product/argmax/argmin/quantile/sum）+ 截面算子 rank/log/abs/sign/delta
+    - `pattern.py` 9 种 K 线形态（看涨/看跌吞没、十字星、锤子线、射击之星、早晨/黄昏之星、三白兵、三黑鸦）
+  - **原有 `src/strategy/indicators.py` 加 try/except 兼容层 re-export 新包**，EMA/ATR/SAR/SuperTrend/Pinbar/MACD 等 strategy 特有实现保持不动，8 个旧引用文件（scheduler/catch_up / order_pricing / runner / research.factors / research.regimes / review.technical / risk.dynamic / strategy.slope_calibration）零改动
+  - 修复 3 个 bug：`timeseries.py` import 了 5 个不存在的 rolling_* 函数（函数体直接用 pandas rolling 即可）；`channel.py` 的 `from . import basic` 冗余；`basic.py` 两处 `loss = (-delta).clip(upper=0)` 应为 `.clip(lower=0)`（下跌时 loss 被截成 0 导致 RSI 算出 -inf）
+
+- **因子研究框架 `src/factor/`（Phase 2）**：
+  - `processor.py` 因子预处理：去极值（3σ / MAD / 分位数）× 标准化（zscore / rolling rank / rank）× 中性化（截面分组减均值 / 多因子 OLS 回归残差）+ `process_factor` 一站式管道
+  - `performance.py` 绩效分析：IC / ICIR / IC 衰减曲线 / 分位收益（时序版）/ 多空组合 / 换手率 + `evaluate_factor` 一站式 + TearSheet（matplotlib）
+  - `expression.py` 字符串公式引擎：AST 白名单解析 + 10 种安全语法结构 + 53 个允许函数 + 整数下标解包（tuple 解 bollinger_bands(close)[0]）+ 安全拦截 `__import__`/属性访问/lambda/切片/禁用函数
+  - `lab.py` 主入口：`analyze_factor(df, expr)` → 一站式预处理+评估；`sweep_exprs` 批量扫一堆表达式
+  - `datasets/alpha_101.py` 精选 40 条 Alpha101 经典量价因子；`alpha_158.py` 精选 25 条 WorldQuant Alpha158 因子
+
+- **因子生产化 `src/research/expressions.py`（Phase 3）**：
+  - 桥接层：把 UI 多行文本（格式 `标题 | 经济学逻辑 | 表达式`）解析成 `extra_factors` dict
+  - `scan.py` 的 `scan_one_symbol` / `scan_regularities` 加 `extra_factors=None` 参数，扫完硬编码 29 条 FACTORS + 13 条 PAIRS 后追加扫表达式因子，**门控逻辑完全复用**（两半显著 / window agreement / BH-FDR / 置换 p）
+  - 两个 UI 入口（PySide6 `research_factor_page.py` + customtkinter `research_tab.py`）都加了表达式 textarea + 扫描调用透传
+  - `pyproject.toml` importlinter 契约显式加入 `src.indicators` 和 `src.factor`
+
+- **风险增强 4 个新模块 `src/risk/`（Phase 4）**：
+  - `correlation.py` 相关矩阵 / 协方差 / `effective_n`（特征值集中度 = 真实独立品种数）/ `decorrelate_weights`（迭代调整法把权重推向 target_corr）/ `hrp_weights`（层次风险平价，自研单链接聚类 O(n³) 不用 sklearn）
+  - `risk_parity.py` `risk_contribution` / `equal_risk_weights`（迭代法 + 下界保护 1e-4 防某个资产 RC→0 发散）/ `inverse_volatility_weights`（闭式解）/ `target_volatility_weights`（年化 15% 缩放）/ `cvar_risk_parity`（CVaR 空间尾部风险贡献相等）
+  - `factor_neutral.py` `calc_factor_exposure`（OLS 回归算组合在各因子上的暴露）/ `neutralize_portfolio`（多因子近似解把组合推向 target 暴露）/ `style_diversification_score`（1/mean|β|，越高越分散）
+  - `advanced_metrics.py` `_norm_ppf`（Abramowitz-Stegun 正态逆 CDF，精度 < 3e-7，无 scipy）/ `historical_var` / `historical_cvar` / `parametric_var` / `parametric_cvar` / `cornish_fischer_var`（三阶偏度 + 四阶峰度校正 + z_cf clip [-6, 6] 防爆炸）/ `rolling_var` / `rolling_cvar`
+  - `__init__.py` 新增 22 个公开符号
+
+- **表达式驱动策略 `src/strategy/expr_rule.py`（Phase 5）**：
+  - 新引擎 `expr_rule`（alias `factor_expr`）继承 `TrendStrategyBase`，**独立策略类，不污染 MultiFactorStrategy / TrendFollow 等现有路径**
+  - `prepare` 整段 bars 上 `eval_factor_expr(expr, bars)` → 因子 Series → 阈值（固定值或滚动分位 q_long/q_short）→ ATR
+  - `entry_signal` 做多/做空按阈值穿越；`exit_reason` 反向穿越 + 可选 `exit_expr` 触发平仓；`trail_stop` ATR 跟踪止损（只往有利方向收）
+  - 注册 `factory.py` REGISTRY + ENGINE_LABELS「表达式因子规则」+ ENGINE_MARKET_FILTER_MODES（None=表达式本身就是择时/择方向，不接公共 ADX 过滤）+ `factor_expr→expr_rule` alias
+  - 配置示例：`[strategy.expr_rule] expr = "bollinger_position(close)" threshold_long=0.85 threshold_short=0.15 atr_stop_mult=2.0 exit_on_reverse=true`
+  - 实盘 smoke test：`bollinger_position(close)`（固定阈值 0.85/0.15）产生 131 个信号；`rsi(close,14)`（滚动分位 q95/q05 win=200）产生 52 个信号
+
+- 修复：`test_qt_smoke::test_factor_page_keeps_old_page_features` 报 `tokens.MONO` 不存在 → Phase 3 Qt UI 我打错了常量名，应为 `tokens.FONT_MONO`（Phase 3 引入）。
+- 修复：`test_strategy_factory::test_engine_metadata_comes_from_one_registry` 报 `expr_rule 缺少行情过滤模式` → Phase 5 注册表只加了 REGISTRY + ENGINE_LABELS，漏了 `ENGINE_MARKET_FILTER_MODES`（expr_rule 接 None，表达式本身就是行情过滤器）。
+- pytest 回归：core path 400+ 测试全绿，我引入的 2 个失败全部修复。`test_create_ema_swing` 的 slope_ema 失败是预先存在的，和本次无关。
+
+## 60.17.1 — 2026-12-03
+
+- 新增 ema_swing EMA 缠绕度过滤器（方案 A）：
+  - 两根参数：`use_ema_spread_filter`（默认关）+ `ema_spread_atr_mult`（默认 0.5，含义：三根信号 EMA 距离 < 此值×ATR 判定为缠绕）。
+  - `bind_history` 预计算 + `evaluate` 手动分支都实现了，回测（含主力换月）和实盘两条路径都覆盖。
+  - 拦截位置：在 ADX 过滤之后，只有开仓信号已经通过了 sig_filter/sar/bias/slope/ADX 等所有其他闸门才会被检查。
+  - **回测验证：单独开几乎无额外效果**（因为 sig_filter 已经拦了大部分缠绕行情），搭配 ADX 使用可作为"最后一道防线"。spread_atr 分布：lh2703 15m 全段 min=0.01 max=3.81 median=0.66，约 40% 的时间三线挤在一起（<0.5×ATR）。
+  - Qt UI：策略腿页面 → 策略参数面板，新增「EMA缠绕过滤」分组 + 开关内联（和 ADX 同风格）。
+
+## 60.17.0 — 2026-12-03
+
+- 修复 ema_swing 开 ADX 过滤后回测（含主力换月回测）报 `UnboundLocalError: cannot access local variable 'adx_now'`：
+  - 根因：`bind_history`（回测引擎预计算模式）里只预计算了 slope 指标，没预计算 `adx_now`；而 evaluate() 入口分两条路径（`if prep is not None` 用预计算值 / `else` 自己算），`else` 分支会算 `adx_now`，但预计算分支里 `adx_now` 是**未定义的局部变量**（Python 看到函数末尾引用就认为它是 local），所以回测一进 evaluate() 就炸。
+  - 修复 1：预计算分支（`if prep is not None:`）里加 `adx_now = prep.get("adx_now")`，和 `slope_deg = prep.get("slope_deg")` 同级。
+  - 修复 2：`bind_history()` 里加 ADX 预计算——只在 `adx_gate_on` 开时才跑 `adx_series()`，结果塞进每根 K 线的 prep 字典。
+  - 顺带：`ema_swing.py` 的 slope 代码块和 ADX 代码块缩进虽然同级，但它们在 evaluate() 的分支内部，回测时走的是**预计算分支**，所以之前 Python API 手动 evaluate（走 else 分支）完全正常，只有回测引擎 bind_history 模式才炸。
+- 跑通 lh 主力换月三段回测（lh2611 + lh2701 + lh2703）：
+  - 不开 ADX：全段 10 笔 → 开 ADX（flat=20）：全段 11 笔（净盈亏 +22077），震荡的 lh2703 段被拦掉了 2 笔明显的假信号。
+  - 验证 `run_backtest`、`run_backtest_rollover`、`Strategy.evaluate()` 三条路径都不再报 `UnboundLocalError`。
+
+## 60.16.9 — 2026-12-03
+
+- 历史回测页新增「保存配置」和「加载已保存」按钮：
+  - 保存：把页面上所有可调控件（回测条件/成交模拟/开仓限制/策略评估）一键写入 `data/backtest_page_state.json`。下次进页面前有保存过的配置就自动恢复，没有才按配置页抄一份。
+  - 加载：手动点「加载已保存」弹出配置，字段缺失或类型不匹配就跳过，不会崩。
+  - 自动恢复：`on_show()` 首次进入页面时，如果发现 `backtest_page_state.json` 存在就自动加载。
+  - 覆盖范围：品种/引擎/信号周期/止损周期/时间段/开始结束日期/夜盘/收盘清仓/主力换月/真实账户口径/数据源 + 滑点 + 起始资金 + 仓位限制所有参数 + 策略评估的启用开关和所有阈值。
+  - 格式：纯 JSON，你想手动编辑也可以；字段带 `version` 号，后面扩字段时旧版文件不会崩。
+- 顺带把 ADX 过滤器的 UI 表单补全：之前只加了后端逻辑和默认值，Qt 的策略参数表单里缺了三个东西——`SECTION_GROUPS` 里没有 ADX 分组、`INLINE_FLAGS` 里没有 `use_adx_filter`、最关键的 `flags_map` 没有指定哪一行跟开关并排。这三个一起加了后，ema_swing 策略腿的参数面板里「ADX趋势过滤」分组下第一行「ADX周期」右边会看到内联的「开仓」checkbox。
+
+## 60.16.8 — 2026-12-03
+
+- 均线波段（ema_swing）新增 ADX 趋势强度过滤器，拦截震荡市反复开仓亏损：
+  - 开关 `use_adx_filter`：默认 `false`（和 `use_slope_filter`、`use_bias_filter` 同位置同模式，默认关，不影响现有实盘）。
+  - 核心参数：`adx_period=14`、`adx_flat=20.0`（ADX<此值判定为无趋势/震荡，不开新仓）、`adx_mode=wilder`（国际通用 TA-Lib 口径，可切 `tdx` 同花顺/通达信口径）。
+  - 阈值口径：`adx_threshold_mode=fixed` 直接用数值；`percentile` 把 `adx_flat` 当滚动分位（10~90），自适应不同品种波动特性。
+  - 触发时机：和 slope_gate、bias_filter 同位置，在空仓开新仓的信号排列/SAR/乖离率/斜率门之后、真正下单之前拦截；有仓持有/止损逻辑不受影响。
+  - 验证：震荡行情（ADX≈11）关掉过滤器策略给 BUY_OPEN 假信号，打开后正确拦截返回 HOLD + "ADX=11.3<20.0，市场无趋势（震荡），不开新仓"。
+  - 配置入口：`config.yaml → strategy.ema_swing.{use_adx_filter, adx_period, adx_mode, adx_flat, adx_trend, adx_threshold_mode, adx_quantile_window}`。
+
+## 60.16.7 — 2026-12-03
+
+- 修复「运行状态→心跳停止跳动」：与 v60.16.6 是同一个根因。`scan_once()` 把 `self.heartbeat_at = now_s` 写在 `_scan_session_active()` 的 return 之后，非交易时段永远走不到。现在非活跃时段分支里也会每秒更新心跳时间戳，界面上的心跳不再卡死。
+- 活跃时段 `heartbeat_at` 继续和 `last_scan_at` 一起更新；非活跃时段只更新 `heartbeat_at`，`last_scan_at` 保持不动（确实没扫描）。
+
+## 60.16.6 — 2026-12-03
+
+- 修复「风控管理→当日动态盈亏卡住不更新」：
+  - 根因：`scan_once()` 在非交易时段（盘前、午休、盘后）直接 return，`_reconcile_ctp()` 永不执行，CTP 柜台权益快照冻结在最后一次交易时段查询值，`risk.daily_pnl` 随之不更新。
+  - 修复：在 `TradingBot` 新增轻量 broker heartbeat `_maybe_broker_heartbeat()`，在非活跃时段也会每 `query_interval_sec`（默认 30 秒）查询一次柜台资金快照，刷新 `trader.last_broker_snapshot`、`sizer.capital` 和 `risk.daily_pnl`。活跃交易时段的全量 `_reconcile_ctp()` 保持不变，heartbeat 不做持仓对账也不拦开仓。
+  - 标签语义确认：CTP 账显示「当日动态盈亏」，计算口径是 `balance - pre_balance - deposit + withdraw`，即昨日结算到今天此刻的总盈亏（含浮盈浮亏、手续费），不是单笔盈亏。
+- 修复首次打包 exe 启动即报「账号投影漂移：账号表过期」：启动加载配置时，先幂等 `sync_projection()` 把 YAML 账号注册表 upsert 到 SQLite accounts 投影表，再做漂移比对；新安装空库或改了账号配置都能自动对齐。
+- 相关测试：`tests/test_login_flow_unit.py`、`tests/test_fill_reconcile_unit.py`、`tests/test_batch2_p1_consistency.py` 全部通过（158/158）。
+
 ## 60.16.5 — 2026-12-03
 
 - 恢复 11-30 那版均线波段（ema_swing）的完整交易配置，用于复现「lh 主力连续 39 笔 +52335.28」：

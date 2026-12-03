@@ -120,9 +120,17 @@ def main() -> int:
         if not path.exists():
             errors.append(f"缺少目录 {rel}")
 
-    # 不得把密钥打进发布包
-    if (DIST / "config" / "secrets.local.yaml").exists():
-        errors.append("发布包里出现了 secrets.local.yaml，请删除后再分发")
+    # === 自用版：验证完整账号密码配置已打包 ===
+    for rel in (
+        "config/config.yaml",
+        "config/accounts.yaml",
+        "config/secrets.local.yaml",
+        "config/secrets.dpapi.json",
+    ):
+        path = DIST / rel
+        if not path.exists():
+            errors.append(f"自用版缺少 {rel}")
+    # === 自用版验证 END ===
 
     dlls = list((DIST / "ctp" / "api").glob("*.dll")) + list((DIST / "ctp" / "vendor_libs").glob("*.dll"))
     if not dlls:

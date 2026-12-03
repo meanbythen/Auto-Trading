@@ -8,6 +8,7 @@ import sys
 import threading
 from datetime import date, datetime
 from pathlib import Path
+import json
 from typing import Any, Callable
 
 from loguru import logger
@@ -382,6 +383,18 @@ class BacktestPanel(QWidget):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
 
+        row0 = QHBoxLayout()
+        save_btn = QPushButton("保存配置")
+        save_btn.setObjectName("Ghost")
+        save_btn.clicked.connect(self._save_page_state)
+        row0.addWidget(save_btn)
+        load_btn = QPushButton("加载已保存")
+        load_btn.setObjectName("Ghost")
+        load_btn.clicked.connect(self._load_page_state)
+        row0.addWidget(load_btn)
+        row0.addStretch(1)
+        layout.addLayout(row0)
+
         row1 = QHBoxLayout()
         for text, slot in (
             ("1 分钟复核", self._minute_review),
@@ -410,7 +423,11 @@ class BacktestPanel(QWidget):
         self._refresh_symbols()
         self._refresh_table_state()
         if not self._loaded:
-            self._load_from_cfg()
+            # 有用户保存过的页面配置就用它，否则按配置页抄一份。
+            if self._page_state_path().exists():
+                self._load_page_state(show_message=False)
+            else:
+                self._load_from_cfg()
             self._loaded = True
 
     def _refresh_symbols(self) -> None:
@@ -1213,6 +1230,129 @@ class BacktestPanel(QWidget):
             + tail,
         )
         self.context.emit_log(f"历史回测参数已写入配置并保存：{engine} {symbol}")
+    # ---------- 页面配置持久化 ----------
+    def _page_state_path(self) -> Path:
+        return self.context.root_dir / "data" / "backtest_page_state.json"
+
+    def _collect_page_state(self) -> dict[str, Any]:
+        qd = lambda d: (d.year(), d.month(), d.day())
+        return {
+            "version": 1,
+            "saved_at": datetime.now().isoformat(timespec="seconds"),
+            "symbol": self.symbol.currentText().strip(),
+            "engine": self.engine.currentText(),
+            "timeframe": self.timeframe.currentText(),
+            "trail": self.trail.currentText(),
+            "range": self.range.currentText(),
+            "start": qd(self.start.date()),
+            "end": qd(self.end.date()),
+            "include_night": self.include_night.isChecked(),
+            "flatten": self.flatten.isChecked(),
+            "rollover": self.rollover.isChecked(),
+            "chain": self.chain.isChecked(),
+            "source": self.source.currentText(),
+            "fill_next_open": self.fill_next_open.isChecked(),
+            "mirror": self.mirror.isChecked(),
+            "slippage": float(self.slippage.value()),
+            "limits_on": self.limits_on.isChecked(),
+            "sizing": self.sizing.currentData(),
+            "capital": float(self.capital.value()),
+            "risk_pct": float(self.risk_pct.value()),
+            "margin_usage": float(self.margin_usage.value()),
+            "volume_ro": int(self.volume_ro.value()),
+            "min_volume": int(self.min_volume.value()),
+            "max_loss": float(self.max_loss.value()),
+            "interval": int(self.interval.value()),
+            "max_orders": int(self.max_orders.value()),
+            "ev_enabled": self.ev_enabled.isChecked(),
+            "ev_stress": self.ev_stress.isChecked(),
+            "ev_gate": self.ev_gate.isChecked(),
+            "ev_pf": float(self.ev_pf.value()),
+            "ev_r": float(self.ev_r.value()),
+            "ev_calmar": float(self.ev_calmar.value()),
+            "ev_dd": float(self.ev_dd.value()),
+            "ev_trades": int(self.ev_trades.value()),
+            "ev_observe": int(self.ev_observe.value()),
+            "ev_streak": int(self.ev_streak.value()),
+        }
+
+    def _apply_page_state(self, state: dict[str, Any]) -> None:
+        gd = lambda tup: QDate(tup[0], tup[1], tup[2])
+        s = state
+        try:
+            if s.get("symbol"): self.symbol.setCurrentText(str(s["symbol"]))
+            if s.get("engine"): self.engine.setCurrentText(str(s["engine"]))
+            if s.get("timeframe"): self.timeframe.setCurrentText(str(s["timeframe"]))
+            if s.get("trail"): self.trail.setCurrentText(str(s["trail"]))
+            if s.get("range"): self.range.setCurrentText(str(s["range"]))
+            if isinstance(s.get("start"), (list, tuple)) and len(s["start"]) == 3: self.start.setDate(gd(s["start"]))
+            if isinstance(s.get("end"), (list, tuple)) and len(s["end"]) == 3: self.end.setDate(gd(s["end"]))
+            if "include_night" in s: self.include_night.setChecked(bool(s["include_night"]))
+            if "flatten" in s: self.flatten.setChecked(bool(s["flatten"]))
+            if "rollover" in s: self.rollover.setChecked(bool(s["rollover"]))
+            if "chain" in s: self.chain.setChecked(bool(s["chain"]))
+            if s.get("source"): self.source.setCurrentText(str(s["source"]))
+            if "fill_next_open" in s: self.fill_next_open.setChecked(bool(s["fill_next_open"]))
+            if "mirror" in s: self.mirror.setChecked(bool(s["mirror"]))
+            if "slippage" in s: self.slippage.setValue(float(s["slippage"]))
+            if "limits_on" in s: self.limits_on.setChecked(bool(s["limits_on"]))
+            if "sizing" in s:
+                idx = self.sizing.findData(s["sizing"])
+                if idx >= 0: self.sizing.setCurrentIndex(idx)
+            if "capital" in s: self.capital.setValue(float(s["capital"]))
+            if "risk_pct" in s: self.risk_pct.setValue(float(s["risk_pct"]))
+            if "margin_usage" in s: self.margin_usage.setValue(float(s["margin_usage"]))
+            if "volume_ro" in s: self.volume_ro.setValue(int(s["volume_ro"]))
+            if "min_volume" in s: self.min_volume.setValue(int(s["min_volume"]))
+            if "max_loss" in s: self.max_loss.setValue(float(s["max_loss"]))
+            if "interval" in s: self.interval.setValue(int(s["interval"]))
+            if "max_orders" in s: self.max_orders.setValue(int(s["max_orders"]))
+            if "ev_enabled" in s: self.ev_enabled.setChecked(bool(s["ev_enabled"]))
+            if "ev_stress" in s: self.ev_stress.setChecked(bool(s["ev_stress"]))
+            if "ev_gate" in s: self.ev_gate.setChecked(bool(s["ev_gate"]))
+            if "ev_pf" in s: self.ev_pf.setValue(float(s["ev_pf"]))
+            if "ev_r" in s: self.ev_r.setValue(float(s["ev_r"]))
+            if "ev_calmar" in s: self.ev_calmar.setValue(float(s["ev_calmar"]))
+            if "ev_dd" in s: self.ev_dd.setValue(float(s["ev_dd"]))
+            if "ev_trades" in s: self.ev_trades.setValue(int(s["ev_trades"]))
+            if "ev_observe" in s: self.ev_observe.setValue(int(s["ev_observe"]))
+            if "ev_streak" in s: self.ev_streak.setValue(int(s["ev_streak"]))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("恢复回测页配置失败（跳过不匹配的字段）: {}", exc)
+
+    def _save_page_state(self) -> None:
+        path = self._page_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            state = self._collect_page_state()
+            path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            self.status.setText(f"✓ 已保存到 {path.name}（{state.get('saved_at', '')}）")
+        except Exception as exc:  # noqa: BLE001
+            logger.error("保存回测页配置失败: {}", exc)
+            from src.qt_ui.helpers import error
+            error(self, "保存失败", f"写 {path} 出错：{exc}")
+
+    def _load_page_state(self, show_message: bool = True) -> None:
+        path = self._page_state_path()
+        if not path.exists():
+            if show_message:
+                from src.qt_ui.helpers import info
+                info(self, "没有已保存的配置", "先填好参数，点「保存配置」存一份。")
+            return
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            self._apply_page_state(state)
+            self._refresh_symbols()
+            msg = f"已加载保存的配置（{state.get('saved_at', '?')}）"
+            self.status.setText(msg)
+            if show_message:
+                from src.qt_ui.helpers import info
+                info(self, "已加载", msg)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("加载回测页配置失败: {}", exc)
+            if show_message:
+                from src.qt_ui.helpers import error
+                error(self, "加载失败", f"读 {path} 出错：{exc}")
 
 
 def _form() -> Any:

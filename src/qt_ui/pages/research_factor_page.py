@@ -35,6 +35,7 @@ from src.qt_ui.pages.research_page import _symbols_from_cfg
 from src.qt_ui.theme import tokens
 from src.qt_ui.widgets.card import Card, FormGrid
 from src.qt_ui.widgets.dialogs import error, info, warn
+from src.research.expressions import parse_expr_text as _parse_expr_text
 
 SCOPE_CURRENT = "只扫当前这个"
 SCOPE_ALL = "扫关注名单全部"
@@ -268,6 +269,20 @@ class FactorMiningPage(QWidget):
 
         self.cross = QCheckBox("至少两合约过关")
         form.add("跨品种", self.cross, "多个品种时，至少两个合约都过关才进池")
+
+        # 表达式因子输入（可选追加，不是核心条件）
+        self.expr_edit = QPlainTextEdit()
+        self.expr_edit.setPlaceholderText(
+            "# 每行一条，格式：标题 | 经济学逻辑 | 表达式\n"
+            "# 例如：RSI 偏离50 | RSI 偏离中性值 | rsi(close, 14) - 50\n"
+            "# 可用函数：rsi / bollinger_position / ts_rank / ts_corr / kdj / ...\n"
+            "# 可用变量：open / high / low / close / volume / oi"
+        )
+        self.expr_edit.setFixedHeight(90)
+        self.expr_edit.setStyleSheet(
+            f"font-family: {tokens.FONT_MONO}; font-size: 10pt;"
+        )
+        form.add("自定义因子（可选）", self.expr_edit, "追加到目录里的硬编码因子之后，过门控才进池")
 
         card.body().addWidget(form)
         return card
@@ -695,6 +710,7 @@ class FactorMiningPage(QWidget):
                 diagnostics: dict[str, Any] = {}
                 if goal != GOAL_REGIME:
                     previous = load_pool(self.context.root_dir).get("items") or []
+                    extra_factors = _parse_expr_text(self.expr_edit.toPlainText()) if hasattr(self, "expr_edit") else None
                     items = scan_regularities(
                         bars_by_symbol,
                         require_cross_symbol=require_cross,
@@ -703,6 +719,7 @@ class FactorMiningPage(QWidget):
                         period=period,
                         record=True,
                         diagnostics=diagnostics,
+                        extra_factors=extra_factors,
                     )
                     advice = advise_styles(items)
                     pool_path = save_pool(

@@ -69,6 +69,12 @@ SECTION_GROUPS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
              "slope_method", "slope_adaptive", "slope_adaptive_quantile",
              "slope_adaptive_window", "slope_adaptive_daily", "slope_exit"),
         ),
+        (
+            "ADX趋势过滤",
+            ("adx_period", "adx_mode", "adx_flat", "adx_trend",
+             "adx_threshold_mode", "adx_quantile_window"),
+        ),
+        ("EMA缠绕过滤", ("ema_spread_atr_mult",)),
         ("止损与离场", ("stop_style", "price_stop", "stop_atr_mult")),
         ("其他", ("no_open_before_close_min",)),
     ),
@@ -86,6 +92,8 @@ INLINE_FLAGS: frozenset[str] = frozenset(
         "use_bias_filter",
         "logical_exit_boundary",
         "use_slope_filter",
+        "use_adx_filter",
+        "use_ema_spread_filter",
     }
 )
 
@@ -237,6 +245,8 @@ class ParamForm(QWidget):
                 "sig_ema_triple": [("use_sig_filter", "开仓"), ("exit_on_sig", "止损")],
                 "max_entry_bias_atr": [("use_bias_filter", "开仓")],
                 "slope_min_deg": [("use_slope_filter", "开仓")],
+                "adx_period": [("use_adx_filter", "开仓")],
+                "ema_spread_atr_mult": [("use_ema_spread_filter", "开仓")],
                 "side_ema": [("logical_exit_boundary", "破线也平")],
             }
         ordered_keys = [str(key) for key in values]

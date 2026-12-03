@@ -9,6 +9,7 @@ import copy
 import time
 from typing import Any
 
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QDoubleValidator
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -21,6 +22,9 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -76,20 +80,38 @@ class RiskPage(QWidget):
         bar.addWidget(save_btn)
         root.addLayout(bar)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        body = QWidget()
-        layout = QVBoxLayout(body)
-        layout.setContentsMargins(0, 0, 8, 0)
-        layout.setSpacing(10)
-        layout.addWidget(self._build_sizing_card())
-        layout.addWidget(self._build_kelly_card())
-        layout.addWidget(self._build_dynamic_card())
-        layout.addWidget(self._build_orders_card())
-        layout.addStretch(1)
-        scroll.setWidget(body)
-        root.addWidget(scroll, 1)
+        tabs = QTabWidget()
+
+        # ---- Tab 0：原有配置（资金/凯利/动态减仓/下单频率） ----
+        tab0 = QWidget()
+        tab0_layout = QVBoxLayout(tab0)
+        tab0_layout.setContentsMargins(4, 4, 4, 4)
+        tab0_scroll = QScrollArea()
+        tab0_scroll.setWidgetResizable(True)
+        tab0_scroll.setFrameShape(QFrame.NoFrame)
+        tab0_body = QWidget()
+        tab0_body_layout = QVBoxLayout(tab0_body)
+        tab0_body_layout.setContentsMargins(0, 0, 8, 0)
+        tab0_body_layout.setSpacing(10)
+        tab0_body_layout.addWidget(self._build_sizing_card())
+        tab0_body_layout.addWidget(self._build_kelly_card())
+        tab0_body_layout.addWidget(self._build_dynamic_card())
+        tab0_body_layout.addWidget(self._build_orders_card())
+        tab0_body_layout.addStretch(1)
+        tab0_scroll.setWidget(tab0_body)
+        tab0_layout.addWidget(tab0_scroll, 1)
+        tabs.addTab(tab0, "配置")
+
+        # ---- Tab 1：高级风险分析（只读工具卡） ----
+        tab1 = QWidget()
+        tab1_layout = QVBoxLayout(tab1)
+        tab1_layout.setContentsMargins(4, 4, 4, 4)
+        tab1_layout.setSpacing(10)
+        tab1_layout.addWidget(self._build_advanced_risk_card())
+        tab1_layout.addStretch(1)
+        tabs.addTab(tab1, "高级风险分析")
+
+        root.addWidget(tabs, 1)
 
     def _build_sizing_card(self) -> Card:
         card = Card("资金与仓位", "对所有未单独设置风控的策略腿生效")
@@ -242,6 +264,199 @@ class RiskPage(QWidget):
         )
         card.body().addWidget(form)
         return card
+
+    # ---------- 高级风险分析（Tab 1，只读工具）----------
+    def _build_advanced_risk_card(self) -> Card:
+        """多品种组合的高级风险分析：HRP/ERP/FullSummary + 尾部风险预算。
+
+        纯分析工具，不改任何配置；数据来自本地 data/klines/*.@tq_1d.csv。
+        """
+        card = Card(
+            "高级风险分析",
+            "多品种组合的风险平价 / 层次风险平价 / CVaR 尾部预算 / VaR / 溃疡指数",
+        )
+        form = FormGrid()
+
+        # 品种选择：手动填 CSV 名（如 "bu2701, fu2701, ag"），自动补 @tq_1d.csv
+        self.adv_symbols = QLineEdit("bu2701, fu2701, ag")
+        self.adv_symbols.setPlaceholderText("逗号分隔的品种 CSV 名（data/klines/<name>@tq_1d.csv）")
+        form.add("品种列表", self.adv_symbols)
+
+        # 分析类型（4 选 1）
+        self.adv_analysis = QComboBox()
+        self.adv_analysis.addItem("HRP 层次风险平价权重", "hrp")
+        self.adv_analysis.addItem("ERP 等风险贡献权重", "erp")
+        self.adv_analysis.addItem("尾部 CVaR 风险预算", "cvar_budget")
+        self.adv_analysis.addItem("单品种完整风险报告", "summary")
+        form.add("分析类型", self.adv_analysis)
+
+        # 置信度（VaR/CVaR）
+        self.adv_confidence = QDoubleSpinBox()
+        self.adv_confidence.setRange(0.50, 0.99)
+        self.adv_confidence.setDecimals(2)
+        self.adv_confidence.setSingleStep(0.01)
+        self.adv_confidence.setSuffix("  (95%)")
+        self.adv_confidence.setValue(0.95)
+        form.add("VaR/CVaR 置信度", self.adv_confidence)
+
+        # CVaR 总预算（tail_risk_budget 用）
+        self.adv_budget = QDoubleSpinBox()
+        self.adv_budget.setRange(0.001, 0.20)
+        self.adv_budget.setDecimals(3)
+        self.adv_budget.setSingleStep(0.005)
+        self.adv_budget.setSuffix("  (总 CVaR 预算)")
+        self.adv_budget.setValue(0.05)
+        form.add("尾部风险总预算", self.adv_budget)
+
+        # 计算按钮
+        compute_btn = QPushButton("开始计算")
+        compute_btn.setObjectName("Primary")
+        compute_btn.clicked.connect(self._on_advanced_compute)
+        form.add_full(compute_btn)
+
+        # 结果表
+        self.adv_table = QTableWidget(0, 0)
+        self.adv_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.adv_table.horizontalHeader().setStretchLastSection(True)
+        self.adv_table.setAlternatingRowColors(True)
+        self.adv_table.setMinimumHeight(200)
+        card.body().addWidget(form)
+        card.body().addWidget(self.adv_table, 1)
+        return card
+
+    def _load_returns(self, symbols_text: str) -> dict[str, Any]:
+        """从 data/klines/*.@tq_1d.csv 拉日收益率。返回 {name: pd.Series} + 错误列表。"""
+        import pandas as pd
+        from pathlib import Path
+
+        result: dict[str, Any] = {"returns": {}, "errors": []}
+        root = getattr(self.context, "root_dir", None) or Path.cwd()
+        klines_dir = Path(root) / "data" / "klines"
+        symbols = [s.strip() for s in symbols_text.split(",") if s.strip()]
+        for sym in symbols:
+            # 接受 "bu2701" 或 "bu2701@tq_1d.csv" 两种写法
+            csv_name = sym if sym.endswith(".csv") else f"{sym}@tq_1d.csv"
+            csv_path = klines_dir / csv_name
+            if not csv_path.exists():
+                result["errors"].append(f"{sym}: 找不到 {csv_name}")
+                continue
+            try:
+                df = pd.read_csv(csv_path, parse_dates=["datetime"])
+                if "close" not in df.columns:
+                    result["errors"].append(f"{sym}: CSV 缺少 close 列")
+                    continue
+                close = df.set_index("datetime")["close"].astype(float)
+                rets = close.pct_change().dropna()
+                if len(rets) < 100:
+                    result["errors"].append(f"{sym}: 只有 {len(rets)} 根收益率，太少")
+                    continue
+                result["returns"][sym] = rets
+            except Exception as e:
+                result["errors"].append(f"{sym}: {e}")
+        return result
+
+    def _on_advanced_compute(self) -> None:
+        tab = self.adv_analysis.currentData()
+        confidence = float(self.adv_confidence.value())
+        budget = float(self.adv_budget.value())
+        loaded = self._load_returns(self.adv_symbols.text())
+        rets = loaded["returns"]
+        if loaded["errors"]:
+            self.status.setText(f"⚠️ 加载错误: {'; '.join(loaded['errors'][:3])}")
+            self.status.setObjectName("CardNote")
+            self.adv_table.setRowCount(0)
+            return
+        if not rets:
+            self.status.setText("⚠️ 没有任何品种数据，请检查 data/klines 目录")
+            return
+
+        try:
+            self._status_text = "计算中..."
+            from src.risk import (
+                AdvancedRiskMetrics,
+                equal_risk_weights_from_returns,
+                hrp_weights,
+                inverse_volatility_weights,
+                tail_risk_budget,
+            )
+
+            sym_order = list(rets.keys())
+            # 收益率 DataFrame（对齐 + dropna）
+            import pandas as pd
+
+            rets_df = pd.concat(rets, axis=1).dropna()
+
+            if tab in {"hrp", "erp"}:
+                # hrp_weights / equal_risk_weights_from_returns / inverse_volatility_weights
+                # 全部接受 returns_dict，返回 dict[str, float]
+                if tab == "hrp":
+                    weights = hrp_weights(rets)
+                    title = "HRP 层次风险平价权重"
+                else:
+                    weights = equal_risk_weights_from_returns(rets)
+                    title = "ERP 等风险贡献权重"
+                ivp = inverse_volatility_weights(rets)
+                rows = []
+                for sym in sym_order:
+                    rows.append((
+                        sym,
+                        f"{weights.get(sym, 0.0):.4f}",
+                        f"{ivp.get(sym, 0.0):.4f}",
+                    ))
+                self._fill_table([("品种", ""), (title, ""), ("逆波动(参考)", "")], rows)
+                self.status.setText(f"✅ {title} — {len(rets)} 品种，样本 {len(rets_df)} 根")
+
+            elif tab == "cvar_budget":
+                budgets = tail_risk_budget(rets, target_cvar_budget=budget, confidence=confidence)
+                rows = [(sym, f"{budgets.get(sym, 0.0):.4f}") for sym in sym_order]
+                self._fill_table([("品种", ""), (f"CVaR 预算 (总{budget:.1%})", "")], rows)
+                self.status.setText(f"✅ 尾部风险预算 — {len(rets)} 品种，置信度 {confidence:.0%}")
+
+            elif tab == "summary":
+                arm = AdvancedRiskMetrics()
+                rows = []
+                for sym in sym_order:
+                    r = rets[sym]
+                    eq = (1 + r).cumprod()
+                    full = arm.full_summary(r, eq, confidence=confidence)
+                    rows.append((sym, full))
+                # 所有指标名取并集
+                all_keys: list[str] = []
+                seen = set()
+                for _, f in rows:
+                    for k in f:
+                        if k not in seen:
+                            all_keys.append(k)
+                            seen.add(k)
+                headers = [("品种", "")] + [(k, "") for k in all_keys]
+                cells = [
+                    (sym,) + tuple(
+                        (f"{full[k]:.4%}" if any(x in k for x in ["Vol", "VaR", "CVaR", "max_dd"]) and isinstance(full.get(k), float) else f"{full[k]:.4f}" if isinstance(full.get(k), float) else str(full.get(k)))
+                        if k in full else "-"
+                        for k in all_keys
+                    )
+                    for sym, full in rows
+                ]
+                self._fill_table(headers, cells)
+                self.status.setText(f"✅ 完整风险报告 — {len(rets)} 品种")
+
+        except Exception as e:
+            self.status.setText(f"⚠️ 计算失败: {e}")
+            self.adv_table.setRowCount(0)
+
+    def _fill_table(self, headers: list[tuple[str, str]], rows: list[tuple[Any, ...]]) -> None:
+        """headers: [(key, label), ...]  若 label="" 则显示 key；rows: 行数据（tuple 长度 = headers 长度）。"""
+        table = self.adv_table
+        table.clear()
+        table.setColumnCount(len(headers))
+        table.setHorizontalHeaderLabels([lbl if lbl else key for key, lbl in headers])
+        table.setRowCount(len(rows))
+        for ri, row in enumerate(rows):
+            for ci, val in enumerate(row):
+                item = QTableWidgetItem(str(val))
+                item.setTextAlignment(Qt.AlignmentFlag.AlignRight)
+                table.setItem(ri, ci, item)
+        table.resizeColumnsToContents()
 
     # ---------- 读写 ----------
     def reload(self) -> None:

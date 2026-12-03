@@ -457,6 +457,13 @@ def load_config(
         from src.account.session import apply_active_session
 
         apply_active_session(root, cfg, secrets)
+        # 启动时先把 YAML 账号注册表同步到 SQLite 投影（幂等 upsert），
+        # 避免首次空库或配置刚改过还没同步时就误报「账号表过期」。
+        from src.account.sqlite_migrate import sync_projection
+
+        projection_err = sync_projection(root)
+        if projection_err:
+            logger.debug("账号投影同步跳过：{}", projection_err)
         # 比对 SQLite 账号投影与 YAML 注册表：漂移只告警，不阻断启动。
         from src.account.trading_db import check_account_projection
 

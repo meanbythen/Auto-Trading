@@ -160,6 +160,18 @@ ENGINE_SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "bias_mode": "fixed",
         "bias_quantile": 0.90,
         "bias_quantile_window": 500,
+        # ADX 趋势强度过滤：ADX<adx_flat 判定为震荡，不开新仓；开关关=完全不看 ADX。
+        "use_adx_filter": False,
+        "adx_period": 14,
+        "adx_mode": "wilder",
+        "adx_flat": 20.0,
+        "adx_trend": 25.0,
+        "adx_threshold_mode": "fixed",
+        "adx_quantile_window": 500,
+        # EMA 缠绕度过滤：三根信号 EMA 距离 < ema_spread_atr_mult × ATR 时判定为震荡，不开新仓。
+        # 注意：和 sig_filter（信号排列）层级重叠，单独开几乎无额外效果，建议搭配 ADX 使用。
+        "use_ema_spread_filter": False,
+        "ema_spread_atr_mult": 0.5,
         "no_open_before_close_min": 30,
         "flatten_at_close": False,
     },

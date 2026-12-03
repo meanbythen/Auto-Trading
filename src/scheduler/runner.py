@@ -2886,6 +2886,10 @@ class TradingBot(
             pass
         logger.error(message)
 
+    # 非交易时段仍要定时刷新柜台权益：风控「当日盈亏」、算手数资金都靠它，
+    # 不能等下一个活跃时段才更新。节流：和 gateway.refresh() 共享 query_interval_sec。
+    _broker_heartbeat_gap_sec = 30.0
+
     def scan_once(self, force: bool = False) -> None:
         """
         执行一轮扫描（全部关注品种）。
@@ -2898,6 +2902,11 @@ class TradingBot(
         self._refresh_sessions()
 
         if not force and not self._scan_session_active():
+            # 非交易时段也要：(1) 心跳时间戳持续跳动，别让界面上的"心跳"卡死；
+            # (2) broker heartbeat 轻量刷新柜台权益快照和当日盈亏。
+            now_s = datetime.now().isoformat(timespec="seconds")
+            self.heartbeat_at = now_s
+            self._maybe_broker_heartbeat()
             # 同一段连续暂停只记一次，避免每分钟刷屏；重新进入交易时段后才再记。
             if not self._session_skip_active:
                 if self._multi_symbol_enabled():

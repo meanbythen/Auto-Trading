@@ -74,6 +74,25 @@ class ResearchTabMixin:
             text_color=T.TEXT,
         ).pack(anchor="w", pady=(6, 4))
 
+        # 表达式因子输入（可选追加）
+        ctk.CTkLabel(
+            box,
+            text="自定义因子（可选，每行一条）：标题 | 经济学逻辑 | 表达式",
+            font=T.FONT_SMALL,
+            text_color=T.TEXT_DIM,
+        ).pack(anchor="w", pady=(8, 2))
+        self.rs_expr_box = ctk.CTkTextbox(
+            box, height=90, font=T.FONT_MONO, fg_color=T.BG, text_color=T.TEXT, corner_radius=6, wrap="word"
+        )
+        self.rs_expr_box.pack(fill="x", padx=4, pady=(0, 4))
+        self.rs_expr_box.insert(
+            "1.0",
+            "# 示例：每行一条，格式「标题 | 经济学逻辑 | 表达式」\n"
+            "# RSI 偏离50 | RSI 偏离中性值 | rsi(close, 14) - 50\n"
+            "# 可用函数：rsi / bollinger_position / ts_rank / ts_corr / kdj ...\n"
+            "# 可用变量：open / high / low / close / volume / oi",
+        )
+
         self.rs_start_btn = ctk.CTkButton(
             left,
             text="开始因子挖掘",
@@ -629,6 +648,11 @@ class ResearchTabMixin:
                 diagnostics: dict[str, Any] = {}
                 if goal != "状态识别":
                     previous = load_pool(self.root_dir).get("items") or []
+                    from src.research.expressions import parse_expr_text
+                    try:
+                        extra_factors = parse_expr_text(self.rs_expr_box.get("1.0", "end-1c"))
+                    except Exception:  # noqa: BLE001 - 表达式解析失败不拖垮整次扫描
+                        extra_factors = None
                     items = scan_regularities(
                         bars_by_symbol,
                         require_cross_symbol=require_cross,
@@ -637,6 +661,7 @@ class ResearchTabMixin:
                         period=period,
                         record=True,
                         diagnostics=diagnostics,
+                        extra_factors=extra_factors,
                     )
                     # 只给倾向，不改开平仓。分段不稳的条不会拿来投票。
                     advice = advise_styles(items)

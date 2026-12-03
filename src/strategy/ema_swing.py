@@ -157,6 +157,32 @@ class EmaSwingStrategy(StrategyBase):
         # 倾角不够就平仓：出厂关，只拦新开仓。
         self.slope_exit = config_flag(box.get("slope_exit", False), default=False)
         self._slope_cache: dict[str, tuple[str, float]] = {}
+        # —— ADX 趋势强度过滤：震荡市 ADX<adx_flat 不开新仓 ——
+        # 和 slope_filter 同位置同模式；开关关掉时完全不看 ADX。
+        self.use_adx_filter = config_flag(box.get("use_adx_filter", False), default=False)
+        self.adx_period = _period(box.get("adx_period", 14), 14, 2, 60)
+        # ADX 口径：wilder=国际通用（TA-Lib 递推）；tdx=同花顺/通达信。
+        adx_mode_raw = str(box.get("adx_mode", "wilder") or "").strip().lower()
+        self.adx_mode = "tdx" if adx_mode_raw in {"tdx", "ths", "tonghuashun", "同花顺", "通达信"} else "wilder"
+        # ADX < adx_flat 判定为无趋势（震荡），不开新仓。
+        self.adx_flat = _non_negative_float(box.get("adx_flat", 20.0), 20.0)
+        # ADX < adx_trend 算偏弱：和 flat 同档拦截（简单版，不分强弱降仓）。
+        self.adx_trend = _non_negative_float(box.get("adx_trend", 25.0), 25.0)
+        # ADX 阈值口径：fixed=直接用；percentile=把 flat/trend 当分位。
+        adx_tm = str(box.get("adx_threshold_mode", "fixed") or "fixed").strip().lower()
+        self.adx_threshold_mode = adx_tm if adx_tm in {"fixed", "percentile"} else "fixed"
+        self.adx_quantile_window = _period(
+            box.get("adx_quantile_window", 500), 500, 30, 5000
+        )
+        # —— EMA 缠绕度过滤（ema_spread_filter）——
+        # 三根信号 EMA 挤得太近 = 排列本身就是噪声（震荡），不开新仓。
+        # 阈值：spread < ema_spread_atr_mult × ATR 时判定为缠绕。
+        self.use_ema_spread_filter = config_flag(
+            box.get("use_ema_spread_filter", False), default=False
+        )
+        self.ema_spread_atr_mult = _non_negative_float(
+            box.get("ema_spread_atr_mult", 0.5), 0.5
+        )
         # 尾盘空仓不开：填 0 等于关掉这一条。
         self.no_open_before_close_min = parse_close_guard_min(
             box.get("no_open_before_close_min", self.NO_OPEN_BEFORE_CLOSE_MIN),
@@ -188,15 +214,25 @@ class EmaSwingStrategy(StrategyBase):
         return self.use_slope_filter and (self.slope_min_deg > 0 or self.slope_min_t > 0)
 
     @property
+    def adx_gate_on(self) -> bool:
+        """ADX 过滤器是否真的生效。"""
+        return self.use_adx_filter and self.adx_flat > 0
+
+    @property
+    def spread_gate_on(self) -> bool:
+        """EMA 缠绕度过滤器是否真的生效。"""
+        return self.use_ema_spread_filter and self.ema_spread_atr_mult > 0
+
+    @property
     def required_bars(self) -> int:
-        """均线最长根数 + 几根缓冲，少了算不热；斜率门开着时还要留出倾角回看。"""
+        """均线最长根数 + 几根缓冲，少了算不热；斜率门/ADX 门开着时还要留出回看。"""
+        base = max(self.slow_ma, self.stop_ema, self.side_ema, self.sig_c)
+        extra = 2
         if self.slope_gate_on:
-            return (
-                max(self.slow_ma, self.stop_ema, self.side_ema, self.slope_ema, self.sig_c)
-                + max(2, self.slope_lookback)
-                + 2
-            )
-        return max(self.slow_ma, self.stop_ema, self.side_ema, self.sig_c) + 5
+            extra += max(2, self.slope_lookback)
+        if self.adx_gate_on:
+            extra += max(2, self.adx_period)
+        return base + extra + 3
 
     def bind_history(
         self,
@@ -328,6 +364,17 @@ class EmaSwingStrategy(StrategyBase):
         sd_v = ema_side.to_numpy(dtype=float, copy=False)
         sar_v = None if sar_s is None else sar_s.to_numpy(dtype=float, copy=False)
         bull_v = None if sar_bull_s is None else sar_bull_s.to_numpy(dtype=bool, copy=False)
+        # ADX 趋势过滤（只在开关开时预计算，节省 CPU）
+        adx_s_for_bind = None
+        if self.adx_gate_on:
+            from .market_state import adx_series
+
+            _adx_s, _, _ = adx_series(
+                high, low, close, period=self.adx_period, mode=self.adx_mode
+            )
+            adx_s_for_bind = (
+                None if _adx_s is None else _adx_s.to_numpy(dtype=float, copy=False)
+            )
 
         prep: list[dict[str, Any] | None] = [None] * n
         for i in range(self.required_bars - 1, n):
@@ -356,6 +403,17 @@ class EmaSwingStrategy(StrategyBase):
                 "slope_deg": None if slope_deg_v is None else float(slope_deg_v[i]),
                 "slope_limit": None if slope_thr_v is None else float(slope_thr_v[i]),
                 "slope_t": None if slope_t_v is None else float(slope_t_v[i]),
+                "adx_now": None
+                if adx_s_for_bind is None
+                else (None if math.isnan(adx_s_for_bind[i]) else float(adx_s_for_bind[i])),
+                # 三根信号 EMA 相对 ATR 的缠绕度：(max-min) / ATR。
+                # 缠在一起时这个值 < 0.5 左右（和 ema_spread_atr_mult 对比）。
+                "spread_atr": (
+                    (max(a_v[i], b_v[i], c_v[i]) - min(a_v[i], b_v[i], c_v[i]))
+                    / float(atr_v.iloc[i])
+                    if not math.isnan(a_v[i]) and not math.isnan(b_v[i]) and not math.isnan(c_v[i])
+                    else None
+                ),
             }
         self._hist_index = pd.DatetimeIndex(bars.index)
         self._hist_prep = prep
@@ -481,6 +539,11 @@ class EmaSwingStrategy(StrategyBase):
             slope_deg = prep.get("slope_deg")
             slope_limit = prep.get("slope_limit")
             slope_t = prep.get("slope_t")
+            # adx_now 只在 bind_history 预计算时由 _prep_at 一并算出；
+            # 没算或没开 ADX 过滤时 fallback 为 None，后面 749 行会检查 adx_now is not None。
+            adx_now = prep.get("adx_now")
+            # spread_atr 也是 bind_history 里预计算的，evaluate 末尾用。
+            spread_atr_now = prep.get("spread_atr")
         else:
             close_s = pd.to_numeric(bars["close"], errors="coerce")
             ema_a = ema_series(close_s, self.sig_a)
@@ -555,6 +618,52 @@ class EmaSwingStrategy(StrategyBase):
                         cache=self._slope_cache,
                         key=symbol,
                     )
+            adx_now: float | None = None
+            if self.adx_gate_on:
+                if "high" not in bars.columns or "low" not in bars.columns:
+                    return StrategyDecision(
+                        StrategyAction.HOLD, symbol, "K线没有高低价，算不出 ADX"
+                    )
+                from .market_state import adx_series
+
+                adx_s, _, _ = adx_series(
+                    bars["high"],
+                    bars["low"],
+                    bars["close"],
+                    period=self.adx_period,
+                    mode=self.adx_mode,
+                )
+                if adx_s is None or len(adx_s) == 0 or pd.isna(adx_s.iloc[-1]):
+                    return StrategyDecision(StrategyAction.HOLD, symbol, "ADX 还没算稳")
+                adx_now = float(adx_s.iloc[-1])
+                if self.adx_threshold_mode == "percentile":
+                    q_flat = min(0.95, max(0.01, float(self.adx_flat) / 100.0))
+                    roll = adx_s.rolling(
+                        self.adx_quantile_window, min_periods=max(30, self.adx_quantile_window // 2)
+                    )
+                    flat_q = roll.quantile(q_flat).iloc[-1]
+                    if not pd.isna(flat_q):
+                        self.adx_flat_abs = float(flat_q)
+                    else:
+                        self.adx_flat_abs = float(self.adx_flat)
+                else:
+                    self.adx_flat_abs = float(self.adx_flat)
+
+        # —— EMA 缠绕度：只在开关开时算，和 bind_history 分支的 spread_atr_now 变量同名 ——
+        if prep is not None:
+            # 预计算分支已经算过 spread_atr_now（第 546 行）
+            pass
+        else:
+            # 手动分支自己算：(max(ema_a,b,c) - min(ema_a,b,c)) / ATR
+            spread_atr_now: float | None = None
+            if self.spread_gate_on:
+                if atr_now is None or atr_now <= 0:
+                    spread_atr_now = None
+                else:
+                    a_now = float(ema_a.iloc[-1])
+                    b_now = float(ema_b.iloc[-1])
+                    c_now = float(ema_c.iloc[-1])
+                    spread_atr_now = (max(a_now, b_now, c_now) - min(a_now, b_now, c_now)) / atr_now
 
         def entry_stop(side: str) -> float:
             """固定价格止损：开仓时定死，之后不移动。ATR 或开仓 SAR。"""
@@ -694,6 +803,27 @@ class EmaSwingStrategy(StrategyBase):
             blocked, slope_msg = self._slope_blocks(side, slope_deg, slope_limit, slope_t)
             if blocked:
                 return StrategyDecision(StrategyAction.HOLD, symbol, slope_msg)
+        if self.adx_gate_on and adx_now is not None:
+            flat_v = getattr(self, "adx_flat_abs", self.adx_flat)
+            if adx_now < flat_v:
+                return StrategyDecision(
+                    StrategyAction.HOLD,
+                    symbol,
+                    (
+                        f"ADX={adx_now:.1f}<{flat_v:.1f}，市场无趋势（震荡），不开新仓"
+                    ),
+                )
+        if self.spread_gate_on and spread_atr_now is not None:
+            mult = self.ema_spread_atr_mult
+            if spread_atr_now < mult:
+                return StrategyDecision(
+                    StrategyAction.HOLD,
+                    symbol,
+                    (
+                        f"EMA 缠绕 spread={spread_atr_now:.2f}×ATR < {mult:.2f}×ATR，"
+                        f"三线挤在一起（振荡），不开新仓"
+                    ),
+                )
         return self._open(
             symbol, now, bar_id, close, side, entry_stop(side), va, vb, vc
         )
