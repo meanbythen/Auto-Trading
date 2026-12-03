@@ -4,6 +4,32 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 60.21.8 — 2026-12-04
+
+新增 VnPy 经典策略复刻：DualThrust + ATR-RSI。
+
+**背景**：VnPy 9 个示例策略对照审计发现 2 个实战有价值的经典策略在我们的 19 个引擎里完全缺失：
+- DualThrust（唐奇安不对称振幅突破，A.W. 琼斯发明）
+- AtrRsiStrategy（RSI 超买超卖反转 + ATR trailing）
+审计报告见 v60.21.7。
+
+**DualThrustStrategy** → `src/strategy/dual_thrust.py`
+- 核心：上轨 = 前高 + K_up × range，下轨 = 前低 - K_down × range（不对称系数）
+- 默认 K_up=0.5 / K_down=0.5，原版本常用 0.5/0.3（多严空松）
+- 前 reference_bars 根（默认 48，约一交易日的 15m K 线）算高低点 range
+- ATR trailing 止损（默认 ATR14 × 2.0）
+- market_filter: trend（不对称振幅突破跟 Donchian 家族同属趋势通道）
+
+**AtrRsiStrategy** → `src/strategy/atr_rsi.py`
+- 核心：RSI<oversold 后回升 >oversold+confirm 开多；RSI>overbought 后下落 <overbought-confirm 开空
+- RSI 默认 14 周期，阈值 20/80，反转确认 buffer 默认 2.0
+- ATR trailing 止损（默认 ATR14 × 2.0）
+- market_filter: range（RSI 反转天生怕趋势，默认开震荡闸门）
+
+**注册**：factory.py 里加了 import / REGISTRY / ENGINE_LABELS / ENGINE_MARKET_FILTER_MODES / params 默认值。
+**list_engines() 现在 21 个**，零重复（19 → 21）。
+**VnPy 9 策略覆盖度**：完整 2 + 近似 4 + 新增补了 2 个缺失 + TestStrategy（纯测试）不补。
+
 ## 60.21.7 — 2026-12-04
 
 修复策略引擎下拉列表 6 对重复名称（共 12 条变 6 条，19→19 独立策略）。

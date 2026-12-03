@@ -21,6 +21,7 @@ from .market_state import (
     MarketFilterMode,
     ensure_trend_filter_defaults,
 )
+from .atr_rsi import AtrRsiStrategy
 from .bollinger_break import BollingerBreakStrategy
 from .daily_body import DailyBodyStrategy
 from .kelly_break import KellyBreakStrategy
@@ -40,6 +41,7 @@ from .dual_donchian import DualDonchianStrategy
 from .dual_fractal import DualFractalStrategy
 from .swing_box import SwingBoxStrategy
 from .swing_trend import SwingTrendStrategy
+from .dual_thrust import DualThrustStrategy
 from .trend_follow import TrendFollowStrategy
 from .types import StrategyAction, StrategyDecision
 
@@ -202,6 +204,8 @@ ENGINE_LABELS: dict[str, str] = {
     "swing_box": "长线箱体突破",
     "dual_donchian": "双周期通道突破",
     "dual_fractal": "双周期回调分型",
+    "dual_thrust": "唐奇安不对称突破",
+    "atr_rsi": "RSI 反转 + ATR",
     "rule_dsl": "自定义规则（DSL）",
     "expr_rule": "表达式因子规则",
     "spread_rule": "价差均值回归",
@@ -253,7 +257,9 @@ ENGINE_MARKET_FILTER_MODES: dict[str, MarketFilterMode | None] = {
     "swing_trend": "trend",
     "swing_box": None,  # 箱子和 ADX 写在策略里
     "dual_donchian": None,  # ADX 写在大周期自己里
+    "dual_thrust": "trend",   # 不对称振幅突破跟 Donchian 家族同属趋势通道
     "dual_fractal": None,
+    "atr_rsi": "range",       # RSI 反转天生怕趋势，默认开震荡闸门
     "rule_dsl": None,  # 过滤条件写在用户规则文件里
     "expr_rule": None,  # 过滤条件写在表达式里（expr 本身就是择时/择方向）
     "spread_rule": None,  # 价差均值回归用 zscore 自己判 entry/exit
@@ -292,6 +298,10 @@ REGISTRY: dict[str, StrategyFactory] = {
     "swing_trend": SwingTrendStrategy,
     # 震荡箱子收盘突破后顺着拿趋势（信号/止损周期跟配置页）
     "swing_box": SwingBoxStrategy,
+    # DualThrust：唐奇安不对称振幅突破（VnPy 经典策略，上/下轨系数可不对称）
+    "dual_thrust": DualThrustStrategy,
+    # ATR-RSI：RSI 从超买超卖区反转回升 + ATR trailing（VnPy 经典反转策略）
+    "atr_rsi": AtrRsiStrategy,
     # 大周期通道+ADX 定方向，小周期唐奇安突破（周期可改）
     "dual_donchian": DualDonchianStrategy,
     # 大周期均线或通道定方向，小周期强分型+DIF 背离（周期可改）

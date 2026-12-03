@@ -313,6 +313,23 @@ ENGINE_SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "protect_pct": 100.0,
         "min_premium": 0.0,
     },
+    # DualThrust：唐奇安不对称振幅突破（VnPy 经典策略）
+    "dual_thrust": {
+        "k_up": 0.5,
+        "k_down": 0.5,
+        "reference_bars": 48,
+        "atr_period": 14,
+        "atr_mult": 2.0,
+    },
+    # ATR-RSI：RSI 超买超卖反转 + ATR trailing（VnPy 经典反转策略）
+    "atr_rsi": {
+        "rsi_period": 14,
+        "oversold": 20.0,
+        "overbought": 80.0,
+        "rsi_confirm": 2.0,
+        "atr_period": 14,
+        "atr_mult": 2.0,
+    },
 }
 
 
