@@ -4,6 +4,19 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 60.21.6 — 2026-12-04
+
+交易账号页「打开旧版界面」按钮改名 + 阅览模式启动。
+
+- 按钮名从"打开旧版界面管理账号/改密码/测试前置"改为"打开旧版界面"
+- 启动参数加 `--view-only`：旧版 UI 原生支持阅览模式，允许和新版 PySide6 GUI 并存（不再被 single_instance 锁挡住）
+- 旧版入口 `src/ui/__main__.py` 已有阅览模式开关（`--view-only` → `enable_view_only()` → 跳过单实例锁），改按钮行为即可利用
+
+**参数优化页与因子挖掘页现状说明**：
+- 侧边栏"策略研究"分组里已有「策略优化」（research_optimize → `ResearchOptimizePage` → `OptimizePanel`）和「因子挖掘」（research_factor → `FactorMiningPage`）两个独立页面
+- VnPy 对标升级新增的 ExprRule / SpreadRule / Ichimoku / Mass Index 嵌在已有页面：策略配置页引擎下拉、规则编辑器指标下拉、风控管理页 Tab「高级风险分析」
+- 升级报告里打 ✅ 的都是"嵌进已有页面"而非新建页面，打 ⏳ 的两个是独立页面但文件早已实现，只是之前没注意到侧边栏已注册
+
 ## 60.21.5 — 2026-12-03
 
 修复 v60.21.4 对标升级（VnPy v60.16.5→v60.21.4）引入的 ruff + mypy 警告，使 pre-commit hook 通过。

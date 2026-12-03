@@ -388,8 +388,9 @@ class CredentialsPage(QWidget):
         refresh.setObjectName("Ghost")
         refresh.clicked.connect(self.reload)
         row.addWidget(refresh)
-        legacy = QPushButton("打开旧版界面管理账号 / 改密码 / 测试前置")
+        legacy = QPushButton("打开旧版界面")
         legacy.setObjectName("Ghost")
+        legacy.setToolTip("阅览模式启动旧版 Tkinter 界面；只读，允许和新版并存")
         legacy.clicked.connect(self._open_legacy)
         row.addWidget(legacy)
         row.addStretch(1)
@@ -625,4 +626,4 @@ class CredentialsPage(QWidget):
     @staticmethod
     def _open_legacy() -> None:
         root = Path(__file__).resolve().parents[3]
-        QProcess.startDetached(sys.executable, ["-m", "src.ui"], str(root))
+        QProcess.startDetached(sys.executable, ["-m", "src.ui", "--view-only"], str(root))
