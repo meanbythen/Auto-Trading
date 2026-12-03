@@ -190,7 +190,7 @@ REMOVED_ENGINES: set[str] = set(_REMOVED_ENGINES)
 
 # 策略中文名（配置页 / 参数表 / 导出用）。别名不单列，统一走 ENGINE_ALIASES 换算。
 ENGINE_LABELS: dict[str, str] = {
-    "daily_body": "日内实体（主推）",
+    "daily_body": "日内实体",
     "trend_follow": "趋势跟随",
     "supertrend": "SuperTrend趋势",
     "dual_ma": "双均线趋势",
@@ -214,7 +214,7 @@ ENGINE_LABELS: dict[str, str] = {
 }
 
 # 选股交叉测试名单里的短名：同一策略不重复标「主推」。
-ENGINE_SHORT_LABELS: dict[str, str] = {**ENGINE_LABELS, "daily_body": "日内实体"}
+ENGINE_SHORT_LABELS: dict[str, str] = dict(ENGINE_LABELS)
 
 # 交叉测试可选内置策略的显示顺序。真正名单由 cross_engine_choices() 现算。
 CROSS_TEST_ENGINE_ORDER: list[str] = [
