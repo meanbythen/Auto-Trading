@@ -164,6 +164,35 @@ def delete_preset(root: Path | str, preset_id: str) -> str:
     return removed
 
 
+def rename_preset(root: Path | str, preset_id: str, name: str) -> str:
+    """改一份配置存档的名字；只改名字，存档内容和 id 不动。
+
+    名字为空或和另一份重名时拒绝，避免下拉框里两条分不清。
+    """
+    pid = str(preset_id or "").strip()
+    if not pid:
+        raise ValueError("请先选一份配置存档")
+    new_name = str(name or "").strip()
+    if not new_name:
+        raise ValueError("存档名称不能为空")
+    items = load_presets(root)
+    old_name = ""
+    for item in items:
+        if str(item.get("id") or "") == pid:
+            old_name = str(item.get("name") or pid)
+            break
+    if not old_name:
+        raise ValueError("找不到这份配置存档")
+    if new_name != old_name and any(str(item.get("name") or "") == new_name for item in items):
+        raise ValueError(f"已有一份同名存档：{new_name}")
+    for item in items:
+        if str(item.get("id") or "") == pid:
+            item["name"] = new_name
+    save_presets(root, items)
+    logger.info("已重命名配置存档 {} -> {}", old_name, new_name)
+    return new_name
+
+
 def apply_preset_to_config(current: dict[str, Any], saved: dict[str, Any]) -> dict[str, Any]:
     """
     用存档盖住当前配置里对应的页面内容。

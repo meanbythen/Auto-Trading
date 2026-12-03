@@ -3,6 +3,8 @@
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 from src.ui.config_presets import (
     add_preset,
     apply_preset_to_config,
@@ -10,6 +12,7 @@ from src.ui.config_presets import (
     delete_preset,
     get_preset,
     preset_name,
+    rename_preset,
     switch_summary,
 )
 
@@ -117,6 +120,33 @@ def test_apply_preset_restores_live_and_data_source() -> None:
     assert applied["data"]["keep"] == 1
     assert applied["live"]["multi_symbol"]["allow_live"] is True
     assert applied["live"]["multi_symbol"]["symbols"] == ["fu2701"]
+
+
+def test_rename_preset_keeps_content_and_rejects_duplicate(tmp_path: Path) -> None:
+    """改名只动名字：存档内容和 id 不变；重名、空名、找不到都拒绝。"""
+    first = add_preset(
+        tmp_path,
+        {"strategy": {"engine": "daily_body", "symbols": ["bu2612"]}, "dry_run": False},
+        datetime(2026, 10, 21, 13, 3, 52),
+        name="第一份",
+    )
+    add_preset(
+        tmp_path,
+        {"strategy": {"engine": "daily_body", "symbols": ["bu2612"]}, "dry_run": True},
+        datetime(2026, 10, 21, 13, 54, 33),
+        name="第二份",
+    )
+    assert rename_preset(tmp_path, first["id"], "改名后") == "改名后"
+    saved = get_preset(tmp_path, first["id"])
+    assert saved is not None and saved["name"] == "改名后"
+    assert saved["config"]["dry_run"] is False
+
+    with pytest.raises(ValueError):
+        rename_preset(tmp_path, first["id"], "第二份")
+    with pytest.raises(ValueError):
+        rename_preset(tmp_path, first["id"], "   ")
+    with pytest.raises(ValueError):
+        rename_preset(tmp_path, "missing-id", "随便")
 
 
 def test_delete_preset_removes_only_the_selected_one(tmp_path: Path) -> None:

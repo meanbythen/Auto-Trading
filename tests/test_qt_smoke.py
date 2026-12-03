@@ -1756,6 +1756,8 @@ def test_cross_page_keeps_old_page_tools(qapp, tmp_path, monkeypatch) -> None:
 
 def test_config_page_preset_apply_and_delete(qapp, tmp_path, monkeypatch) -> None:
     """配置页要有整页存档下拉、一键应用与删除；应用结果写回 context。"""
+    from PySide6.QtWidgets import QComboBox
+
     from src.qt_ui.context import AppContext
     from src.qt_ui.pages.config_page import ConfigPage
     from src.ui.config_presets import add_preset, load_presets
@@ -1765,9 +1767,24 @@ def test_config_page_preset_apply_and_delete(qapp, tmp_path, monkeypatch) -> Non
     saved_cfg["risk"]["capital"] = 234567
     add_preset(tmp_path, saved_cfg, name="冒烟存档")
     page = ConfigPage(ctx, None)
-    assert page.apply_preset_btn.text() == "一键应用选中的配置"
-    assert page.delete_preset_btn.text() == "删除选中的存档"
+    assert page.apply_preset_btn.text() == "一键应用"
+    assert page.delete_preset_btn.text() == "删除存档"
+    assert page.preset_combo.sizeAdjustPolicy() == QComboBox.SizeAdjustPolicy.AdjustToContents
+    assert page.preset_combo.minimumWidth() < 320
+    assert page.preset_combo.maximumWidth() <= 420
     assert page.preset_combo.currentText() == "冒烟存档"
+
+    # 双状态改名按钮：第一次进入编辑，第二次按输入内容保存。
+    assert page.rename_preset_btn.text() == "修改名称"
+    page.toggle_rename_preset()
+    assert page.rename_preset_btn.text() == "保存名称"
+    assert page.preset_combo.isEditable()
+    page.preset_combo.setCurrentText("冒烟存档-改名")
+    page.toggle_rename_preset()
+    assert page.rename_preset_btn.text() == "修改名称"
+    assert not page.preset_combo.isEditable()
+    assert page.preset_combo.currentText() == "冒烟存档-改名"
+    assert [item["name"] for item in load_presets(tmp_path)] == ["冒烟存档-改名"]
 
     written: list[dict] = []
     monkeypatch.setattr(ctx, "save", lambda cfg=None: written.append(copy.deepcopy(cfg)))
@@ -1779,6 +1796,46 @@ def test_config_page_preset_apply_and_delete(qapp, tmp_path, monkeypatch) -> Non
     page.delete_preset()
     assert load_presets(tmp_path) == []
     assert page.preset_combo.currentText() == "（还没有保存过配置）"
+
+
+def test_config_page_apply_keeps_selected_preset(qapp, tmp_path, monkeypatch) -> None:
+    """一键应用后：下拉停在选中的存档，实际配置和页面显示都换成那一份。
+
+    回归点：落盘后 sync_after_config_write 会再 reload 一次配置页，
+    旧逻辑会把下拉跳回第一条，看起来像「应用完变成了第一个」。
+    """
+    from datetime import datetime
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.config_page import ConfigPage
+    from src.ui.config_presets import add_preset
+
+    add_preset(
+        tmp_path,
+        {"risk": {"capital": 111111}},
+        datetime(2026, 11, 29, 10, 0, 0),
+        name="旧存档",
+    )
+    add_preset(
+        tmp_path,
+        {"risk": {"capital": 222222}},
+        datetime(2026, 11, 30, 10, 0, 0),
+        name="新存档",
+    )
+    ctx = AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG))
+    page = ConfigPage(ctx, None)
+    page.window = type("FakeWindow", (), {"_pages": {"config": page}})()
+    assert page.preset_combo.currentText() == "新存档"
+
+    monkeypatch.setattr("src.qt_ui.pages.config_page.confirm", lambda *a, **k: True)
+    monkeypatch.setattr("src.qt_ui.pages.config_page.info", lambda *a, **k: None)
+    page.preset_combo.setCurrentText("旧存档")
+    page.apply_preset()
+
+    assert page.preset_combo.currentText() == "旧存档"
+    assert ctx.cfg["risk"]["capital"] == 111111
+    assert page._combo_widgets["capital"].value() == 111111
+    assert "已一键应用配置：旧存档" in page.status.text()
 
 
 def test_backtest_panel_keeps_old_page_features(qapp, tmp_path) -> None:

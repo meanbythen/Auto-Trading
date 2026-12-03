@@ -117,6 +117,8 @@ class ConfigPage(QWidget):
         self.window = window
         self._combo_widgets: dict[str, QWidget] = {}
         self._preset_ids: dict[str, str] = {}
+        self._preset_renaming = False
+        self._renaming_id = ""
         self._dirty = False
         self._loading = False
         self._build_ui()
@@ -128,41 +130,50 @@ class ConfigPage(QWidget):
         root.setContentsMargins(22, 14, 22, 14)
         root.setSpacing(10)
 
-        bar = QHBoxLayout()
         self.status = QLabel("修改后点「保存配置」写回 config.yaml；切到其他页会自动保存")
         self.status.setObjectName("CardNote")
-        bar.addWidget(self.status, 1)
-        self.reset_btn = QPushButton("恢复出厂设置")
-        self.reset_btn.setObjectName("Danger")
-        self.reset_btn.clicked.connect(self.factory_reset)
-        bar.addWidget(self.reset_btn)
-        reload_btn = QPushButton("重新载入")
-        reload_btn.setObjectName("Ghost")
-        reload_btn.clicked.connect(self.reload)
-        bar.addWidget(reload_btn)
-        save_btn = QPushButton("保存配置")
-        save_btn.setObjectName("Primary")
-        save_btn.clicked.connect(lambda: self.save())
-        bar.addWidget(save_btn)
-        root.addLayout(bar)
+        root.addWidget(self.status)
 
-        preset_row = QHBoxLayout()
+        # 存档与六个按钮放在同一行：按钮紧跟输入框，剩余空间留在行尾；
+        # 存档框宽度按最长存档名自适应，长名字最多到 420 像素，不会把按钮挤到最右边。
+        controls = QHBoxLayout()
+        controls.setSpacing(8)
         preset_label = QLabel("配置存档")
         preset_label.setStyleSheet("color: #8A94A6;")
         preset_label.setMinimumWidth(60)
-        preset_row.addWidget(preset_label)
+        controls.addWidget(preset_label)
         self.preset_combo = QComboBox()
-        self.preset_combo.setMinimumWidth(320)
-        preset_row.addWidget(self.preset_combo, 1)
-        self.apply_preset_btn = QPushButton("一键应用选中的配置")
+        self.preset_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.preset_combo.setMinimumWidth(200)
+        self.preset_combo.setMaximumWidth(420)
+        controls.addWidget(self.preset_combo)
+        self.rename_preset_btn = QPushButton("修改名称")
+        self.rename_preset_btn.setObjectName("Ghost")
+        self.rename_preset_btn.setToolTip("点「修改名称」后可直接编辑存档名，再点「保存名称」写回")
+        self.rename_preset_btn.clicked.connect(self.toggle_rename_preset)
+        controls.addWidget(self.rename_preset_btn)
+        self.apply_preset_btn = QPushButton("一键应用")
         self.apply_preset_btn.setObjectName("Ghost")
         self.apply_preset_btn.clicked.connect(self.apply_preset)
-        preset_row.addWidget(self.apply_preset_btn)
-        self.delete_preset_btn = QPushButton("删除选中的存档")
+        controls.addWidget(self.apply_preset_btn)
+        self.delete_preset_btn = QPushButton("删除存档")
         self.delete_preset_btn.setObjectName("Ghost")
         self.delete_preset_btn.clicked.connect(self.delete_preset)
-        preset_row.addWidget(self.delete_preset_btn)
-        root.addLayout(preset_row)
+        controls.addWidget(self.delete_preset_btn)
+        self.reset_btn = QPushButton("恢复出厂设置")
+        self.reset_btn.setObjectName("Danger")
+        self.reset_btn.clicked.connect(self.factory_reset)
+        controls.addWidget(self.reset_btn)
+        reload_btn = QPushButton("重新载入")
+        reload_btn.setObjectName("Ghost")
+        reload_btn.clicked.connect(self.reload)
+        controls.addWidget(reload_btn)
+        save_btn = QPushButton("保存配置")
+        save_btn.setObjectName("Primary")
+        save_btn.clicked.connect(lambda: self.save())
+        controls.addWidget(save_btn)
+        controls.addStretch(1)
+        root.addLayout(controls)
 
         self.preset_note = QLabel("整页存档：策略、品种、开关和开仓设置一起留下，可一键换回。")
         self.preset_note.setObjectName("CardNote")
@@ -450,6 +461,9 @@ class ConfigPage(QWidget):
 
     # ---------- 数据 ----------
     def reload(self) -> None:
+        # 记下当前选中的存档：重新读配置后仍停在那一份，不要跳回第一条。
+        # 一键应用后「保存配置」再触发本页 reload 时，下拉也必须留在刚应用的那份。
+        keep_preset = self._preset_ids.get(self.preset_combo.currentText()) or None
         self.context.reload()
         self._dirty = False
         self.status.setText("修改后点「保存配置」写回 config.yaml；切到其他页会自动保存")
@@ -461,7 +475,7 @@ class ConfigPage(QWidget):
         finally:
             self._loading = False
         self._refresh_universe_summary()
-        self._refresh_presets()
+        self._refresh_presets(keep_preset)
 
     def _fill_combo(self, values: dict[str, Any]) -> None:
         source = self._combo_widgets["source"]
@@ -570,6 +584,8 @@ class ConfigPage(QWidget):
         """刷新存档下拉；select_id 有值时停在那一份。"""
         from src.ui.config_presets import load_presets
 
+        if self._preset_renaming:
+            self._set_rename_mode(False)
         items = load_presets(self.context.root_dir)
         self._preset_ids = {}
         labels: list[str] = []
@@ -595,6 +611,56 @@ class ConfigPage(QWidget):
         if chosen in labels:
             self.preset_combo.setCurrentText(chosen)
         self.preset_combo.blockSignals(False)
+        # 存档名变化后重新按内容计算宽度。
+        self.preset_combo.updateGeometry()
+
+    def toggle_rename_preset(self) -> None:
+        """同一个按钮两态：先「修改名称」进入编辑，再「保存名称」写回。"""
+        if not self._preset_renaming:
+            vid = self._preset_ids.get(self.preset_combo.currentText())
+            if not vid:
+                warn(self, "还没有存档", "请先点「保存配置」，再来修改名称。")
+                return
+            self._renaming_id = vid
+            self._set_rename_mode(True)
+            return
+        self._save_renamed_preset()
+
+    def _set_rename_mode(self, editing: bool) -> None:
+        self._preset_renaming = editing
+        self.rename_preset_btn.setText("保存名称" if editing else "修改名称")
+        self.preset_combo.setEditable(editing)
+        if editing:
+            self.preset_combo.setInsertPolicy(QComboBox.NoInsert)
+            line = self.preset_combo.lineEdit()
+            if line is not None:
+                line.setFocus()
+                line.selectAll()
+        else:
+            self._renaming_id = ""
+
+    def _save_renamed_preset(self) -> None:
+        from src.ui.config_presets import rename_preset
+
+        name = self.preset_combo.currentText().strip()
+        if not name:
+            warn(self, "名称不能为空", "请输入存档名称，或点其他按钮离开编辑状态。")
+            line = self.preset_combo.lineEdit()
+            if line is not None:
+                line.setFocus()
+                line.selectAll()
+            return
+        pid = self._renaming_id
+        try:
+            saved = rename_preset(self.context.root_dir, pid, name)
+        except ValueError as exc:
+            warn(self, "修改名称失败", str(exc))
+            return
+        self._set_rename_mode(False)
+        self._refresh_presets(pid)
+        self.status.setText(f"存档名称已改为：{saved}")
+        self.status.setStyleSheet("color: #30D158;")
+        self.context.emit_log(f"配置存档已改名: {saved}", CHANNEL_SYSTEM)
 
     def apply_preset(self) -> None:
         """把选中的整页存档写回配置页和 config.yaml；常驻正在跑时不应用。"""
