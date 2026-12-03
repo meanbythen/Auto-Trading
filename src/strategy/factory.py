@@ -616,8 +616,12 @@ def cross_engine_choices() -> list[tuple[str, str]]:
 
 
 def list_engines() -> list[str]:
-    """返回可供配置的主引擎名（不含纯别名重复时仍全部列出，便于对照）。"""
-    return sorted(REGISTRY.keys())
+    """返回可供配置的主引擎名（只含正式名，不含别名）。
+
+    界面下拉、交叉测试、报错提示统一用这一份；别名只在 normalize_engine /
+    ENGINE_ALIASES 里做兼容换算，不直接暴露给用户。
+    """
+    return list(PRIMARY_ENGINES)
 
 
 class _BlockedStrategy(StrategyBase):

@@ -4,6 +4,18 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 60.21.7 — 2026-12-04
+
+修复策略引擎下拉列表 6 对重复名称（共 12 条变 6 条，19→19 独立策略）。
+
+**根因**：`list_engines()` 返回 `sorted(REGISTRY.keys())`（25 个 key，包括 `st/ma_cross/boll/macd_swing/parabolic_sar/cta` 等 6 个别名），而 `engine_label()` 通过 `ENGINE_ALIASES` 把别名翻译成正式名的中文名，导致每对别名+正式名在下拉里显示相同中文名。
+
+**修复**：`list_engines()` 改为返回 `PRIMARY_ENGINES`（已经排除别名的 19 个正式名）。别名仍在 `normalize_engine / ENGINE_ALIASES` 里兼容旧配置写法，不影响运行。
+
+**修复后 19 个独立策略**（零重复）：日内实体(主推)/趋势跟随/SuperTrend趋势/双均线趋势/均线波段/布林带突破/以损定开/凯利突破/SAR波段趋势/多因子CTA(加权打分)/长线趋势加减仓/长线箱体突破/双周期通道突破/双周期回调分型/自定义规则(DSL)/表达式因子规则/价差均值回归/末日期权买方/期权黑天鹅对冲
+
+**不是** VnPy 引进了不同策略——重复的 6 对全是同一策略类的两个代码名：`boll` 和 `bollinger` 都是 `BollingerBreakStrategy`，`st` 和 `supertrend` 都是 `SuperTrendStrategy`，以此类推。
+
 ## 60.21.6 — 2026-12-04
 
 交易账号页「打开旧版界面」按钮改名 + 阅览模式启动。
