@@ -24,25 +24,25 @@ from .market_state import (
 from .atr_rsi import AtrRsiStrategy
 from .bollinger_break import BollingerBreakStrategy
 from .daily_body import DailyBodyStrategy
+from .keltner import KeltnerStrategy
 from .kelly_break import KellyBreakStrategy
 from .liq_stop import LiquidityStopStrategy
 from .dual_ma import DualMaStrategy
 from .ema_swing import EmaSwingStrategy
 from .expr_rule import ExprRuleStrategy
 from .multi_factor import MultiFactorStrategy
+from .multi_tf import MultiTimeframeStrategy
+from .multi_vote import MultiVoteStrategy
 from .spread_rule import SpreadRuleStrategy
 from .option_hedge import OptionHedgeStrategy
 from .option_long import OptionLongStrategy
 from .params import DEFAULT_ENGINE, ENGINE_SECTION_DEFAULTS, StrategyParams
 from .rule_dsl import RuleConfigError, RuleStrategy, rule_engine_stem
 from .sar_trend import SarTrendStrategy
-from .supertrend import SuperTrendStrategy
-from .dual_donchian import DualDonchianStrategy
+from .turtle import TurtleStrategy
 from .dual_fractal import DualFractalStrategy
-from .swing_box import SwingBoxStrategy
-from .swing_trend import SwingTrendStrategy
 from .dual_thrust import DualThrustStrategy
-from .trend_follow import TrendFollowStrategy
+from .swing_box import SwingBoxStrategy
 from .types import StrategyAction, StrategyDecision
 
 # 已打印过「策略引擎已加载」的引擎组合；回测/优化反复建实例时不再重复写 INFO。
@@ -168,7 +168,13 @@ _EXTRA_OBSOLETE_SECTIONS = {"rotation_scan"}
 _OBSOLETE_STRATEGY_SECTIONS = set(_REMOVED_ENGINES) | _EXTRA_OBSOLETE_SECTIONS
 
 _ENGINE_ALIASES = {
-    "st": "supertrend",
+    # 旧引擎名 → VnPy 复刻新名（60.21.10 起）
+    "trend_follow": "turtle",        # 旧 TrendFollow → VnPy Turtle
+    "supertrend": "keltner",         # 旧 SuperTrend → VnPy KingKeltner
+    "swing_trend": "multi_tf",       # 旧 SwingTrend → VnPy MultiTimeframe
+    "dual_donchian": "multi_tf",     # 旧 DualDonchian 也合并进 multi_tf
+    # 原有别名（保持不变）
+    "st": "keltner",                 # 原来 st→supertrend，现在跟进指向 keltner
     "ma_cross": "dual_ma",
     "boll": "bollinger",
     "bollinger_break": "bollinger",
@@ -191,8 +197,11 @@ REMOVED_ENGINES: set[str] = set(_REMOVED_ENGINES)
 # 策略中文名（配置页 / 参数表 / 导出用）。别名不单列，统一走 ENGINE_ALIASES 换算。
 ENGINE_LABELS: dict[str, str] = {
     "daily_body": "日内实体",
-    "trend_follow": "趋势跟随",
-    "supertrend": "SuperTrend趋势",
+    # VnPy 复刻新引擎（60.21.10）：旧名 trend_follow → turtle, supertrend → keltner 等见 ENGINE_ALIASES
+    "keltner": "Keltner通道",
+    "turtle": "海龟策略",
+    "multi_tf": "多时间框架",
+    "multi_vote": "多因子投票",
     "dual_ma": "双均线趋势",
     "ema_swing": "均线波段",
     "bollinger": "布林带突破",
@@ -200,12 +209,10 @@ ENGINE_LABELS: dict[str, str] = {
     "kelly_break": "凯利突破",
     "sar_trend": "SAR波段趋势",
     "multi_factor": "多因子CTA（加权打分）",
-    "swing_trend": "长线趋势加减仓",
     "swing_box": "长线箱体突破",
-    "dual_donchian": "双周期通道突破",
-    "dual_fractal": "双周期回调分型",
     "dual_thrust": "唐奇安不对称突破",
     "atr_rsi": "RSI 反转 + ATR",
+    "dual_fractal": "双周期回调分型",
     "rule_dsl": "自定义规则（DSL）",
     "expr_rule": "表达式因子规则",
     "spread_rule": "价差均值回归",
@@ -219,16 +226,18 @@ ENGINE_SHORT_LABELS: dict[str, str] = dict(ENGINE_LABELS)
 # 交叉测试可选内置策略的显示顺序。真正名单由 cross_engine_choices() 现算。
 CROSS_TEST_ENGINE_ORDER: list[str] = [
     "daily_body",
-    "trend_follow",
-    "supertrend",
+    "keltner",
+    "turtle",
+    "multi_tf",
+    "multi_vote",
     "dual_ma",
     "ema_swing",
     "bollinger",
     "sar_trend",
     "multi_factor",
-    "swing_trend",
     "swing_box",
-    "dual_donchian",
+    "dual_thrust",
+    "atr_rsi",
     "dual_fractal",
 ]
 
@@ -239,31 +248,36 @@ CROSS_TEST_SKIP_ENGINES: frozenset[str] = frozenset({"liq_stop", "kelly_break"})
 # 和引擎名、中文名放在同一处，新增策略只改这个文件。
 ENGINE_MARKET_FILTER_MODES: dict[str, MarketFilterMode | None] = {
     "daily_body": "range",
-    "trend_follow": "trend",
-    "supertrend": "trend",
-    "st": "trend",          # 别名
+    # VnPy 复刻新引擎（60.21.10）
+    "keltner": None,        # Keltner 原版不接任何行情过滤
+    "turtle": None,         # Turtle 原版不接任何行情过滤
+    "multi_tf": None,       # MultiTimeframe 原版无 market_filter
+    "multi_vote": None,     # MultiSignal 原版无 market_filter
+    "trend_follow": None,   # 别名 → turtle
+    "supertrend": None,     # 别名 → keltner
+    "swing_trend": None,    # 别名 → multi_tf
+    "dual_donchian": None,  # 别名 → multi_tf
+    "st": None,             # 别名 → keltner
     "dual_ma": "trend",
     "ma_cross": "trend",    # 别名
-    "ema_swing": None,  # 方向 + 信号排列 + SAR 红绿点 + 乖离率，不接公共 ADX 过滤
+    "ema_swing": None,
     "macd_swing": None,
     "bollinger": "trend",
     "boll": "trend",        # 别名
-    "liq_stop": None,  # ADX/DI 过滤写在策略自己里，不接公共趋势过滤
-    "kelly_break": None,  # 波动率阈值写在策略自己里，不接公共趋势过滤
+    "liq_stop": None,
+    "kelly_break": None,
     "sar_trend": "trend",
     "parabolic_sar": "trend",  # 别名
     "multi_factor": "trend",
     "cta": "trend",         # 别名
-    "swing_trend": "trend",
-    "swing_box": None,  # 箱子和 ADX 写在策略里
-    "dual_donchian": None,  # ADX 写在大周期自己里
-    "dual_thrust": "trend",   # 不对称振幅突破跟 Donchian 家族同属趋势通道
+    "swing_box": None,
+    "dual_thrust": "trend",
     "dual_fractal": None,
-    "atr_rsi": "range",       # RSI 反转天生怕趋势，默认开震荡闸门
-    "rule_dsl": None,  # 过滤条件写在用户规则文件里
-    "expr_rule": None,  # 过滤条件写在表达式里（expr 本身就是择时/择方向）
-    "spread_rule": None,  # 价差均值回归用 zscore 自己判 entry/exit
-    "option_long": None,  # 期权买方只做权利金突破，不接期货趋势过滤
+    "atr_rsi": "range",
+    "rule_dsl": None,
+    "expr_rule": None,
+    "spread_rule": None,
+    "option_long": None,
     "option_hedge": None,
 }
 
@@ -272,47 +286,41 @@ ENGINE_MARKET_FILTER_MODES: dict[str, MarketFilterMode | None] = {
 REGISTRY: dict[str, StrategyFactory] = {
     # 主推：开盘箱体收盘突破 + 极值/ATR 止损
     "daily_body": DailyBodyStrategy,
-    # 经典结构趋势
-    "trend_follow": TrendFollowStrategy,
-    "supertrend": SuperTrendStrategy,
-    "st": SuperTrendStrategy,
+    # ── VnPy 复刻新引擎（60.21.10）──
+    # KingKeltner：Keltner 通道突破 + 固定百分比 trailing
+    "keltner": KeltnerStrategy,
+    # Turtle：Donchian 20/10 通道突破 + ATR 2× 固定入场止损
+    "turtle": TurtleStrategy,
+    # MultiTimeframe：大周期 SMA5/20 定方向 + 小周期 RSI 阈值入场
+    "multi_tf": MultiTimeframeStrategy,
+    # MultiSignal：RSI+CCI+SMA 三指标直接求和
+    "multi_vote": MultiVoteStrategy,
+    # 旧名别名（60.21.10 起指向 VnPy 复刻新引擎）
+    "trend_follow": TurtleStrategy,   # 旧 TrendFollow → VnPy Turtle
+    "supertrend": KeltnerStrategy,    # 旧 SuperTrend → VnPy KingKeltner
+    "swing_trend": MultiTimeframeStrategy,   # 旧 SwingTrend → VnPy MultiTimeframe
+    "dual_donchian": MultiTimeframeStrategy, # 旧 DualDonchian 也合并进 multi_tf
+    "st": KeltnerStrategy,            # 原来 st→supertrend，现在跟进
+    # ── 原有引擎（保持不变）──
     "dual_ma": DualMaStrategy,
     "ma_cross": DualMaStrategy,
-    # 均线波段：界面名「均线波段」。macd_swing 是旧配置别名，不是已删的 macd。
     "ema_swing": EmaSwingStrategy,
     "macd_swing": EmaSwingStrategy,
-    # 布林带趋势突破（不做轨道反转）
     "bollinger": BollingerBreakStrategy,
     "boll": BollingerBreakStrategy,
-    # 以损定开：公共止损区被击穿并回流后再顺势进场
     "liq_stop": LiquidityStopStrategy,
-    # 凯利突破：极简高低点突破 + ATR 止损 + 固定盈亏比止盈
     "kelly_break": KellyBreakStrategy,
-    # SAR 抛物转向波段（MA20 过滤，SAR 当移动止损）
     "sar_trend": SarTrendStrategy,
     "parabolic_sar": SarTrendStrategy,
-    # 多因子 CTA 加权打分
     "multi_factor": MultiFactorStrategy,
     "cta": MultiFactorStrategy,
-    # 大周期定方向 + 信号周期回调，支持有限次加仓与伸展减仓
-    "swing_trend": SwingTrendStrategy,
-    # 震荡箱子收盘突破后顺着拿趋势（信号/止损周期跟配置页）
     "swing_box": SwingBoxStrategy,
-    # DualThrust：唐奇安不对称振幅突破（VnPy 经典策略，上/下轨系数可不对称）
     "dual_thrust": DualThrustStrategy,
-    # ATR-RSI：RSI 从超买超卖区反转回升 + ATR trailing（VnPy 经典反转策略）
     "atr_rsi": AtrRsiStrategy,
-    # 大周期通道+ADX 定方向，小周期唐奇安突破（周期可改）
-    "dual_donchian": DualDonchianStrategy,
-    # 大周期均线或通道定方向，小周期强分型+DIF 背离（周期可改）
     "dual_fractal": DualFractalStrategy,
-    # 用户自己写的指标条件组合（rules/*.yaml），不写代码就能加策略
     "rule_dsl": RuleStrategy,
-    # 因子表达式直接驱动：scan.py 过门的表达式 → 开平仓规则
     "expr_rule": ExprRuleStrategy,
-    # 价差均值回归：SpreadEngine 算 spread/zscore/statarb 信号
     "spread_rule": SpreadRuleStrategy,
-    # 期权买方：末日期权投机 / 期货黑天鹅保护
     "option_long": OptionLongStrategy,
     "option_hedge": OptionHedgeStrategy,
 }

@@ -4,6 +4,57 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 60.21.10 — 2026-12-04
+
+VnPy 原版 4 策略严格复刻落地。4 个近似策略替换成 VnPy 原版逻辑，代码全新重写。
+
+### 替换关系
+
+| 旧引擎名 | VnPy 原版 | 新引擎名 | 中文名 |
+|----------|----------|---------|--------|
+| supertrend → | KingKeltnerStrategy | **keltner** | Keltner通道 |
+| trend_follow → | TurtleSignalStrategy | **turtle** | 海龟策略 |
+| swing_trend + dual_donchian → | MultiTimeframeStrategy | **multi_tf** | 多时间框架 |
+| （新增，跟 multi_factor 并行） | MultiSignalStrategy | **multi_vote** | 多因子投票 |
+
+### 复刻精度说明（严格对齐 VnPy 原版逻辑，framework 执行机制适配）
+
+**KeltnerStrategy**（`src/strategy/keltner.py`）
+- 通道：SMA(kk_length=11) ± kk_dev(1.6) × ATR(kk_length=11)，SMA 不是 EMA（原版用 SMA）
+- 入场：收盘突破上轨开多/跌破下轨开空（原版 OCO 同时挂两边 stop，我们逐根检查）
+- 止损：固定百分比 trailing，trailing_percent=0.8%，多单 = intra_trade_high × (1 - 0.008)，空单对称
+- 原版**无 ATR trailing**（这是最关键的跟旧 supertrend 的区别）
+
+**TurtleStrategy**（`src/strategy/turtle.py`）
+- 入场：Donchian(entry_window=20) 上轨突破开多，下轨突破开空
+- 出场：max(入场ATR止损, Donchian(exit_window=10)低点) 更严的一侧
+- 止损：成交价 ± 2 × ATR(atr_window=20)（on_trade 时设）
+- 四层加仓（原版 send_buy_orders）：我们 framework PositionState 只跟踪单仓位，**只复刻第一层**
+
+**MultiTimeframeStrategy**（`src/strategy/multi_tf.py`）
+- 大周期（trail_timeframe 默认 15min）定方向：SMA(fast=5) vs SMA(slow=20)，fast>slow → ma_trend=+1
+- 小周期（timeframe 默认 5min）入场：ma_trend>0 且 RSI(rsi_window=14) ≥ 70 开多；ma_trend<0 且 RSI ≤ 30 开空
+- 出场：方向反转 OR RSI < 50（多）或 RSI > 50（空）
+- **原版完全没有止损**，跟旧 swing_trend/dual_donchian 的 ATR trailing 体系不同
+
+**MultiVoteStrategy**（`src/strategy/multi_vote.py`，跟 multi_factor 并行不冲突）
+- 三独立信号：RsiSignal（RSI14，±20阈值）、CciSignal（CCI30，±10阈值）、MaSignal（SMA5/SMA20）
+- 合成：直接算术求和 target_pos = rsi + cci + ma，范围 -3 到 +3
+- 入场：target_pos > 0 → 开多；< 0 → 开空
+- 出场：target_pos 反向或归零
+- **原版没有止损**
+
+### 向后兼容
+
+旧引擎名全部通过 ENGINE_ALIASES 保留解析：
+- supertrend / st → keltner
+- trend_follow → turtle
+- swing_trend / dual_donchian → multi_tf
+- 其他别名（ma_cross→dual_ma, boll→bollinger 等）保持不变
+
+PRIMARY_ENGINES 21 个（不含别名），下拉列表全部显示新中文名。
+所有旧引擎文件（supertrend.py, trend_follow.py, swing_trend.py, dual_donchian.py）保留作为参考，不再被 factory.py import。
+
 ## 60.21.9 — 2026-12-04
 
 去掉日内实体策略中文名里的「（主推）」后缀。`ENGINE_SHORT_LABELS` 原本对 daily_body 有单独覆盖行，现在跟 ENGINE_LABELS 一致，那行覆盖变成冗余一并清理。
