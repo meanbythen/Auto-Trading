@@ -89,6 +89,29 @@ class RunPage(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
+        # ── 只读预览模式横幅（60.22.11）──────────────────────────
+        try:
+            from src.utils.view_only import enabled as view_only_enabled
+        except Exception:  # noqa: BLE001
+            view_only_enabled = lambda: False
+        if view_only_enabled():
+            banner = QFrame()
+            banner.setObjectName("ViewOnlyBanner")
+            banner.setStyleSheet(
+                "QFrame { background: #FFB020; border-bottom: 2px solid #FF8800; }"
+                "QLabel { color: #2A1800; font-weight: 600; padding: 8px 22px; }"
+            )
+            banner_layout = QHBoxLayout(banner)
+            banner_layout.setContentsMargins(0, 0, 0, 0)
+            banner_label = QLabel(
+                "⚠ 当前是【只读预览模式】—— 启动常驻已禁用，"
+                "不会连接柜台、不会下单。需要实盘/仿真运行时请关闭当前窗口，"
+                "去掉启动参数 --view-only 后重新打开。"
+            )
+            banner_label.setWordWrap(True)
+            banner_layout.addWidget(banner_label, 1)
+            outer.addWidget(banner)
+
         content = QWidget()
         # 6 列：首行三张卡各占 2 列；下方左列（状态卡 + 运行提示）占 2 列，
         # 运行日志占右侧 4 列并填满剩下的高度。列宽用 6 列切分是为了让左列
@@ -133,6 +156,18 @@ class RunPage(QWidget):
         row.setSpacing(8)
         self.toggle_btn = QPushButton("启动常驻")
         self.toggle_btn.setObjectName("Primary")
+
+        # ── 只读预览模式：启动按钮禁用（60.22.11）──────────────────
+        try:
+            from src.utils.view_only import enabled as view_only_enabled
+        except Exception:  # noqa: BLE001
+            view_only_enabled = lambda: False
+        if view_only_enabled():
+            self.toggle_btn.setEnabled(False)
+            self.toggle_btn.setToolTip(
+                "当前是只读预览模式（--view-only），启动常驻已禁用。"
+                "去掉启动参数 --view-only 后重新打开即可启动。"
+            )
         self.toggle_btn.clicked.connect(self._on_toggle)
         row.addWidget(self.toggle_btn)
 

@@ -8,16 +8,19 @@ from src.data.periods import PERIOD_MENU, canonical_period, period_label
 
 
 def engine_choices() -> list[tuple[str, str]]:
-    """返回 [(中文名, 引擎代码)]；规则策略目录缺失时只用内置引擎。"""
-    try:
-        from src.ui.app_common import register_rule_engines
+    """返回 [(中文名, 引擎代码)]；内置 + 插件 + 自定义规则统一一条数据源。
 
+    和旧 Tk UI（配置页/回测 tab/优化 tab）、交叉测试页共用同一套 `app_common`
+    注册表：`register_rule_engines()` 负责把 `config/rules/*.yaml` 和插件策略
+    追加进 `ENGINE_CHOICES` / `ENGINE_LABELS`，所有界面只从这里取，不再各写一份。
+    """
+    from src.ui.app_common import ENGINE_CHOICES, ENGINE_LABELS, register_rule_engines
+
+    try:
         register_rule_engines()
     except Exception:  # noqa: BLE001 - 规则目录缺失不影响内置策略
         pass
-    from src.strategy.factory import engine_label, list_engines
-
-    return [(engine_label(code), code) for code in list_engines()]
+    return [(ENGINE_LABELS.get(code, code), code) for code in ENGINE_CHOICES]
 
 
 def period_combo(code: str) -> QComboBox:

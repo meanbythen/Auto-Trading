@@ -358,7 +358,12 @@ def test_sanitize_fills_cta_filter() -> None:
     assert filt["use_adx"] is True
     assert filt["atr_low_pct"] == 0.2
     assert filt["weak_score"] == 0.75
-    assert "multi_vote" not in cfg["strategy"]
+    # multi_vote / turtle / keltner / multi_tf 是 VnPy 复刻新正式引擎（60.21.10+），
+    # sanitize 遍历 ENGINE_SECTION_DEFAULTS 时会补它们的默认 section。
+    assert "multi_vote" in cfg["strategy"]
+    assert "turtle" in cfg["strategy"]
+    assert "keltner" in cfg["strategy"]
+    assert "multi_tf" in cfg["strategy"]
 
 
 def test_daily_bias_uses_ema_and_can_flip_short_after_a_crash() -> None:

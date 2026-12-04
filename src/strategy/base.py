@@ -173,17 +173,24 @@ class StrategyBase:
         return stop
 
     # ── Phase 4：生命周期钩子（默认空实现，子类覆盖） ─────────
+    # 防重：多次调用只执行一次（Runner 重启、多腿路由共享实例都可能导致重复调用）。
 
     def on_init(self) -> None:
         """策略加载时调用一次。可在此预热指标、加载外部数据等。"""
+        if getattr(self, "_initialized", False):
+            return  # 已初始化过，不重复执行
         self._initialized = True
 
     def on_start(self) -> None:
         """runner 启动时调用。可在此注册事件订阅、启动后台线程等。"""
+        if getattr(self, "_started", False):
+            return  # 已启动过，不重复执行
         self._started = True
 
     def on_stop(self) -> None:
         """runner 停止时调用。可在此清理资源、注销事件订阅等。"""
+        if not getattr(self, "_started", False):
+            return  # 已停止或从未启动，不重复执行
         self._started = False
 
     # ── Phase 4：事件钩子（默认空实现，子类覆盖） ─────────────
@@ -240,3 +247,23 @@ class StrategyBase:
                 except Exception:  # noqa: BLE001
                     pass
         return applied
+
+
+def param_names_for_strategy(cls: type, section: str = "") -> list[str]:
+    """L1 参数反射的统一入口：拿到某个引擎的可编辑参数名列表。
+
+    规则：
+    1. 如果策略子类覆盖了 cls.parameters（非空列表）→ 用它（vn.py 风格反射）
+    2. 否则从 ENGINE_SECTION_DEFAULTS[section] 自动生成（保持旧路径）
+
+    调用方：ParamForm（渲染控制）、factory（参数注入范围）。
+    不需要引入新依赖，完全向后兼容。
+    """
+    if cls and getattr(cls, "parameters", None):
+        return list(cls.parameters)
+    if section:
+        from src.strategy.params import ENGINE_SECTION_DEFAULTS
+
+        defaults = ENGINE_SECTION_DEFAULTS.get(section) or {}
+        return [k for k, v in defaults.items() if not isinstance(v, dict)]
+    return []

@@ -24,6 +24,7 @@ from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
+import talib as _talib
 
 from src.data.periods import unique_ohlc_columns
 
@@ -345,31 +346,26 @@ def adx_series(
     """
     ADX，返回 (ADX, +DI, -DI)。
 
-    mode="wilder"（默认）：TA-Lib 口径，TR/+DM/-DM 和 DX 都做 Wilder 递推平滑。
+    mode="wilder"（默认）：TA-Lib 口径，直接调 talib.ADX / PLUS_DI / MINUS_DI，
+    TR/+DM/-DM 和 DX 都做 Wilder 递推平滑（warm-up 攒前 period 根 SMA 初始化）。
     mode="tdx"：通达信/同花顺口径，TR/+DM/-DM 用 N 根滚动求和，ADX 用 MA(DX, N)。
     两种都是常见写法，数值差别很大：同花顺看盘用的是后者，别拿它的数对前者的阈值。
     """
     high_f = price_1d(high)
     low_f = price_1d(low)
     close_f = price_1d(close)
-    prev_close = close_f.shift(1)
-    up_move = np.asarray(high_f.diff(), dtype=float).reshape(-1)
-    down_move = np.asarray(-low_f.diff(), dtype=float).reshape(-1)
-    if up_move.size != down_move.size:
-        n = min(up_move.size, down_move.size)
-        up_move = up_move[-n:]
-        down_move = down_move[-n:]
-        high_f = high_f.iloc[-n:]
-
-    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
-    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
-    tr = pd.concat(
-        [(high_f - low_f), (high_f - prev_close).abs(), (low_f - prev_close).abs()],
-        axis=1,
-    ).max(axis=1)
-
     n = max(2, int(period))
+
     if str(mode or "").strip().lower() in ("tdx", "ths", "tonghuashun", "同花顺", "通达信"):
+        prev_close = close_f.shift(1)
+        up_move = np.asarray(high_f.diff(), dtype=float).reshape(-1)
+        down_move = np.asarray(-low_f.diff(), dtype=float).reshape(-1)
+        plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
+        minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+        tr = pd.concat(
+            [(high_f - low_f), (high_f - prev_close).abs(), (low_f - prev_close).abs()],
+            axis=1,
+        ).max(axis=1)
         plus_s = pd.Series(plus_dm, index=high_f.index).rolling(n).sum()
         minus_s = pd.Series(minus_dm, index=high_f.index).rolling(n).sum()
         tr_s = tr.rolling(n).sum()
@@ -384,21 +380,18 @@ def adx_series(
         adx = dx.rolling(n).mean()
         return adx, plus_di, minus_di
 
-    alpha = 1.0 / n
-    tr_smooth = tr.ewm(alpha=alpha, adjust=False, min_periods=n).mean()
-    plus_smooth = pd.Series(plus_dm, index=high_f.index).ewm(
-        alpha=alpha, adjust=False, min_periods=n
-    ).mean()
-    minus_smooth = pd.Series(minus_dm, index=high_f.index).ewm(
-        alpha=alpha, adjust=False, min_periods=n
-    ).mean()
-
-    plus_di = (100.0 * plus_smooth / tr_smooth).replace([np.inf, -np.inf], np.nan).fillna(0.0)
-    minus_di = (100.0 * minus_smooth / tr_smooth).replace([np.inf, -np.inf], np.nan).fillna(0.0)
-    total = plus_di + minus_di
-    dx = (100.0 * (plus_di - minus_di).abs() / total).where(total > 0, 0.0)
-    adx = dx.ewm(alpha=alpha, adjust=False, min_periods=n).mean()
-    return adx, plus_di, minus_di
+    # Wilder 口径：直接走 TA-Lib，和 indicators/trend.py::adx 零差
+    h_arr = high_f.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    l_arr = low_f.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    c_arr = close_f.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    adx_arr = _talib.ADX(h_arr, l_arr, c_arr, timeperiod=n)
+    pdi_arr = _talib.PLUS_DI(h_arr, l_arr, c_arr, timeperiod=n)
+    mdi_arr = _talib.MINUS_DI(h_arr, l_arr, c_arr, timeperiod=n)
+    return (
+        pd.Series(adx_arr, index=close_f.index, name="adx"),
+        pd.Series(pdi_arr, index=close_f.index, name="plus_di"),
+        pd.Series(mdi_arr, index=close_f.index, name="minus_di"),
+    )
 
 
 def atr_percent_rank(atr: pd.Series, lookback: int = 60) -> float:
@@ -541,10 +534,8 @@ class _MarketBuffer:
     """
 
     __slots__ = (
-        "period", "atr_period", "lookback", "alpha", "n",
-        "prev_high", "prev_low", "prev_close",
-        "tr_smooth", "plus_smooth", "minus_smooth", "dx_smooth",
-        "tr_window", "atr_window", "high", "low", "close",
+        "period", "atr_period", "lookback", "n",
+        "atr_window", "high", "low", "close",
         "adx", "plus_di", "minus_di", "atr",
     )
 
@@ -552,21 +543,11 @@ class _MarketBuffer:
         self.period = max(2, int(params.adx_period))
         self.atr_period = max(2, int(params.atr_period))
         self.lookback = max(2, int(params.lookback))
-        self.alpha = 1.0 / self.period
-        self.tr_window: deque[float] = deque(maxlen=self.atr_period)
         self.atr_window: deque[float] = deque(maxlen=self.lookback)
         self.reset()
 
     def reset(self) -> None:
         self.n = 0
-        self.prev_high = 0.0
-        self.prev_low = 0.0
-        self.prev_close = 0.0
-        self.tr_smooth = 0.0
-        self.plus_smooth = 0.0
-        self.minus_smooth = 0.0
-        self.dx_smooth = 0.0
-        self.tr_window.clear()
         self.atr_window.clear()
         self.high = np.empty(0, dtype=float)
         self.low = np.empty(0, dtype=float)
@@ -603,13 +584,32 @@ class _MarketBuffer:
         stop = high.size
         if stop <= start:
             return
-        # 先扩容再算，避免每加一根就把整段 np.concatenate 一遍。
+        # 先扩容再存，避免每加一根就 np.concatenate
         self._grow(stop)
-        for i in range(start, stop):
-            self._step(float(high[i]), float(low[i]), float(close[i]))
         self.high[start:stop] = high[start:stop]
         self.low[start:stop] = low[start:stop]
         self.close[start:stop] = close[start:stop]
+        self.n = stop
+        # 一次 TA-Lib 算完，与 adx_series / average_true_range 零差
+        h = self.high[:stop]
+        l = self.low[:stop]
+        c = self.close[:stop]
+        adx_arr = _talib.ADX(h, l, c, timeperiod=self.period)
+        pdi_arr = _talib.PLUS_DI(h, l, c, timeperiod=self.period)
+        mdi_arr = _talib.MINUS_DI(h, l, c, timeperiod=self.period)
+        atr_arr = _talib.ATR(h, l, c, timeperiod=self.atr_period)
+        self.adx = float(adx_arr[-1]) if np.isfinite(adx_arr[-1]) else 0.0
+        self.plus_di = float(pdi_arr[-1]) if np.isfinite(pdi_arr[-1]) else 0.0
+        self.minus_di = float(mdi_arr[-1]) if np.isfinite(mdi_arr[-1]) else 0.0
+        self.atr = float(atr_arr[-1]) if np.isfinite(atr_arr[-1]) else 0.0
+        # atr_window 重建成最近 lookback 根的 ATR（atr_rank 需要）
+        window_sz = min(stop, self.lookback)
+        recent_atr = atr_arr[-window_sz:]
+        # 清掉并重建
+        self.atr_window.clear()
+        for v in recent_atr:
+            if np.isfinite(v):
+                self.atr_window.append(float(v))
 
     def rank(self) -> float:
         """最新 ATR 在最近 lookback 根里的百分位，算法同 atr_percent_rank。"""
@@ -618,50 +618,6 @@ class _MarketBuffer:
         if window.size == 0:
             return 1.0
         return float(np.mean(window <= window[-1]))
-
-    def _step(self, high: float, low: float, close: float) -> None:
-        alpha = self.alpha
-        if self.n == 0:
-            plus_dm = minus_dm = 0.0
-            tr = high - low
-            self.tr_smooth = tr
-            self.plus_smooth = plus_dm
-            self.minus_smooth = minus_dm
-        else:
-            up = high - self.prev_high
-            down = self.prev_low - low
-            plus_dm = up if (up > down and up > 0.0) else 0.0
-            minus_dm = down if (down > up and down > 0.0) else 0.0
-            tr = max(high - low, abs(high - self.prev_close), abs(low - self.prev_close))
-            self.tr_smooth = tr * alpha + self.tr_smooth * (1.0 - alpha)
-            self.plus_smooth = plus_dm * alpha + self.plus_smooth * (1.0 - alpha)
-            self.minus_smooth = minus_dm * alpha + self.minus_smooth * (1.0 - alpha)
-
-        self.tr_window.append(tr)
-        if len(self.tr_window) >= self.atr_period:
-            atr = float(np.mean(np.fromiter(self.tr_window, dtype=float, count=self.atr_period)))
-        else:
-            atr = float("nan")
-        self.atr_window.append(atr)
-
-        # 没凑满 period 根时 pandas 的 DI 是 NaN，后面 fillna(0) 当 0 用。
-        if self.n >= self.period - 1 and self.tr_smooth > 0.0:
-            plus_di = 100.0 * self.plus_smooth / self.tr_smooth
-            minus_di = 100.0 * self.minus_smooth / self.tr_smooth
-        else:
-            plus_di = minus_di = 0.0
-        total = plus_di + minus_di
-        dx = 100.0 * abs(plus_di - minus_di) / total if total > 0.0 else 0.0
-        self.dx_smooth = dx if self.n == 0 else dx * alpha + self.dx_smooth * (1.0 - alpha)
-
-        self.plus_di = plus_di
-        self.minus_di = minus_di
-        self.adx = self.dx_smooth if self.n >= self.period - 1 else float("nan")
-        self.atr = atr
-        self.prev_high = high
-        self.prev_low = low
-        self.prev_close = close
-        self.n += 1
 
 
 def evaluate_market_state(

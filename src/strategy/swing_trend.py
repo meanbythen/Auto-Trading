@@ -24,7 +24,7 @@ from loguru import logger
 from src.data.periods import canonical_period, period_label
 
 from .base import StrategyBase
-from .indicators import ema_series
+from .indicators import average_true_range, ema_series
 from .market_state import MarketFilter, trend_params_for_section
 from .session_scope import scope_allows, scope_from_cfg
 from .types import (
@@ -95,15 +95,18 @@ def _ema(series: pd.Series, period: int) -> float | None:
 
 
 def _atr(bars: pd.DataFrame, period: int) -> float | None:
-    """平均真实波幅，跳空也算进波动。"""
+    """平均真实波幅（Wilder 指数平滑口径，与 TA-Lib ATR 对齐）。"""
     if bars is None or len(bars) < period + 1:
         return None
-    high = bars["high"].astype(float)
-    low = bars["low"].astype(float)
-    close = bars["close"].astype(float)
-    prev = close.shift(1)
-    tr = pd.concat([(high - low), (high - prev).abs(), (low - prev).abs()], axis=1).max(axis=1)
-    value = float(tr.iloc[-period:].mean())
+    atr_s = average_true_range(
+        bars["high"].astype(float),
+        bars["low"].astype(float),
+        bars["close"].astype(float),
+        period,
+    ).dropna()
+    if len(atr_s) == 0:
+        return None
+    value = float(atr_s.iloc[-1])
     if pd.isna(value) or value <= 0:
         return None
     return value

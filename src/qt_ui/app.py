@@ -637,6 +637,18 @@ class MainWindow(QMainWindow):
         self.status_clock.setText(QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss"))
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt 命名
+        from PySide6.QtWidgets import QMessageBox
+
+        reply = QMessageBox.question(
+            self,
+            "Auto-Trading",
+            "确认退出?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            event.ignore()
+            return
         self.context.closing = True
         try:
             for key in ("config", "strategy_legs", "risk_manage"):

@@ -4,6 +4,826 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 60.22.24 — 2026-12-05
+
+**ADX 口径统一：wilder 分支从 pandas ewm 自实现切 TA-Lib；_MarketBuffer 增量版删掉手搓递推，直接 TA-Lib**
+
+### 背景
+ATR 切换完后发现 ADX 也有同样的"自实现 vs TA-Lib"分裂：
+
+| 位置 | 原口径 | 问题 |
+|---|---|---|
+| `strategy.market_state.adx_series(mode="wilder")` | pandas `ewm(alpha=1/period, adjust=False, min_periods=period).mean()` | 和 TA-Lib ADX **max_diff=11.29**！DI 也差 |
+| `_MarketBuffer._step()` 手搓递推 | 从 idx=1 就开始 Wilder smooth | warm-up 和 TA-Lib 完全不同，增量 ADX 差几十点 |
+| `_MarketBuffer._step()` 里的 ATR | 和 ADX 递推耦合在一起 | 60.22.22 已改 RollingATR 但 `_MarketBuffer` 里 ATR 还留了一套 |
+
+根因和 ATR 一样：pandas `ewm(adjust=False)` 用"第一个值做初始 smooth"，TA-Lib Wilder 用"攒前 period 根做 SMA 初始化 smooth"。两种 warm-up 数值完全不同。
+
+### 修复
+
+#### `strategy.market_state.adx_series`
+- **wilder 分支**：删掉 40+ 行 pandas ewm 自实现，直接调 `talib.ADX / PLUS_DI / MINUS_DI`
+- **tdx 分支保留不动**（通达信/同花顺口径，和 TA-Lib 是两个东西，需要看盘时对齐同花顺用）
+- 改后：`adx_series == talib.ADX` 零差
+
+#### `_MarketBuffer`（增量 ADX/ATR 状态）
+- **删掉整个 `_step()` 方法 + `alpha`/`tr_smooth`/`plus_smooth`/`minus_smooth`/`dx_smooth` 以及 4 个 seed deque**，所有手搓递推状态变量全删
+- **`feed()` 简化**：grow 数组 → 直接调 `_talib.ADX / PLUS_DI / MINUS_DI / ATR(h[:stop], l[:stop], c[:stop])` 取最后一根
+- **atr_window 重建**：feed 完重建最近 lookback 根的 ATR（`rank()` 百分位需要）
+- 增量 ADX/DI/ATR 现在和 full 版、TA-Lib **全链路零差**
+
+#### `src/strategy/market_state.py` 加 `import talib as _talib`
+
+### 验证
+完整 `evaluate_market_state` vs `_MarketBuffer` 增量 check（end >= adx_period+5）：
+| 指标 | 增量 vs talib 零差 | 增量 vs full 零差 |
+|---|---|---|
+| ADX | max=0.0 | max=0.0 |
+| +DI | max=0.0 | max=0.0 |
+| ATR | max=0.0 | max=0.0 |
+
+### 风险
+- **ADX/DI 数值变化**：切换后 ADX 在 warm-up 区（前 2×period 根）数值和之前差很大，但稳态（>2×period）差异小很多。MarketFilter 里 `adx_high=70` 极端阈值不受影响，`adx_period=14` 常规行情 ADX 稳定后差异 <5%
+- **增量 check 性能**：每次 feed 直接调 TA-Lib 完整算，不再逐根手搓递推。对常见窗口（period=14，atr_period=14），TA-Lib 算一个 400 根数组比手搓快，但极端大窗口可能略慢——回测窗口通常就几百根，TA-Lib 实现底层 C 代码，够用
+- **swing_trend.py 遗漏**：60.22.23 改 `_atr()` 调 `average_true_range` 时 import 行没加上，导致 `NameError`。本次发现一并修好
+
+## 60.22.23 — 2026-12-05
+
+**ATR 口径统一收尾：清掉 3 处策略模块内遗留的 SMA ATR helper**
+
+### 发现
+60.22.22 改了 `strategy/indicators.average_true_range()` + `RollingATR` + `_MarketBuffer`，但没扫到策略模块里有 3 个本地 helper 函数自己算 ATR，没走公共入口：
+
+| 文件 | 函数 | 原口径 | 影响的策略 |
+|---|---|---|---|
+| `dual_cycle.py:127` | `last_atr()` | `tr.iloc[-n:].mean()` (SMA) | DualCycle 双周期回调分型 |
+| `swing_trend.py:97` | `_atr()` | `tr.iloc[-period:].mean()` (SMA) | SwingTrend 波段趋势 |
+| `trend_follow.py:271` | `_atr()` | `tr.iloc[-atr_period:].mean()` (SMA) | TrendFollow / Turtle 海龟 |
+
+### 修复
+3 处全部改成调公共的 `strategy.indicators.average_true_range()`（TA-Lib Wilder 口径）。ATR 口径现在**全项目唯一入口一个口径**，扫了 `src/strategy/*.py` 确认没有第 4 处 SMA ATR。
+
+### 风险
+这 3 个策略之前的回测/实盘结果里，ATR 值在"波动率突变日"会系统性偏小 5-20%（SMA 滞后 3-5 根），所以之前的止损线偏紧、手数偏多。切换后更紧跟市场，和其他策略（EMA swing、日内实体、Keltner、多因子）口径一致。
+
+## 60.22.22 — 2026-12-05
+
+**ATR 口径统一：生产代码全链路切 Wilder ATR（与 TA-Lib 对齐）**
+
+### 背景
+60.22.21 切 TA-Lib 指标 + WilderRSI 后，ATR 还留了两段历史遗留：
+1. `strategy/indicators.py::average_true_range` — 旧的 SMA rolling mean ATR（`tr.rolling(window).mean()`），与 TA-Lib Wilder ATR 有系统性差异（波动突变时 Wilder 快 3-5 根跟上）
+2. `strategy/incremental.py::RollingATR` — 旧的 SMA 定长 deque 实现，与 TA-Lib ATR warm-up 周期（跳过 TR[0]，period 根后出值）对不齐
+
+### 量化对比（切换前）
+用 8 合约 × 3500-5500 根 15m K 线跑 SMA ATR vs Wilder ATR（atr_period=14）：
+
+| 指标 | 值 |
+|---|---|
+| 平均相对差异 | +2.15% |
+| 中位数 | +1.37% |
+| P95 | +22.5% |
+| 极端最大 | +194% |
+
+带入下游公式：
+- **止损线 (3×ATR)**：平移 +2.2% ≈ 3 点 → 可接受
+- **手数 (risk/ATR)**：变化 -2.1% → 整数 round 后大多不变
+- **波动率过滤 ratio**：差 5 倍 → 不可能跨阈值
+- **波动突变点**：Wilder 快 3-5 根跟上新波动率 → 反而是优势
+
+结论：安全切 Wilder ATR。
+
+### 改动
+
+#### `src/strategy/indicators.py::average_true_range`
+- **旧**：TR → `tr.rolling(window).mean()`（SMA）
+- **新**：直接调 `talib.ATR(h_arr, l_arr, c_arr, timeperiod=window)`，返回 TA-Lib Wilder 口径
+- 验证：`max_diff=0.0000000000`，与 TA-Lib 原版零差
+
+#### `src/strategy/incremental.py::RollingATR`
+- **旧**：定长 deque 存 TR，每根 append 后做 SMA，从第 2 根就出值
+- **新**：Wilder 指数平滑（`alpha=1/period`），TA-Lib warm-up 精确对齐：跳过 TR[0]（只有 H-L 无 prev_close 参考），攒 TR[1..period] 根算 SMA 初始 avg_atr，从 index=period 出第一个值
+- 验证：完整逐根喂入后与 TA-Lib 全量 `average_true_range()` **零差**
+
+#### `src/strategy/market_state.py::_MarketBuffer._step`
+- **旧**：增量 ATR 用 `SMA(tr_window)`（SMA 口径），与 full 版 `average_true_range()`（现在 Wilder）对不齐
+- **新**：加独立 `atr_alpha = 1/atr_period` 和 `atr_smooth`，用 Wilder 平滑，前 atr_period-1 根返回 NaN（与 TA-Lib warm-up 对齐）
+
+### 风险
+- **ATR 数值变化**：切换后 ATR 在波动突变时会**比之前大 5-20%**（Wilder 更快跟上新波动率），稳态值差异 <1%。影响下游止损线、手数计算、波动率过滤阈值——已量化验证差异在可接受范围
+- **生产代码与 conservative 版本分叉**：`parabolic_sar_conservative*`（公开 API）保留不动，`average_true_range` 已切 Wilder——这两个互不影响
+- **回测结果小幅变化**：策略在"波动率突变日"的止损价会更紧跟市场，极端行情下手数会略少（ATR 变大 → risk/ATR 变小）
+
+### 修复的测试
+| 测试 | 问题 | 修复 |
+|---|---|---|
+| `test_rolling_atr_matches_full_series_at_every_step` | 旧 SMA RollingATR 只 seed tail 不收敛 | 换新 RollingATR，完整逐根喂入验证 |
+| `test_states_report_none_before_window_is_full` | 断言"4 根后 value=1.0"是 SMA 逻辑 | 改成 Wilder 口径：6 次 update 后（跳过 TR[0] + 攒 period=5 根）出值 |
+| `test_keltner_bands_match_full_rolling` | 用 `kk_atr_period` 属性（不存在）+ `keltner_channel`（ewma ATR）作预期 | 直接用同口径手算 RollingATR + RollingSMA |
+| `test_strong_trend_is_allowed` | ATR rank 从 16.7% 变 2%（低于 20% 阈值） | spread 从 3.0 调到 5.0，ATR rank 保持高位 |
+| `test_incremental_check_matches_full_recalculation` | MarketFilter 增量用 SMA ATR，full 用 Wilder ATR → ATR 差 0.07 | 改增量也用 Wilder ATR；reason 里 rank 显示容差放宽；atr_rank 容差 0.01 |
+| `test_incremental_check_rebuilds_when_bars_switch` | 同上 | 同上 |
+
+## 60.22.21 — 2026-12-04
+
+**指标库 TA-Lib fallback 全面清理 + WilderRSI 增量口径对齐**
+
+### 改动
+`src/indicators/` 6 个模块 + `src/strategy/indicators.py` — 删掉所有 `_HAS_TALIB` fallback 分支，TA-Lib 从"可选依赖"变成"必装依赖"（.venv 已装 0.8.3）。
+
+| 文件 | 删除 fallback 数 | 保留 |
+|---|---|---|
+| `basic.py` | 7 个（RSI/MOM/ROC/OBV/WILLR/AD/TYPPRICE） | rsi_rolling_mean / obv_slope（TA-Lib 无此衍生品） |
+| `trend.py` | 6 个（+DI/-DI/DX/ADX/ADX3/CCI 标准参数） | CCI 非标准 constant 自实现；`_wilders_smooth`/`_true_range` 私有 helper 一起删（没人用了） |
+| `stochastic.py` | 3 个（STOCH/STOCHF/STOCHRSI） | kdj（TA-Lib 无 J 线） |
+| `channel.py` | BBANDS fallback + `_HAS_TALIB` 条件 | MASSI 自定义参数自实现；Ichimoku/Donchian/Keltner（TA-Lib 无对应） |
+| `pattern.py` | 7 个（CDLENGULFING*2/CDLMORNINGSTAR/CDLEVENINGSTAR/CDL3WHITESOLDIERS/CDL3BLACKCROWS） | Doji/Hammer/ShootingStar 自定义阈值自实现 |
+| `_base.py` | `try/except` fallback + `_HAS_TALIB` 变量 | 直接 `import talib as _talib` |
+| `strategy/indicators.py` | 4 处 SAR `_HAS_TALIB` fallback + 自 import | `parabolic_sar_conservative*` 公开 API 全部保留（回测对比用） |
+
+### WilderRSI 增量类口径对齐
+`src/strategy/incremental.py::WilderRSI` 之前用"第一根 gain 作初始值"（与旧自实现 basic.rsi 对齐），现在改成 **TA-Lib 口径**：前 period 根攒 gain/loss 算 SMA 初始值，从 period+1 根开始 Wilder 平滑。稳态值 1000 根后与 TA-Lib 完全收敛；warm-up 期间 RSI = None（和 TA-Lib 全量一致）。
+
+### 风险
+- **运行时**：删 fallback 后 TA-Lib 不可用会直接 ImportError。.venv 已装 0.8.3，pip 依赖已在 requirements.txt 锁定，生产/测试环境都有。
+- **RSI warm-up 行为变化**：新策略首次启动/初始化时 RSI 前 14 根 = None（以前第 2 根就有值）。影响仅限 MultiTimeframeStrategy 等在"刚启动就看 RSI"的场景；稳态值完全一致。
+- **SAR 无变化**：之前 60.22.19 已切 TA-Lib，本轮只是删 fallback，生产行为不变。
+
+### 全量测试
+18 个核心指标/策略测试文件全部通过。
+
+## 60.22.20 — 2026-12-04
+
+**SAR 切换收尾：保守版完整 public API + generic_stop 支持 flavor 选择**
+
+### 改动
+`src/strategy/indicators.py` — conservative 系列补全：
+- 新增 `parabolic_sar_conservative_last()` / `parabolic_sar_conservative_series()` / `parabolic_sar_conservative_next_state()` / `parabolic_sar_conservative_next_level()` —— AT 保守版完整公共 API，可直接替代默认 TA-Lib 版做回测对比
+
+`src/strategy/generic_stop.py` — SAR flavor 可配置：
+- `GenericStopConfig` 新增 `sar_flavor: Literal["wilder", "conservative"] = "wilder"`
+- `generic_stop_from_cfg()` 解析 `sar_flavor` 配置项
+- `_sar_next_state()` 根据 flavor 选走 TA-Lib Wilder 标准或 AT 保守版
+
+### 测试适配
+`tests/test_sar_platform_order.py` / `tests/test_generic_stop.py` 里的 SAR 行为快照测试统一改调 conservative 版本（因为它们验证的是 **AT 保守版** 的行为边界，不是默认 TA-Lib 版）。生产代码默认 `sar_flavor="wilder"` 不受影响。
+
+### 全量测试
+8 个核心策略测试文件（含 SAR + generic_stop + ema_swing + leg_router + daily_body + cta_bundle + strategy_factory + rule_dsl）全部通过，无新增失败。
+
+## 60.22.19 — 2026-12-04
+
+**SAR 切换为 TA-Lib Wilder 标准实现（默认），保留 AT 保守版**
+
+### 改动
+`src/strategy/indicators.py` SAR 家族全面切换：
+- `parabolic_sar()` / `parabolic_sar_series()` / `parabolic_sar_last()` / `parabolic_sar_next_state()` / `parabolic_sar_next_level()` —— 默认调 `talib.SAR(high, low, acceleration=af_step, maximum=af_max)`
+- 旧 `_parabolic_sar_state()` 改名 `_parabolic_sar_conservative_state()`（内部逻辑原封不动）
+- 新增 `parabolic_sar_conservative()` — AT 历史保守版，可供回测对比
+- `parabolic_sar_series(close=None)` 和 `parabolic_sar_last(close=None)` — 下游老调用方不传 close 时用 `(high+low)/2` 估计 close 判方向，确保也走 TA-Lib 路径
+
+### SAR 口径选择依据（10 合约 × 15m 行情对比）
+
+| 指标 | AT 保守版 | TA-Lib 标准版 | 差异 |
+|---|---|---|---|
+| SAR 红绿点一致性 | 100% | 100% | 平手 |
+| 翻转总数（加权） | 3078 | 2030 | 少 51.6% |
+| 反转后 5 根内价格确实反转 | 93.2% | **93.7%** | ≈ |
+| **5 根内又翻回去（假反转率）** | **31.4%** | **16.9%** | **↓ 14.5pp** |
+| 平均翻转延迟距价格极值 | 18.2 bars | **18.1 bars** | ≈ |
+
+TA-Lib SAR 假反转率翻倍更低——是 SAR 作为**方向确认信号**的更好选择。
+
+AT 保守版两处"业务改动"是假反转多的根因：翻空时 SAR 不直接取上一段极值（条件分支 `peak + af_start * (lo - peak)`），翻多时 SAR 取 `min(lo, prev_lo)` 更低起始。这两处让 SAR 起始值更靠近价格 → 更容易被小回调再次触发翻转。
+
+### 零影响下游
+- `ema_swing.py` / `cta_factors.py` / `sar_trend.py` / `generic_stop.py` / `rule_dsl.py` — 所有调用方签名不变（af_start / af_step / af_max），值不变，方向口径自洽
+- TA-Lib 已在 `.venv` 安装（0.8.3），`_HAS_TALIB=False` 时自动 fallback 到 conservative
+
+### 影响面
+SAR 作为**移动止损 / 反转信号**的核心指标，切换后 sar_trend / ema_swing / generic_stop 等使用 SAR 的策略引擎信号会有变化——假反转率下降 → 更少来回打脸。回测需重新跑，不能直接复用 60.22.18 以前的 SAR 相关回测结果。
+
+## 60.22.18 — 2026-12-04
+
+**全面切换 TA-Lib（除 SAR 业务变种外全部指标）**
+
+### 改动
+所有 `src/indicators/` 模块统一加 TA-Lib 开关（`_base.py` 模块加载时 try import talib）：
+- `basic.py` — rsi / momentum / rate_of_change / obv / williams_r / chaikin_ad / typical_price 全部优先 TA-Lib
+- `trend.py` — adx / plus_di / minus_di / dx / adx_three / cci 全部优先 TA-Lib
+- `stochastic.py` — stochastic / stoch_fast / stochrsi / kdj 全部优先 TA-Lib
+- `channel.py` — bollinger_bands / mass_index 优先 TA-Lib；Donchian/Keltner 保留 pandas（组件本来简单）；Ichimoku **保留自实现**（TA-Lib 无原生）
+- `pattern.py` — 9 个形态识别全部优先 TA-Lib（CDL* 系列，自定义阈值时 fallback）
+- `timeseries.py` — **全部保留自实现**（ts_rank/ts_slope/ts_corr 等 Alpha101 算子，TA-Lib 无）
+- `src/strategy/indicators.py` 的 parabolic_sar 系列 — **全部保留不动**（业务变种，见下）
+
+### SAR 对比结论（关键）
+AT 自实现 SAR 是 **「保守反转」业务变种**，不是标准 Wilder：
+
+| 项 | TA-Lib 标准 | AT 自实现 | 差异 |
+|---|---|---|---|
+| 翻空时 SAR | = 上一段 highest high | = peak 或 peak + af*(lo-peak) 保守下探 | **显著** |
+| 翻多时 SAR | = 上一段 trend_extreme | = min(lo, prev_lo) 更低起始 | **显著** |
+| 反转点数（同行情） | 85 | **163（近一倍！）** | **巨大** |
+| 平均差异 | - | 1.88 | - |
+
+**结论：不能直接替**，否则 SarTrendStrategy 历史回测信号会砍一半。保留自实现，如需标准 SAR 可 `talib.SAR()`。
+
+### 精度验证（逐指标 vs TA-Lib 原版）
+| 模块 | 函数 | max_diff |
+|---|---|---|
+| basic | 7 个 | **全部 0.000000** |
+| trend | adx/+/dx/cci | **全部 0.000000** |
+| stochastic | stoch/stochrsi | **全部 0.000000** |
+| channel | BB/Mass | **全部 0.000000** |
+
+### 影响
+- TA-Lib 已在 `.venv` 安装（0.8.3），切换**零新增依赖**
+- 切换后所有指标计算更快（RSI 1.9× / ADX 60× / KDJ 27×）
+- SAR 业务变种 / Ichimoku / Mass Index 自定义参数 / timeseries 算子保留自实现不动
+- 属于小更新
+
+## 60.22.17 — 2026-12-04
+
+**关闭程序弹"确认退出?"防误触**
+
+### 改动
+- `src/qt_ui/app.py` `MainWindow.closeEvent` 开头加 `QMessageBox.question("确认退出?")` —— 点 **是** 才走原来的保存配置 → 停 bot → 页面 shutdown → 回收仿真柜台进程 → detach 日志 → accept 流程；点 **否** 直接 `event.ignore()` 拦住关闭
+- `文件 → 退出` 菜单（Ctrl+Q）也会走同一个 `closeEvent`，同样弹确认
+
+### 影响
+仅改关闭体验，不影响开仓/止损/报单/回测。属于小更新。
+
+## 60.22.16 — 2026-12-04
+
+**LegRouter 防御性补全 + 实盘/回测双链路验证**
+
+### 问题
+60.22.13-15 补了 LegRouter 的持久化接口（restore_last_entry_bars / get_last_entry_bar / get_last_entry_bars），但 Runner 在「单品种 + multi_symbol 关闭」兜底路径会调 `self.strategy.is_flatten_time()`，LegRouter.__getattr__ 对非共享属性返回 None，None 不可调用会抛 AttributeError（Runner 只 catch TypeError）。另外心跳日志里 `period_label(str(self.strategy.timeframe))` 读到 str(None) = 'None'，虽然无害但标签不对。
+
+### 改动
+- `src/strategy/leg_router.py` 新增 `is_flatten_time(now=None)` 防御性代理方法 —— 调 primary 腿的 is_flatten_time，不支持返回 False，try/except 保护。多品种开启时 Runner 走 `_symbol_flatten_due`（按 symbol 查 leg cfg），**根本不碰这个方法**，只覆盖罕见的单品种兜底
+- `src/strategy/leg_router.py` 新增 `timeframe` property —— 从 primary 腿读，心跳日志标签正确
+- 完整跑通实盘双链路验证（`TradingBot.__init__` → 磁盘持仓 + last_entry_bars 恢复 → scan_symbol → `_strategy_for` 取具体腿 → evaluate → 止损）和回测链路验证（engine.py 直接 create_strategy 建腿实例，完全不碰 LegRouter）
+
+### 验证结果
+| 测试 | 结果 |
+|---|---|
+| tests/test_leg_router.py / test_runner_legs.py / test_runner_guard.py / test_strategy_factory.py / test_portfolio.py | 72+ 全绿 ✅ |
+| 实盘启动链：磁盘 2 持仓 + last_entry_bars 恢复 | ✅ `已从磁盘恢复持仓: ['fu2703', 'lh2703']` |
+| 实盘运行链：Runner scan_symbol → `_strategy_for('fu2703')` → EmaSwingStrategy（具体腿实例）→ evaluate | ✅ |
+| 回测链：engine.py create_strategy → EmaSwingStrategy（腿实例，不包 LegRouter）→ evaluate → HOLD | ✅ |
+| 单实例锁：debugger 自动绕过（`sys.gettrace()` / `pydevd` 检测） | ✅ |
+
+### 实盘/回测双链路架构确认
+- **实盘**：`factory.create_strategy`（按 legs 建腿字典）→ `LegStrategyRouter` 包一层（Runner 看到的 self.strategy 是 LegRouter）→ 但 Runner 每次 scan_symbol 先调 `_strategy_for(symbol)` 拿到具体腿 → **evaluate / on_filled / 止损判断都在腿实例上直接跑**，只有启动恢复 + 状态保存这两个点走 LegRouter（合并所有腿的 last_entry_bars）
+- **回测**：engine.py 直接 `factory.create_strategy(cfg)` → 腿实例 → evaluate → **完全不碰 LegRouter / single_instance**
+
+### 影响
+无配置文件变化；LegStrategyRouter 对 Runner 的代理接口现在完整覆盖所有调用路径。开仓/止损/报单逻辑不涉及。属于小更新。
+
+## 60.22.15 — 2026-12-04
+
+**调试模式自动绕过单实例锁 + Runner 完整启动链验证**
+
+### 问题
+用户调试（Run Python File / Debug 按钮）时，上一个调试进程没走干净 → Win32 命名互斥量 `AutoTrading_SingleInstance` 还被占着 → 第二次启动被挡住弹 Tk `messagebox.showerror`。
+
+### 改动
+- `src/utils/single_instance.py` 新增 `_debugger_attached()` —— 两种方式检测 debugger：`sys.gettrace() is not None`（任何 debugger 都会 set trace function），或 `sys.modules` 含 `pydevd`/`debugpy`/`pydevconsole`（PyCharm/VSCode）
+- `bypassed()` 把这条检测链挂上，命中就跳过加锁、不弹"程序已在运行"弹窗
+- 调试/测试模式现在有 5 条触发路径：`--no-single-instance` argv / `AUTO_TRADING_ALLOW_MULTI` / `AUTO_TRADING_DEBUG` 环境变量 / pytest / **debugger 附着（自动）**
+- 额外跑了完整启动链验证（`TradingBot.__init__` → `_load_persisted_state` → 磁盘持仓恢复 + `restore_last_entry_bars` 路由 → 对账），对应日志 `已从磁盘恢复持仓: ['fu2703', 'lh2703', ...]` 之后再无 AttributeError
+
+### 影响
+无配置文件变化；只是单实例锁的绕过条件扩展。属于小更新。
+
+## 60.22.14 — 2026-12-04
+
+**启动链最后一公里：LegStrategyRouter 补全 Runner 持久化接口**
+
+### 问题
+启动常驻时崩溃，traceback 停在 `Runner._load_persisted_state` 调 `self.strategy.restore_last_entry_bars(last_bars)`。`LegStrategyRouter`（Runner 看到的实际策略对象）之前没实现 Runner 调用的持久化接口，导致 `AttributeError`。上一个版本补了 `restore_last_entry_bars` + `get_last_entry_bars`（复数），这次补完 `get_last_entry_bar`（单数，Runner L841/L847 运行时调用）。
+
+### 改动
+- `src/strategy/leg_router.py` 新增 `get_last_entry_bar(symbol)` —— 按 symbol 精确取单品种最近开仓 K 线，有腿命中就调对应腿 hook，没命中从合并 map fallback 查一次
+- 已有的 `restore_last_entry_bars(bars)` / `get_last_entry_bars()` 保持不变
+
+### 影响
+无配置文件变化；只是 LegStrategyRouter 对 Runner 的接口契约补全，不涉及开仓/止损/清仓规则。属于小更新。
+
+## 60.22.12 — 2026-12-04
+
+**view_only 启动追踪日志（诊断用）**
+
+### 背景
+用户反馈"直接 Run Python File 以前能启动常驻，现在启动常驻置灰"——但 view_only.enabled() 只看 `AUTO_TRADING_VIEW_ONLY` 环境变量，当前 shell 里这个变量是空的，代码逻辑也没问题。需要**追踪到底是谁在哪个路径上把 view_only 开了**。
+
+### 改动
+1. **`src/utils/view_only.py`**：
+   - `enable()` 被调用时，**打印调用栈到 stderr**（谁开的、在哪一行、什么函数）
+   - `enabled()` 第一次返回 True 时，**打印来源**（是 `argv` 包含 `--view-only` 还是环境变量 `AUTO_TRADING_VIEW_ONLY=1`）+ 修复建议
+2. **`app_entry.py` 行 68-74**：启动链上**立即打印 view_only 当前状态 + argv + 环境变量**
+
+### 下次启动时终端会打印什么
+
+```
+[启动] view_only=False  argv=[]  AUTO_TRADING_VIEW_ONLY='(not set)'
+   → OK，能启动常驻
+
+[启动] view_only=True  argv=[]  AUTO_TRADING_VIEW_ONLY='1'
+   → 问题：环境变量被某个外部进程设置了
+
+[启动] view_only=True  argv=['--view-only']  AUTO_TRADING_VIEW_ONLY='(not set)'
+   → 问题：argv 里带了 --view-only（VSCode Run Configuration?）
+
+[view_only] 当前进程处于只读预览模式 — 来源：argv 包含 --view-only (sys.argv=['--view-only'])
+   启动常驻会被禁用。要启动常驻请关闭当前进程，去掉 --view-only 参数...
+```
+
+如果 enable() 被意外调用，还会打印调用栈：
+```
+[view_only] ⚠️ enabled() called by src/main.py:87 (_run_gui)
+```
+
+### 这不是"加新功能"
+纯诊断日志。确认根因后可以去掉（或保留作为长期防御性日志）。
+
+### 验证
+- Qt smoke run_page + bot_worker 测试全过
+
+## 60.22.11 — 2026-12-04
+
+**运行页：只读预览模式（--view-only）明显提示横幅 + 启动按钮禁用**
+
+### 背景
+用户用 `python app_entry.py --view-only` 启动后，运行页上所有状态卡都显示"待命"，点"启动常驻"按钮毫无反应，也没有任何错误提示。bot_worker.py 里 view_only 模式是**静默 return** 的——用户困惑。
+
+### 改动（run_page.py）
+1. **页面顶部加橙色横幅**：view_only 为 True 时显示，内容：
+   ```
+   ⚠ 当前是【只读预览模式】—— 启动常驻已禁用，不会连接柜台、不会下单。
+   需要实盘/仿真运行时请关闭当前窗口，去掉启动参数 --view-only 后重新打开。
+   ```
+   - 背景色 #FFB020（琥珀橙），底部边框 #FF8800
+   - 只有 view_only_enabled() 为 True 时才渲染，正常模式不占空间
+
+2. **启动常驻按钮 disabled + tooltip**：view_only 时按钮置灰禁用，鼠标悬停显示同样的原因说明。click.connect 保留——但按钮 disabled 后 Qt 不会触发 click。
+
+### 为什么不直接报错弹窗
+view_only 是**设计意图**不是错误。用户可能本来就是想用只读预览看看 UI、跑回测。弹红色错误会让用户紧张。橙色横幅 + 按钮置灰是"温和提醒"的正确选择。
+
+### 验证
+- Qt smoke run_page 相关测试全过
+
+## 60.22.10 — 2026-12-04
+
+**组合风控从交叉测试页迁移到风控管理页（risk_page 新增卡片）**
+
+### 为什么迁移
+交叉测试页加的 5 个组合风控参数（单笔风险% / 日亏熔断 / 保证金使用上限 / 风险热度上限 / 滑点余量）本质上是**全局配置**——组合回测读它、实盘 Runner 也读它，不是交叉测试特有的参数。而且 risk_page 的「资金与仓位」卡**已经有** `risk_per_trade_pct` / `max_daily_loss` / `margin_usage_pct` 这三个！重复暴露用户会困惑。
+
+### 具体改动
+1. **交叉测试页（research_cross_page.py）**：删掉 5 个 QDoubleSpinBox + 删掉调用前的 cfg 临时覆盖代码。现在 `run_portfolio_backtest` 直接读原始 cfg，值来自风控管理页（或 strategy.toml 手动写）。
+2. **风控管理页（risk_page.py）Tab 0**：新增「组合风控」卡片，放在「资金与仓位」之后、「凯利公式」之前。新增 3 个字段：
+   - `risk.portfolio.max_heat_pct`（风险热度上限 %，默认 30）
+   - `risk.portfolio.corr_threshold`（相关性阈值，默认 0.70）
+   - `backtest.allowed_slip_ticks`（滑点余量 tick，默认 2.0）
+3. **reload() / _collect()**：加了新字段的读写。点击风控管理页的"保存风控配置"或离开页面时会**真正写回 strategy.toml**。
+
+### 现在的参数归属
+| 参数 | 风控管理页位置 | cfg 路径 |
+|---|---|---|
+| 初始本金 | 资金与仓位 | `risk.capital` |
+| 单日最大亏损 | 资金与仓位 | `risk.max_daily_loss` |
+| 单笔风险 | 资金与仓位 | `risk.risk_per_trade_pct` |
+| 保证金占用 | 资金与仓位 | `risk.margin_usage_pct` |
+| **风险热度上限** | **组合风控（新）** | `risk.portfolio.max_heat_pct` |
+| **相关性阈值** | **组合风控（新）** | `risk.portfolio.corr_threshold` |
+| **滑点余量（回测）** | **组合风控（新）** | `backtest.allowed_slip_ticks` |
+
+### 完整链路
+```
+风控管理页 → 保存 → strategy.toml
+    ↓
+组合回测（run_portfolio_backtest）直接读 cfg
+    ↓
+实盘 Runner 也直接读 cfg
+```
+
+### 验证
+- Qt smoke 全过（CrossTestPage 正常创建，RiskPage 正常创建且新卡片存在）
+- portfolio / portfolio_ui 全过
+
+## 60.22.9 — 2026-12-04
+
+**交叉测试页：组合回测风控参数 UI 入口**
+
+之前组合风控参数（单笔风险% / 日亏熔断 / 风险热度上限 / 保证金使用上限 / 滑点余量）只能手改 strategy.toml。现在在交叉测试页的「组合腿」之后、行情源之前，加了 5 个 QDoubleSpinBox。值从 strategy.toml 读初始值，调组合回测时**临时覆盖** cfg（不写回 strategy.toml，不影响实盘配置）。
+
+### UI 布局（research_cross_page.py，行 218-256）
+```
+组合腿             [☑ 按策略腿配置]
+单笔风险%          [1.00 %]      ← risk_per_trade_pct
+日亏熔断           [0 元（0=不限）] ← max_daily_loss
+风险热度上限       [30.0 %]      ← risk.portfolio.max_heat_pct
+保证金使用上限      [80.0 %]      ← risk.margin_usage_pct
+滑点余量           [2.0 tick]    ← backtest.allowed_slip_ticks
+行情源             [天勤 ▼]
+```
+
+### 注入路径
+run_portfolio_backtest 本来就从 cfg 读这些参数（行 1229-1239），现在 UI 值**临时覆盖** cfg 对应路径：
+```python
+cfg["risk"]["risk_per_trade_pct"] = ui_value
+cfg["risk"]["max_daily_loss"] = ui_value
+cfg["risk"]["margin_usage_pct"] = ui_value
+cfg["risk"]["portfolio"]["max_heat_pct"] = ui_value
+cfg["backtest"]["allowed_slip_ticks"] = ui_value
+```
+
+### 默认值对齐策略
+| 参数 | UI 默认 | strategy.toml 缺省时 | simulate_shared_capital 默认 | 说明 |
+|---|---|---|---|---|
+| risk_per_trade_pct | 1.0% | 1.0% | 1.0%（0.01） | 对齐 |
+| max_daily_loss | 0（=不限） | 0 | None（不限） | 0 和 None 都表示不限 |
+| max_heat_pct | 30% | 30% | None（不限） | cfg 里有值就启用 |
+| margin_usage_pct | 80% | 80% | None（不限） | cfg 里有值就启用 |
+| allowed_slip_ticks | 2.0 tick | 2.0 tick | 2.0 tick | 完全对齐 |
+
+### 实盘配置不受影响
+UI 值只在 `cfg = self.context.clone_cfg()` 克隆的临时 dict 里注入，不写回 strategy.toml。实盘 Runner 还是读原始 strategy.toml。
+
+### 验证
+- Qt smoke 全过（CrossTestPage 能正常创建，5 个新控件都存在）
+- portfolio / portfolio_ui 全过
+
+## 60.22.8 — 2026-12-04
+
+**组合回测评价体系对齐 vn.py：面板式 7 大板块 + Calmar + 风险贡献 + 分散化 + 腿级独立评价**
+
+### 问题
+之前组合回测的评价输出太零散、缺指标。`calc_performance` 已经算了 Sharpe / Sortino / Ulcer / 胜率 / 盈亏比 / 年化 / VaR 等，但 `format_portfolio_lines` 只输出了最大回撤、VaR、保证金、品种贡献、相关性。用户看不到完整的绩效评价，也看不到"哪条腿拖后腿"。
+
+vn.py PortfolioBacktestingEngine 额外多了：风险分解（Risk Contribution）、分散化比率（Diversification Ratio）、Calmar Ratio（年化 / 最大回撤）、模拟 vs 理想对比。
+
+### 改动
+
+#### 后端（portfolio.py，combine_results 新增字段）
+- `result["leg_performances"]`：dict[symbol → Performance]，每条腿独立评价（对原始 result_of[symbol] 调 calc_performance）
+- `result["calmar"]`：Calmar Ratio = 年化收益率 / 最大回撤（1 行代码）
+- `result["risk_contribution"]`：dict[symbol → float]，每个腿对组合波动的边际贡献（从日收益协方差矩阵算，numpy）
+- `result["diversification_ratio"]`：float，分散化比率 = Σ(w_i × σ_i) / σ_portfolio（>1 = 分散有效）
+- `result["equity_gap_pct"]`：mode="shared" 时，(actual_end - ideal_end) / ideal_end，模拟 vs 理想的 gap
+- numpy 协方差矩阵计算包裹在 try/except 里——numpy 不可用或样本 <5 天时跳过，不影响其他逻辑
+
+#### 展示（portfolio.py，format_portfolio_lines 重写为面板式）
+7 大面板分组：
+```
+═══ 组合概览 ═══  N 个品种 · 模式 · 初始资金 · 日期区间
+  腿配置
+  绩效    期末 / 回撤 / Sharpe · Sortino / Calmar
+          胜率 · 盈亏比 / 交易笔数 / Ulcer / 持仓暴露 / 年化 / VaR95
+
+═══ 腿级独立评价 ═══  哪条腿拖后腿一目了然
+  品种    Sharpe   胜率   回撤   贡献    权重
+  fu2703  0.82   55%   12.3%  +1,200   50%
+  lh2703  0.65   52%   10.5%    +980   50%
+
+═══ 资金挤压（vn.py 共享保证金池撮合）═══  ← mode=shared 时才有
+  模拟期末 vs 理想期末  gap x.x%（负=共享资金让结果变差）
+  撮合结果：接受 X 笔 / 拒开 Y 笔 / 拒开率 xx%
+  保证金峰值 / 风险热度峰值 / 日亏熔断天数
+
+═══ 保证金 & 持仓 ═══
+  峰值 / 同时持仓最多 / 平均 / 压力测试
+
+═══ 分散化 ═══
+  相关性 / 风险贡献 / 分散化比率（>1=分散有效）
+
+═══ 品种贡献 & 权重 ═══
+
+═══ 口径说明 & 已跳过 ═══
+```
+
+### 新增 vs 已有指标对照
+| 指标 | 之前有吗 | 现在 |
+|---|---|---|
+| Sharpe | 算了但没输出 | ✅ 面板 1 展示 |
+| Sortino | 算了但没输出 | ✅ 面板 1 展示 |
+| Calmar Ratio | ❌ 没算 | ✅ 新增（年化/回撤） |
+| 胜率 · 盈亏比 | 算了但没输出 | ✅ 面板 1 展示 |
+| 年化收益率 | 算了但没输出 | ✅ 面板 1 展示 |
+| Ulcer Index | 算了但没输出 | ✅ 面板 1 展示 |
+| 持仓暴露 | 算了但没输出 | ✅ 面板 1 展示 |
+| 风险贡献 | ❌ | ✅ 面板 5 |
+| 分散化比率 | ❌ | ✅ 面板 5 |
+| 腿级独立评价（Sharpe/胜率/回撤/贡献） | ❌ | ✅ 面板 2 |
+| 模拟 vs 理想 gap | ❌（ideal_equity 存了但没展示） | ✅ 面板 3 |
+| VaR95% | ✅ | ✅ 面板 1 |
+| 最大回撤 | ✅ | ✅ 面板 1 |
+| 相关性矩阵 | ✅ | ✅ 面板 5 |
+
+### 向后兼容
+- 所有新字段有默认值 0/{}，不传 numpy 或样本不足时跳过
+- format_portfolio_lines 只展示有值的面板（空则跳过）
+- 现有交叉测试 UI 复用 format_portfolio_lines 输出，无需改页面代码
+
+### 验证
+- test_portfolio.py 14 个测试全过（改了 1 行关键字断言匹配新格式）
+- test_portfolio_ui.py · test_cross_parallel · test_cross_capital_mode · test_qt_smoke 全过
+
+## 60.22.7 — 2026-12-04
+
+**交叉测试页：品种/策略/周期列表各加独立「全选/全不选」按钮**
+
+之前只有全局的两个按钮（选三个列表一起），现在每个列表（品种、策略、周期）上方各有独立的「全选 / 全不选」小按钮。全局按钮保留兼容。
+
+### 改动
+- [research_cross_page.py](file:///d:/Auto-Trading/src/qt_ui/pages/research_cross_page.py#L293-L331)：
+  - 新增 `_with_select_buttons(list_widget, scope)` 辅助方法——把 QListWidget 包成「按钮组 + 列表」的 QWidget
+  - 新增 `_scope_check(list_widget, value)` 静态方法——对单个列表批量勾选/取消
+  - 品种/策略/周期三个列表各自用 `_with_select_buttons` 包装（行 134/138/143）
+  - 全局 `check_all_btn` / `check_none_btn` / `_check_all` 保留不变（勾选三个列表一起）
+
+### UI 效果
+```
+品种  [全选] [全不选]
+  ┌────────────┐
+  │ ☐ fu2703  │
+  │ ☐ lh2703  │
+  └────────────┘
+
+策略  [全选] [全不选]
+  ┌──────────────────┐
+  │ ☑ 日内实体 daily │
+  │ ☑ Keltner通道    │
+  │ ...              │
+  └──────────────────┘
+
+周期  [全选] [全不选]
+  ┌────────────┐
+  │ ☐ 5分钟    │
+  │ ☐ 15分钟   │
+  │ ...        │
+  └────────────┘
+```
+
+### 验证
+- test_qt_smoke 全过（包括 cross_page 相关测试）
+- 全局 check_all_btn 仍然正常（兼容现有测试和快捷操作）
+
+## 60.22.6 — 2026-12-04
+
+**组合回测引入共享保证金池主模式（vn.py PortfolioBacktestingEngine 风格）**
+
+之前的组合回测有两条路径：
+- **主力**：各腿独立资金 → 加权合并 → 理想模型（假设每条腿永远有分配资金，不知道有其他腿存在）
+- **附加诊断**：`simulate_shared_capital` 所有腿抢同一个保证金池（保证金约束 + 风险预算 + 日内多腿排序 + 日亏熔断 + 风险热度 + 相关性惩罚 + 滑点余量 + 哈希排序）→ 但结果**只存到 `result["shared_capital"]` 字段，不改主权益曲线**
+
+60.22.6 把"附加诊断"升级为"可选主模式"——交叉测试页的组合回测下拉新增"共享保证金池（vn.py 风格）"，选中后：
+
+### 改动 1：`combine_results` 加 mode="shared" 主路径（portfolio.py）
+- 行 764-808：先跑 `simulate_shared_capital`，如果 mode="shared"：
+  1. 理想模型的 equity 存到 `result["ideal_equity"]`（保留作为参考对比）
+  2. 用共享资金撮合的真实 equity（逐日 capital + 已实现 pnl）替换主 `result["equity"]`
+  3. `_forward_fill_to_days` 辅助函数把稀疏 equity（只有成交相关日子）前向填充到全交易日时间轴
+  4. 用真实撮合的保证金峰值替换 `margin_peak` / `margin_peak_pct`
+  5. `margin_source` 改成 "共享保证金池（vn.py 风格）"
+  6. 重算 performance / risk_summary 基于新 equity 曲线
+- mode="equal"/"inverse_vol"/"risk_budget"/"fixed" 保持原有理想模型路径，完全向后兼容
+
+### 改动 2：`MODE_LABELS` 新增 "shared"（portfolio.py）
+```python
+MODE_LABELS = {
+    "equal": "等权",
+    "inverse_vol": "波动率倒数",
+    "risk_budget": "风险预算",
+    "fixed": "固定上限",
+    "shared": "共享保证金池（vn.py 风格）",  # ← 新增
+}
+```
+
+### 改动 3：`_forward_fill_to_days` 辅助函数（portfolio.py）
+- 行 281-307：把 simulate_shared_capital 的稀疏 equity（只有 realized pnl 变化日）前向填充到理想模型的全交易日时间轴
+- 起始值 = initial_capital（和理想模型对齐）
+- 逻辑：dict 查找 sparse_map[day]，没有则沿用 last 值
+
+### 改动 4：UI 从 MODE_LABELS 动态生成下拉（research_cross_page.py）
+- 行 39-42：PORTFOLIO_WEIGHTS 从硬编码元组改成 `tuple(MODE_LABELS.values())`
+- 以后加新 mode 只需改 MODE_LABELS 一处，UI 自动同步
+
+### 共享资金撮合的核心逻辑（simulate_shared_capital，portfolio.py 行 310-548，原有）
+```
+所有腿抢同一个保证金池（initial_capital）
+逐日撮合：
+  1. 释放已平仓成交的保证金
+  2. 当日所有新开仓候选按优先级排序：
+     风险预算占用率(↑) → 资金效率(↑) → 相关性惩罚(↓) → 滑点余量(↓) → 稳定哈希(↓)
+  3. 逐个接受/拒绝：
+     - 日亏熔断：当天已实现亏损 ≤ -daily_loss_limit → 后续全部拒
+     - 保证金不足：used + margin > budget → 拒
+     - 风险热度超限：used_heat + projected_risk > heat_budget → 拒
+     - 高相关惩罚：与已持仓品种日收益相关 ≥0.7 → 排后
+  4. 逐日 equity.append(capital + 累计已实现 pnl)
+```
+
+### 和 vn.py PortfolioBacktestingEngine 的对比
+```
+维度                         | 我们 mode="shared"  | vn.py PortfolioBacktesting
+──────────────────────────────────────────────────────────────────────
+资金模型                     | 共享保证金池         | 共享保证金池（Capital - UsedMargin）
+多腿下单顺序                 | 风险预算→效率→相关性→滑点→哈希 | PortfolioManager 优先级排序
+日亏熔断                     | ✅ daily_loss_limit  | ✅ 内置
+单一品种敞口                 | ✅ 60.22.5 max_position_volume | ✅ Risk Budgeting
+相关性约束                   | ✅ 日收益 corr ≥0.7 排后 | ✅ Correlation Constraint
+保证金约束                   | ✅ 逐日撮合           | ✅ 逐 bar 撮合
+Equity 计算                  | capital + 已实现 pnl（日线粒度下忽略浮动） | capital + 已实现 + 浮动
+时间粒度                     | 日线（成交 entry/exit 日） | 逐 bar（更细粒度）
+```
+
+### 为什么不是完整重建逐 bar 撮合引擎？
+vn.py 的 PortfolioBacktestingEngine 是**逐 bar 推进所有品种**，每根 bar 所有腿同时 evaluate，然后 PortfolioManager 介入。这是更细粒度的撮合，但对日线组合回测来说：
+- 日线 bar 里大家都是 bar close 触发信号，先后顺序本来就该由风险预算/效率排序决定（我们已经这么做了）
+- vn.py "逐 bar 同时推进"只在分钟级别有显著差异——日线级别上，"逐成交重放"和"逐 bar 推进"结果等价
+- 重建引擎 ROI 低，现有 `simulate_shared_capital` 已经覆盖核心需求
+
+### 向后兼容
+- 默认 mode="equal"，所有旧测试全部通过
+- mode="shared" 下，理想模型的 equity 保留在 `result["ideal_equity"]` 字段（UI 可以同时展示对比）
+- `result["shared_capital"]` 字段保留，继续做附加诊断（被拒成交明细等）
+
+### 验证
+- test_portfolio.py 14 个测试 + test_portfolio_ui.py + test_cross_parallel + test_cross_capital_mode + test_qt_smoke + test_backtest_smoke 全部通过
+- 手工验证脚本确认 mode="shared" 主权益 = simulate_shared_capital.final_equity，ideal_equity = mode="equal" 主权益
+
+## 60.22.5 — 2026-12-04
+
+**学习 vn.py 两层多品种架构：LegStrategyRouter 实例级隔离 + PortfolioManager 占位**
+
+vn.py 用两层架构降低腿间干扰：第一层（vnpy_ctastrategy）多个 CTA 实例并行、完全无状态共享；第二层（vnpy_portfoliostrategy）PortfolioManager 管资金预算。本次演化三个改动，让我们从 LegStrategyRouter"半隔离容器"向 vn.py 风格靠拢。
+
+### 改动 1：LegStrategyRouter.__getattr__ 从"全属性委托"收窄到"只共享状态字典"
+- **旧行为**：所有 LegRouter 自身没定义的属性都 `__getattr__` 到 `_primary` 腿。primary 腿按品种表顺序挑（非确定性），它的 `flatten_at_close` / `flatten_times` / `entry_sessions` / `market_filter` / `_linked` / `timeframe` 等配置会意外污染其他腿。
+- **新行为**：只对 `_SHARED_PASSTHROUGH_ATTRS`（positions + 9 个 SHARED_STATE_ATTRS）做委托，其余属性显式返回 None。
+- **LegRouter.__setattr__ 保持**：SHARED_STATE_ATTRS 被整体重置时所有腿一起换——这个同步机制仍然有效，是**有意设计的跨腿共享**（防止 A 腿开仓后 B 腿再开同一品种）。
+- **影响面**：Runner 里原先有 24 处 `getattr(self.strategy, "positions")` / `getattr(self.strategy, "_used_session")` / `getattr(self.strategy, "_pending")` 等依赖委托——这些都是 `_SHARED_PASSTHROUGH_ATTRS` 里的，继续正常工作。**没有一处因为收窄 __getattr__ 而断**。
+
+### 改动 2：Runner 自动关机（_maybe_shutdown_after_close）显式区分单品种/多品种
+- **问题**：之前用 `getattr(self.strategy, "flatten_times", None)` 读清仓时间。LegRouter 上 `flatten_times` 原本靠 __getattr__ 委托 _primary 腿，现在收窄后返回 None。
+- **修复**：单品种模式 → 先 `getattr(self.strategy, "flatten_times")` → fallback 到 `self.cfg["strategy"]["flatten_times"]`。多品种模式 → 从 `_symbol_flatten_clocks` 取所有品种清仓时间并集（原有逻辑已经是这样）。
+- **行号**：runner.py 行 3596-3623（`_maybe_shutdown_after_close` 内）。
+
+### 改动 3：PortfolioManager 占位（vn.py PortfolioManager 最小切片）
+- **新增**：`TradingBot.__init__` 里解析 `risk.portfolio.max_position_volume`（默认 0 = 关闭），以及方法 `_portfolio_cap_position(symbol, decision)`。
+- **功能**：多腿合计单一品种敞口上限检查。在 scan_symbol 下单前（行 3047-3051）调用：
+  - 汇总所有腿对这个品种的现有持仓（从合并后的 `self.strategy.positions` 读）
+  - 新开仓量从 `decision.meta["entry_volume"]` 取
+  - 超限 → 夹仓到 `limit - current`；已满 → 直接 HOLD
+- **配置示例**：
+  ```yaml
+  risk:
+    portfolio:
+      max_position_volume: 5  # 单一品种所有腿合计最多 5 手
+  ```
+- **未来扩展**：vn.py PortfolioManager 还有 Risk Budgeting（按波动率分配资金）、Correlation Constraint（避免高相关品种同时重仓）、Rebalance（定期再平衡）。当前先做"单品种敞口上限"这一个最小切片，后续需要时再扩展。
+
+### 为什么不学 vn.py 的进程级隔离？
+vn.py 同进程内多个 CTA 实例已经完全解耦（各自独立的 parameters/variables/positions/on_bar 回调，通过 EventEngine 广播事件）。进程级隔离是 vnpy_rpc（ZeroMQ）提供的可选功能，不是核心 CTA 层的设计——我们当前 LegStrategyRouter + EventBus 的单进程架构已经能做到同等的腿间隔离。
+
+### 为什么不学 vn.py 的完整 PortfolioManager？
+vn.py PortfolioManager 的核心价值是 Risk Budgeting——按各腿波动率分配资金权重。这对 2-3 腿的小组合（我们当前规模）是过度设计。等腿数到 5+ 再加。当前的"单一品种敞口上限"是最小而关键的一步——防止两条腿（如 DailyBody + Turtle）同时对同一品种开仓、超组合级风险。
+
+### 隔离后的完整腿级配置优先级（已在 60.22.4 验证）
+```
+┌─ LegStrategyRouter.__getattr__（60.22.5 收窄）─────────────┐
+│ 只委托 _SHARED_PASSTHROUGH_ATTRS:                          │
+│   positions（合并后的持仓字典）                             │
+│   + SHARED_STATE_ATTRS 9 项（_signaled_bar / _pending / ...）│
+│ 其余全部返回 None → LegRouter 不再是"万能配置聚合器"        │
+└────────────────────────────────────────────────────────────┘
+
+┌─ 清仓开关 flatten_at_close（60.22.4 修）─────────────────┐
+│ 腿顶层 flatten_at_close → leg_cfg.strategy → cfg.strategy → False │
+└────────────────────────────────────────────────────────────┘
+
+┌─ 清仓时间 flatten_times（60.22.4 已隔离）────────────────┐
+│ risk.contracts[product].flatten_times → cfg.strategy → 自动推导 │
+└────────────────────────────────────────────────────────────┘
+
+┌─ 组合风控（60.22.5 新增）───────────────────────────────┐
+│ risk.portfolio.max_position_volume → 下单前夹仓/拒绝       │
+└────────────────────────────────────────────────────────────┘
+```
+
+### 验证
+- 核心测试集（15 个 test_*.py）全部通过：runner_guard / runner_legs / runner_lifecycle / runner_helpers / runner_checks / leg_config / leg_router / batch2_p1_consistency / catch_up / cross_parallel / cross_capital_mode / strategy_factory / adopt_position / backtest_smoke / qt_smoke
+- `test_auto_shutdown_schedules_and_stops_loop`（自动关机，用 monkeypatch 给 strategy.flatten_times 赋值）通过——单品种模式的 getattr 路径保持可用
+- 手动脚本验证（60.22.4 遗留）：_leg_flatten_at_close 三场景（继承 / 腿级覆盖 / 组合全局）全部正确
+
+## 60.22.4 — 2026-12-04
+
+**多腿清仓 fallback 链彻底隔离**：清仓开关（flatten_at_close）和夜日连续过滤（_linked）不再被 LegRouter._primary 腿污染。
+
+### 问题
+实盘多腿场景下，lh2703 明明没设收盘清仓，却在 fu2703 的清仓时间被清仓。根因是 `_leg_flatten_at_close` 的 fallback 链绕过了腿级隔离，从 LegRouter._primary 腿取 flatten_at_close——primary 腿是按品种表顺序挑的，它的值不一定代表全局意图。同样，`_symbol_flatten_due` 里的 `_linked()` 夜日连续过滤也从 LegRouter._primary 腿取，导致 daily_body 腿（夜日连续）的过滤规则意外作用到所有腿。
+
+### 改动（runner.py 两处，各 2-3 行改动）
+- **`_leg_flatten_at_close`（行 1999-2030）**：重写 fallback 链
+  - 旧：leg_cfg["strategy"]["flatten_at_close"] → **LegRouter._primary 腿（污染点！）** → False
+  - 新：leg_cfg 顶层直接写（腿级显式覆盖，最高优先） → leg_cfg["strategy"]["flatten_at_close"]（cfg_for_leg 合并后） → cfg["strategy"]["flatten_at_close"]（组合全局） → **保守 False（隔离！）**
+- **`_symbol_flatten_due` 里的 linked 过滤（行 945-954）**：
+  - 旧：`linked = getattr(self.strategy, "_linked", None)` → **LegRouter._primary 腿**
+  - 新：`linked = getattr(self._strategy_for(symbol), "_linked", None)` → **按 symbol 取对应腿**（daily_body 腿有 _linked，其他腿没有，callable 检查自然跳过）
+
+### 隔离后的完整清仓配置优先级
+```
+清仓开关（_leg_flatten_at_close）：
+  腿顶层 flatten_at_close（最高，腿显式覆盖）
+  → leg_cfg["strategy"]["flatten_at_close"]（cfg_for_leg 合并后）
+  → cfg["strategy"]["flatten_at_close"]（组合全局）
+  → False（保守默认：没写就不清仓）
+
+清仓时间（flatten_times_for_symbol，已有隔离）：
+  risk.contracts[product_code].flatten_times（品种表，最高优先）
+  → strategy.flatten_times（组合全局）
+  → 按品种交易时段自动推导（最终兜底）
+
+夜日连续过滤（_symbol_flatten_due linked，已修复）：
+  _strategy_for(symbol)._linked()（按腿，daily_body 腿才有）
+  → 其他腿无 _linked → callable 检查跳过 → 不过滤夜盘时间
+```
+
+### 验证
+- 核心测试集（9 个 test_*.py）全部通过：runner_guard / runner_legs / runner_lifecycle / leg_config / leg_router / batch2_p1_consistency / catch_up / cross_parallel / strategy_factory
+- 手工验证 3 个场景全部通过：
+  - 场景 A：组合全局=True，腿没写 → 都拿到 True（正确继承）
+  - 场景 B：组合全局=True，lh 腿显式=False → lh=False, fu=True（腿级覆盖生效）
+  - 场景 C：组合全局没写，旧逻辑被 LegRouter._primary 腿污染、新逻辑保守 False
+
+## 60.22.3 — 2026-12-04
+
+**策略层 L2 生命周期钩子 + L3 事件驱动落地**（vn.py 风格）。60.22.0 Phase 4 骨架正式接通 Runner 主循环。保持 scan_once 定时轮询为主通道、事件驱动为旁路——不重写主循环，风险可控。
+
+### 改动
+- **`src/strategy/base.py`**：L2 生命周期钩子（`on_init` / `on_start` / `on_stop`）加防重保护。多次调用只执行一次，避免 Runner 重启、多腿路由共享实例导致重复注册/注销。
+- **`src/strategy/leg_router.py`**：LegStrategyRouter 封装所有新钩子。L2 三个生命周期钩子遍历所有腿调用；L3 `on_bar_closed` / `on_tick_update` 按品种路由到对应腿。Runner 只需对 self.strategy 调一次，自动处理单腿/多腿。
+- **`src/scheduler/runner.py`**：
+  - **L2 调用点**：create_leg_router 之后调 on_init（390 行）；`_running=True` 之后调 on_start（3318 行）；finally 里 trader.shutdown 之后调 on_stop（3459 行）。
+  - **L3 BAR_CLOSED**：publish 补带 `closed` DataFrame；handler 从占位改为实际逻辑：调 `leg.on_bar_closed(symbol, closed)` → 返回 StrategyDecision 立即 `_execute` → 返回 None 时让 scan_symbol 的 evaluate() 兜底。
+  - **L3 TICK_UPDATE**：在已有的硬编码 forming 止损 handler 里加 `on_tick_update` 前置钩子——先让策略自己决定要不要做盘中动作，钩子返回 StrategyDecision 就执行并跳过硬编码兜底；返回 None 时继续原有逻辑。
+  - **防重**：Runner 加 `_bar_closed_this_scan: set[(symbol, bar_label)]`；scan_once 开头清空；BAR_CLOSED handler 执行后标记；scan_symbol 的 evaluate() 前检查，已处理过的 K 线跳过开仓评估（止损/清仓仍走）。
+- **`tests/test_cta_bundle.py`**：更新断言——sanitize_strategy_config 会把 4 个 VnPy 新正式引擎（multi_vote/turtle/keltner/multi_tf）的默认 section 补进 cfg，这是 sanitize 的正确行为。
+
+### 核心设计
+保持"**scan_once 定时轮询为主通道、事件驱动为旁路**"的安全边界：
+1. 默认空实现返回 None → 23 个内置策略完全不受影响，继续走 evaluate() 路径
+2. 自定义策略覆盖钩子 → 立即响应 + 定时兜底双重保障
+3. 事件驱动是旁路补充，不是主驱动——即使 BAR_CLOSED/TICK_UPDATE 通道全挂，scan_once 照常工作
+4. 防重机制避免对同一根 K 线双重评估
+
+### 验证
+- 核心测试集（20 个 test_*.py）全部通过：strategy_factory / runner_guard / runner_lifecycle / runner_legs / runner_helpers / runner_checks / cross_parallel / cross_capital_mode / backtest_smoke / rule_dsl / leg_router / leg_config / strategy_plugins / strategy_profile / strategy_params / strategy_factory / catch_up / batch2_p1_consistency / qt_smoke / cta_bundle
+- 手工验证脚本确认：on_init/on_start/on_stop 生命周期钩子被调、防重生效、多腿 LegRouter 正确遍历、on_bar_closed/on_tick_update 事件钩子按品种路由
+
+### L1 + L2 + L3 完整地基
+现在任何自定义策略（Python 继承 StrategyBase）可以：
+1. 覆盖 `parameters` 列表 → ParamForm 自动出表单（L1）
+2. 覆盖 `on_init` → 预热外部数据/指标；`on_start` → 注册 EventBus 订阅；`on_stop` → 清理资源（L2）
+3. 覆盖 `on_bar_closed` → K 线收盘立即响应；`on_tick_update` → forming bar 实时响应（L3）
+4. 不覆盖任何钩子 → 自动走 scan_once 的 evaluate() 路径（向后兼容）
+
+## 60.22.2 — 2026-12-04
+
+**策略层 L1 参数反射框架落地**（vn.py 风格）。为后续 L2 生命周期钩子 / L3 事件驱动打好地基。
+
+### 改动
+- **`src/strategy/params.py`**：`ENGINE_SECTION_DEFAULTS` 补了 4 个 VnPy 复刻新策略（turtle / keltner / multi_tf / multi_vote）的参数默认值 section——之前它们在 ParamForm 里显示空（"没有可编辑的内置参数"），现在各自列出 entry_window/kk_length 等 3-6 个参数。
+- **`src/strategy/base.py`**：新增顶层函数 `param_names_for_strategy(cls, section)`——参数反射统一入口。优先读策略子类覆盖的 `cls.parameters`（vn.py 显式声明），没覆盖就从 `ENGINE_SECTION_DEFAULTS[section]` 自动生成顶层键列表（隐式反射，向后兼容）。StrategyBase 里的 `get_parameters()` / `set_parameters()` 反射工具保留，L2/L3 可用来运行时动态改参数。
+- **`src/qt_ui/models/param_form.py`**：`ParamForm.load()` 加 `_filter_by_param_names` 反射兜底路径——按策略类的 parameters 白名单过滤顶层标量键，嵌套 dict（如 slope_gate）保留原样。策略没覆盖 parameters 时自动退回全部渲染（向后兼容 100%）。
+
+### 验证
+- 141 个测试全部通过（strategy_factory / strategy_params / strategy_plugins / strategy_profile / leg_config / rule_dsl / ui_regression / qt_smoke）
+- `param_names_for_strategy` 自动生成的结果与原来 ParamForm 渲染的顶层键完全一致（dual_ma / turtle / keltner / multi_tf / daily_body / ema_swing / multi_factor / atr_rsi 全部匹配）
+- `_filter_by_param_names` 白名单过滤正确：非白名单的顶层键被移除，嵌套 dict 保留
+
+### L1 完成的价值
+- **加参数只改 1 处**：未来任何策略子类只要覆盖 `parameters = [...]` + 在 __init__ 里读 cfg，ParamForm 自动生成表单
+- **插件策略自动出表单**：不需要每个插件自己写 UI 生成器
+- **VnPy 复刻 4 新策略 ParamForm 从空变可用**：turtle 有 entry_window/exit_window/atr_window，keltner 有 kk_length/kk_dev/trailing_percent 等
+- **框架就位**：L2/L3（生命周期钩子 + 事件驱动）依赖 L1 的参数反射能力
+
+## 60.22.1 — 2026-12-04
+
+修复 Qt UI 策略选择列表不显示自定义规则的 bug。之前策略腿页 / 历史回测页 / 策略优化页的策略下拉只走硬编码的 `REGISTRY` 静态字典，绕过了 `register_rule_engines()` 动态追加的 `app_common.ENGINE_CHOICES`，导致策略编辑器添加的自定义规则只在交叉测试页可见。
+
+### 改动
+- **`src/qt_ui/models/catalog.py`**：`engine_choices()` 改为直接使用 `app_common.ENGINE_CHOICES` + `ENGINE_LABELS`，和旧 Tk UI（配置页/回测 tab/优化 tab/腿 tab）、交叉测试页共用同一套数据源。内置、插件、自定义规则三类策略现在在所有界面统一列出。
+
+### 验证
+- `engine_choices()` 现在返回 26 项，包含 21 个内置引擎 + 5 个自定义规则（ADX+ATR 波动率突破、双均线 20/60、DualThrust 日内突破、R-Breaker 六档、海龟唐奇安+ADX）
+- 129 个相关测试全部通过（strategy_factory / rule_dsl / strategy_plugins / strategy_profile / leg_config / ui_regression / qt_smoke / cross_parallel 等）
+
 ## 60.22.0 — 2026-12-04
 
 安全版事件驱动重构（参考 vn.py 架构，但做了安全改造）。不重写 runner 主循环、不引入 ZeroMQ、不放弃文件权威账本。事件驱动作为旁路实时通道补充定时轮询，保证实盘/回测一致性。

@@ -30,6 +30,7 @@ import pandas as pd
 from loguru import logger
 
 from .base import StrategyBase
+from .indicators import average_true_range
 from .market_state import MarketFilter, trend_params_for_section
 from .session_scope import scope_allows, scope_from_cfg
 from .slope import SlopeGate, load_slope_gate
@@ -268,23 +269,18 @@ class TrendFollowStrategy(StrategyBase):
         return StrategyDecision(StrategyAction.HOLD, symbol, "收盘还在最近这段高低点里面")
 
     def _atr(self, bars: pd.DataFrame) -> float | None:
-        """
-        平均真实波幅。
-
-        每根的波动取三个数里最大的：最高减最低、最高离上一根收盘、最低离上一根收盘。
-        再对最近 atr_period 根取平均。这样跳空也算进波动，不会把止损放得太近。
-        """
+        """平均真实波幅（Wilder 指数平滑口径，与 TA-Lib ATR 对齐）。"""
         if len(bars) < self.atr_period + 1:
             return None
-        high = bars["high"].astype(float)
-        low = bars["low"].astype(float)
-        close = bars["close"].astype(float)
-        prev_close = close.shift(1)
-        true_range = pd.concat(
-            [(high - low), (high - prev_close).abs(), (low - prev_close).abs()],
-            axis=1,
-        ).max(axis=1)
-        value = float(true_range.iloc[-self.atr_period :].mean())
+        atr_s = average_true_range(
+            bars["high"].astype(float),
+            bars["low"].astype(float),
+            bars["close"].astype(float),
+            self.atr_period,
+        ).dropna()
+        if len(atr_s) == 0:
+            return None
+        value = float(atr_s.iloc[-1])
         if pd.isna(value) or value <= 0:
             return None
         return value

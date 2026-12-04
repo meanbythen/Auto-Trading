@@ -330,6 +330,35 @@ ENGINE_SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "atr_period": 14,
         "atr_mult": 2.0,
     },
+    # ── VnPy 复刻新引擎（60.21.10 起） ──
+    # Turtle：Donchian 20/10 通道突破 + ATR 2× 固定入场止损（VnPy TurtleSignalStrategy 复刻）
+    "turtle": {
+        "entry_window": 20,
+        "exit_window": 10,
+        "atr_window": 20,
+    },
+    # Keltner：SMA 通道 + ATR 半宽 + 固定百分比 trailing（VnPy KingKeltnerStrategy 复刻）
+    "keltner": {
+        "kk_length": 11,
+        "kk_dev": 1.6,
+        "trailing_percent": 0.8,
+    },
+    # MultiTimeframe：大周期 SMA 定方向 + 小周期 RSI 阈值入场（VnPy MultiTimeframeStrategy 复刻）
+    "multi_tf": {
+        "fast_window": 5,
+        "slow_window": 20,
+        "rsi_window": 14,
+        "rsi_signal": 20,
+    },
+    # MultiVote：RSI+CCI+SMA 三指标直接求和（VnPy MultiSignalStrategy 复刻）
+    "multi_vote": {
+        "rsi_window": 14,
+        "rsi_level": 20,
+        "cci_window": 30,
+        "cci_level": 10,
+        "fast_window": 5,
+        "slow_window": 20,
+    },
 }
 
 

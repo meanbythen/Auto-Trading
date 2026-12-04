@@ -383,6 +383,14 @@ class TradingBot(
             from src.strategy.leg_router import create_leg_router
 
             self.strategy = create_leg_router(cfg, self.strategy)
+        # ── L2：on_init（策略创建完成后，不管单腿/多腿都遍历所有腿） ─────
+        try:
+            hook = getattr(self.strategy, "on_init", None)
+            if callable(hook):
+                hook()
+                logger.info("策略 on_init 完成：{}", getattr(self.strategy, "__class__", type(self.strategy)).__name__)
+        except Exception as exc:  # noqa: BLE001 - on_init 失败不能把 Runner 带崩
+            logger.exception("策略 on_init 失败，继续启动: {}", exc)
         # 常驻只扫「当前选中」这一个品种：其余关注品种保留在 self.symbols 里，
         # 只给交叉测试等需要多品种的功能用。多品种开关打开时，白名单内的空仓品种也扫。
         self.scan_symbols = self._pick_scan_symbols()
@@ -408,12 +416,31 @@ class TradingBot(
         # 事件只做旁路通知，账本落库仍在同步链路里完成，顺序不变。
         self.commands = CommandBus()
         self.events = EventBus()
+        # ── 组合层风控占位（vn.py PortfolioManager 最小切片） ────
+        # 60.22.5 引入：Runner.__init__ 里解析 risk.portfolio 配置，
+        # 开仓前做「多腿合计单一品种敞口上限」检查。未来可扩展到：
+        #   - 资金预算（Risk Budgeting：按波动率/相关性分配资金）
+        #   - 相关性约束（Correlation Constraint：避免高相关品种同时重仓）
+        #   - 仓位再平衡（Rebalance：定期按权重调整各腿敞口）
+        # 占位实现：只有单一品种敞口上限，按 symbol 汇总所有腿的持仓，
+        # 超限则把新开仓量夹到上限内。默认值 0 表示不限制。
+        self.portfolio_risk: dict[str, Any] = dict(
+            (cfg.get("risk") or {}).get("portfolio") or {}
+        )
+        self._max_per_symbol_vol: float = float(
+            self.portfolio_risk.get("max_position_volume", 0) or 0
+        )
         # ── Phase 2：安全版事件驱动 ──────────────────────────────
         # forming K 线实时推送节流：每个 symbol 上次 publish 的 monotonic 时间
         # 收盘前 10 分钟（14:50-15:00 / 22:50-23:00）每轮 scan 都推送，
         # 其余时间 30 秒最多推一次，防止 tick 密集时事件风暴。
         self._tick_throttle: dict[str, float] = {}
         self._tick_throttle_sec: float = 30.0
+        # ── L3：BAR_CLOSED 防重记录 ────────────────────────────
+        # scan_once 开头清空；BAR_CLOSED handler 执行 StrategyDecision 后标记；
+        # scan_symbol evaluate 前检查，已标记则跳过开仓评估（止损/清仓仍走）。
+        # key = (symbol_lower, bar_label)，值不重要，只用 set 查。
+        self._bar_closed_this_scan: set[tuple[str, str]] = set()
         # 实时 forming 止损是否开启：默认 True，可用 cfg 关掉（data.realtime_stop_enabled=false）
         self._realtime_stop_enabled: bool = bool(
             (cfg.get("data") or {}).get("realtime_stop_enabled", True)
@@ -827,6 +854,77 @@ class TradingBot(
                 return True
         return False
 
+    def _portfolio_cap_position(self, symbol: str, decision: Any) -> Any | None:
+        """组合层风控（vn.py PortfolioManager 最小切片）：
+
+        多腿合计单一品种敞口上限检查。默认关闭（max_position_volume=0）。
+        如果两条腿（如 DailyBody + Turtle）同时对 lh2703 开仓，
+        这里把新开仓量夹到上限内，避免组合级超敞口。
+
+        返回：
+            None — 不用限制（上限 0 或 decision 不是开仓动作）
+            StrategyDecision — 新的夹仓后的 decision；如果夹到 0 则返回 HOLD
+        """
+        limit = self._max_per_symbol_vol
+        if limit <= 0:
+            return None  # 未开启
+        action = getattr(decision, "action", None)
+        if action not in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
+            return None  # 只管开仓，不管平仓
+        # 汇总所有腿对这个品种的现有持仓
+        positions_attr = getattr(self.strategy, "positions", None)
+        current_vol = 0.0
+        if isinstance(positions_attr, dict):
+            for sym, pos in positions_attr.items():
+                if str(sym).lower() != str(symbol).lower():
+                    continue
+                if isinstance(pos, dict):
+                    current_vol += float(pos.get("volume", 0) or 0)
+        # 新开仓量（通常 sizer 已经算好了 entry_volume）
+        new_vol = float((decision.meta or {}).get("entry_volume", 0) or 0)
+        if new_vol <= 0:
+            return None
+        total = current_vol + new_vol
+        if total <= limit:
+            return None  # 没超限
+        if current_vol >= limit:
+            # 已经满了，拒绝开仓
+            logger.warning(
+                "组合风控：{} 当前持仓 {:.0f} ≥ 上限 {:.0f}，拒绝新{} | 原因: {}",
+                symbol,
+                current_vol,
+                limit,
+                "买入" if action == StrategyAction.BUY_OPEN else "卖出",
+                decision.reason,
+            )
+            from src.strategy import StrategyAction, StrategyDecision
+
+            return StrategyDecision(
+                StrategyAction.HOLD,
+                symbol,
+                f"组合风控：{symbol} 持仓 {current_vol:.0f} 已达上限 {limit:.0f}",
+            )
+        # 夹仓：把新开仓量夹到 limit - current_vol
+        clipped = limit - current_vol
+        logger.info(
+            "组合风控：{} 开仓量从 {:.0f} 夹到 {:.0f}（现有 {:.0f}，上限 {:.0f}）",
+            symbol,
+            new_vol,
+            clipped,
+            current_vol,
+            limit,
+        )
+        new_decision = StrategyDecision(
+            action,
+            symbol,
+            f"{decision.reason} | 组合风控夹仓 {clipped:.0f}",
+            stop_price=getattr(decision, "stop_price", None),
+            entry_price=getattr(decision, "entry_price", None),
+            trigger_price=getattr(decision, "trigger_price", None),
+            meta={**(decision.meta or {}), "entry_volume": clipped, "portfolio_clipped": True},
+        )
+        return new_decision
+
     def _record_event(self, event: str, **kwargs: Any) -> None:
         """把关键事件追加写入 data/events.jsonl；文件过大时先轮转。"""
         row = {
@@ -929,7 +1027,12 @@ class TradingBot(
         if not clocks:
             clocks = list(flatten_times_for_symbol(self._leg_cfg_for(symbol) or self.cfg, symbol))
         # 夜日连续策略只在日盘收盘清仓；这里跟 daily_body.is_flatten_time 保持同一口径。
-        linked = getattr(self.strategy, "_linked", None)
+        # ← 隔离：linked 过滤按 symbol 取对应腿的 _linked，不从 LegRouter._primary 腿取。
+        # daily_body 腿有 _linked，其他腿没有 → callable 检查自然跳过。
+        try:
+            linked = getattr(self._strategy_for(symbol), "_linked", None)
+        except Exception:  # noqa: BLE001 - _strategy_for 异常不影响清仓判断
+            linked = None
         if callable(linked) and linked():
             from src.utils.session_clock import SCOPE_NIGHT, session_kind
 
@@ -1979,13 +2082,37 @@ class TradingBot(
         return all_sizers(self)
 
     def _leg_flatten_at_close(self, symbol: str | None) -> bool:
-        """每条腿可以单独覆盖收盘清仓；没写就继承策略/组合。"""
-        leg_cfg = self._leg_cfg_for(symbol) or self.cfg
-        st = leg_cfg.get("strategy") or {}
-        value = st.get("flatten_at_close")
-        if value is None:
-            return bool(getattr(getattr(self, "strategy", None), "flatten_at_close", False))
-        return bool(value)
+        """每条腿可以单独覆盖收盘清仓；腿没写就继承组合全局 strategy.flatten_at_close。
+
+        隔离原则（**不** fallback 到 LegRouter._primary 腿）：
+        primary 腿是按品种表顺序挑的，它的 flatten_at_close 不一定代表全局意图。
+
+        查找顺序（腿级优先、保守默认）：
+        1. leg_cfg 顶层直接写了 flatten_at_close（腿级显式覆盖）→ 用它
+        2. leg_cfg["strategy"]["flatten_at_close"]（腿 cfg_for_leg 合并后的 strategy box）→ 用它
+        3. cfg["strategy"]["flatten_at_close"]（组合全局）→ 用它
+        4. 最后保守 False（宁可漏清也不要误清）
+        """
+        leg_cfg = self._leg_cfg_for(symbol)
+        # 1+2. 腿级（顶层直接写 OR strategy box 里）——腿级优先，顶层覆盖 strategy box
+        if leg_cfg is not None:
+            # 顶层直接写了？（leg dict 里直接嵌的 flatten_at_close）
+            direct = leg_cfg.get("flatten_at_close")
+            if direct is not None:
+                return bool(direct)
+            # strategy box 里？（cfg_for_leg 合并后 strategy box 里的 flatten_at_close）
+            st = leg_cfg.get("strategy") or {}
+            value = st.get("flatten_at_close")
+            if value is not None:
+                return bool(value)
+        # 3. 组合全局 strategy.flatten_at_close
+        global_st = self.cfg.get("strategy") if isinstance(self.cfg, dict) else None
+        if isinstance(global_st, dict):
+            global_val = global_st.get("flatten_at_close")
+            if global_val is not None:
+                return bool(global_val)
+        # 4. 保守默认：没写就不清仓
+        return False
 
     def _refresh_leg_runtime(self, cfg: dict[str, Any]) -> None:
         """配置保存后重建每腿 sizer/通用止损，保留权益、可用资金与腿配额。"""
@@ -2436,6 +2563,8 @@ class TradingBot(
                     "symbol": symbol,
                     "bar_label": last_closed_label,
                     "bar_start": last_closed_label,
+                    # ── L3：带上已收盘 K 线序列，让 on_bar_closed 直接 evaluate ──
+                    "closed": closed,
                 },
                 suppress_log=True,
             )
@@ -2548,17 +2677,28 @@ class TradingBot(
 
         evaluation_started_at = datetime.now().astimezone()
         evaluation_started = time.perf_counter()
+        # ── L3：BAR_CLOSED 防重 ──────────────────────────────
+        # 同一根已收盘 K 线如果刚刚在 BAR_CLOSED handler 里被策略 on_bar_closed()
+        # 评估并执行了开仓动作，这里的 evaluate() 跳过开仓判断，让通用止损继续走。
+        _eval_bar_label = str(closed.index[-1]) if closed is not None and len(closed) > 0 else ""
+        _eval_bar_key = (symbol.lower(), _eval_bar_label) if _eval_bar_label else None
         try:
-            decision = self._evaluate_symbol(
-                symbol,
-                eval_bars,
-                trail_bars=eval_trail,
-                trend_bars=eval_trend,
-                now=_eval_now(eval_bars, closed, catch_up=catch_up_used),
-                forming=None
-                if catch_up_used or entry_mode != ENTRY_MODE_TRIGGER
-                else forming,
-            )
+            if _eval_bar_key and _eval_bar_key in self._bar_closed_this_scan:
+                # BAR_CLOSED handler 已处理这根 K 线 → 给 HOLD，让通用止损继续走
+                decision = StrategyDecision(
+                    StrategyAction.HOLD, symbol, f"BAR_CLOSED handler 已处理 {_eval_bar_label}"
+                )
+            else:
+                decision = self._evaluate_symbol(
+                    symbol,
+                    eval_bars,
+                    trail_bars=eval_trail,
+                    trend_bars=eval_trend,
+                    now=_eval_now(eval_bars, closed, catch_up=catch_up_used),
+                    forming=None
+                    if catch_up_used or entry_mode != ENTRY_MODE_TRIGGER
+                    else forming,
+                )
         except Exception as exc:
             health.update(
                 {
@@ -2904,6 +3044,12 @@ class TradingBot(
                 )
                 return
 
+        # ── 组合层风控（vn.py PortfolioManager 最小切片） ──────────────
+        # 多腿合计单一品种敞口上限检查。默认关闭（max_position_volume=0）。
+        capped = self._portfolio_cap_position(symbol, decision)
+        if capped is not None:
+            decision = capped
+
         sent = False
         try:
             sent = bool(self._execute(decision))
@@ -3035,6 +3181,10 @@ class TradingBot(
         参数:
             force: True 时忽略交易时段限制（给 --once 调试用）
         """
+        # ── L3：清空本轮 BAR_CLOSED 防重记录 ─────────────────
+        # 上一轮 scan_symbol 里 publish BAR_CLOSED 时可能处理过同一根 K 线，
+        # 本轮是新的 scan_interval 周期，K 线已经换了，清掉重来。
+        self._bar_closed_this_scan.clear()
         self._refresh_scan_symbols()
         self._rollover_trading_day()
         self._refresh_sessions()
@@ -3198,6 +3348,20 @@ class TradingBot(
                 {"open": [0], "high": [forming_high], "low": [forming_low], "close": [forming_close]},
                 index=pd.DatetimeIndex([pd.Timestamp(bar_id)]),
             )
+            # ── L3：on_tick_update 前置钩子（先让策略自己决定要不要做盘中动作） ──
+            # 返回 StrategyDecision 就立即 _execute；返回 None 时走下面的硬编码止损兜底
+            _hook_decision = None
+            try:
+                hook = getattr(leg, "on_tick_update", None)
+                if callable(hook):
+                    _hook_decision = hook(symbol, forming_df)
+            except Exception as _exc:  # noqa: BLE001 - 钩子异常不影响硬编码止损
+                logger.debug("TICK_UPDATE on_tick_update 钩子异常（继续硬编码止损）: {}", _exc)
+            if _hook_decision is not None:
+                # 钩子自己发信号，走完整风控链执行
+                self._execute(_hook_decision)
+                return  # 钩子已处理，不走下面的硬编码止损兜底
+            # ── 兜底：硬编码 forming 触线止损（不覆盖策略钩子返回） ──
             decision = _intraday_stop_decision(
                 leg, symbol, pos, forming_df, period=period
             )
@@ -3232,14 +3396,58 @@ class TradingBot(
 
     def _on_bar_closed_handler(self, event) -> None:
         """
-        BAR_CLOSED handler：K 线收盘立即触发策略评估（Phase 3 占位）。
+        BAR_CLOSED handler：K 线收盘立即触发策略 on_bar_closed() 钩子（L3 实施）。
 
-        Phase 2 先注册但不做实际事——让 scan_symbol 里的 evaluate() 正常走。
-        Phase 3 完成后，这里会调 strategy.on_bar_closed() 钩子，
-        实现"收盘立即触发，不等 scan_interval"。
+        publish_safe 同步调用 → handler 在 publish 栈里立即执行 → 零额外延迟。
+        保持 scan_once 定时轮询为主通道、事件驱动为旁路——钩子返回 None 时，
+        scan_symbol 里的 evaluate() 继续兜底；钩子返回 StrategyDecision 时，
+        立即 _execute，并把 (symbol, bar_label) 放进 _bar_closed_this_scan，
+        让 scan_symbol 里的 evaluate() 对同一根 K 线跳过开仓评估（防重复）。
         """
-        # Phase 3 扩展点
-        return
+        if self._orders_paused:
+            return
+        symbol = str(event.data.get("symbol") or "")
+        if not symbol:
+            return
+        bar_label = str(event.data.get("bar_label") or "")
+        # 防重：_bar_closed_this_scan 在 scan_once 开头清空
+        bar_key = (symbol.lower(), bar_label)
+        if bar_key in self._bar_closed_this_scan:
+            return  # 同一根 K 线已经处理过
+        closed = event.data.get("closed")
+        if closed is None or len(closed) == 0:
+            return
+        try:
+            leg = self._strategy_for(symbol)
+            hook = getattr(leg, "on_bar_closed", None)
+            if not callable(hook):
+                return  # 腿不支持事件驱动钩子，让 evaluate() 兜底
+            decision = hook(symbol, closed)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("BAR_CLOSED handler 调 on_bar_closed 异常: {}", exc)
+            return
+        if decision is None:
+            return  # 钩子返回 None → 没信号，让 scan_symbol evaluate() 兜底
+
+        # HOLD/FLATTEN 也算有效返回，标记防重但不立即执行（清仓走 scan_symbol 自己的清仓逻辑）
+        # 只有开仓类动作（LONG/SHORT/CLOSE 等）才立即 _execute + 防重
+        if getattr(decision, "action", None) in (StrategyAction.HOLD, StrategyAction.FLATTEN):
+            # 标记防重但不执行：scan_symbol 里的止损/清仓逻辑仍要走
+            self._bar_closed_this_scan.add(bar_key)
+            return
+        try:
+            sent = bool(self._execute(decision))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("BAR_CLOSED handler _execute 失败: {}", exc)
+            return
+        if sent:
+            self._bar_closed_this_scan.add(bar_key)
+            logger.debug(
+                "BAR_CLOSED handler 触发策略 on_bar_closed → {} {} @ {}",
+                decision.action.value if hasattr(decision.action, "value") else decision.action,
+                symbol,
+                bar_label,
+            )
 
     def stop(self) -> None:
         """请求停止主循环（供图形界面使用）。"""
@@ -3307,6 +3515,14 @@ class TradingBot(
         except Exception as exc:  # noqa: BLE001
             logger.exception("发件箱启动失败，继续直接记账: {}", exc)
         self._running = True
+        # ── L2：on_start（进入主循环前，通知策略开始运行） ────────
+        try:
+            hook = getattr(self.strategy, "on_start", None)
+            if callable(hook):
+                hook()
+                logger.info("策略 on_start 完成")
+        except Exception as exc:  # noqa: BLE001 - on_start 失败不拦启动
+            logger.exception("策略 on_start 失败，继续运行: {}", exc)
         # 第一轮扫描才允许回溯补开仓；上次退出留下持仓时先不补，等对账恢复后再按需开。
         self._catch_up_pending = not bool(getattr(self, "_unprotected_resume", False))
         logger.info(
@@ -3439,6 +3655,14 @@ class TradingBot(
                     self.trader.shutdown()
             except Exception:
                 logger.exception("关闭交易通道失败")
+            # ── L2：on_stop（交易通道关闭后，通知策略清理资源） ────────
+            try:
+                hook = getattr(self.strategy, "on_stop", None)
+                if callable(hook):
+                    hook()
+                    logger.info("策略 on_stop 完成")
+            except Exception:  # noqa: BLE001 - on_stop 失败不影响退出
+                logger.exception("策略 on_stop 失败")
             try:
                 self._persist_state()
             finally:
@@ -3460,28 +3684,34 @@ class TradingBot(
 
         from src.utils.shutdown import ready_for_shutdown, schedule_windows_shutdown
 
-        flatten = list(getattr(self.strategy, "flatten_times", None) or [])
-        # strategy 里可能是 time 对象；统一成 HH:MM 字符串
-        flat_s: list[str] = []
-        for x in flatten:
-            if hasattr(x, "strftime"):
-                flat_s.append(x.strftime("%H:%M"))
-            else:
-                flat_s.append(str(x))
-        sessions_for_check = getattr(self, "sessions", None)
+        # flatten_times 来源（LegRouter.__getattr__ 已收窄，flatten_times 这类不再委托 primary 腿）：
+        # 单品种：策略实例自身 flatten_times → 再 fallback 到组合全局 cfg
+        # 多品种：从 _symbol_flatten_clocks 取所有品种的清仓时间并集
+        raw_flatten: list[Any] = []
         if self._multi_symbol_enabled():
-            # 多品种关机要等最后一个品种收盘：清仓钟点取并集，时段也取并集。
-            flat_s = []
             seen_flat: set[str] = set()
-            merged: list[list[str]] = []
             for name in self.scan_symbols:
                 for text in self._symbol_flatten_clocks(name):
                     key = str(text)[:5]
                     if key and key not in seen_flat:
                         seen_flat.add(key)
-                        flat_s.append(key)
-                merged.extend(self._symbol_sessions_for(name) or [])
-            sessions_for_check = merged
+                        raw_flatten.append(key)
+            sessions_for_check: Any = []
+            for name in self.scan_symbols:
+                sessions_for_check.extend(self._symbol_sessions_for(name) or [])
+        else:
+            # 单品种：先试策略实例（非 LegRouter 时能拿到；LegRouter 上返回 None）
+            raw_flatten = list(getattr(self.strategy, "flatten_times", None) or [])
+            # fallback 到组合全局
+            if not raw_flatten:
+                raw_flatten = list((self.cfg.get("strategy") or {}).get("flatten_times") or [])
+            sessions_for_check = getattr(self, "sessions", None)
+        flat_s: list[str] = []
+        for x in raw_flatten:
+            if hasattr(x, "strftime"):
+                flat_s.append(x.strftime("%H:%M"))
+            else:
+                flat_s.append(str(x))
         ok, why = ready_for_shutdown(
             sessions=sessions_for_check,
             flatten_times=flat_s or list((self.cfg.get("strategy") or {}).get("flatten_times") or []),

@@ -1,4 +1,4 @@
-"""SAR 与同花顺内置 SAR 同口径。
+"""SAR 与同花顺内置 SAR 同口径 — AT 保守版。
 
 2026-11-30 夜盘燃油 15 分钟逐根核对后确认的口径：
 1) SAR = 上一根 SAR + AF × (上一根最高价/最低价 − 上一根 SAR)；
@@ -6,16 +6,16 @@
 3) 多头修正为「不高于本根与前一根最低价，且不低于上一根 SAR」；空头对称；
 4) 本根最低价跌破 SAR（空头为最高价涨过 SAR）就翻向。
 
-背景：同花顺 21:15 第一根就是绿点（SAR=4059.00），之后依次是 4057.44、4054.90、
-4051.91、4047.44、4041.99、4036.35、4028.46。老实现沿用通达信口径（本段最低点做 EP、
-只在创新低时加速），21:30 起逐根偏离，23:00 差到 20 点。这里把同花顺口径锁住。
+这些都是 **AT 保守版（parabolic_sar_conservative）** 的行为边界。
+默认 parabolic_sar() 已切 TA-Lib Wilder 标准实现。
 """
 
 from __future__ import annotations
 
 import pandas as pd
 
-from src.strategy.indicators import parabolic_sar, parabolic_sar_last
+from src.strategy.indicators import parabolic_sar_conservative as parabolic_sar
+from src.strategy.indicators import parabolic_sar_conservative_last as parabolic_sar_last
 
 
 def test_sar_is_capped_by_current_and_previous_low() -> None:

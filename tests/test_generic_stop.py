@@ -142,12 +142,16 @@ def test_entry_bar_itself_is_not_used() -> None:
 
 
 def test_sar_waits_until_it_flips_to_the_same_side() -> None:
-    """SAR 刚开仓时可能还在持仓反方向，先不武装，等它转到同向再用。"""
+    """SAR 刚开仓时可能还在持仓反方向，先不武装，等它转到同向再用。
+
+    这条行为快照基于 AT 保守版 SAR（parabolic_sar_conservative）。
+    保守版 SAR 起始值更靠近价格，开仓初期方向还没转过来时不会武装。
+    """
     closes = [100 - i for i in range(12)] + [89 + i for i in range(1, 11)]
     bars = _frame(closes)
     idx = bars.index
     pos = _pos("long", 100.0, idx[0].isoformat())
-    overlay = GenericStopOverlay({"strategy": {"generic_stop": {"kind": "sar"}}})
+    overlay = GenericStopOverlay({"strategy": {"generic_stop": {"kind": "sar", "sar_flavor": "conservative"}}})
 
     # 下跌段：SAR 在价格上方，做多还没武装，不能触发。
     assert overlay.check("bu", pos, bars.iloc[:12]) is None
@@ -166,8 +170,11 @@ def test_sar_waits_until_it_flips_to_the_same_side() -> None:
 
 
 def test_sar_next_level_is_the_point_where_the_next_bar_flips() -> None:
-    """SAR 止损线按「下一根会翻向的价位」算：就是最后一根的 SAR 值。"""
-    from src.strategy.indicators import parabolic_sar, parabolic_sar_next_level
+    """SAR 止损线按「下一根会翻向的价位」算：就是最后一根的 SAR 值（保守版快照）。"""
+    from src.strategy.indicators import (
+        parabolic_sar_conservative as parabolic_sar,
+        parabolic_sar_conservative_next_level as parabolic_sar_next_level,
+    )
 
     closes = [100.0 - i for i in range(10)]
     bars = _frame(closes)
@@ -196,16 +203,16 @@ def test_sar_next_level_is_the_point_where_the_next_bar_flips() -> None:
 
 
 def test_sar_short_stops_at_the_flip_level_not_the_last_sar_value() -> None:
-    """空单遇到 SAR 翻向那根：按翻向的价位平，不能漏掉这一跳等到下一根。"""
+    """空单遇到 SAR 翻向那根：按翻向的价位平（保守版快照）。"""
     closes = [100.0 - i for i in range(10)]
     bars = _frame(closes)
     pos = _pos("short", 100.0, bars.index[0].isoformat())
-    overlay = GenericStopOverlay({"strategy": {"generic_stop": {"kind": "sar"}}})
+    overlay = GenericStopOverlay({"strategy": {"generic_stop": {"kind": "sar", "sar_flavor": "conservative"}}})
 
     # 下跌段 SAR 在价格上方，空单武装。
     assert overlay.check("bu", pos, bars) is None
 
-    from src.strategy.indicators import parabolic_sar_next_level
+    from src.strategy.indicators import parabolic_sar_conservative_next_level as parabolic_sar_next_level
 
     level = parabolic_sar_next_level(bars["high"], bars["low"])
     assert level is not None

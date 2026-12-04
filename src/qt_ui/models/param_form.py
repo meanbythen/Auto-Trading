@@ -215,6 +215,16 @@ class ParamForm(QWidget):
         given = params.get(self.section)
         if isinstance(given, dict):
             merged = _deep_merge(merged, given)
+
+        # ── L1 参数反射兜底：从策略类拿 param_names 白名单 ──────────
+        # 如果策略子类覆盖了 parameters 列表（vn.py 风格反射），
+        # 只展示白名单里声明过的顶层参数；嵌套 dict（如 slope_gate）总是保留。
+        # 没覆盖就展示全部（向后兼容）。
+        try:
+            _filter_by_param_names(merged, self.section)
+        except Exception:  # noqa: BLE001 - 反射路径失败不影响旧路径
+            pass
+
         if not merged:
             note = QLabel("这套策略没有可编辑的内置参数。自定义规则请在「策略编辑器」里改 YAML。")
             note.setWordWrap(True)
@@ -553,3 +563,38 @@ class ParamForm(QWidget):
                     pass
             return text
         return None
+
+
+# ── L1 参数反射：策略类声明 parameters 白名单时，ParamForm 只展示这些顶层参数 ──
+
+def _filter_by_param_names(merged: dict[str, Any], section: str) -> None:
+    """按策略类的 parameters 白名单过滤 merged dict 的顶层标量键。
+
+    规则：
+    - param_names 为空（策略没覆盖 parameters）→ 不做任何改动，展示全部（向后兼容）
+    - 嵌套 dict（如 slope_gate、filters）总是保留，不进内部再过滤
+    - 顶层标量参数：只保留 param_names 里声明过的，其余从 merged 里移除
+
+    失败（REGISTRY 取不到类）时静默跳过，让旧路径继续工作。
+    """
+    try:
+        from src.strategy.base import param_names_for_strategy
+        from src.strategy.factory import REGISTRY
+    except Exception:  # noqa: BLE001
+        return
+
+    cls = REGISTRY.get(section) or None
+    # REGISTRY 的 engine key 同时有正式名和别名，section 就是 param_section 返回的正式名
+    if cls is None:
+        return
+
+    param_names = param_names_for_strategy(cls, section)
+    if not param_names:
+        return  # 没声明白名单，展示全部
+
+    allowed = set(param_names)
+    for key in list(merged.keys()):
+        if isinstance(merged[key], dict):
+            continue  # 嵌套 dict 总是保留
+        if key not in allowed:
+            merged.pop(key)

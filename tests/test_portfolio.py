@@ -271,7 +271,7 @@ def test_format_lines_cover_key_sections():
     b = _leg("b", [100.0, 100.5], days, [_trade("b", "2024-01-02 09:00", "2024-01-03 15:00", pnl=500.0)])
     out = combine_results([a, b], initial_capital=100_000.0, weights={"a": 0.5, "b": 0.5})
     text = "\n".join(format_portfolio_lines(out))
-    for keyword in ("组合回测", "组合权益", "保证金", "品种贡献", "相关性", "权重"):
+    for keyword in ("组合概览", "绩效", "保证金", "品种贡献", "相关性", "权重"):
         assert keyword in text
     assert "通过" not in text and "不通过" not in text
 

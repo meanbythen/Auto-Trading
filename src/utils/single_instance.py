@@ -7,7 +7,8 @@
 调试/测试模式（绕过锁）：
   1. 命令行：app_entry.py / src/ui/__main__.py 加 --no-single-instance
   2. 环境变量：AUTO_TRADING_ALLOW_MULTI=1 或 AUTO_TRADING_DEBUG=1
-  两种方式都不会弹出"程序已在运行"的错误框。
+  3. 调试器附着时自动绕过（sys.gettrace() 非空，或 pydevd/debugpy 已加载）
+  三种方式都不会弹出"程序已在运行"的错误框。
 """
 
 from __future__ import annotations
@@ -26,6 +27,18 @@ _ERROR_ALREADY_EXISTS = 183
 _handle: object | None = None
 
 
+def _debugger_attached() -> bool:
+    """当前进程是否附着了 Python debugger（PyCharm / VSCode / pydevd 等）。"""
+    # 方式 1：sys.settrace 被 debugger 调用过 → gettrace 返回非 None
+    if sys.gettrace() is not None:
+        return True
+    # 方式 2：常见 debugger 模块已被加载
+    for mod_name in ("pydevd", "debugpy", "pydevconsole"):
+        if mod_name in sys.modules:
+            return True
+    return False
+
+
 def bypassed(argv: list[str] | None = None) -> bool:
     """当前进程是否处于绕过单实例锁的调试/测试模式。
 
@@ -34,6 +47,7 @@ def bypassed(argv: list[str] | None = None) -> bool:
       - 环境变量 AUTO_TRADING_ALLOW_MULTI 设为真值
       - 环境变量 AUTO_TRADING_DEBUG 设为真值
       - 当前进程是 pytest（PYTEST_CURRENT_TEST 存在）
+      - 调试器已附着（sys.gettrace() 非空，或 pydevd/debugpy 已加载）
     """
     if argv is not None and "--no-single-instance" in argv:
         return True
@@ -42,6 +56,8 @@ def bypassed(argv: list[str] | None = None) -> bool:
         if val in ("1", "true", "yes", "on"):
             return True
     if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    if _debugger_attached():
         return True
     return False
 

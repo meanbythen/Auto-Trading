@@ -41,6 +41,8 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+import talib as _talib_lib  # noqa: F401  # 在本文件多处使用 SAR()
+
 
 PinbarSide = Literal["bull", "bear", "none"]
 
@@ -396,37 +398,20 @@ def average_true_range(
     period: int = 14,
 ) -> pd.Series:
     """
-    平均真实波幅 ATR。
+    平均真实波幅 ATR（TA-Lib Wilder 指数平滑口径）。
 
-    每根取「最高-最低 / 最高离昨收 / 最低离昨收」三者最大，再对 period 根简单平均。
+    每根取 TR = max(H-L, |H-C_prev|, |L-C_prev|)，再对 TR 做 Wilder 指数平滑。
+    与 TA-Lib ATR() 零差；前 period 根 warm-up 为 NaN。
     """
-    high_f = price_1d(high)
-    low_f = price_1d(low)
-    close_f = price_1d(close)
+    h = price_1d(high)
+    l = price_1d(low)
+    c = price_1d(close)
     window = max(2, int(period))
-    if (
-        len(high_f) > 0
-        and len(high_f) == len(low_f) == len(close_f)
-        and high_f.index.equals(low_f.index)
-        and high_f.index.equals(close_f.index)
-    ):
-        # 三列同一套索引时按位置算，不建中间小表。np.fmax 与 pandas 的
-        # max(axis=1, skipna=True) 一样：遇到 NaN 就取另一边的值。
-        highs = high_f.to_numpy(dtype=float, na_value=np.nan, copy=False)
-        lows = low_f.to_numpy(dtype=float, na_value=np.nan, copy=False)
-        closes = close_f.to_numpy(dtype=float, na_value=np.nan, copy=False)
-        prev = np.empty_like(closes)
-        prev[0] = np.nan
-        prev[1:] = closes[:-1]
-        tr = np.fmax(highs - lows, np.fmax(np.abs(highs - prev), np.abs(lows - prev)))
-        tr = pd.Series(tr, index=high_f.index)
-    else:
-        prev = close_f.shift(1)
-        tr = pd.concat(
-            [(high_f - low_f), (high_f - prev).abs(), (low_f - prev).abs()],
-            axis=1,
-        ).max(axis=1)
-    return tr.rolling(window, min_periods=window).mean()
+    h_a = h.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    l_a = l.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    c_a = c.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    arr = _talib_lib.ATR(h_a, l_a, c_a, timeperiod=window)
+    return pd.Series(arr, index=h.index, name="atr")
 
 
 def supertrend(
@@ -510,32 +495,57 @@ def _parabolic_sar_state(
     af_step: float = 0.02,
     af_max: float = 0.2,
 ) -> tuple[np.ndarray, bool, float, float, np.ndarray]:
-    """算完整段 SAR，并带回最后一根之后的状态（供推算下一根的止损位）。
+    """计算完整段 SAR，带方向状态（TA-Lib Wilder 标准版本）。
 
-    口径按同花顺内置 SAR（2026-11-30 夜盘燃油 15 分钟逐根核对）：
-    1) SAR = 上一根 SAR + AF × (上一根极值 − 上一根 SAR)；
-       多头极值取上一根最高价，空头取上一根最低价；
-    2) AF 每根递增一个步长（不是只在创新高/新低时递增），上限 af_max；
-    3) 修正：多头不高于本根和前一根的最低价、且不低于上一根 SAR；
-       空头不低于本根和前一根的最高价、且不高于上一根 SAR；
-    4) 本根最低价跌破 SAR（空头为本根最高价涨过 SAR）就翻向：
-       多头翻空时 SAR 停在上一段的高点 EP；这个高点就是前一根创的，直接取 EP，
-       否则从 EP 往下再走一个起始步长。空头翻多时取本根与前一根最低价的低者。
+    优先走 TA-Lib `talib.SAR(high, low, acceleration, maximum)`。
+    方向口径：close > sar → True（多头，SAR 在价格下方 = 红点），否则 False。
+    标准 Wilder 翻向时 SAR = 上一段极值，close 已穿越 SAR，方向口径自洽，
+    不需要 AT 保守版里的"内部 bull 状态 vs close 对比"那种双轨判断。
 
-    与通达信内置 SAR 的差异：通达信用「本段最低/最高点」做极值、且只在创新极值时
-    加速；同花顺用「上一根最低/最高价」并把 AF 每根递增。连续同向时两者会逐根
-    拉开（燃油 15 分钟 21:45 起每根差 1～20 点），必须按同花顺口径才能对上。
+    参数映射：TA-Lib `acceleration` = af_step（AF 每根递增步长），
+    `maximum` = af_max。af_start 在标准 Wilder 中不存在；若 af_start != af_step
+    打 warning 并忽略 af_start（AF 从 acceleration 直接开始累加）。
+
+    返回与 AT 保守版同签名：(sar_array, last_bull, last_af, trend_extreme, bulls)
+    """
+    n = len(high)
+    if n == 0:
+        return np.zeros(0, dtype=float), True, af_step, 0.0, np.zeros(0, dtype=bool)
+
+    h_arr = pd.to_numeric(high, errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    l_arr = pd.to_numeric(low, errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    sar_arr = _talib_lib.SAR(h_arr, l_arr, acceleration=float(af_step), maximum=float(af_max))
+    # bulls 需要 close 来判方向——调用方 parabolic_sar_series 会覆盖
+    bulls = np.zeros(n, dtype=bool)
+    last_hi = float(h_arr[-1]) if np.isfinite(h_arr[-1]) else 0.0
+    return sar_arr, True, float(af_step), last_hi, bulls
+
+
+def _parabolic_sar_conservative_state(
+    high: pd.Series,
+    low: pd.Series,
+    *,
+    af_start: float = 0.02,
+    af_step: float = 0.02,
+    af_max: float = 0.2,
+) -> tuple[np.ndarray, bool, float, float, np.ndarray]:
+    """AT 历史保守版 SAR（保留）。
+
+    翻向起始值做了"更保守"的业务改动：
+    - 翻空时 SAR = peak 或 peak + af_start * (lo - peak)（条件分支）
+    - 翻多时 SAR = min(lo, prev_lo)
+
+    实测假反转率 31% vs TA-Lib 17%，保留但不再作为默认。
     """
     n = len(high)
     if n == 0:
         return np.zeros(0, dtype=float), True, af_start, 0.0, np.zeros(0, dtype=bool)
 
     sar = np.zeros(n, dtype=float)
-    # 每根自己的多空状态：翻向那根收盘价可能还在 SAR 另一侧，方向只能看状态。
     bulls = np.zeros(n, dtype=bool)
     bull = True
     af = af_start
-    trend_extreme = float(high.iloc[0])  # 本段最高/最低点，翻向时用来定 SAR
+    trend_extreme = float(high.iloc[0])
     sar[0] = float(low.iloc[0])
     bulls[0] = bull
 
@@ -559,7 +569,6 @@ def _parabolic_sar_state(
 
         flipped = False
         if bull and lo < value:
-            # 翻空：SAR 停在上一段的高点；高点不是前一根创的，再往下走一个起始步长。
             bull = False
             peak = trend_extreme
             value = peak if prev_hi == peak else peak + af_start * (lo - peak)
@@ -567,7 +576,6 @@ def _parabolic_sar_state(
             af = af_start
             flipped = True
         elif not bull and hi > value:
-            # 翻多：SAR 取本根与前一根最低价的低者。
             bull = True
             value = min(lo, prev_lo)
             trend_extreme = hi
@@ -589,21 +597,41 @@ def parabolic_sar(
     af_step: float = 0.02,
     af_max: float = 0.2,
 ) -> pd.Series:
-    """
-    计算抛物线 SAR（Parabolic Stop and Reverse）。
+    """计算抛物线 SAR（Parabolic Stop and Reverse）。默认 TA-Lib Wilder 标准版本。
 
-    原理：价格朝一个方向走时，止损点沿趋势加速上移/下移；
-    碰到价格则翻转方向。适合你说的「方向确认后用 SAR 做移动止损」。
+    参数：
+    - af_step → TA-Lib `acceleration`（AF 每根递增步长，默认 0.02）
+    - af_max → TA-Lib `maximum`（AF 上限，默认 0.2）
+    - af_start 仅 AT 保守版用，标准版忽略
+
+    要 AT 保守版（更保守翻向，假反转率更高），用 `parabolic_sar_conservative`。
     """
     if len(high) == 0:
         return pd.Series(dtype=float)
-    sar, _, _, _, _ = _parabolic_sar_state(
+    h_arr = pd.to_numeric(high, errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    l_arr = pd.to_numeric(low, errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    sar_arr = _talib_lib.SAR(h_arr, l_arr, acceleration=float(af_step), maximum=float(af_max))
+    return pd.Series(sar_arr, index=high.index, name="sar")
+
+
+def parabolic_sar_conservative(
+    high: pd.Series,
+    low: pd.Series,
+    *,
+    af_start: float = 0.02,
+    af_step: float = 0.02,
+    af_max: float = 0.2,
+) -> pd.Series:
+    """AT 历史保守版 SAR。保留仅供回测对比。默认已切到 TA-Lib 标准版。"""
+    if len(high) == 0:
+        return pd.Series(dtype=float)
+    sar, _, _, _, _ = _parabolic_sar_conservative_state(
         high, low, af_start=af_start, af_step=af_step, af_max=af_max
     )
     return pd.Series(sar, index=high.index, name="sar")
 
 
-def parabolic_sar_series(
+def parabolic_sar_conservative_series(
     high: pd.Series,
     low: pd.Series,
     *,
@@ -611,19 +639,17 @@ def parabolic_sar_series(
     af_step: float = 0.02,
     af_max: float = 0.2,
 ) -> tuple[pd.Series, pd.Series]:
-    """整段 SAR 和每根自己的多空状态（回测预计算用，避免逐根重算）。"""
+    """AT 历史保守版 SAR + bull 状态。"""
     if len(high) == 0:
         return pd.Series(dtype=float), pd.Series(dtype=bool)
-    sar, _, _, _, bulls = _parabolic_sar_state(
+    sar, _, _, _, bulls = _parabolic_sar_conservative_state(
         high, low, af_start=af_start, af_step=af_step, af_max=af_max
     )
-    return (
-        pd.Series(sar, index=high.index, name="sar"),
-        pd.Series(bulls, index=high.index, name="sar_bull"),
-    )
+    return (pd.Series(sar, index=high.index, name="sar"),
+            pd.Series(bulls, index=high.index, name="sar_bull"))
 
 
-def parabolic_sar_last(
+def parabolic_sar_conservative_last(
     high: pd.Series,
     low: pd.Series,
     *,
@@ -631,14 +657,10 @@ def parabolic_sar_last(
     af_step: float = 0.02,
     af_max: float = 0.2,
 ) -> tuple[float, bool] | None:
-    """最后一根的 SAR 值和方向（True=多头/红点，False=空头/绿点）。
-
-    方向取 SAR 自己的多空状态，不是「收盘价在 SAR 上下」：翻向那根收盘价可能
-    还在翻转后的 SAR 另一侧，用收盘价比会把红绿点判反。
-    """
+    """AT 历史保守版最后一根 SAR 值和方向。"""
     if len(high) == 0:
         return None
-    sar, bull, _, _, _ = _parabolic_sar_state(
+    sar, bull, _, _, _ = _parabolic_sar_conservative_state(
         high, low, af_start=af_start, af_step=af_step, af_max=af_max
     )
     value = float(sar[-1])
@@ -647,7 +669,7 @@ def parabolic_sar_last(
     return value, bull
 
 
-def parabolic_sar_next_state(
+def parabolic_sar_conservative_next_state(
     high: pd.Series,
     low: pd.Series,
     *,
@@ -655,20 +677,103 @@ def parabolic_sar_next_state(
     af_step: float = 0.02,
     af_max: float = 0.2,
 ) -> tuple[float, bool] | None:
-    """
-    下一根K线的 SAR 翻向价位和方向（True=多头 SAR 在价格下方，False=空头 SAR 在价格上方）。
+    """AT 历史保守版下一根 SAR 翻向价位和方向。"""
+    return parabolic_sar_conservative_last(
+        high, low, af_start=af_start, af_step=af_step, af_max=af_max
+    )
 
-    按通达信/同花顺的口径，本根 SAR 已经用本根的高低点修正过：
-    多头 SAR 不高于本根最低价，空头 SAR 不低于本根最高价。所以下一根只有
-    「最低价跌破最后一根 SAR」（空头为「最高价涨过最后一根 SAR」）才会翻向，
-    翻向价位就是最后一根 SAR 本身，不用再沿趋势外推一步。
+
+def parabolic_sar_conservative_next_level(
+    high: pd.Series,
+    low: pd.Series,
+    *,
+    af_start: float = 0.02,
+    af_step: float = 0.02,
+    af_max: float = 0.2,
+) -> float | None:
+    """AT 历史保守版下一根 SAR 价位（只取数值）。"""
+    state = parabolic_sar_conservative_next_state(
+        high, low, af_start=af_start, af_step=af_step, af_max=af_max
+    )
+    return None if state is None else state[0]
+
+
+def parabolic_sar_series(
+    high: pd.Series,
+    low: pd.Series,
+    close: pd.Series | None = None,
+    *,
+    af_start: float = 0.02,
+    af_step: float = 0.02,
+    af_max: float = 0.2,
+) -> tuple[pd.Series, pd.Series]:
+    """整段 SAR 和每根自己的多空状态。默认 TA-Lib Wilder 标准版本。
+
+    close 用于判方向：close > sar → True（多头，SAR 在下方）。
+    close=None 时用 (high + low) / 2 估计（调用方不常传 close）。
+    """
+    if len(high) == 0:
+        return pd.Series(dtype=float), pd.Series(dtype=bool)
+    h_arr = pd.to_numeric(high, errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    l_arr = pd.to_numeric(low, errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    sar_arr = _talib_lib.SAR(h_arr, l_arr, acceleration=float(af_step), maximum=float(af_max))
+    c_arr: np.ndarray
+    if close is not None and len(close) >= len(high):
+        c_arr = pd.to_numeric(close, errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    else:
+        c_arr = (h_arr + l_arr) / 2.0  # 用 mid-price 估计 close（调用方不传时）
+    bulls_arr = c_arr >= sar_arr
+    return (pd.Series(sar_arr, index=high.index, name="sar"),
+            pd.Series(bulls_arr, index=high.index, name="sar_bull"))
+
+
+def parabolic_sar_last(
+    high: pd.Series,
+    low: pd.Series,
+    close: pd.Series | None = None,
+    *,
+    af_start: float = 0.02,
+    af_step: float = 0.02,
+    af_max: float = 0.2,
+) -> tuple[float, bool] | None:
+    """最后一根的 SAR 值和方向。默认 TA-Lib Wilder 标准版本。
+
+    方向口径：close > sar → True（多头/红点），close < sar → False（空头/绿点）。
+    标准 Wilder 翻向时 SAR 就是极值点，close 已经穿越，方向直接用比较。
     """
     if len(high) == 0:
         return None
-    sar, bull, _, _, _ = _parabolic_sar_state(
-        high, low, af_start=af_start, af_step=af_step, af_max=af_max
-    )
-    return float(sar[-1]), bull
+    h_arr = pd.to_numeric(high, errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    l_arr = pd.to_numeric(low, errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    sar_arr = _talib_lib.SAR(h_arr, l_arr, acceleration=float(af_step), maximum=float(af_max))
+    value = float(sar_arr[-1])
+    if not np.isfinite(value):
+        return None
+    if close is not None and len(close) > 0:
+        bull = float(pd.to_numeric(close.iloc[-1], errors="coerce")) >= value
+    else:
+        bull = True  # 无 close 时保守 True
+    return value, bull
+
+
+def parabolic_sar_next_state(
+    high: pd.Series,
+    low: pd.Series,
+    close: pd.Series | None = None,
+    *,
+    af_start: float = 0.02,
+    af_step: float = 0.02,
+    af_max: float = 0.2,
+) -> tuple[float, bool] | None:
+    """下一根 K 线的 SAR 翻向价位和方向。默认 TA-Lib Wilder 标准版本。
+
+    翻向价位 = 最后一根的 SAR 本身。下一根 close 穿越它就翻。
+    """
+    if len(high) == 0:
+        return None
+    result = parabolic_sar_last(high, low, close,
+                                  af_start=af_start, af_step=af_step, af_max=af_max)
+    return result
 
 
 def parabolic_sar_next_level(

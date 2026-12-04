@@ -1722,7 +1722,8 @@ def test_cross_page_keeps_old_page_tools(qapp, tmp_path, monkeypatch) -> None:
     assert page.opt_cross_btn.text() == "用最近优化参数做多品种验收"
     assert page.portfolio_btn.text() == "组合回测（勾选的品种）"
     assert page.export_btn.text() == "导出本次交叉测试"
-    assert page.weight.count() == 4
+    from src.backtest.portfolio import MODE_LABELS
+    assert page.weight.count() == len(MODE_LABELS)
     assert page.use_legs.isChecked() is False
 
     page._check_all(False)

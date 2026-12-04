@@ -94,6 +94,7 @@ class RiskPage(QWidget):
         tab0_body_layout.setContentsMargins(0, 0, 8, 0)
         tab0_body_layout.setSpacing(10)
         tab0_body_layout.addWidget(self._build_sizing_card())
+        tab0_body_layout.addWidget(self._build_portfolio_risk_card())
         tab0_body_layout.addWidget(self._build_kelly_card())
         tab0_body_layout.addWidget(self._build_dynamic_card())
         tab0_body_layout.addWidget(self._build_orders_card())
@@ -152,6 +153,56 @@ class RiskPage(QWidget):
         self.margin_pct.setSuffix(" %")
         self.margin_pct.valueChanged.connect(self.mark_dirty)
         form.add("保证金占用", self.margin_pct, "新仓最多占用资金配额的比例；0=按全部权益")
+        card.body().addWidget(form)
+        return card
+
+    def _build_portfolio_risk_card(self) -> Card:
+        card = Card(
+            "组合风控",
+            "跨品种、跨腿的组合级风险；单腿风控仍在「资金与仓位」和策略腿页。"
+            "组合回测（共享保证金池）和实盘多腿 Runner 都读这里。",
+        )
+        form = FormGrid()
+
+        self.max_heat_pct = QDoubleSpinBox()
+        self.max_heat_pct.setRange(0.0, 100.0)
+        self.max_heat_pct.setDecimals(1)
+        self.max_heat_pct.setSuffix(" %")
+        self.max_heat_pct.setValue(30.0)
+        self.max_heat_pct.valueChanged.connect(self.mark_dirty)
+        form.add(
+            "风险热度上限",
+            self.max_heat_pct,
+            "组合级：已持仓风险 + 本笔风险占资金%；超了拒开。"
+            "0=不限。mode=shared 组合回测撮合和实盘 Runner 都用。",
+        )
+
+        self.corr_threshold = QDoubleSpinBox()
+        self.corr_threshold.setRange(0.0, 1.0)
+        self.corr_threshold.setDecimals(2)
+        self.corr_threshold.setSingleStep(0.05)
+        self.corr_threshold.setValue(0.70)
+        self.corr_threshold.valueChanged.connect(self.mark_dirty)
+        form.add(
+            "相关性阈值",
+            self.corr_threshold,
+            "日收益 Pearson |corr| ≥ 该值视为高相关；"
+            "mode=shared 撮合时排后或拒开。0.70=期货常用，0.85=严格。",
+        )
+
+        self.allowed_slip_ticks = QDoubleSpinBox()
+        self.allowed_slip_ticks.setRange(0.0, 50.0)
+        self.allowed_slip_ticks.setDecimals(1)
+        self.allowed_slip_ticks.setSuffix(" tick")
+        self.allowed_slip_ticks.setValue(2.0)
+        self.allowed_slip_ticks.valueChanged.connect(self.mark_dirty)
+        form.add(
+            "滑点余量（回测）",
+            self.allowed_slip_ticks,
+            "mode=shared 组合回测撮合排序用：预计滑点 ÷ 允许滑点，"
+            "余量大的先成交。实盘 CTP 自己处理滑点。",
+        )
+
         card.body().addWidget(form)
         return card
 
@@ -474,6 +525,13 @@ class RiskPage(QWidget):
                 float(risk.get("margin_usage_pct", DEFAULT_MARGIN_USAGE_PCT))
             )
 
+            # ── 组合风控字段（60.22.10）──────────────────────────────
+            portfolio_risk = risk.get("portfolio") if isinstance(risk.get("portfolio"), dict) else {}
+            self.max_heat_pct.setValue(float(portfolio_risk.get("max_heat_pct") or 30.0))
+            self.corr_threshold.setValue(float(portfolio_risk.get("corr_threshold") or 0.70))
+            backtest = cfg.get("backtest") if isinstance(cfg.get("backtest"), dict) else {}
+            self.allowed_slip_ticks.setValue(float(backtest.get("allowed_slip_ticks") or 2.0))
+
             self.kelly_enabled.setChecked(bool(kelly.get("enabled")))
             self.kelly_fraction.setCurrentText(
                 label_from_fraction(kelly.get("fraction", 0.25))
@@ -559,6 +617,12 @@ class RiskPage(QWidget):
         risk["max_orders_per_day"] = int(self.max_orders.value())
         risk["kelly"] = self._kelly_cfg_from_form()
         risk.pop("max_position", None)
+
+        # ── 组合风控字段（60.22.10）──────────────────────────────
+        portfolio_risk = risk.setdefault("portfolio", {})
+        portfolio_risk["max_heat_pct"] = float(self.max_heat_pct.value())
+        portfolio_risk["corr_threshold"] = float(self.corr_threshold.value())
+        cfg.setdefault("backtest", {})["allowed_slip_ticks"] = float(self.allowed_slip_ticks.value())
 
         old_dyn = risk.get("dynamic") if isinstance(risk.get("dynamic"), dict) else {}
         dyn = dict(old_dyn) if isinstance(old_dyn, dict) else {}

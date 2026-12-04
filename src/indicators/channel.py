@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from ._base import ewma, numpify
+from ._base import _talib, ewma, numpify
 
 
 # ── Bollinger Bands ──────────────────────────────────────────────────────────
@@ -23,22 +23,23 @@ def bollinger_bands(
     nbdevup: float = 2.0,
     nbdevdn: float | None = None,
 ) -> tuple[pd.Series, pd.Series, pd.Series]:
-    """布林带：MA ± k × rolling_std。
+    """布林带：MA ± k × rolling_std。支持不对称 nbdevup/nbdevdn。
 
     返回 (middle, upper, lower)。period=20, nbdevup=nbdevdn=2 是经典配置。
-    nbdevdn 不写就默认等于 nbdevup（对称通道）。
-
-    收窄（Bollinger Bandwidth 收窄预示即将选择方向）、
-    收上轨做多信号、收下轨做空信号，是经典三种用法。
     """
     s = pd.to_numeric(close, errors="coerce")
-    middle = s.rolling(period, min_periods=period).mean()
-    std = s.rolling(period, min_periods=period).std()
     k_upper = float(nbdevup)
     k_lower = float(nbdevdn if nbdevdn is not None else nbdevup)
-    upper = middle + k_upper * std
-    lower = middle - k_lower * std
-    return middle, upper, lower
+    # TA-Lib BBANDS 用 SMA 中轨（和自实现一致）
+    m_arr, u_arr, l_arr = _talib.BBANDS(
+        s.to_numpy(dtype=np.float64, na_value=np.nan, copy=False),
+        timeperiod=int(period),
+        nbdevup=k_upper,
+        nbdevdn=k_lower,
+        matype=0,  # SMA
+    )
+    idx = close.index
+    return pd.Series(m_arr, index=idx), pd.Series(u_arr, index=idx), pd.Series(l_arr, index=idx)
 
 
 def bollinger_bands_df(
@@ -244,30 +245,24 @@ def mass_index(
     sum_period: int = 25,
     threshold: float = 26.5,
 ) -> pd.Series:
-    """Mass Index —— 9 周期 RMA 归一化的真实波幅（TR）之和。
+    """Mass Index。
 
-    经典用法：mass_index 从上方穿越阈值 26.5 后又跌破，预示趋势反转（尤其当价格创新高/新低）。
-    也有用 27/26.5 阈值的变体。
-
-    计算步骤：
-    1. TR = high - low（简化版；完整版 TR = max(high-low, |high-close_prev|, |low-close_prev|)）
-    2. RMA(TR, 9) —— Wilder 平滑（与 EMA 不同，用 1/period 权重）
-    3. RMA(RMA(TR, 9), 9) —— 再 Wilder 平滑一次
-    4. 比值 = RMA(TR) / RMA(RMA(TR)) —— 波动率归一化
-    5. mass_index = rolling_sum(比值, 25)
-
-    参数：
-    - rma_period=9, sum_period=25, threshold=26.5 —— 经典默认（TA-Lib 用这个）
+    TA-Lib MASSI 固定 fastperiod=9, slowperiod=25。只有用户用默认参数时走 TA-Lib。
     """
-    # 简化 TR（和 TA-Lib 一致）
+    if int(rma_period) == 9 and int(sum_period) == 25:
+        arr = _talib.MASSI(
+            pd.to_numeric(high, errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan, copy=False),
+            pd.to_numeric(low, errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan, copy=False),
+            fastperiod=9,
+            slowperiod=25,
+        )
+        s = pd.Series(arr, index=high.index)
+        s.name = "mass_index"
+        return s
+    # ── fallback：支持自定义参数 ──
     tr = pd.to_numeric(high, errors="coerce") - pd.to_numeric(low, errors="coerce")
-
-    # Wilder 平滑（RMA = EMA with alpha=1/period）
-    # pandas ewm(alpha=1/period, adjust=False) 等价
     rma1 = tr.ewm(alpha=1.0 / rma_period, adjust=False, min_periods=rma_period).mean()
     rma2 = rma1.ewm(alpha=1.0 / rma_period, adjust=False, min_periods=rma_period).mean()
-
-    # 比值 + 滚动求和
     ratio = rma1 / rma2.replace(0.0, np.nan)
     mi = ratio.rolling(sum_period, min_periods=sum_period // 2).sum()
     mi.name = "mass_index"

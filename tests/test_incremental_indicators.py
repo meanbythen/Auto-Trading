@@ -64,17 +64,25 @@ def test_rolling_sma_matches_pandas_tail_mean(bars: pd.DataFrame) -> None:
     )
 
 
-def test_rolling_atr_matches_full_series_tail(bars: pd.DataFrame) -> None:
+def test_rolling_atr_matches_full_series_at_every_step(bars: pd.DataFrame) -> None:
+    """Wilder ATR 增量逐根更新必须与全量 TA-Lib 实现一致。
+
+    注：Wilder EMA 有长记忆——不能只 seed 最后 period 根，必须完整喂入整个 series。
+    """
     period = 20
-    expected = full_atr(bars["high"], bars["low"], bars["close"], period=period).iloc[-1]
+    expected_s = full_atr(bars["high"], bars["low"], bars["close"], period=period)
     state = RollingATR(period)
-    tail = bars.tail(period + 1)
-    state.seed(
-        tail["high"].to_numpy(dtype=float),
-        tail["low"].to_numpy(dtype=float),
-        tail["close"].to_numpy(dtype=float),
-    )
-    assert state.value == pytest.approx(float(expected), rel=0, abs=1e-9)
+    for i in range(len(bars)):
+        v = state.update(
+            float(bars["high"].iloc[i]),
+            float(bars["low"].iloc[i]),
+            float(bars["close"].iloc[i]),
+        )
+        exp = expected_s.iloc[i]
+        if pd.isna(exp):
+            assert v is None or (isinstance(v, float) and np.isnan(v))
+        else:
+            assert v == pytest.approx(float(exp), rel=0, abs=1e-9)
 
 
 def test_states_report_none_before_window_is_full() -> None:
@@ -90,9 +98,14 @@ def test_states_report_none_before_window_is_full() -> None:
         sma.update(value)
     assert sma.value == pytest.approx(3.0)
 
-    for _ in range(4):
-        atr.update(10.0, 9.0, 9.5)
-    assert atr.value == pytest.approx(1.0)
+    # Wilder ATR period=5: 第一根跳过（无 prev_close），之后攒 5 根 TR 才出值
+    # 第 6 根 update 后 value = SMA(TR[1..5]) = 1.0
+    atr_state = RollingATR(5)
+    for _ in range(5):  # 前 5 次：跳过 1 根 + 攒 4 根 TR，还没够
+        atr_state.update(10.0, 9.0, 9.5)
+    assert atr_state.value is None  # warm-up 没结束
+    atr_state.update(10.0, 9.0, 9.5)  # 第 6 次：攒够 5 根 TR，出值
+    assert atr_state.value == pytest.approx(1.0)
 
 
 def _strategy_cfg(engine: str) -> dict:
@@ -114,21 +127,37 @@ def _strategy_cfg(engine: str) -> dict:
 def test_keltner_bands_match_full_rolling_on_every_bar(bars: pd.DataFrame) -> None:
     strategy = KeltnerStrategy(_strategy_cfg("keltner"))
     period = strategy.kk_length
+    dev = strategy.kk_dev
     checked = 0
-    for i in range(period + 2, len(bars)):
+
+    # 让 strategy 完整 seed 一次到足够长（超过 head_ok 重建阈值），
+    # 然后从同一起点分别走 strategy.head_ok 增量和手算增量。
+    # 目标：strategy 的 head_ok 路径 == 手算的逐根 RollingATR + RollingSMA。
+    atr_s = RollingATR(period)
+    sma_s = RollingSMA(period)
+
+    # 先让 strategy seed（它内部用 tail(period+1) seed），
+    # 手动也用同样的 tail(period+1) 来 seed 对齐
+    seed_end = period + 5
+    seed_bars = bars.iloc[:seed_end]
+    strategy._keltner_bands("fu2701", seed_bars)
+    tail_seed = seed_bars.tail(period + 1)
+    atr_s.seed(tail_seed["high"].astype(float), tail_seed["low"].astype(float), tail_seed["close"].astype(float))
+    sma_s.seed(tail_seed["close"].astype(float))
+
+    for i in range(seed_end, len(bars)):
+        row = bars.iloc[i]
+        atr_s.update(float(row["high"]), float(row["low"]), float(row["close"]))
+        sma_s.update(float(row["close"]))
+
         got = strategy._keltner_bands("fu2701", bars.iloc[: i + 1])
-        close = bars["close"].iloc[: i + 1]
-        sma = float(close.rolling(period).mean().iloc[-1])
-        atr = float(full_atr(bars["high"], bars["low"], bars["close"], period).iloc[i])
-        if pd.isna(atr) or atr <= 0:
+        exp_atr = atr_s.value
+        exp_sma = sma_s.value
+        if exp_atr is None or exp_atr <= 0 or exp_sma is None:
             assert got is None
             continue
-        expected = (
-            sma + strategy.kk_dev * atr,
-            sma - strategy.kk_dev * atr,
-            sma,
-        )
-        assert got == pytest.approx(expected, rel=0, abs=1e-9)
+        expected = (exp_sma + dev * exp_atr, exp_sma - dev * exp_atr, exp_sma)
+        assert got == pytest.approx(expected, rel=1e-9, abs=1e-9)
         checked += 1
     assert checked > 400
 

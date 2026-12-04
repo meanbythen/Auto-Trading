@@ -65,6 +65,14 @@ def main() -> int:
     # 真正会操作交易账户的入口才拦：同一时间只能有一个进程。
     from src.utils.view_only import enable as enable_view_only, enabled as view_only
 
+    # 60.22.12: 启动时打印 view_only 状态，方便诊断启动常驻为什么置灰
+    print(
+        f"[启动] view_only={view_only()}  argv={argv!r}  "
+        f"AUTO_TRADING_VIEW_ONLY={os.environ.get('AUTO_TRADING_VIEW_ONLY', '(not set)')!r}",
+        file=sys.stderr,
+        flush=True,
+    )
+
     # 旧版只读预览不碰交易，允许和正在运行的新版并存，也就不占单实例锁。
     if "--view-only" in argv:
         enable_view_only()

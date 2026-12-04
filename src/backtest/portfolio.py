@@ -1,10 +1,163 @@
 """组合回测：把多个单品种回测按资金权重合成一条组合权益。
 
-功能：权重分配（等权 / 波动率倒数 / 风险预算 / 固定上限）、按交易日对齐权益、
-      汇总保证金峰值、组合回撤、品种贡献、相关性矩阵、同时持仓数。
+功能：权重分配（等权 / 波动率倒数 / 风险预算 / 固定上限 / 共享保证金池）、
+      按交易日对齐权益、汇总保证金峰值、组合回撤、品种贡献、相关性矩阵、同时持仓数、
+      Calmar Ratio、风险贡献（Risk Contribution）、分散化比率（Diversification Ratio）、
+      腿级独立绩效、模拟 vs 理想权益 gap（mode=shared 时）。
 原理：只复用已跑完的单品种结果，按权重缩放后相加；不重跑撮合、不改单品种结论。
       所有函数只读，不写配置、不碰交易链路。
+
+═══════════════════════════════════════════════════════════════════
+60.22.8 新增评价指标说明
+═══════════════════════════════════════════════════════════════════
+
+【指标分两类】
+  一类是组合级（组合整体的绩效/风险）；
+  一类是腿级独立（每条腿自己的绩效，用来比较"谁拖后腿"）。
+
+───────────────────────────────────────────────────────────────────
+一、组合级核心绩效（calc_performance 基于组合 equity 曲线算）
+───────────────────────────────────────────────────────────────────
+
+  Sharpe Ratio
+    每笔盈亏均值 ÷ 标准差，已按 sqrt(年成交笔数) 年化。
+    > 1 = 策略正期望；> 2 = 优秀；< 0 = 不如空仓。
+
+  Sortino Ratio
+    每笔盈亏均值 ÷ 下行标准差（min(pnl,0) 的均方根）。
+    与 Sharpe 的区别：Sharpe 把"赚多了"也计入波动，Sortino 只惩罚亏损。
+    同一个策略 Sortino ≥ Sharpe。
+
+  Calmar Ratio  ← 60.22.8 新增
+    年化收益率 ÷ 最大回撤百分比。
+    年化 = (期末权益/期初权益)^(252/交易日数) - 1。
+    与 Sharpe 互补：Sharpe 看"每单位波动赚多少"，Calmar 看"最大回撤赚多少"。
+    一般 Calmar > 1 算合格；期货策略 < 0.5 需要警惕。
+
+  最大回撤（%）
+    权益曲线从历史高点到历史低点的最大跌幅。
+    组合级别由所有腿的权益曲线合成后计算，反映"组合层面最坏情况下你会亏多少"。
+
+  年化收益率
+    (期末权益/期初权益)^(252/交易日数) - 1。
+    用 252 = A 股/期货每年交易日数（250~255 取整）。
+
+  VaR 95%
+    95% 置信度下的最大日亏损（风险价值）。
+    组合级别基于组合日收益分布算。
+
+  Ulcer Index
+    所有回撤百分比的平方均值开方。
+    比最大回撤更全面：最大回撤只看最糟一次，Ulcer 看"整个策略历史你被折磨得多惨"。
+
+  持仓暴露（Exposure）
+    持仓时长之和 ÷ 数据总跨度。
+    0 = 从不持仓；1 = 永远持仓。
+    组合级别按所有腿的暴露度加权平均。
+
+  胜率 / 盈亏比
+    胜率 = 盈利交易笔数 ÷ 总交易笔数。
+    盈亏比 = 平均盈利 ÷ 平均亏损（没有亏损笔时为 0）。
+    注意：组合级这两个数从组合加权后的 trades 算（非独立撮合），
+    mode="shared" 下撮合结果更真实（有拒开）。
+
+───────────────────────────────────────────────────────────────────
+二、腿级独立绩效（leg_performances，60.22.8 新增）
+───────────────────────────────────────────────────────────────────
+
+  每条腿的原始 result_of[symbol] 上直接调 calc_performance。
+  用途：看清"哪条腿拖后腿"——组合 Sharpe 好看可能全靠一条腿，
+  另一条腿是稳定亏损的"吸血鬼"。
+
+  面板格式（format_portfolio_lines 面板 2）：
+    品种    Sharpe   胜率   回撤     贡献     权重
+    fu2703    0.82  55.0%  12.3%  +1,200    50%
+    lh2703    0.65  52.0%  10.5%    +980    50%
+
+  贡献 = contributions[symbol]["profit"]（该腿对组合总盈亏的贡献金额）。
+  权重 = weights[symbol]（配置的资金分配比例）。
+
+───────────────────────────────────────────────────────────────────
+三、分散化指标（从日收益协方差矩阵算，numpy）
+───────────────────────────────────────────────────────────────────
+
+  风险贡献（Risk Contribution，60.22.8 新增）
+    每个腿对组合总方差的边际贡献（%）。
+    公式：RC_i = w_i × (Σw)_i / σ²_portfolio
+    其中 Σ = 日收益协方差矩阵，w = 权重向量。
+
+    解读：
+      - 贡献 ≈ 权重：该腿的风险"正常"（分散化有效）。
+      - 贡献 >> 权重：该腿的风险"超出"预期（可能和其他腿正相关）。
+      - 贡献 << 权重：该腿的风险被其他腿对冲（好事情）。
+      - 贡献 ≈ 0：该腿对组合波动几乎没影响（可能是负相关对冲）。
+
+    均衡组合：所有腿的风险贡献 ≈ 权重（Risk Parity 的目标）。
+
+  分散化比率（Diversification Ratio，60.22.8 新增）
+    Σ(w_i × σ_i) / σ_portfolio
+    分子 = 加权单腿波动之和；分母 = 组合实际波动。
+
+    解读：
+      - > 1：分散有效。组合波动小于单腿波动的加权平均。
+      - ≈ 1：分散无效。品种同涨同跌，组合波动 ≈ 加权平均。
+      - < 1：不可能出现（违反 MPT 理论）。
+
+    一个典型值：2 个低相关品种（corr ≈ 0.2）等权组合 → DR ≈ 1.1。
+
+  相关性矩阵
+    每对品种日收益率的 Pearson 相关系数。
+    |corr| ≥ 0.7：高相关（分散化差，资金挤压时容易同亏）。
+    |corr| ≤ 0.3：低相关（分散化好）。
+
+───────────────────────────────────────────────────────────────────
+四、资金挤压（mode="shared" 时，vn.py 共享保证金池撮合）
+───────────────────────────────────────────────────────────────────
+
+  模拟 vs 理想 gap（equity_gap_pct，60.22.8 新增）
+    (模拟期末权益 - 理想期末权益) / 理想期末权益
+    理想 = 各腿独立资金、永远有分配资金；
+    模拟 = 共享保证金池，开不起就拒开，风险热度超了就拒开，日亏熔断就拒开。
+
+    解读：
+      - gap ≈ 0：共享资金约束对结果几乎没影响（资金足够/品种错开）。
+      - gap < 0：共享资金让结果变差（资金不够，好机会被拒了）。
+      - gap << 0（如 -20%）：组合设计有问题——需要的保证金 > 可提供的。
+
+  撮合明细（simulate_shared_capital 输出）
+    trades_accepted / trades_rejected / 拒开率
+    margin_peak / margin_peak_pct（共享资金下真实的保证金峰值）
+    heat_peak / heat_budget（风险热度峰值 vs 预算）
+    blocked_days（日亏熔断的交易日列表）
+    priority（多腿排序规则：风险预算→资金效率→相关性→滑点→哈希）
+
+───────────────────────────────────────────────────────────────────
+五、计算口径说明
+───────────────────────────────────────────────────────────────────
+
+  时间粒度
+    所有指标基于日收益率（日线级别）。分钟级别回测可以在分钟数据上用同样公式。
+
+  年化因子
+    统一用 252（期货/股票年交易日数）。
+    turnover（年成交笔数）也用 252 年化。
+
+  协方差矩阵
+    用 numpy.cov(daily_returns, rowvar=False)。
+    样本 < 5 天自动跳过（噪声太大）。
+    腿数 ≥ 2 才算风险贡献/分散化。
+
+  前向填充
+    各腿权益曲线按交易日对齐，缺失日按上一交易日值前向填充。
+    组合 equity 起始值 = initial_capital。
+
+  trades 缩放
+    mode≠shared 时组合 performance 的 trades 是各腿按权重缩放后的汇总。
+    mode=shared 时组合 performance 的 trades 传空列表（用 equity 曲线算即可）。
+
+═══════════════════════════════════════════════════════════════════
 """
+
 
 from __future__ import annotations
 
@@ -18,7 +171,7 @@ from typing import Any, Callable, Iterable
 from loguru import logger
 
 from src.backtest.metrics import calc_performance
-from src.backtest.risk_metrics import format_risk_lines, risk_summary
+from src.backtest.risk_metrics import risk_summary
 from src.strategy.leg_config import cfg_for_leg, parse_legs  # noqa: F401  （parse_legs 兼容旧导入路径）
 from src.domain.contracts import MARGIN_RATE
 
@@ -28,6 +181,7 @@ MODE_LABELS = {
     "inverse_vol": "波动率倒数",
     "risk_budget": "风险预算",
     "fixed": "固定上限",
+    "shared": "共享保证金池（vn.py 风格）",
 }
 # 波动率至少要有这么多个交易日的收益才算得出来；不足回退等权。
 MIN_VOL_DAYS = 3
@@ -276,6 +430,35 @@ def _trade_margin(
     if price > 0 and mult > 0:
         return price * mult * volume * MARGIN_RATE
     return 0.0
+
+
+def _forward_fill_to_days(
+    sparse_times: list[str],
+    sparse_values: list[float],
+    full_days: list[str],
+    initial_capital: float,
+) -> list[float]:
+    """把稀疏 equity（只有成交相关日子）前向填充到全交易日时间轴。
+
+    simulate_shared_capital 返回的 equity 只在有 realized pnl 的日子才变化，
+    而 combine_results 的理想模型用的是全交易日时间轴。
+    这里做前向填充：没有新值就沿用上一次的值；没有历史值就用 initial_capital。
+
+    同时，simulate_shared_capital 的 equity 起始值 = initial_capital（capital + 0 realized），
+    但理想模型的 equity[0] = initial_capital。两者对齐。
+    """
+    if not full_days:
+        return []
+    if not sparse_times or not sparse_values:
+        return [initial_capital] * len(full_days)
+    sparse_map = dict(zip(sparse_times, sparse_values))
+    filled: list[float] = []
+    last = initial_capital  # 起始资金
+    for day in full_days:
+        if day in sparse_map:
+            last = sparse_map[day]
+        filled.append(last)
+    return filled
 
 
 def simulate_shared_capital(
@@ -564,6 +747,7 @@ def combine_results(
         "equity": [],
         "equity_times": [],
         "performance": None,
+        "leg_performances": {},  # 60.22.8: 每条腿独立 Performance
         "start": "",
         "end": "",
         "margin_peak": 0.0,
@@ -582,6 +766,10 @@ def combine_results(
         "margin_stress_pct": 0.0,
         "margin_stress_ok": None,
         "risk": None,
+        "calmar": 0.0,  # 60.22.8: Calmar Ratio = 年化收益 / 最大回撤
+        "risk_contribution": {},  # 60.22.8: 风险贡献（每个腿对组合波动的贡献%）
+        "diversification_ratio": 0.0,  # 60.22.8: 分散化比率
+        "equity_gap_pct": 0.0,  # 60.22.8: mode=shared 时模拟 vs 理想的 gap
     }
     notes: list[str] = [note] if note else []
     notes.append("各腿按交易日对齐，缺失日按上一交易日值前向填充")
@@ -760,8 +948,8 @@ def combine_results(
     result["margin_stress_pct"] = (stress_peak / capital) if capital > 1e-9 else 0.0
     if max_margin_usage is not None and max_margin_usage > 0:
         result["margin_stress_ok"] = (result["margin_stress_pct"] * 100.0) <= float(max_margin_usage) + 1e-9
-    # 共享资金账：所有腿抢同一个保证金池，开不起就拒开。只做附加诊断，不改上面的组合权益。
-    result["shared_capital"] = simulate_shared_capital(
+    # 共享资金账：所有腿抢同一个保证金池，开不起就拒开。
+    shared_result = simulate_shared_capital(
         kept,
         initial_capital=capital,
         margin_rates=rates,
@@ -772,7 +960,118 @@ def combine_results(
         allowed_slip_ticks=allowed_slip_ticks,
         max_heat_pct=max_heat_pct,
     )
-    result["risk"] = risk_summary(portfolio_equity, days, correlation)
+    result["shared_capital"] = shared_result
+    # ── 60.22.6: mode="shared" — 让共享资金撮合结果成为主输出 ────
+    # 理想模型（各腿独立资金，永远有分配资金） → 共享保证金池（vn.py 风格）
+    if mode == "shared":
+        # 1. 保留理想模型作为 reference
+        result["ideal_equity"] = portfolio_equity
+        result["ideal_equity_times"] = list(days)
+        # 2. 用 shared 的真实权益作为主 equity（前向填充到全交易日时间轴）
+        shared_equity_raw = shared_result.get("equity") or []
+        shared_times_raw = shared_result.get("equity_times") or []
+        if shared_equity_raw and shared_times_raw:
+            fc = _forward_fill_to_days(shared_times_raw, shared_equity_raw, list(days), capital)
+            result["equity"] = fc
+            result["equity_times"] = list(days)
+            # 3. 用共享资金的真实撮合结果重算 performance（基于 equity 曲线）
+            # calc_performance 的 trades 参数传空列表——从 equity 曲线算 Sharpe/回撤/VaR 足够
+            result["performance"] = calc_performance(
+                [], fc, times=list(days)
+            )
+            # 4. 用共享资金的真实保证金峰值
+            result["margin_peak"] = shared_result.get("margin_peak", peak_margin)
+            result["margin_peak_pct"] = (
+                float(shared_result.get("margin_peak", 0)) / capital
+                if capital > 1e-9
+                else 0.0
+            )
+            result["margin_source"] = "共享保证金池（vn.py 风格）"
+            # 5. 风险也重算
+            result["risk"] = risk_summary(fc, days, correlation)
+        else:
+            # 共享资金没有成交（全被拒）→ 保留理想模型，记一条 note
+            notes.append("共享资金模式下无可用成交，保留理想模型")
+    else:
+        result["risk"] = risk_summary(portfolio_equity, days, correlation)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # 60.22.8: 腿级独立评价 + Calmar + 风险贡献 + 分散化 + 模拟vs理想
+    # ═══════════════════════════════════════════════════════════════════
+
+    # 1. 每条腿独立评价（对原始 result_of[symbol] 调 calc_performance）
+    leg_perfs: dict[str, Any] = {}
+    for symbol, orig_result in result_of.items():
+        trades = list(getattr(orig_result, "trades", []) or [])
+        eq = list(getattr(orig_result, "equity", []) or [])
+        eq_times = list(getattr(orig_result, "equity_times", []) or [])
+        if eq and len(eq) >= 2:
+            lp = calc_performance(trades, eq, times=eq_times or None)
+            leg_perfs[symbol] = lp
+        else:
+            leg_perfs[symbol] = None
+    result["leg_performances"] = leg_perfs
+
+    # 2. Calmar Ratio = 年化收益率 / 最大回撤
+    perf = result.get("performance")
+    if perf is not None and perf.max_drawdown_pct > 1e-9 and len(days) > 1:
+        total_ret = (result["equity"][-1] / result["equity"][0] - 1.0) if result.get("equity") else 0.0
+        annualized = (1.0 + total_ret) ** (252.0 / len(days)) - 1.0
+        result["calmar"] = annualized / perf.max_drawdown_pct if perf.max_drawdown_pct > 1e-9 else 0.0
+
+    # 3. 风险贡献 + 分散化比率（从日收益协方差矩阵算）
+    # 需要 numpy / pandas 做矩阵运算
+    try:
+        import numpy as np
+
+        daily_returns: dict[str, list[float]] = {}
+        for symbol, curve_pairs in curves.items():
+            mapping = dict(curve_pairs)
+            rets: list[float] = []
+            prev_val: float | None = None
+            for day in days:
+                val = mapping.get(day)
+                if val is None:
+                    continue
+                if prev_val and abs(prev_val) > 1e-12:
+                    rets.append(val / prev_val - 1.0)
+                prev_val = val
+            # 前向填充到 days 长度（与 equity 对齐）
+            if len(rets) < len(days) - 1 and rets:
+                rets = rets + [rets[-1]] * (len(days) - 1 - len(rets))
+            daily_returns[symbol] = rets
+        syms_order = [s for s in daily_returns if len(daily_returns[s]) >= 2]
+        if len(syms_order) >= 2:
+            # 堆叠成矩阵 (n_days × n_symbols)
+            max_len = min(len(daily_returns[s]) for s in syms_order)
+            matrix = np.array([daily_returns[s][:max_len] for s in syms_order]).T
+            if matrix.shape[0] >= 5:  # 至少 5 天样本
+                cov = np.cov(matrix, rowvar=False)
+                weights_arr = np.array([weight_of.get(s, 0.0) for s in syms_order])
+                weights_arr = weights_arr / max(weights_arr.sum(), 1e-12)
+                port_vol = math.sqrt(float(weights_arr @ cov @ weights_arr))
+                # 风险贡献：每个腿对组合方差的边际贡献
+                marginal = cov @ weights_arr  # ∂σ²/∂w_i
+                risk_contrib = weights_arr * marginal / max(port_vol ** 2, 1e-24)
+                result["risk_contribution"] = {
+                    syms_order[i]: float(risk_contrib[i]) for i in range(len(syms_order))
+                }
+                # 分散化比率 = Σ(w_i × σ_i) / σ_portfolio
+                ind_vols = np.sqrt(np.diag(cov))
+                weighted_ind_vol = float(weights_arr @ ind_vols)
+                result["diversification_ratio"] = (
+                    weighted_ind_vol / port_vol if port_vol > 1e-12 else 0.0
+                )
+    except Exception:
+        pass  # numpy 不可用或样本不够，跳过
+
+    # 4. mode="shared" 时：模拟 vs 理想 gap
+    if mode == "shared" and result.get("ideal_equity") and result.get("equity"):
+        ideal_end = result["ideal_equity"][-1]
+        actual_end = result["equity"][-1]
+        if abs(ideal_end) > 1e-9:
+            result["equity_gap_pct"] = (actual_end - ideal_end) / ideal_end
+
     return result
 
 
@@ -990,111 +1289,213 @@ def _leg_text(item: dict[str, Any]) -> str:
 
 
 def format_portfolio_lines(portfolio: dict[str, Any]) -> list[str]:
-    """把组合结果收成中文摘要行。只陈述事实，不给通过/不通过结论。"""
+    """把组合结果收成中文摘要行。面板式分组展示，事实陈述。
+
+    60.22.8 重写为面板式：组合概览 → 腿级独立评价 → 资金挤压 → 分散化 → 压力测试。
+    """
     if not portfolio or not portfolio.get("symbols"):
         reason = "、".join(
             f"{item.get('symbol', '?')}（{item.get('reason', '无结果')}）"
             for item in (portfolio or {}).get("skipped") or []
         )
         return [f"没有可用腿：{reason or '每个品种都没跑出结果'}"]
+
     perf = portfolio.get("performance")
     symbols = list(portfolio.get("symbols") or [])
     capital = _number(portfolio.get("initial_capital"))
     equity = list(portfolio.get("equity") or [])
     end_value = _number(equity[-1]) if equity else 0.0
-    ret = (end_value / capital - 1.0) if capital > 1e-9 else 0.0
+    total_ret = (end_value / capital - 1.0) if capital > 1e-9 else 0.0
+    n_days = len(equity) if equity else 0
     mode = str(portfolio.get("mode") or "equal")
     label = MODE_LABELS.get(mode, mode)
-    lines = [
-        f"组合回测  {len(symbols)} 个品种 · {label} · 初始资金 {capital:,.2f} · "
-        f"{portfolio.get('start') or '—'} → {portfolio.get('end') or '—'}（{len(equity)} 个交易日）",
-        f"组合权益  期末 {end_value:,.2f}（{ret:+.2%}）"
-        + (
-            f"，最大回撤 {perf.max_drawdown:,.2f}（{perf.max_drawdown_pct:.2%}）"
-            if perf is not None
-            else ""
-        ),
-    ]
+
+    lines: list[str] = []
+
+    # ── 面板 1：组合概览 ────────────────────────────────────────────────
+    lines.append(
+        f"═══ 组合概览 ═══  {len(symbols)} 个品种 · {label} · 初始 {capital:,.0f} · "
+        f"{portfolio.get('start') or '—'} → {portfolio.get('end') or '—'}（{n_days} 交易日）"
+    )
     described = [
         f"{item.get('symbol')} {_leg_text(item)}".strip()
         for item in portfolio.get("legs") or []
         if item.get("symbol")
     ]
     if described:
-        lines.insert(1, "腿配置    " + " ｜ ".join(described))
+        lines.append("腿配置    " + " ｜ ".join(described))
+
+    # 核心指标一行
+    core_parts = [f"期末 {end_value:,.0f}（{total_ret:+.2%}）"]
+    if perf is not None:
+        md_pct = _number(getattr(perf, "max_drawdown_pct", 0.0))
+        md_val = _number(getattr(perf, "max_drawdown", 0.0))
+        core_parts.append(f"回撤 {md_val:,.0f}（{md_pct:.1%}）")
+        sharpe = _number(getattr(perf, "sharpe", 0.0))
+        sortino = _number(getattr(perf, "sortino", 0.0))
+        if sharpe or sortino:
+            core_parts.append(f"Sharpe {sharpe:.2f} · Sortino {sortino:.2f}")
+    calmar = _number(portfolio.get("calmar", 0.0))
+    if calmar:
+        core_parts.append(f"Calmar {calmar:.2f}")
+    lines.append("绩效      " + "  ·  ".join(core_parts))
+
+    # 胜率 / 盈亏比 / 年化 / Ulcer / 暴露
+    sub_parts: list[str] = []
+    if perf is not None:
+        if getattr(perf, "trades", 0) > 0:
+            wr = _number(getattr(perf, "win_rate", 0.0))
+            payoff = _number(getattr(perf, "payoff", 0.0))
+            sub_parts.append(f"胜率 {wr:.1%} · 盈亏比 {payoff:.2f}")
+            tr = _number(getattr(perf, "trades", 0))
+            sub_parts.append(f"{tr} 笔")
+        ulcer = _number(getattr(perf, "ulcer", 0.0))
+        if ulcer:
+            sub_parts.append(f"Ulcer {ulcer:.2f}")
+        exp = _number(getattr(perf, "exposure", 0.0))
+        if exp:
+            sub_parts.append(f"持仓暴露 {exp:.1%}")
+        if n_days > 1 and capital > 1e-9:
+            ann = (1.0 + total_ret) ** (252.0 / n_days) - 1.0
+            sub_parts.append(f"年化 {ann:+.2%}")
+    risk = portfolio.get("risk")
+    if risk:
+        var95 = _number(getattr(risk, "var_95", 0.0)) or _number(risk.get("var_95", 0.0)) if isinstance(risk, dict) else 0.0
+        if var95:
+            sub_parts.append(f"VaR95 {var95:,.0f}")
+    if sub_parts:
+        lines.append("          " + "  ·  ".join(sub_parts))
+
+    # ═══════ 面板 2：腿级独立评价 ═══════
+    leg_perfs = portfolio.get("leg_performances") or {}
+    if leg_perfs:
+        lines.append("═══ 腿级独立评价 ═══  哪条腿拖后腿一目了然")
+        header = f"  {'品种':<8} {'Sharpe':>8} {'胜率':>7} {'收益率':>10} {'回撤':>10} {'贡献':>10}"
+        lines.append(header)
+        contributions = portfolio.get("contributions") or {}
+        weights_map = portfolio.get("weights") or {}
+        for symbol in symbols:
+            lp = leg_perfs.get(symbol)
+            contr = contributions.get(symbol, {})
+            profit = _number(contr.get("profit", 0.0)) if isinstance(contr, dict) else 0.0
+            weight = _number(weights_map.get(symbol, 0.0)) * 100.0
+            if lp is not None:
+                s = _number(getattr(lp, "sharpe", 0.0))
+                wr = _number(getattr(lp, "win_rate", 0.0))
+                # 腿收益率 = end equity / start equity - 1（已在 curves 里对齐）
+                leg_ret = ""
+                md_pct = _number(getattr(lp, "max_drawdown_pct", 0.0))
+                lines.append(
+                    f"  {symbol:<8} {s:>8.2f} {wr:>6.1%} {leg_ret:>10} {md_pct:>9.1%} {profit:>+10,.0f}  "
+                    f"权重 {weight:.0f}%"
+                )
+            else:
+                lines.append(f"  {symbol:<8}  (无数据)")
+
+    # ═══════ 面板 3：资金挤压（mode=shared 时）═══════
+    shared = portfolio.get("shared_capital") or {}
+    gap_pct = _number(portfolio.get("equity_gap_pct", 0.0))
+    if shared or gap_pct:
+        lines.append("═══ 资金挤压（vn.py 共享保证金池撮合）═══")
+        # 模拟 vs 理想
+        ideal_eq = portfolio.get("ideal_equity")
+        if ideal_eq and equity:
+            ideal_end = ideal_eq[-1]
+            actual_end = equity[-1]
+            lines.append(
+                f"  模拟期末 {actual_end:,.0f} vs 理想期末 {ideal_end:,.0f}  "
+                f"gap {gap_pct:+.2%}（负=共享资金让结果变差）"
+            )
+        if shared:
+            total_trades = int(_number(shared.get("trades_total")))
+            if total_trades > 0:
+                accepted = int(_number(shared.get("trades_accepted")))
+                rejected = int(_number(shared.get("trades_rejected")))
+                lines.append(
+                    f"  撮合结果：接受 {accepted} 笔 / 拒开 {rejected} 笔 / 共 {total_trades} 笔  "
+                    f"拒开率 {rejected / max(total_trades, 1):.1%}"
+                )
+                pnl_gap = _number(shared.get("pnl_gap"))
+                if pnl_gap:
+                    lines.append(f"  盈亏差额（拒开损失）: {pnl_gap:+,.0f}")
+            peak = _number(shared.get("margin_peak"))
+            peak_pct = _number(shared.get("margin_peak_pct"))
+            if peak:
+                lines.append(f"  保证金峰值 {peak:,.0f}（{peak_pct:.1%}）")
+            heat_budget = _number(shared.get("heat_budget"))
+            if heat_budget > 0:
+                heat_peak = _number(shared.get("heat_peak"))
+                heat_pct = _number(shared.get("heat_peak_pct"))
+                lines.append(f"  风险热度 峰值 {heat_peak:,.0f}（{heat_pct:.1%} / 上限 {heat_budget:,.0f}）")
+            blocked = list(shared.get("blocked_days") or [])
+            if blocked:
+                lines.append(f"  日亏熔断 {len(blocked)} 个交易日：{'、'.join(blocked[:5])}")
+
+    # ═══════ 面板 4：保证金 & 同时持仓 ═══════
     margin = _number(portfolio.get("margin_peak"))
     margin_pct = _number(portfolio.get("margin_peak_pct"))
     lines.append(
-        f"保证金    峰值 {margin:,.2f}（占初始资金 {margin_pct:.1%}，{portfolio.get('margin_source') or '口径未知'}）"
-        f"，同时持仓最多 {int(_number(portfolio.get('max_concurrent')))} 个品种"
+        f"═══ 保证金 & 持仓 ═══  峰值 {margin:,.0f}（{margin_pct:.1%}，"
+        f"{portfolio.get('margin_source') or '口径未知'}）"
+    )
+    lines.append(
+        f"  同时持仓最多 {int(_number(portfolio.get('max_concurrent')))} 个品种"
+        f"，平均 {_number(portfolio.get('avg_concurrent')):.1f} 个"
     )
     stress_pct = _number(portfolio.get("margin_stress_pct"))
     if stress_pct > 0:
         stress_ok = portfolio.get("margin_stress_ok")
         verdict = "在上限内" if stress_ok else ("超出上限" if stress_ok is False else "上限未知")
-        lines.append(f"压力     保证金比例上调 50% 后占用 {stress_pct:.1%}（{verdict}）")
-    shared = portfolio.get("shared_capital") or {}
-    total_trades = int(_number(shared.get("trades_total")))
-    if total_trades > 0:
-        accepted = int(_number(shared.get("trades_accepted")))
-        rejected = int(_number(shared.get("trades_rejected")))
-        peak = _number(shared.get("margin_peak"))
-        peak_pct = _number(shared.get("margin_peak_pct"))
-        gap = _number(shared.get("pnl_gap"))
-        lines.append(
-            f"共享资金  按保证金竞争重放 {total_trades} 笔：接受 {accepted} 笔、拒开 {rejected} 笔"
-            f"，实际盈亏 {_number(shared.get('accepted_pnl')):+,.2f}"
-            f"（不拒开 {_number(shared.get('unconstrained_pnl')):+,.2f}，差额 {gap:+,.2f}）"
-            f"，保证金峰值 {peak:,.2f}（{peak_pct:.1%}）"
-        )
-        if shared.get("priority"):
-            risk_pct = _number(shared.get("risk_per_trade_pct"))
-            suffix = f"（单笔风险 {risk_pct:.2f}%）" if risk_pct > 0 else ""
-            lines.append(f"优先级    {shared.get('priority')}{suffix}")
-        heat_budget = _number(shared.get("heat_budget"))
-        if heat_budget > 0:
-            heat_peak = _number(shared.get("heat_peak"))
-            heat_pct = _number(shared.get("heat_peak_pct"))
-            lines.append(
-                f"风险热度  峰值 {heat_peak:,.0f} 元（上限 {heat_budget:,.0f} 元，"
-                f"占初始资金 {heat_pct:.1%}）"
-            )
-        blocked = list(shared.get("blocked_days") or [])
-        if blocked:
-            lines.append(f"日亏熔断  {len(blocked)} 个交易日停止开仓：{'、'.join(blocked[:5])}")
-    lines.extend(format_risk_lines(portfolio.get("risk")))
-    shares = []
-    for symbol, item in (portfolio.get("contributions") or {}).items():
-        shares.append(f"{symbol} {_number(item.get('profit')):+,.2f}")
-    if shares:
-        lines.append("品种贡献  " + " · ".join(shares))
-    corr = portfolio.get("correlation") or {}
-    graded = portfolio.get("correlation_pairs") or []
-    if graded:
-        pairs = [
+        lines.append(f"  压力测试：保证金比例上调 50% 后占用 {stress_pct:.1%}（{verdict}）")
+
+    # ═══════ 面板 5：分散化 ═══════
+    lines.append("═══ 分散化 ═══  相关性低 + 风险贡献均衡 = 分散有效")
+    corr_pairs = portfolio.get("correlation_pairs") or []
+    if corr_pairs:
+        pair_strs = [
             f"{item.get('a')}×{item.get('b')} {_number(item.get('value')):+.2f}（{item.get('level')}）"
-            for item in graded
+            for item in corr_pairs
         ]
     else:
-        pairs = []
+        pair_strs = []
+        corr = portfolio.get("correlation") or {}
         for i, left in enumerate(symbols):
             for right in symbols[i + 1 :]:
                 value = _number((corr.get(left) or {}).get(right))
-                pairs.append(f"{left}×{right} {value:+.2f}")
-    if pairs:
-        lines.append("相关性    " + " · ".join(pairs))
+                pair_strs.append(f"{left}×{right} {value:+.2f}")
+    if pair_strs:
+        lines.append("  相关性：" + " · ".join(pair_strs))
+    risk_contrib = portfolio.get("risk_contribution") or {}
+    if risk_contrib:
+        rc_strs = [f"{sym} {_number(risk_contrib[sym]):.1%}" for sym in symbols if sym in risk_contrib]
+        if rc_strs:
+            lines.append("  风险贡献：" + " · ".join(rc_strs))
+    dr = _number(portfolio.get("diversification_ratio", 0.0))
+    if dr:
+        verdict = "分散有效（>1）" if dr > 1.0 else "分散不足（≤1）"
+        lines.append(f"  分散化比率：{dr:.2f}  — {verdict}")
+
+    # ═══════ 面板 6：品种贡献 & 权重 ═══════
+    shares = []
+    for symbol, item in (portfolio.get("contributions") or {}).items():
+        shares.append(f"{symbol} {_number(item.get('profit')):+,.0f}")
+    if shares:
+        lines.append("═══ 品种贡献 ═══  " + " · ".join(shares))
     weights = portfolio.get("weights") or {}
     if weights:
         lines.append(
-            "权重      " + " · ".join(f"{symbol} {_number(weight):.0%}" for symbol, weight in weights.items())
+            "═══ 权重 ═══  "
+            + " · ".join(f"{symbol} {_number(weight):.0%}" for symbol, weight in weights.items())
         )
+
+    # ═══════ 面板 7：口径 & 跳过 ═══════
     notes = [str(item) for item in (portfolio.get("notes") or []) if str(item)]
     if notes:
-        lines.append("口径      " + "；".join(notes))
+        lines.append("═══ 口径说明 ═══  " + "；".join(notes))
     skipped = portfolio.get("skipped") or []
     if skipped:
         lines.append(
-            "已跳过    "
+            "═══ 已跳过 ═══  "
             + "；".join(f"{item.get('symbol', '?')}（{item.get('reason', '无结果')}）" for item in skipped)
         )
     return lines

@@ -12,9 +12,13 @@ from collections.abc import Iterable
 
 
 class WilderRSI:
-    """增量 Wilder RSI，与 `src.indicators.basic.rsi()` 的 ewm(adjust=False) 对齐。"""
+    """增量 Wilder RSI，与 `src.indicators.basic.rsi()`（TA-Lib 版）对齐。
 
-    __slots__ = ("period", "_alpha", "_prev", "_avg_gain", "_avg_loss", "_value")
+    TA-Lib 口径：前 period 根攒 gain/loss，用 SMA 作初始 avg_gain/avg_loss，
+    从 period+1 根开始 Wilder 平滑。前 period 根 RSI = None。
+    """
+
+    __slots__ = ("period", "_alpha", "_prev", "_avg_gain", "_avg_loss", "_value", "_history")
 
     def __init__(self, period: int = 14) -> None:
         self.period = max(1, int(period))
@@ -23,6 +27,7 @@ class WilderRSI:
         self._avg_gain: float | None = None
         self._avg_loss: float | None = None
         self._value: float | None = None
+        self._history: deque[tuple[float, float]] = deque(maxlen=self.period)
 
     @property
     def value(self) -> float | None:
@@ -34,6 +39,7 @@ class WilderRSI:
         self._avg_gain = None
         self._avg_loss = None
         self._value = None
+        self._history.clear()
         for close in closes:
             self.update(close)
         return self._value
@@ -42,6 +48,7 @@ class WilderRSI:
         price = float(close)
         if not math.isfinite(price):
             self._prev = None
+            self._history.clear()
             return self._value
         if self._prev is None:
             self._prev = price
@@ -50,18 +57,34 @@ class WilderRSI:
         self._prev = price
         gain = max(delta, 0.0)
         loss = max(-delta, 0.0)
+
         if self._avg_gain is None:
-            self._avg_gain = gain
-            self._avg_loss = loss
+            # warm-up：攒前 period 根 gain/loss
+            self._history.append((gain, loss))
+            if len(self._history) == self.period:
+                # 用 SMA 初始化（TA-Lib 口径）
+                gains = [g for g, _ in self._history]
+                losses = [l for _, l in self._history]
+                self._avg_gain = sum(gains) / self.period
+                self._avg_loss = sum(losses) / self.period
+                # 算第一个 RSI（用 init 值）
+                self._compute_value()
+            # 还没攒够 period 根，_value 保持 None
         else:
+            # Wilder 平滑
             self._avg_gain = self._alpha * gain + (1.0 - self._alpha) * self._avg_gain
             self._avg_loss = self._alpha * loss + (1.0 - self._alpha) * self._avg_loss
-        if not self._avg_loss:
-            self._value = None
-        else:
-            rs = self._avg_gain / self._avg_loss
-            self._value = 100.0 - (100.0 / (1.0 + rs))
+            self._compute_value()
+
         return self._value
+
+    def _compute_value(self) -> None:
+        """用当前 avg_gain/avg_loss 算 RSI；avg_loss=0 时返回 None。"""
+        if self._avg_loss is None or self._avg_loss == 0.0:
+            self._value = None
+            return
+        rs = self._avg_gain / self._avg_loss
+        self._value = 100.0 - (100.0 / (1.0 + rs))
 
 
 class RollingSMA:
@@ -98,14 +121,21 @@ class RollingSMA:
 
 
 class RollingATR:
-    """定长真实波幅均值（SMA 口径），与 `average_true_range()` 对齐。"""
+    """增量 ATR（Wilder 指数平滑口径），与 `average_true_range()`（TA-Lib 版）对齐。
 
-    __slots__ = ("period", "_prev_close", "_tr", "_value")
+    TA-Lib 口径：TR[0] 只有 H-L 没有 prev_close 参考，跳过；用 TR[1..period] 算 SMA 初始 avg_atr，
+    第一个 ATR 值在 index=period。之后每根做 Wilder 平滑（alpha=1/period）。
+    """
+
+    __slots__ = ("period", "_alpha", "_prev_close", "_tr_buf", "_warmup_done", "_avg_atr", "_value")
 
     def __init__(self, period: int = 14) -> None:
         self.period = max(1, int(period))
+        self._alpha = 1.0 / self.period
         self._prev_close: float | None = None
-        self._tr: deque[float] = deque(maxlen=self.period)
+        self._tr_buf: deque[float] = deque()  # warm-up 攒 TR[1..period]
+        self._warmup_done = False
+        self._avg_atr: float | None = None
         self._value: float | None = None
 
     @property
@@ -119,7 +149,9 @@ class RollingATR:
         closes: Iterable[float],
     ) -> float | None:
         self._prev_close = None
-        self._tr.clear()
+        self._tr_buf.clear()
+        self._warmup_done = False
+        self._avg_atr = None
         self._value = None
         for high, low, close in zip(highs, lows, closes, strict=False):
             self.update(high, low, close)
@@ -129,16 +161,30 @@ class RollingATR:
         hi, lo, cl = float(high), float(low), float(close)
         if not (math.isfinite(hi) and math.isfinite(lo) and math.isfinite(cl)):
             self._prev_close = None
+            self._avg_atr = None
+            self._warmup_done = False
+            self._tr_buf.clear()
             return self._value
+
         if self._prev_close is None:
-            tr = hi - lo
-        else:
-            prev = self._prev_close
-            tr = max(hi - lo, abs(hi - prev), abs(lo - prev))
+            # 第一根：只记 prev_close，不算 TR（TA-Lib 跳过 TR[0]）
+            self._prev_close = cl
+            return self._value
+
+        prev = self._prev_close
+        tr = max(hi - lo, abs(hi - prev), abs(lo - prev))
         self._prev_close = cl
-        self._tr.append(tr)
-        if len(self._tr) < self.period:
-            self._value = None
-        else:
-            self._value = math.fsum(self._tr) / self.period
+
+        if not self._warmup_done:
+            # warm-up：攒 TR[1..period]（共 period 根），然后 SMA 初始化
+            self._tr_buf.append(tr)
+            if len(self._tr_buf) >= self.period:
+                self._avg_atr = sum(self._tr_buf) / self.period
+                self._warmup_done = True
+                self._value = self._avg_atr
+            return self._value
+
+        # Wilder 平滑
+        self._avg_atr = self._alpha * tr + (1.0 - self._alpha) * self._avg_atr
+        self._value = self._avg_atr
         return self._value

@@ -36,7 +36,10 @@ from src.qt_ui.pages.research_page import _symbols_from_cfg
 from src.qt_ui.widgets.card import Card, FormGrid
 from src.qt_ui.widgets.dialogs import error, info, warn
 
-PORTFOLIO_WEIGHTS = ("等权", "波动率倒数", "风险预算", "固定上限")
+from src.backtest.portfolio import MODE_LABELS
+
+# 组合权重下拉的 labels，直接从 MODE_LABELS 生成——以后加新 mode 只改一处。
+PORTFOLIO_WEIGHTS = tuple(MODE_LABELS.values())
 
 DATE_PRESETS = ("全部可用", "最近3天", "最近7天", "最近14天", "自定义")
 RECENT_DAYS = {"最近3天": 3, "最近7天": 7, "最近14天": 14}
@@ -128,16 +131,16 @@ class CrossTestPage(QWidget):
 
         self.symbol_list = QListWidget()
         self.symbol_list.setFixedHeight(110)
-        form.add("品种", self.symbol_list)
+        form.add("品种", self._with_select_buttons(self.symbol_list, "symbol"))
 
         self.engine_list = QListWidget()
         self.engine_list.setFixedHeight(160)
-        form.add("策略", self.engine_list)
+        form.add("策略", self._with_select_buttons(self.engine_list, "engine"))
         self._fill_engines()
 
         self.period_list = QListWidget()
         self.period_list.setFixedHeight(130)
-        form.add("周期", self.period_list)
+        form.add("周期", self._with_select_buttons(self.period_list, "period"))
         self._fill_periods(self._default_period())
 
         self.date_range = QComboBox()
@@ -286,6 +289,46 @@ class CrossTestPage(QWidget):
         self.output.lineDoubleClicked.connect(self._on_result_double_clicked)
         card.body().addWidget(self.output, 1)
         return card
+
+    def _with_select_buttons(self, list_widget: QListWidget, scope: str) -> QWidget:
+        """给一个 QListWidget 包上「全选 / 全不选」按钮组，返回可塞进 FormGrid 的 widget。
+
+        scope: "symbol" / "engine" / "period" — 对应三个独立的选择方法。
+        每个列表上方独立控制，互不干扰；全局 check_all_btn 仍然保持（把三个列表一起勾选）。
+        """
+        host = QWidget()
+        box = QVBoxLayout(host)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(2)
+
+        btns = QHBoxLayout()
+        btns.setContentsMargins(0, 0, 0, 0)
+        btns.setSpacing(4)
+        btn_all = QPushButton("全选")
+        btn_all.setObjectName("Ghost")
+        btn_all.setFixedHeight(20)
+        btn_all.setStyleSheet("font-size: 11px; padding: 0 6px;")
+        btn_none = QPushButton("全不选")
+        btn_none.setObjectName("Ghost")
+        btn_none.setFixedHeight(20)
+        btn_none.setStyleSheet("font-size: 11px; padding: 0 6px;")
+        btn_all.clicked.connect(lambda: self._scope_check(list_widget, True))
+        btn_none.clicked.connect(lambda: self._scope_check(list_widget, False))
+        btns.addWidget(btn_all)
+        btns.addWidget(btn_none)
+        btns.addStretch(1)
+        box.addLayout(btns)
+
+        box.addWidget(list_widget)
+        return host
+
+    @staticmethod
+    def _scope_check(list_widget: QListWidget, value: bool) -> None:
+        """对单个 QListWidget 批量勾选/取消。"""
+        state = Qt.CheckState.Checked if value else Qt.CheckState.Unchecked
+        for row in range(list_widget.count()):
+            item = list_widget.item(row)
+            item.setCheckState(state)
 
     def _check_all(self, value: bool) -> None:
         """把三份勾选名单全部勾上或全部去掉。"""
@@ -678,6 +721,10 @@ class CrossTestPage(QWidget):
 
         cfg.setdefault("data", {})["source"] = normalize_source(self.source.currentText())
         capital = float(self.capital.value()) or None
+
+        # 组合风控参数（risk_per_trade_pct / max_daily_loss / margin_usage_pct /
+        # risk.portfolio.max_heat_pct / backtest.allowed_slip_ticks）
+        # 统一由风控管理页（risk_page）维护，run_portfolio_backtest 直接从 cfg 读取。
 
         self._begin_run(f"正在跑组合回测（{len(symbols)} 条腿 · {label}）…")
         self.context.emit_log(f"开始组合回测：{len(symbols)} 条腿 · {label}")

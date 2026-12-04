@@ -2,7 +2,9 @@
 indicators 包的基础设施。
 
 功能：统一的列检查、滚动统计、指数加权等底层 helper。
-原理：全部纯 pandas/numpy，零外部依赖，零副作用。
+原理：全部纯 pandas/numpy，零外部依赖。
+
+TA-Lib 在 .venv 必装（0.8.3），所有上层模块直接 import `_talib`。
 """
 
 from __future__ import annotations

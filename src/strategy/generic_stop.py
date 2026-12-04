@@ -18,11 +18,15 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 
-from .indicators import average_true_range, parabolic_sar_next_state
+from .indicators import (
+    average_true_range,
+    parabolic_sar_next_state,
+    parabolic_sar_conservative_next_state,
+)
 from .types import STOP_MODE_CLOSE, normalize_stop_mode, stop_triggered
 
 GENERIC_STOP_OFF = "off"
@@ -100,6 +104,7 @@ class GenericStopConfig:
     sar_af_start: float = 0.02
     sar_af_step: float = 0.02
     sar_af_max: float = 0.2
+    sar_flavor: Literal["wilder", "conservative"] = "wilder"
     atr_period: int = 14
     atr_mult: float = 3.0
     # 保本止损：浮盈达到几倍 ATR 后把止损抬到开仓价。
@@ -132,12 +137,16 @@ def generic_stop_from_cfg(cfg: dict[str, Any]) -> GenericStopConfig:
     raw = st.get("generic_stop") or {}
     if not isinstance(raw, dict):
         raw = {}
+    flavor = str(raw.get("sar_flavor", "wilder")).strip().lower()
+    if flavor not in {"wilder", "conservative"}:
+        flavor = "wilder"
     return GenericStopConfig(
         kind=normalize_generic_stop(raw.get("kind", raw.get("type"))),
         lookback=_int(raw.get("lookback"), 20, 2, 200),
         sar_af_start=_float(raw.get("sar_af_start"), 0.02),
         sar_af_step=_float(raw.get("sar_af_step"), 0.02),
         sar_af_max=_float(raw.get("sar_af_max"), 0.2),
+        sar_flavor=flavor,  # type: ignore[arg-type]
         atr_period=_int(raw.get("atr_period"), 14, 2, 200),
         atr_mult=_float(raw.get("atr_mult"), 3.0),
         be_atr_mult=_float(raw.get("be_atr_mult"), 1.0),
@@ -180,20 +189,29 @@ def _index_after(index: Any, entry: pd.Timestamp | None) -> list[bool] | None:
 
 
 def _sar_next_state(cfg: GenericStopConfig, bars: pd.DataFrame) -> tuple[float, bool] | None:
-    """按这些已收盘K线往前推一根 SAR，返回下一根的价位和方向；数据不够返回 None。"""
+    """按这些已收盘K线往前推一根 SAR，返回下一根的价位和方向；数据不够返回 None。
+
+    cfg.sar_flavor:
+      - "wilder" (默认): TA-Lib Wilder 标准版，假反转率 16.9%
+      - "conservative": AT 保守版（历史遗留），假反转率 31.4%
+    """
     if bars is None or len(bars) < 4:
         return None
     high = pd.to_numeric(bars["high"], errors="coerce")
     low = pd.to_numeric(bars["low"], errors="coerce")
     if high.isna().all() or low.isna().all():
         return None
-    state = parabolic_sar_next_state(
-        high,
-        low,
-        af_start=cfg.sar_af_start,
-        af_step=cfg.sar_af_step,
-        af_max=cfg.sar_af_max,
-    )
+
+    if cfg.sar_flavor == "conservative":
+        state = parabolic_sar_conservative_next_state(
+            high, low,
+            af_start=cfg.sar_af_start, af_step=cfg.sar_af_step, af_max=cfg.sar_af_max,
+        )
+    else:
+        state = parabolic_sar_next_state(
+            high, low,
+            af_start=cfg.sar_af_start, af_step=cfg.sar_af_step, af_max=cfg.sar_af_max,
+        )
     if state is None or pd.isna(state[0]):
         return None
     return state
