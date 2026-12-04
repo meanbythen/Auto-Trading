@@ -93,7 +93,8 @@ class RunPage(QWidget):
         try:
             from src.utils.view_only import enabled as view_only_enabled
         except Exception:  # noqa: BLE001
-            view_only_enabled = lambda: False
+            def view_only_enabled():
+                return False
         if view_only_enabled():
             banner = QFrame()
             banner.setObjectName("ViewOnlyBanner")
@@ -161,7 +162,8 @@ class RunPage(QWidget):
         try:
             from src.utils.view_only import enabled as view_only_enabled
         except Exception:  # noqa: BLE001
-            view_only_enabled = lambda: False
+            def view_only_enabled():
+                return False
         if view_only_enabled():
             self.toggle_btn.setEnabled(False)
             self.toggle_btn.setToolTip(

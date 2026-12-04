@@ -592,12 +592,12 @@ class _MarketBuffer:
         self.n = stop
         # 一次 TA-Lib 算完，与 adx_series / average_true_range 零差
         h = self.high[:stop]
-        l = self.low[:stop]
+        low_arr = self.low[:stop]
         c = self.close[:stop]
-        adx_arr = _talib.ADX(h, l, c, timeperiod=self.period)
-        pdi_arr = _talib.PLUS_DI(h, l, c, timeperiod=self.period)
-        mdi_arr = _talib.MINUS_DI(h, l, c, timeperiod=self.period)
-        atr_arr = _talib.ATR(h, l, c, timeperiod=self.atr_period)
+        adx_arr = _talib.ADX(h, low_arr, c, timeperiod=self.period)
+        pdi_arr = _talib.PLUS_DI(h, low_arr, c, timeperiod=self.period)
+        mdi_arr = _talib.MINUS_DI(h, low_arr, c, timeperiod=self.period)
+        atr_arr = _talib.ATR(h, low_arr, c, timeperiod=self.atr_period)
         self.adx = float(adx_arr[-1]) if np.isfinite(adx_arr[-1]) else 0.0
         self.plus_di = float(pdi_arr[-1]) if np.isfinite(pdi_arr[-1]) else 0.0
         self.minus_di = float(mdi_arr[-1]) if np.isfinite(mdi_arr[-1]) else 0.0

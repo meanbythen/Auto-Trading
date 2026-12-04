@@ -20,22 +20,22 @@ sys.path.insert(0, str(ROOT))
 KLINE_DIR = ROOT / "data" / "klines"
 
 
-def sma_atr(h: pd.Series, l: pd.Series, c: pd.Series, period: int = 14) -> pd.Series:
+def sma_atr(h: pd.Series, low_s: pd.Series, c: pd.Series, period: int = 14) -> pd.Series:
     """生产口径：rolling mean (SMA)"""
     h = pd.to_numeric(h, errors="coerce")
-    l = pd.to_numeric(l, errors="coerce")
+    low_s = pd.to_numeric(low_s, errors="coerce")
     c = pd.to_numeric(c, errors="coerce")
     prev = c.shift(1)
-    tr = pd.concat([h - l, (h - prev).abs(), (l - prev).abs()], axis=1).max(axis=1)
+    tr = pd.concat([h - low_s, (h - prev).abs(), (low_s - prev).abs()], axis=1).max(axis=1)
     return tr.rolling(period, min_periods=period).mean()
 
 
-def wilder_atr(h: pd.Series, l: pd.Series, c: pd.Series, period: int = 14) -> pd.Series:
+def wilder_atr(h: pd.Series, low_s: pd.Series, c: pd.Series, period: int = 14) -> pd.Series:
     """TA-Lib Wilder 指数平滑"""
     h_a = h.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
-    l_a = l.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    low_a = low_s.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
     c_a = c.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
-    arr = ta.ATR(h_a, l_a, c_a, timeperiod=int(period))
+    arr = ta.ATR(h_a, low_a, c_a, timeperiod=int(period))
     return pd.Series(arr, index=c.index, name="atr")
 
 
@@ -63,11 +63,11 @@ def main() -> None:
         if bars is None:
             print(f"⚠️  {sym} 无数据")
             continue
-        h, l, c = bars["high"], bars["low"], bars["close"]
+        h, low_s, c = bars["high"], bars["low"], bars["close"]
 
         for period in [10, 14, 20]:
-            sma = sma_atr(h, l, c, period)
-            wld = wilder_atr(h, l, c, period)
+            sma = sma_atr(h, low_s, c, period)
+            wld = wilder_atr(h, low_s, c, period)
 
             # 对齐（两者 warm-up 长度相同，都是 period）
             mask = ~sma.isna() & ~wld.isna()
@@ -149,7 +149,6 @@ def main() -> None:
 
     print("\n3. SuperTrend 通道：通道 = EMA(close) ± ATR × 3")
     print("-" * 120)
-    mult = 3.0
     pct_mean = df[df["atr_period"] == 14]["pct_diff_mean"].mean()
     print(
         f"  通道宽度变化: {pct_mean:+.2f}% (平均) "
@@ -190,9 +189,9 @@ def main() -> None:
         bars = load_bars(sym)
         if bars is None:
             continue
-        h, l, c = bars["high"], bars["low"], bars["close"]
-        sma = sma_atr(h, l, c, 14)
-        wld = wilder_atr(h, l, c, 14)
+        h, low_s, c = bars["high"], bars["low"], bars["close"]
+        sma = sma_atr(h, low_s, c, 14)
+        wld = wilder_atr(h, low_s, c, 14)
         mask = ~sma.isna() & ~wld.isna()
 
         # 找局部峰值差异最大的位置（波动率 struct change）

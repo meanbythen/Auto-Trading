@@ -897,7 +897,6 @@ class TradingBot(
                 "买入" if action == StrategyAction.BUY_OPEN else "卖出",
                 decision.reason,
             )
-            from src.strategy import StrategyAction, StrategyDecision
 
             return StrategyDecision(
                 StrategyAction.HOLD,

@@ -404,13 +404,13 @@ def average_true_range(
     与 TA-Lib ATR() 零差；前 period 根 warm-up 为 NaN。
     """
     h = price_1d(high)
-    l = price_1d(low)
+    low_s = price_1d(low)
     c = price_1d(close)
     window = max(2, int(period))
     h_a = h.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
-    l_a = l.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
+    low_a = low_s.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
     c_a = c.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
-    arr = _talib_lib.ATR(h_a, l_a, c_a, timeperiod=window)
+    arr = _talib_lib.ATR(h_a, low_a, c_a, timeperiod=window)
     return pd.Series(arr, index=h.index, name="atr")
 
 

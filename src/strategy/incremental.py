@@ -64,7 +64,7 @@ class WilderRSI:
             if len(self._history) == self.period:
                 # 用 SMA 初始化（TA-Lib 口径）
                 gains = [g for g, _ in self._history]
-                losses = [l for _, l in self._history]
+                losses = [lo for _, lo in self._history]
                 self._avg_gain = sum(gains) / self.period
                 self._avg_loss = sum(losses) / self.period
                 # 算第一个 RSI（用 init 值）

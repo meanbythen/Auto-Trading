@@ -13,6 +13,7 @@ from typing import Iterable
 
 import numpy as np
 import pandas as pd
+import talib as _talib  # noqa: F401  # 供同包 basic/trend/stochastic/channel/pattern 模块 re-export
 
 
 def require_columns(df: pd.DataFrame, required: Iterable[str]) -> None:
