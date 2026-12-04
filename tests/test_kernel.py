@@ -1,7 +1,16 @@
 """内核分层：风控只拦不发单，事件互不改对方的字典。"""
 
+import pytest
+
 from src.kernel.context import BarSnapshot
-from src.kernel.events import EventBus, SIGNAL
+from src.kernel.events import (
+    BAR_CLOSED,
+    EventBus,
+    INTRADAY_STOP,
+    POSITION_CHANGED,
+    SIGNAL,
+    TICK_UPDATE,
+)
 from src.kernel.risk_chain import TradeIntent, run_pretrade_gates
 from src.risk.guardian import RiskGuardian
 from src.strategy.types import StrategyAction, StrategyDecision
@@ -157,3 +166,98 @@ def test_signal_event_does_not_change_decision() -> None:
     bus.publish(SIGNAL, {"action": decision.action.value})
     assert decision.action == StrategyAction.BUY_OPEN
     assert got == ["buy_open"]
+
+
+# ── Phase 1 安全版事件驱动测试 ──────────────────────────────────
+
+
+def test_publish_safe_handler_exception_isolation() -> None:
+    """一个 handler 抛异常不影响其他 handler 或主流程。"""
+    bus = EventBus()
+    seen: list[str] = []
+
+    def good_one(event):
+        seen.append("good")
+
+    def bad_one(event):
+        raise RuntimeError("handler exploded")
+
+    def good_two(event):
+        seen.append("also_good")
+
+    bus.subscribe(TICK_UPDATE, good_one)
+    bus.subscribe(TICK_UPDATE, bad_one)
+    bus.subscribe(TICK_UPDATE, good_two)
+
+    # 不能让异常泄露到调用方
+    bus.publish_safe(TICK_UPDATE, {"symbol": "lh2703"})
+
+    assert "good" in seen
+    assert "also_good" in seen
+    assert len(seen) == 2
+
+
+def test_publish_safe_returns_event() -> None:
+    """publish_safe 仍然返回 Event，调用方可继续链。"""
+    bus = EventBus()
+    ev = bus.publish_safe(BAR_CLOSED, {"symbol": "lh2703"})
+    assert ev.name == BAR_CLOSED
+    assert ev.data["symbol"] == "lh2703"
+
+
+def test_publish_safe_no_subscribers_is_free() -> None:
+    """没人订阅的事件 publish_safe 也不报错。"""
+    bus = EventBus()
+    # 没订阅过的事件直接 publish_safe
+    ev = bus.publish_safe(POSITION_CHANGED, {"symbol": "lh2703", "side": "short"})
+    assert ev.name == POSITION_CHANGED
+    assert bus.handler_count("nonexistent") == 0
+    assert bus.has_handlers("nonexistent") is False
+
+
+def test_has_handlers_optimization() -> None:
+    """publish 前先查 has_handlers，没订阅者就跳过 payload 构造。"""
+    bus = EventBus()
+    assert bus.has_handlers(TICK_UPDATE) is False
+    bus.subscribe(TICK_UPDATE, lambda e: None)
+    assert bus.has_handlers(TICK_UPDATE) is True
+    assert bus.handler_count(TICK_UPDATE) == 1
+
+
+def test_clear_removes_all_handlers() -> None:
+    """测试结束后清空订阅者，避免跨测试污染。"""
+    bus = EventBus()
+    bus.subscribe(TICK_UPDATE, lambda e: None)
+    bus.subscribe(BAR_CLOSED, lambda e: None)
+    bus.clear()
+    assert bus.has_handlers(TICK_UPDATE) is False
+    assert bus.has_handlers(BAR_CLOSED) is False
+
+
+def test_new_event_constants_exist() -> None:
+    """Phase 1 新增的事件常量都在。"""
+    assert TICK_UPDATE == "tick_update"
+    assert BAR_CLOSED == "bar_closed"
+    assert POSITION_CHANGED == "position_changed"
+    assert INTRADAY_STOP == "intraday_stop"
+
+
+def test_original_publish_still_works() -> None:
+    """原始 publish() 保持向后兼容（不隔离 handler 异常）。"""
+    bus = EventBus()
+
+    def good_one(event):
+        pass
+
+    bus.subscribe(SIGNAL, good_one)
+    bus.publish(SIGNAL, {"symbol": "lh2703"})  # 不抛异常
+
+    # 但 publish() 不隔离异常 — 这是故意的（向后兼容）
+    def bad_one(event):
+        raise RuntimeError("boom")
+
+    bus.subscribe(SIGNAL, bad_one)
+    with pytest.raises(RuntimeError):
+        bus.publish(SIGNAL, {"symbol": "lh2703"})
+    # publish_safe 不抛
+    bus.publish_safe(SIGNAL, {"symbol": "lh2703"})

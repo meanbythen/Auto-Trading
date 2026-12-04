@@ -144,7 +144,7 @@ _REMOVED_ENGINES = {
     "multi_hybrid",
     "hybrid",
     # 26.0.0 删掉多因子投票（加权打分不动）
-    "multi_vote",
+    # 注：multi_vote 在 60.21.10 作为 VnPy 复刻重新引入，不再删除
     "vote",
     # 27.0.0 删掉日内实体·扩张（日内实体不动）
     "daily_body_expand",
@@ -658,7 +658,7 @@ class _BlockedStrategy(StrategyBase):
         self.timeframe = str(st.get("timeframe", "15"))
         self.trail_timeframe = self.timeframe
         self.symbols: list[str] = list(st.get("symbols") or [trade.get("symbol", "bu2612")])
-        self.flatten_at_close = bool(st.get("flatten_at_close", True))
+        self.flatten_at_close = bool(st.get("flatten_at_close", False))  # LegStrategyRouter 不自己决定清仓，由每个 leg 的引擎决定
         self.stop_mode = "close"
         self.stop_on_touch = False
         self.entry_mode = "close"

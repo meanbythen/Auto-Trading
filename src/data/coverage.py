@@ -16,6 +16,7 @@ from typing import Any
 import pandas as pd
 
 from src.data.periods import canonical_period, period_label
+from src.timeutil import to_db_time
 
 
 class PeriodMismatchError(RuntimeError):
@@ -54,10 +55,7 @@ class CoverageReport:
 
 
 def _naive(value: datetime | pd.Timestamp) -> datetime:
-    stamp = pd.Timestamp(value).to_pydatetime()
-    if stamp.tzinfo is not None:
-        stamp = stamp.replace(tzinfo=None)
-    return stamp.replace(second=0, microsecond=0)
+    return to_db_time(value).replace(second=0, microsecond=0)
 
 
 def _is_trading_day(day: date) -> bool:

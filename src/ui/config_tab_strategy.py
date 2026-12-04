@@ -322,7 +322,7 @@ def build_strategy_section(
 
     trend_box = detail_panel(
         app,
-        "trend_follow",
+        "turtle",
         "趋势跟随",
         "收盘突破前 N 根高低点跟上；默认可隔夜。",
     )
@@ -373,7 +373,7 @@ def build_strategy_section(
 
     st_box = detail_panel(
         app,
-        "supertrend",
+        "keltner",
         "SuperTrend 趋势",
         "ATR 通道翻转开仓；默认可隔夜。",
     )
@@ -763,7 +763,7 @@ def build_strategy_section(
 
     swing_box = detail_panel(
         app,
-        "swing_trend",
+        "multi_tf",
         "长线趋势加减仓",
         "大周期定方向 + 信号周期回调；可加可减。回调跟左边信号周期，止损跟左边止损周期。",
     )
@@ -821,24 +821,6 @@ def build_strategy_section(
         "大周期没趋势时加减仓没意义。默认关，需要再开。",
     )
 
-    dd_box = detail_panel(
-        app,
-        "dual_donchian",
-        "双周期通道突破",
-        "大周期通道+ADX 定方向，小周期唐奇安突破。进出跟左边信号周期，止损跟左边止损周期。",
-    )
-    app._option_row(dd_box, "大周期", app.dd_htf_var, list(app._htf_menu), width=160)
-    note_block(
-        dd_box,
-        "大周期只回答允许多还是空。小周期收盘冲出前 N 根高点才做多、跌破低点才做空。\n"
-        "想用资料里的周线+日线：左边信号周期选日线，这里大周期选周线。",
-        pady=(0, 4),
-    )
-    param_entry(app, dd_box, "进场通道根数", app.dd_entry_var, hint="小周期前多少根高低点，默认 55")
-    param_entry(app, dd_box, "离场通道根数", app.dd_exit_var, hint="更短的一段，默认 20")
-    param_entry(app, dd_box, "大周期ADX下限", app.dd_adx_min_var, hint="低于它当震荡，不开。默认 22")
-    param_entry(app, dd_box, "止损ATR倍数", app.dd_atr_mult_var, hint="开仓价外面几倍波动，默认 2.5")
-
     df_box = detail_panel(
         app,
         "dual_fractal",
@@ -862,6 +844,42 @@ def build_strategy_section(
     param_entry(app, df_box, "大周期均线根数", app.df_ema_var, hint="选指数均线时用，默认 20")
     param_entry(app, df_box, "大周期ADX下限", app.df_adx_min_var, hint="低于它当震荡，不开。默认 22")
     param_entry(app, df_box, "止损ATR倍数", app.df_atr_mult_var, hint="开仓价外面几倍波动，默认 2.8")
+
+    # VnPy 复刻新引擎占位面板
+    detail_panel(
+        app,
+        "multi_vote",
+        "多因子投票",
+        "RSI + CCI + SMA 三指标求和。参数占位，默认值生效。",
+    )
+
+    detail_panel(
+        app,
+        "dual_thrust",
+        "唐奇安不对称突破",
+        "Donchian 突破 + 非对称系数过滤。参数占位，默认值生效。",
+    )
+
+    detail_panel(
+        app,
+        "atr_rsi",
+        "RSI 反转 + ATR",
+        "RSI 反转极值 + ATR 过滤。参数占位，默认值生效。",
+    )
+
+    detail_panel(
+        app,
+        "expr_rule",
+        "表达式因子规则",
+        "用户自定义 AST 表达式。参数占位，默认值生效。",
+    )
+
+    detail_panel(
+        app,
+        "spread_rule",
+        "价差均值回归",
+        "价差 Z-score 极值。参数占位，默认值生效。",
+    )
 
     sbox = detail_panel(
         app,

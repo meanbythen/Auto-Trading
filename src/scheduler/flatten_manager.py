@@ -85,11 +85,9 @@ class FlattenManagerMixin:
                 self._flatten_try.pop(symbol, None)
                 continue
             # 多品种：每个品种只在自己的清仓钟点平。燃油夜盘 22:55 不能带着生猪一起点。
-            if (
-                self._multi_symbol_enabled()
-                and not force
-                and not self._symbol_flatten_due(symbol, now)
-            ):
+            # force=True（定时器触发或 GUI 强制）也要尊重品种级 flatten_at_close 开关，
+            # 不能因为一个品种想清仓就把别的品种也平了。
+            if self._multi_symbol_enabled() and not self._symbol_flatten_due(symbol, now):
                 continue
             too_fresh = getattr(self, "_own_fill_too_fresh", None)
             fill_kind = getattr(self, "_own_fill_kind", None)

@@ -4,6 +4,133 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 60.22.0 — 2026-12-04
+
+安全版事件驱动重构（参考 vn.py 架构，但做了安全改造）。不重写 runner 主循环、不引入 ZeroMQ、不放弃文件权威账本。事件驱动作为旁路实时通道补充定时轮询，保证实盘/回测一致性。
+
+### Phase 1：EventBus 增强
+- **`src/kernel/events.py`**：EventBus 新增 `publish_safe()` — 每个 handler 独立 try/except，异常只杀自己，不影响其他 handler 或主循环。新增事件常量：`TICK_UPDATE`、`BAR_CLOSED`、`POSITION_CHANGED`、`ORDER_FILLED`、`INTRADAY_STOP`。新增 `has_handlers()` / `handler_count()` / `clear()` 辅助方法。
+- **`src/kernel/__init__.py`**：导出所有新常量。
+
+### Phase 2：forming K 线实时止损
+- **`src/scheduler/runner.py`**：scan_symbol 拿到 forming bar 后 publish `TICK_UPDATE` 事件，runner 注册 handler 实时调 `_intraday_stop_decision()`，不等下一轮 scan（止损延迟从最多 15 秒降到 < 1 秒）。节流策略：收盘前 10 分钟（14:50-15:00 / 22:50-23:00）每轮 scan 都推送，其余时间 30 秒最多一次。
+- 新增 `_is_near_close_window()` 工具函数、`_should_publish_tick()` / `_mark_tick_published()` 节流方法、`_on_tick_update_handler()` 实时止损 handler。
+- 新增 `data.realtime_stop_enabled` 配置项（默认 True，可关闭）。
+
+### Phase 3：收盘 K 线立即触发
+- **`src/scheduler/runner.py`**：scan_symbol 检测 forming bar 变化（同一品种 forming bar 变了 = 上一根收盘了），publish `BAR_CLOSED` 事件。预留 `_on_bar_closed_handler()`（Phase 4 扩展点，调策略 `on_bar_closed()` 钩子）。
+- 实时通道作为"快速通路"，scan_once 定时轮询继续作为"全量兜底"。
+
+### Phase 4：策略生命周期 + 参数反射（vn.py 风格）
+- **`src/strategy/base.py`**：StrategyBase 新增：
+  - `parameters` / `variables` 类属性声明（子类可覆盖，UI 自动生成表单）
+  - `on_init()` / `on_start()` / `on_stop()` 生命周期钩子（默认空实现）
+  - `on_bar_closed()` / `on_tick_update()` 事件钩子（默认空实现，子类覆盖即可接入事件驱动）
+  - `get_parameters()` / `get_variables()` / `set_parameters()` 反射工具
+- 关键：所有钩子都是**可选的**。现有 30+ 策略类不需要改任何代码就能继续运行。
+
+### Phase 5：自定义策略加载器
+- **`src/strategy/loader.py`**（新增）：`CustomStrategyLoader` 扫描 `strategies/*.py`，动态加载合法自定义策略类。安全机制：禁止 import 危险模块（os/subprocess/ctypes 等）、内置策略优先同名报错不覆盖、加载失败不影响内置策略运行。
+- 便捷函数 `load_custom_strategies()` 一键扫描。
+
+### 设计原则
+- **旁路通道，不替换主循环**：scan_once 定时轮询保留为核心，事件驱动只是实时通道补充
+- **同步 publish，无独立分发线程**：单线程顺序调用 handler，保证时序，避免事件风暴
+- **每个 handler 独立 try/except**：handler 异常不传播，不影响其他 handler 或主循环
+- **状态归属不变**：文件权威账本、SQLite 投影、LRU 缓存全部保留，事件只是旁路通知
+- **回测兼容**：回测引擎没有 EventBus，走 evaluate() 同步路径。两套路径共享同一套策略逻辑，保证一致性
+
+### 测试
+- `tests/test_kernel.py`：新增 7 个安全事件驱动测试（handler 隔离、publish_safe 向后兼容、节流优化、常量存在性），总计 19 passed
+- `tests/test_runner_helpers.py`：新增 `_is_near_close_window()` 11 参数化测试
+- 核心回归测试（122 个）全绿，ruff 全绿
+- 未引入新的测试失败
+
+## 60.21.18 — 2026-12-04
+
+把 60.21.13～60.21.17 的平台基座工作整理成交接材料，交给后续协作者。
+
+- **`docs/协作文档.md`**：新增「2.7 平台基座收口（60.21.12 → 60.21.17）」，逐版本说明 P0 契约测试、P1 时区与库存 API、P2 指标增量与长跑内存审计；新增「11.1 当前交接清单」，列明 17 条策略/UI 遗留测试、102 处 ruff、重指标引擎 PERF 用例三项待接任务，附分组、建议负责人与验收标准。
+- **`docs/TODO.md`**：新增「七、交接遗留（60.21.18 起）」，把三项待接任务纳入唯一待办清单，细节指回协作文档。
+- **文档索引**：协作文档补充 `docs/trader契约.md` 与 `docs/vnpy基座能力对比与改进建议.md` 入口。
+- 无代码改动；基座相关四组测试（契约、数据维护、增量指标、长稳采样）保持全绿。
+
+## 60.21.17 — 2026-12-04
+
+落地 VnPy 基座对照的 P2 第二项：长跑内存审计。
+
+- **`tools/perf_soak.py`**：新增 `collect_runtime()`，每小时只读采集
+  - 状态文件里的持仓、已用K线/时段、当日报单数（跨 `bot_state*.json` 聚合，坏文件跳过）；
+  - `trading.db` 的 `orders/fills/signals/audit_log` 表行数（缺表记 None）；
+  - 取数缓存条目与 MB。
+  - 摘要报告新增「运行态审计」表与判断口径：持仓/已用K线应随仓位和当日走，账本表行数随交易笔数走，取数缓存有界（8 条 / 128 MB）。
+- **`src/scheduler/runner.py`**：状态落盘附带轻量 `perf` 快照（取数缓存条目/字节、持仓数），采集异常不影响主流程。
+- **测试**：`tests/test_perf_soak.py` 新增 2 条用例（状态文件聚合 + 缺库/缺表），摘要样例断言更新。
+- **文档**：`docs/软件测试/perf-soak-checklist.md` 增加「运行态表 / 取数缓存 / 账本投影」检查项与结论模板字段；`docs/vnpy基座能力对比与改进建议.md` 标记该项完成。
+- 检查清单与长稳结论模板同步：运行时若取数缓存条目持续增长、账本表行数随扫描轮次放大，即为失败项。
+
+## 60.21.16 — 2026-12-04
+
+落地 VnPy 基座对照的 P2 建议：先跑基准，再决定并实施定长增量指标状态。
+
+- **基准结论**：`daily_body` 指标开销接近 0；`keltner` 的 SMA+ATR 占 40%，`multi_tf` 的整段 RSI 重算占 58%，确实值得改。
+- **新增 [`src/strategy/incremental.py`](src/strategy/incremental.py)**：`WilderRSI`（与 `rsi()` 的 `ewm(adjust=False)` 对齐）、`RollingSMA`、`RollingATR`（与 `average_true_range()` 的定长均值对齐），全部 O(1) 更新、不随历史长度增长。
+- **`keltner`**：通道 SMA/ATR 改为按合约维护定长状态，每根只喂新数据；三轨数值与全量实现的差异 ≤ 1e-9。
+- **`multi_tf`**：RSI 改为按合约增量续算，窗口头部能对上就只算新增 K 线，对不上才整段重算；大周期 SMA 只取最近窗口。
+- **实测（4000 根 15 分钟 K 线，5 次取中位数）**：
+  - keltner 2.378s → 1.124s，1716 → 3660 bars/s（约 2.1×）；
+  - multi_tf 4.554s → 2.094s，880 → 1937 bars/s（约 2.2×）；
+  - PERF-07（daily_body）3205.3 bars/s，高于基线 3071.7，无回退。
+- **一致性**：改造前后 `multi_tf` 的逐笔成交、权益、拒单记录完全一致；`keltner` 成交与权益一致，仅 12 条止损价出现约 1e-12 的求和顺序差异。
+- **测试**：新增 `tests/test_incremental_indicators.py` 7 条用例，覆盖增量与全量逐点对齐、策略内通道/RSI 逐根对齐、非有限值不污染状态。
+
+## 60.21.15 — 2026-12-04
+
+落地 VnPy 基座对照的 P1 建议：数据概览/清理 API + 统一入库时区工具。
+
+- **统一入库时区**：新增 `src/timeutil.py`，`to_db_time()` / `to_db_timestamp()` / `to_db_index()` 统一把带时区时间换算到 `Asia/Shanghai` 再去掉时区；替换 `bar_store._normalize_frame`、`periods` 的 K 线整理与分钟拼合、`coverage._naive` 里的散落实现。带时区且非上海时区的输入不再直接截断时区，而是先换算，避免入库时间偏移。
+- **库存空间概览**：`BarStore` / `RawBarStore` 增加只读 `db_size()`（主库 + WAL + 根数）；`inventory.kline_storage_overview()` 汇总清洗库与原样库的组数、根数、占用字节。
+- **按保留期清理**：`inventory.retention_cutoff(days)` 把「保留最近 N 天」换成截止时间；`preview_retention_purge()` 只统计；`purge_before(..., apply=True)` 才真删，并复用现有 `purge_klines` 同步清理 CSV。截止时间晚于现在会直接拒绝，避免清空整库。
+- **测试**：新增 `tests/test_data_maintenance.py` 8 条用例，覆盖时区换算、带时区索引落库、库存概览、按层预览/清理、未来截止拒绝。
+- 现有 `coverage()` / `summarize()` / `preview_purge()` / `purge_klines()` 与界面行为不变。
+
+## 60.21.14 — 2026-12-04
+
+落地 VnPy 基座对照的 P0 建议：交易通道契约文档化 + 契约测试（无交易逻辑改动）。
+
+- **新增 [`docs/trader契约.md`](docs/trader契约.md)**：把「构造不连柜台、能力声明一致、买开/卖开/平仓映射、结果字段齐全、`trace_id` 留痕、拒单不抛异常」等 17 条约定写成检查表，区分自动校验项与人工检查项。
+- **新增 [`tests/test_trader_contract.py`](tests/test_trader_contract.py)**：参数化覆盖工厂注册的 `sim` / `gui` / `ctp` 三个通道，断言继承关系、能力只读与一致性、`dry_run` 下 CTP 不加载动态库且 `connect()` 拒绝、GUI 构造不抢窗口、便捷方法方向映射、模拟通道结果字段与记录、请求默认值隔离。
+- **不动生产代码**：`src/` 下无改动；新增通道以后只要先让契约测试通过，再接业务实现。
+
+## 60.21.13 — 2026-12-04
+
+新增 VnPy 平台基座能力对照报告，无代码改动、不影响任何交易行为。
+
+- **对照七个维度**：运行稳定性、运行效率、内存管理、异常错误管理、日志管理、数据接收/下载/本地管理、测试工具。
+- **核心结论**：本项目在稳定性（看门狗/守护/主循环容错）、日志（6 类通道 + 结构化 + trace_id + 分级保留）、数据本地管理（双库/WAL/UPSERT/ingest_log/多源回退）、测试门禁（232 个测试文件 + testkit 串行门禁）上已强于 VnPy。
+- **可借鉴 5 项**：交易通道契约文档化 + 契约测试（P0）；数据概览/清理 API、统一入库时区工具（P1）；定长增量指标缓冲、长跑内存审计项（P2，需基准验证）。
+- **不采用 4 项**：事件驱动重构（VnPy 的 handler 异常会打断分发线程）、ZeroMQ RPC、无界 OMS 内存字典、单文件日志。
+- 新增 [docs/vnpy基座能力对比与改进建议.md](docs/vnpy基座能力对比与改进建议.md) 与对应 `docs/spec/vnpy-base-capability-review/` 规格、任务清单。
+
+## 60.21.12 — 2026-12-04
+
+运行页「风控管理」卡的盈亏标签统一改为「**今日累计盈亏**」。
+
+- 原来分两套文案：CTP 账写「当日动态盈亏」，同花顺/模拟账写「当日累计盈亏」。两种口径其实都是当天累计（CTP 含浮盈、其他账为当日已实现），标签不统一容易误解。
+- 现在统一显示「今日累计盈亏」，口径差异仍放在悬浮说明：CTP 账 = 柜台动态权益 − 昨结 − 入金 + 出金（含浮盈与手续费）；其他账 = 今天已平仓盈亏之和（含手续费）。
+- 未启动常驻时占位文案同步改为「今日盈亏 -」。
+- `tests/test_qt_smoke.py` 两条断言同步新文案。
+
+## 60.21.11 — 2026-12-04
+
+文档一致性收口，无代码改动、不影响任何策略行为。
+
+- **README 引擎表同步 60.21.8 → 60.21.10**：`trend_follow` / `supertrend` / `swing_trend` / `dual_donchian` 四行替换为 VnPy 复刻的 `keltner` / `turtle` / `multi_tf`，补 `multi_vote`、`dual_thrust`、`atr_rsi`、`expr_rule`、`spread_rule`、期权两套；「已删除」名单移除 `multi_vote`（60.21.10 已重新加回）；清仓总开关与行情过滤表的旧名同步。
+- **README 版本正文**：「现在是 60.21.4」改为当前版本，并补 60.21.8 / 60.21.10 的策略复刻说明。
+- **协作文档**：头部版本与提交示例更新，新增「2.6 VnPy 对标升级（60.17.1 → 60.21.10）」小结（新增模块、21 个正式引擎、别名兼容、TA-Lib 隔离）。
+- **升级三份文档补记**：路线图补「执行状态（60.21.11）」、总结报告补「11. 增量补记（60.21.5 → 60.21.10）」、试用说明书补「9. VnPy 复刻策略（60.21.8 / 60.21.10）」。
+- **版本校验**：`tools/check_doc_versions.py` 恢复全绿（架构报告版本与规模统计、TODO 对应版本一并刷新）。
+
 ## 60.21.10 — 2026-12-04
 
 VnPy 原版 4 策略严格复刻落地。4 个近似策略替换成 VnPy 原版逻辑，代码全新重写。

@@ -26,8 +26,8 @@ import pandas as pd
 from loguru import logger
 
 from .base import StrategyBase
-from .indicators import average_true_range
 from .market_state import MarketFilter, trend_params_for_section
+from .incremental import RollingATR, RollingSMA
 from .session_scope import scope_allows, scope_from_cfg
 from .types import (
     STOP_MODE_TOUCH,
@@ -90,6 +90,10 @@ class KeltnerStrategy(StrategyBase):
         # 持仓以来的极值（百分比 trailing 用）
         self._intra_high: dict[str, float] = {}
         self._intra_low: dict[str, float] = {}
+        # Keltner 通道定长增量状态：SMA 与 ATR 各保留最近 period 根。
+        self._bands_state: dict[str, tuple[RollingSMA, RollingATR]] = {}
+        self._bands_seen: dict[str, int] = {}
+        self._bands_last_ts: dict[str, Any] = {}
 
     def is_flatten_time(self, now: datetime | None = None) -> bool:
         if not self.flatten_at_close:
@@ -147,22 +151,59 @@ class KeltnerStrategy(StrategyBase):
             self._intra_low.pop(symbol, None)
 
     def _keltner_bands(
-        self, bars: pd.DataFrame
+        self, symbol: str, bars: pd.DataFrame
     ) -> tuple[float, float, float] | None:
-        """计算 Keltner 通道三轨。VnPy 原版：SMA ± dev × ATR，ATR 周期跟 SMA 共用。"""
-        close = pd.to_numeric(bars["close"], errors="coerce")
-        high = pd.to_numeric(bars["high"], errors="coerce")
-        low = pd.to_numeric(bars["low"], errors="coerce")
+        """计算 Keltner 通道三轨。SMA 与 ATR 都走定长增量状态。
 
-        sma = _sma(close, self.kk_length).iloc[-1]
-        atr = average_true_range(high, low, close, period=self.kk_length).iloc[-1]
+        两者都是定长滚动均值：只保留最近 period 根，每来一根更新一次。
+        旧写法每根都拿整段历史重算 rolling，回测耗时随历史长度线性放大。
+        """
+        period = max(2, int(self.kk_length))
+        state = self._bands_state.get(symbol)
+        seen = self._bands_seen.get(symbol, 0)
+        head_ok = (
+            state is not None
+            and 0 < seen <= len(bars)
+            and bars.index[seen - 1] == self._bands_last_ts.get(symbol)
+        )
+        if head_ok:
+            sma, atr = state
+            if len(bars) == seen + 1:
+                row = bars.iloc[-1]
+                sma.update(float(row["close"]))
+                atr.update(float(row["high"]), float(row["low"]), float(row["close"]))
+            else:
+                patch = bars.iloc[seen:]
+                for close, high, low in zip(
+                    patch["close"].astype(float),
+                    patch["high"].astype(float),
+                    patch["low"].astype(float),
+                    strict=False,
+                ):
+                    sma.update(close)
+                    atr.update(high, low, close)
+        else:
+            recent = bars.tail(period + 1)
+            sma = RollingSMA(period)
+            atr = RollingATR(period)
+            sma.seed(recent["close"].astype(float))
+            atr.seed(
+                recent["high"].astype(float),
+                recent["low"].astype(float),
+                recent["close"].astype(float),
+            )
+        self._bands_state[symbol] = (sma, atr)
+        self._bands_seen[symbol] = len(bars)
+        self._bands_last_ts[symbol] = bars.index[-1]
 
-        if pd.isna(sma) or pd.isna(atr) or atr <= 0:
+        mid = sma.value
+        band = atr.value
+        if mid is None or band is None or not (band > 0):
             return None
 
-        upper = float(sma) + self.kk_dev * float(atr)
-        lower = float(sma) - self.kk_dev * float(atr)
-        return float(upper), float(lower), float(sma)
+        upper = float(mid) + self.kk_dev * float(band)
+        lower = float(mid) - self.kk_dev * float(band)
+        return float(upper), float(lower), float(mid)
 
     def evaluate(
         self,
@@ -183,20 +224,16 @@ class KeltnerStrategy(StrategyBase):
                 f"K线不足（需要 {need} 根），Keltner 还没算稳",
             )
 
-        close_s = pd.to_numeric(bars["close"], errors="coerce")
-        high_s = pd.to_numeric(bars["high"], errors="coerce")
-        low_s = pd.to_numeric(bars["low"], errors="coerce")
-
-        bands = self._keltner_bands(bars)
+        bands = self._keltner_bands(symbol, bars)
         if bands is None:
             return StrategyDecision(StrategyAction.HOLD, symbol, "Keltner 通道尚未稳定")
         upper, lower, mid = bands
 
         bar = bars.iloc[-1]
         bar_id = str(bar.name)
-        close = float(close_s.iloc[-1])
-        high = float(high_s.iloc[-1])
-        low = float(low_s.iloc[-1])
+        close = float(bar["close"])
+        high = float(bar["high"])
+        low = float(bar["low"])
 
         if pos.side != "flat" and self.is_flatten_time(now):
             return self._close_decision(

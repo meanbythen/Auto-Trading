@@ -454,3 +454,24 @@ class DistributedBacktestClient:
 - `src/backtest/engine.py` — 回测引擎
 - `src/backtest/robustness.py` — CSCV/PBO稳健性
 - `src/backtest/monte_carlo.py` — 蒙特卡洛
+
+---
+
+## 七、执行状态（2026-12-04，版本 60.21.11）
+
+第一至第三阶段已全部落地，第四阶段（价差 + 分布式）已实现基础版本；另有超出原计划的一轮 VnPy 示例策略原版复刻。
+
+| 计划项 | 状态 | 落地位置 |
+|--------|------|----------|
+| 3.1.1 技术指标补全 | ✅ | `src/indicators/` 7 子包 ~70 函数 |
+| 3.1.2 因子研究框架 | ✅ | `src/factor/` + `datasets/` + `models/` |
+| 3.2.1 ML 模型集成 | ✅ | LassoCV / LightGBM / MLP（`src/factor/models/ml.py`） |
+| 3.2.2 因子驱动策略 | ✅ | `ExprRuleStrategy` + `src/research/expr_generator.py` |
+| 3.3.1 风险平价/相关性约束 | ✅ | `src/risk/correlation.py` / `risk_parity.py` |
+| 3.3.2 因子中性化风控 | ✅ | `src/risk/factor_neutral.py` |
+| 3.3.3 高级风险度量 | ✅ | `src/risk/advanced_metrics.py` |
+| 3.4.1 价差交易模块 | ✅ 基础版 | `SpreadEngine` + `SpreadRuleStrategy`（双品种待接） |
+| 3.4.2 分布式回测 | ✅ 基础版 | `src/distributed/client.py`（无 GUI 入口） |
+| （新增）VnPy 示例策略复刻 | ✅ | `keltner` / `turtle` / `multi_tf` / `multi_vote` / `dual_thrust` / `atr_rsi` |
+
+**尚未完成**：SpreadRuleStrategy 双品种价差、DistributedBacktestClient 的 GUI 入口、Alpha101/158 批量与 tear_sheet 的 GUI 入口、`datasets/custom.py`。详见 `docs/路线图升级最终总结报告.md` 第 9 节与第 11 节。

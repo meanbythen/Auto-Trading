@@ -98,3 +98,28 @@ def test_in_trading_session_forwards_grace(monkeypatch, grace: float) -> None:
     assert calls == [grace]
 
 
+# ── Phase 2：安全版事件驱动工具测试 ──────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "hour,minute,expected",
+    [
+        (14, 49, False),  # 收盘前 1 分钟还没到 14:50
+        (14, 50, True),   # 收盘前 10 分钟窗口开始
+        (14, 59, True),
+        (15, 0, False),   # 15:00 已收盘，不再推送
+        (15, 1, False),   # 收盘后
+        (10, 30, False),  # 上午盘中间
+        (22, 49, False),  # 夜盘收盘前 1 分钟还没到 22:50
+        (22, 50, True),
+        (22, 59, True),
+        (23, 0, False),   # 23:00 已收盘
+        (23, 1, False),
+    ],
+)
+def test_is_near_close_window(hour: int, minute: int, expected: bool) -> None:
+    now = datetime(2026, 12, 4, hour, minute)
+    assert runner._is_near_close_window(now) is expected
+
+
+

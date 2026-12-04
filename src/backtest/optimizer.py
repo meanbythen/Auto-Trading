@@ -86,7 +86,9 @@ def _opt_bool(value: Any, default: bool = False) -> bool:
 
 
 # 参数直接写进自己那一节的引擎。别名统一走 factory.param_section，不在这里再抄一份映射。
+# 60.21.10 起新增 VnPy 复刻引擎：turtle / keltner / multi_tf；旧名 trend_follow / supertrend / swing_trend / dual_donchian 通过 param_section alias 过去。
 _SIMPLE_PARAM_ENGINES = {
+    "turtle", "keltner", "multi_tf",
     "supertrend",
     "dual_ma",
     "ema_swing",

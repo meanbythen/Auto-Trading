@@ -65,6 +65,22 @@ $env:PERF_WRITE_BASELINE="1"; .\.venv\Scripts\python.exe -m pytest -m perf tests
 
 ---
 
+## 3.1 指标增量改造复测（2026-12-04，60.21.16）
+
+P2 改造前先用 cProfile 定位：`daily_body` 指标开销≈0，`keltner` 的 SMA+ATR 占 40%，`multi_tf` 的整段 RSI 重算占 58%。改造后用同一份 4000 根固定 K 线、同机同依赖跑 5 次取中位数：
+
+| 引擎 | 改造前 | 改造后 | 吞吐提升 |
+|---|---|---|---|
+| `keltner` | 2.378 s（1716 bars/s） | 1.124 s（3660 bars/s） | ≈2.1× |
+| `multi_tf` | 4.554 s（880 bars/s） | 2.094 s（1937 bars/s） | ≈2.2× |
+| PERF-07 `daily_body` | 3071.7 bars/s（基线） | 3205.3 bars/s | +4.3% |
+
+一致性：改造前后 `multi_tf` 的逐笔成交、权益、拒单记录完全一致；`keltner` 成交与权益一致，仅 12 条止损价存在约 1e-12 的浮点求和顺序差异。PERF-07 基线不重设（同机同依赖，仍在门禁内）。
+
+复现方法：用 `cProfile` 跑一次 `run_backtest` 看 `src/indicators` 与策略文件的累计耗时；再用同一份 4000 根固定 K 线各自计时 5 次取中位数。评测脚本为一次性文件，跑完即删，不进 Git。
+
+---
+
 ## 4. 更新规则
 
 | 情况 | 动作 |

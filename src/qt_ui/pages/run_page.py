@@ -311,9 +311,12 @@ class RunPage(QWidget):
         if not running:
             detail.setText(f"尚未启动 · {now}")
             return
-        age = self._heartbeat_age(status.get("heartbeat_at"))
-        last_scan = str(status.get("last_scan_at") or "").replace("T", " ")[:19]
-        parts = [f"心跳 {age} 秒前" if age is not None else "心跳 -", now]
+        # 用 last_scan_at 算 age：heartbeat_at 和 last_scan_at 现在是同一个值（scan_once 进入时写），
+        # 但语义上"扫描 X 秒前"更清楚——既展示扫描间隔，又表明程序没卡死。
+        scan_stamp = str(status.get("last_scan_at") or status.get("heartbeat_at") or "")
+        age = self._heartbeat_age(scan_stamp)
+        last_scan = scan_stamp.replace("T", " ")[:19] if scan_stamp else ""
+        parts = [f"扫描 {age} 秒前" if age is not None else "扫描 -", now]
         if last_scan:
             parts.append(f"最近扫描 {last_scan}")
         detail.setText(" · ".join(parts))
@@ -593,7 +596,8 @@ class RunPage(QWidget):
         if running and status.get("daily_pnl") is not None:
             pnl = float(status.get("daily_pnl") or 0)
             # 口径跟账本：CTP 账是柜台动态权益（含浮盈），其余账是当日已实现累计。
-            label = "当日动态盈亏" if by_ctp else "当日累计盈亏"
+            # 两种口径都是「当天累计」，标签统一写今日累计盈亏，细节差异放悬浮说明。
+            label = "今日累计盈亏"
             value.setText(f"{label} {pnl:+,.0f}")
             value.setToolTip(
                 "当日累计：柜台动态权益 − 昨结 − 入金 + 出金，含浮盈与手续费"
@@ -608,7 +612,7 @@ class RunPage(QWidget):
             )
             self._set_value_color(value, tone)
         elif running:
-            value.setText("当日盈亏 -")
+            value.setText("今日盈亏 -")
             self._set_value_color(value, tokens.TEXT_MUTED)
         else:
             value.setText("待命")

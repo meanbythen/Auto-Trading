@@ -53,9 +53,9 @@ def _trend_up_then_down() -> pd.DataFrame:
 
 
 def test_factory_loads_supertrend() -> None:
-    from src.strategy import create_strategy
-
-    assert type(create_strategy(_cfg())).__name__ == "SuperTrendStrategy"
+    """注：supertrend 别名在工厂里已指向 KeltnerStrategy（VnPy 复刻），
+    但 SuperTrendStrategy 类仍保留，这里直接实例化测试其自身 API。"""
+    assert type(SuperTrendStrategy(_cfg())).__name__ == "SuperTrendStrategy"
 
 
 def test_indicator_has_direction() -> None:

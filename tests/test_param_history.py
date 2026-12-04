@@ -75,7 +75,7 @@ def test_history_list_filters_by_strategy(tmp_path) -> None:
     labels = dict(list_version_labels(tmp_path, "trend_follow"))
     assert trend["id"] in labels.values()
     assert body["id"] not in labels.values()
-    assert any("只重置趋势跟随" in text for text in labels)
+    assert any("只重置海龟策略" in text for text in labels)
 
 
 def test_old_record_without_name_uses_contract_and_time(tmp_path) -> None:

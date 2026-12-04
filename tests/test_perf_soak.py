@@ -39,6 +39,69 @@ def test_collect_storage_without_database_is_zero(tmp_path: Path) -> None:
     assert storage["trading_db_mb"] == 0.0
 
 
+def test_collect_runtime_counts_state_and_tables(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    with sqlite3.connect(data / "trading.db") as conn:
+        conn.execute("CREATE TABLE orders (order_id TEXT)")
+        conn.execute("CREATE TABLE fills (fill_id TEXT)")
+        conn.execute("CREATE TABLE signals (seq INTEGER)")
+        conn.execute("CREATE TABLE audit_log (seq INTEGER)")
+        conn.executemany("INSERT INTO orders VALUES (?)", [("o1",), ("o2",)])
+        conn.executemany("INSERT INTO fills VALUES (?)", [("f1",)])
+        conn.executemany("INSERT INTO signals VALUES (?)", [(1,), (2,), (3,)])
+        conn.executemany("INSERT INTO audit_log VALUES (?)", [(1,)])
+    (data / "bot_state.json").write_text(
+        json.dumps(
+            {
+                "positions": {"fu2701": {}, "bu2612": {}},
+                "last_entry_bars": {"fu2701": "bar-1", "bu2612": "bar-2", "ag2612": "bar-3"},
+                "used_sessions": {"fu2701": "day"},
+                "used_bars": {"a": 1, "b": 2},
+                "orders_today": 4,
+                "open_orders_today": 1,
+                "perf": {"fetch_cache_entries": 3, "fetch_cache_mb": 12.5},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (data / "bot_state_paper.json").write_text(
+        json.dumps({"positions": {"fu2701": {}}, "perf": {"fetch_cache_entries": 1, "fetch_cache_mb": 0.5}}),
+        encoding="utf-8",
+    )
+    (data / "bot_state_bad.json").write_text("{not json", encoding="utf-8")
+
+    runtime = perf_soak.collect_runtime(tmp_path)
+
+    assert runtime["state_files"] == 2
+    assert runtime["totals"]["positions"] == 3
+    assert runtime["totals"]["last_entry_bars"] == 3
+    assert runtime["totals"]["used_bars"] == 2
+    assert runtime["fetch_cache_entries"] == 4
+    assert runtime["fetch_cache_mb"] == 13.0
+    assert runtime["files"]["bot_state.json"]["orders_today"] == 4
+    assert runtime["db_tables"] == {
+        "orders": 2,
+        "fills": 1,
+        "signals": 3,
+        "audit_log": 1,
+    }
+
+
+def test_collect_runtime_without_state_or_tables(tmp_path: Path) -> None:
+    runtime = perf_soak.collect_runtime(tmp_path)
+
+    assert runtime["state_files"] == 0
+    assert runtime["totals"]["positions"] == 0
+    assert runtime["fetch_cache_entries"] == 0
+    assert runtime["db_tables"] == {
+        "orders": None,
+        "fills": None,
+        "signals": None,
+        "audit_log": None,
+    }
+
+
 def test_termination_reason_detects_low_disk() -> None:
     record = {"storage": {"disk_free_gb": 0.2}, "rss_mb": 100.0, "elapsed_sec": 0.0}
 
@@ -84,6 +147,13 @@ def test_build_summary_contains_resource_and_checkpoint_sections() -> None:
                 "outbox_failed": 0,
                 "disk_free_gb": 50.0,
             },
+            "runtime": {
+                "state_files": 1,
+                "totals": {"positions": 2, "last_entry_bars": 3, "orders_today": 4},
+                "fetch_cache_entries": 5,
+                "fetch_cache_mb": 20.0,
+                "db_tables": {"orders": 10, "fills": 8, "signals": 6, "audit_log": 4},
+            },
         },
         {
             "ts": "2026-11-24T16:00:00",
@@ -111,9 +181,11 @@ def test_build_summary_contains_resource_and_checkpoint_sections() -> None:
 
     assert "长稳采样摘要" in summary
     assert "RSS MB" in summary
+    assert "运行态审计" in summary
+    assert "取数缓存" in summary
     assert "检查点" in summary
     assert "2026-11-24T16:00:00" in summary
-    assert "未触发自动终止条件" in summary
+    assert "运行态审计已采集" in summary
 
 
 def test_parse_command_default_and_quoted() -> None:

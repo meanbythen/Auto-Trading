@@ -40,12 +40,14 @@ class TradingWatchdog:
         get_snapshot: Callable[[], dict[str, Any]],
         stale_after_sec: float,
         on_stale: Callable[[dict[str, Any]], None],
+        on_resumed: Callable[[], None] | None = None,
         interval_sec: float = 5.0,
         name: str = "TradingWatchdog",
     ) -> None:
         self._get_snapshot = get_snapshot
         self._stale_after_sec = max(0.0, float(stale_after_sec))
         self._on_stale = on_stale
+        self._on_resumed = on_resumed
         self._interval_sec = max(0.001, float(interval_sec))
         self._name = str(name or "TradingWatchdog")
         self._stop = threading.Event()
@@ -98,7 +100,9 @@ class TradingWatchdog:
         """读一次快照，判断要不要告警。"""
         snap = self._get_snapshot() or {}
         if not snap.get("in_session") or not snap.get("has_position"):
-            self._alerted = False
+            if self._alerted:
+                self._alerted = False
+                self._invoke_resumed()
             return
         scanned = _parse_stamp(snap.get("last_scan_at"))
         if scanned is None:
@@ -109,7 +113,9 @@ class TradingWatchdog:
         self._parse_warned = False
         age = (datetime.now() - scanned).total_seconds()
         if age < self._stale_after_sec:
-            self._alerted = False
+            if self._alerted:
+                self._alerted = False
+                self._invoke_resumed()
             return
         if self._alerted:
             return
@@ -118,3 +124,13 @@ class TradingWatchdog:
             self._on_stale({**snap, "age_sec": age})
         except Exception:  # noqa: BLE001
             logger.exception("看门狗告警回调失败")
+
+    def _invoke_resumed(self) -> None:
+        """心跳恢复回调：解冻 runner.risk 的 stale_heartbeat 熔断。"""
+        cb = self._on_resumed
+        if cb is None:
+            return
+        try:
+            cb()
+        except Exception:  # noqa: BLE001
+            logger.exception("看门狗恢复回调失败")

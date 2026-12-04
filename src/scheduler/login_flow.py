@@ -206,12 +206,16 @@ class LoginFlowMixin:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _reconcile_ctp(self) -> None:
-        """扫描前向柜台对一次账。持仓对不上才拦开仓；资金按期货公司数字改本地。"""
+    def _reconcile_ctp(self, *, gateway_timeout: float | None = None) -> None:
+        """扫描前向柜台对一次账。持仓对不上才拦开仓；资金按期货公司数字改本地。
+
+        gateway_timeout 控制柜台查询的等待上限（秒）。scan 上下文传 5 秒，
+        登录恢复不传（默认 20 秒），避免柜台慢时卡主循环太长。
+        """
         if not self.trader_capabilities.can_query_positions or not hasattr(self.trader, "reconcile"):
             return
         try:
-            report = self._call_reconcile()
+            report = self._call_reconcile(gateway_timeout=gateway_timeout)
             self._apply_reconcile(report, phase="runtime")
         except Exception as exc:  # noqa: BLE001
             logger.exception("柜台对账修复出错: {}", exc)

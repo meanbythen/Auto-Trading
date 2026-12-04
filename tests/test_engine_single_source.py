@@ -30,7 +30,9 @@ def test_default_contracts_match_main_universe() -> None:
 def test_param_section_follows_engine_aliases() -> None:
     assert param_section("ma_cross") == "dual_ma"
     assert param_section("macd_swing") == "ema_swing"
-    assert param_section("ST") == "supertrend"
+    # 注：st/supertrend 别名现在都指向 keltner（VnPy 复刻）
+    assert param_section("ST") == "keltner"
+    assert param_section("supertrend") == "keltner"
     assert param_section("dual_fractal") == "dual_fractal"
     assert param_section("") == ""
     assert param_section(None) == ""

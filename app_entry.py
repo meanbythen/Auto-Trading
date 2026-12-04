@@ -71,7 +71,7 @@ def main() -> int:
 
     from src.utils.single_instance import acquire
 
-    if not view_only() and not acquire():
+    if not view_only() and not acquire(argv=argv):
         message = "程序已在运行：同一时间只能有一个实例操作交易账户，请先关闭另一个窗口。"
         print(message, file=sys.stderr)
         if _want_gui(argv):

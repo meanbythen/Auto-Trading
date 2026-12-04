@@ -179,6 +179,35 @@ GENERIC_STOP_PARAMS: dict[str, list[Any]] = {
 # 未知引擎：不搜参数，避免误改别的策略小节。
 GRID_FIXED: dict[str, list[Any]] = {}
 
+# VnPy Turtle 复刻（trend_follow 重命名）：Donchian 通道入场/出场 + ATR 固定止损。
+GRID_TURTLE_LIGHT: dict[str, list[Any]] = {
+    "entry_window": [20, 30],
+}
+GRID_TURTLE: dict[str, list[Any]] = {
+    "entry_window": [20, 30, 48],
+    "atr_window": [14, 20],
+}
+
+# VnPy KingKeltner 复刻（supertrend 重命名）：EMA 通道 ± 倍数 ATR。
+GRID_KELTNER_LIGHT: dict[str, list[Any]] = {
+    "kk_length": [10, 20],
+}
+GRID_KELTNER: dict[str, list[Any]] = {
+    "kk_length": [10, 14, 20],
+    "kk_dev": [1.6, 2.0, 2.5],
+}
+
+# VnPy MultiTimeframe 复刻（swing_trend + dual_donchian 合并重命名）：大周期 SMA 定方向 + 小周期 RSI 阈值入场。
+GRID_MULTI_TF_LIGHT: dict[str, list[Any]] = {
+    "fast_window": [5, 10],
+}
+GRID_MULTI_TF: dict[str, list[Any]] = {
+    "fast_window": [5, 10],
+    "slow_window": [20, 30, 55],
+    "rsi_window": [10, 14],
+    "rsi_signal": [15, 20, 25],
+}
+
 # 长线趋势：主要搜仓位门槛。信号/止损周期跟配置页，优化网格不另搜。
 GRID_SWING_LIGHT: dict[str, list[Any]] = {
     "daily_ma": [20, 40],
@@ -361,6 +390,19 @@ PARAM_LABELS_CN: dict[str, str] = {
     "logical_exit_boundary": "逻辑止损含分界线",
     "flatten_at_close": "收盘清仓",
     "direction": "方向选择器",
+    # VnPy Turtle 复刻（trend_follow 重命名）
+    "entry_window": "Donchian 通道入场根数",
+    "exit_window": "Donchian 通道出场根数",
+    "atr_window": "ATR 计算根数",
+    # VnPy KingKeltner 复刻（supertrend 重命名）
+    "kk_length": "Keltner 通道均线周期",
+    "kk_dev": "Keltner 通道倍数",
+    "trailing_percent": "Trailing 百分比",
+    # VnPy MultiTimeframe 复刻（swing_trend 重命名）
+    "fast_window": "大周期快线根数",
+    "slow_window": "大周期慢线根数",
+    "rsi_window": "小周期 RSI 根数",
+    "rsi_signal": "RSI 入场阈值",
     # 通用止损（全策略公共设置，写回 strategy.generic_stop）。
     "generic_stop.kind": "通用止损类型",
     "generic_stop.lookback": "通用止损回看根数",
@@ -378,9 +420,29 @@ def default_grid_for_engine(engine: str, depth: str = "标准") -> dict[str, lis
         精简 = 少参数、跑得快
         标准 = 含 Pinbar 定义等（推荐）
         完整 = 参数更全，组合更多，靠随机抽样控制次数
+
+    60.21.10 起旧引擎名 alias 到 VnPy 复刻新引擎：
+      trend_follow → turtle, supertrend → keltner, swing_trend → multi_tf,
+      dual_donchian → multi_tf, st → keltner
+    旧名传入也返回对应新引擎的网格，避免搜了参数但策略读不到。
     """
+    from src.strategy.factory import ENGINE_ALIASES
+
     e = (engine or "daily_body").lower()
     d = (depth or "标准").strip()
+    # 先 alias 到新引擎名
+    canonical = ENGINE_ALIASES.get(e, e)
+    if canonical != e:
+        e = canonical
+
+    if e == "turtle":
+        return _depth_grid(GRID_TURTLE_LIGHT, GRID_TURTLE, None, d)
+    if e == "keltner":
+        return _depth_grid(GRID_KELTNER_LIGHT, GRID_KELTNER, None, d)
+    if e == "multi_tf":
+        return _depth_grid(GRID_MULTI_TF_LIGHT, GRID_MULTI_TF, None, d)
+    # 旧名 trend_follow/supertrend/swing_trend/dual_donchian/st 已在上面 alias 到新名
+    # 保留以下旧分支作为兜底（factory alias 表可能漏项）
     if e == "trend_follow":
         return _depth_grid(GRID_TREND_LIGHT, GRID_TREND, None, d)
     if e in ("supertrend", "st"):

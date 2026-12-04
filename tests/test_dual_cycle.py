@@ -108,7 +108,10 @@ def test_strong_fractals() -> None:
 
 
 def test_factory_creates_dual_engines() -> None:
-    d = create_strategy(_cfg("dual_donchian", entry_bars=10, exit_bars=4))
+    """dual_donchian 在工厂里已合并进 multi_tf，但 DualDonchianStrategy 类仍保留。
+    dual_fractal 是正式引擎名，工厂正常返回。"""
+    d = DualDonchianStrategy(_cfg("dual_donchian", entry_bars=10, exit_bars=4))
+    from src.strategy.factory import create_strategy
     f = create_strategy(_cfg("dual_fractal", trend_mode="ema", trend_ema=5))
     assert isinstance(d, DualDonchianStrategy)
     assert isinstance(f, DualFractalStrategy)
@@ -119,7 +122,7 @@ def test_factory_creates_dual_engines() -> None:
 
 
 def test_dual_donchian_follows_htf_direction() -> None:
-    s = create_strategy(
+    s = DualDonchianStrategy(
         _cfg("dual_donchian", entry_bars=8, exit_bars=3, htf_donchian=8, atr_period=5)
     )
     bars = _bars(40, start=100.0, drift=0.8)
@@ -130,7 +133,7 @@ def test_dual_donchian_follows_htf_direction() -> None:
 
 
 def test_dual_donchian_blocks_when_htf_inside() -> None:
-    s = create_strategy(
+    s = DualDonchianStrategy(
         _cfg("dual_donchian", entry_bars=8, exit_bars=3, htf_donchian=8, atr_period=5)
     )
     signal = _bars(40, start=100.0, drift=0.8)

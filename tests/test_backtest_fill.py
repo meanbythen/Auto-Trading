@@ -245,17 +245,16 @@ def _cfg(**backtest) -> dict:
     return {
         "dry_run": True,
         "strategy": {
-            "engine": "trend_follow",
+            "engine": "turtle",
             "timeframe": "5",
             "symbols": ["bu"],
             "flatten_times": ["14:55", "22:55"],
             "flatten_at_close": False,
             "market_filter": {"enabled": False},
-            "trend_follow": {
-                "entry_bars": 20,
-                "exit_bars": 8,
-                "atr_period": 14,
-                "atr_mult": 10.0,
+            "turtle": {
+                "entry_window": 20,
+                "exit_window": 8,
+                "atr_window": 14,
                 "flatten_at_close": False,
             },
         },
@@ -314,7 +313,7 @@ def test_open_is_blocked_on_the_flatten_bar() -> None:
     cfg = _cfg()
     cfg["strategy"]["flatten_at_close"] = True
     cfg["strategy"]["flatten_times"] = ["15:00"]
-    cfg["strategy"]["trend_follow"]["flatten_at_close"] = True
+    cfg["strategy"]["turtle"]["flatten_at_close"] = True
 
     result = run_backtest(cfg, symbol="bu", bars_signal=bars, warmup=20, volume=1)
 
@@ -446,7 +445,7 @@ def test_flatten_close_fills_at_the_current_close_not_next_open() -> None:
     cfg = _cfg(slippage_ticks=0)
     cfg["strategy"]["flatten_at_close"] = True
     cfg["strategy"]["flatten_times"] = ["14:55"]
-    cfg["strategy"]["trend_follow"]["flatten_at_close"] = True
+    cfg["strategy"]["turtle"]["flatten_at_close"] = True
 
     result = run_backtest(cfg, symbol="bu", bars_signal=bars, warmup=20, volume=1)
 

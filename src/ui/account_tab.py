@@ -434,7 +434,11 @@ class AccountTabMixin:
 
 
     def _on_ctp_refresh_funds(self) -> None:
-        """向已经登录的柜台再查一次资金，写入当前这本 CTP 账。"""
+        """向已经登录的柜台再查一次资金，写入当前这本 CTP 账。
+
+        优先用「启动常驻」连的 runner.trader（不需要开交易台），
+        其次才用交易台自己开的 probe.trader。两者连的是同一个柜台时自然共用。
+        """
         from tkinter import messagebox
 
         from src.account.ctp_sync import can_pull_from_trader
@@ -449,19 +453,26 @@ class AccountTabMixin:
                 "请换到「CTP仿真」或「CTP真实」再刷新。",
             )
             return
-        trader = None
-        probe = getattr(self, "_ctp_probe", None)
-        if probe is not None and getattr(probe, "winfo_exists", lambda: False)() and getattr(probe, "trader", None):
-            trader = probe.trader
+        # 优先常驻 bot.trader，其次交易台 probe.trader。
+        runner_trader = None
         worker = getattr(self, "worker", None)
         bot = getattr(worker, "bot", None) if worker is not None else None
-        if trader is None and bot is not None:
-            trader = getattr(bot, "trader", None)
+        if bot is not None:
+            runner_trader = getattr(bot, "trader", None)
+        probe_trader = None
+        probe = getattr(self, "_ctp_probe", None)
+        if probe is not None and getattr(probe, "winfo_exists", lambda: False)():
+            probe_trader = getattr(probe, "trader", None)
+        trader = runner_trader or probe_trader
         if not can_pull_from_trader(trader, aid):
-            messagebox.showwarning(
-                "还没连上对应柜台",
-                "请先打开交易台，用这一本账对应的账号登录，再点「刷新持仓」或本按钮。",
-            )
+            hint = "请先启动常驻（运行页），"
+            if probe_trader is None and runner_trader is None:
+                hint += "或打开交易台用这一本账对应的账号登录。"
+            elif runner_trader is None:
+                hint += "或打开交易台用这一本账对应的账号登录。"
+            else:
+                hint = "当前常驻连的柜台账号和这本账不匹配。"
+            messagebox.showwarning("还没连上对应柜台", hint)
             return
 
         def work() -> None:

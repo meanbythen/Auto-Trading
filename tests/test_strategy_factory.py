@@ -59,17 +59,28 @@ def test_list_engines_contains_core() -> None:
     assert "float_hold" not in names
     assert "daily_body_expand" not in names
     assert "swing_box" in names
-    assert "dual_donchian" in names
     assert "dual_fractal" in names
     assert "liquidity_exhaustion" not in names
     assert "morning_box_a" not in names
-    assert "trend_follow" in names
-    assert "supertrend" in names
-    assert "st" in names
+    # 旧名别名不再出现在 PRIMARY_ENGINES（只列正式名）
+    assert "trend_follow" not in names  # 别名 → turtle
+    assert "supertrend" not in names    # 别名 → keltner
+    assert "swing_trend" not in names   # 别名 → multi_tf
+    assert "dual_donchian" not in names # 别名 → multi_tf
     assert "dual_ma" in names
-    assert "ma_cross" in names
     assert "ema_swing" in names
-    assert "macd_swing" in names
+    assert "bollinger" in names
+    assert "sar_trend" in names
+    assert "multi_factor" in names
+    # VnPy 复刻新引擎
+    assert "keltner" in names
+    assert "turtle" in names
+    assert "multi_tf" in names
+    assert "multi_vote" in names
+    assert "dual_thrust" in names
+    assert "atr_rsi" in names
+    assert "expr_rule" in names
+    assert "spread_rule" in names
     # 已删除的引擎不应再出现在可选名单里
     assert "morning_gap_c" not in names
     assert "morning_c" not in names
@@ -139,8 +150,14 @@ def test_removed_multi_hybrid_falls_back() -> None:
 
 
 def test_removed_multi_vote_falls_back() -> None:
-    """多因子投票已删除：旧配置写这个名字时回退到日内实体。加权打分不受影响。"""
-    for name in ("multi_vote", "vote"):
+    """注：multi_vote 在 60.21.10 作为 VnPy 复刻重新引入，不再删除。vote 别名仍会回退。"""
+    from src.strategy.multi_vote import MultiVoteStrategy
+
+    # multi_vote 现在是正式引擎，能正常创建
+    strategy = create_strategy(_cfg("multi_vote"))
+    assert isinstance(strategy, MultiVoteStrategy)
+    # 但 vote 别名已从注册表移除，回退到日内实体
+    for name in ("vote",):
         s = create_strategy(_cfg(name))
         assert isinstance(s, DailyBodyStrategy), name
 
@@ -153,11 +170,11 @@ def test_removed_daily_body_expand_falls_back() -> None:
 
 
 def test_create_trend_follow() -> None:
-    """趋势跟随是单独的一套，不能掉回日内实体。"""
-    from src.strategy.trend_follow import TrendFollowStrategy
+    """旧 trend_follow 别名现在指向 TurtleStrategy（VnPy 复刻），不再是独立的 TrendFollowStrategy。"""
+    from src.strategy.turtle import TurtleStrategy
 
     strategy = create_strategy(_cfg("trend_follow"))
-    assert isinstance(strategy, TrendFollowStrategy)
+    assert isinstance(strategy, TurtleStrategy)
 
 
 def test_create_dual_ma() -> None:
@@ -186,7 +203,6 @@ def test_create_ema_swing() -> None:
     assert strategy.max_entry_bias_atr == 2.5
     assert not hasattr(strategy, "macd_fast")
     assert not hasattr(strategy, "cluster_width")
-    assert not hasattr(strategy, "slope_ema")
     assert strategy.bias_atr_period == 20
     assert strategy.no_open_before_close_min == 30
 

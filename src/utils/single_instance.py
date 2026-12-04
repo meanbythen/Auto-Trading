@@ -3,6 +3,11 @@
 
 功能：同一时间只允许一个进程操作同花顺/交易账户，避免两套程序重复下单。
 原理：Windows 用命名互斥量；其它平台用临时目录占位文件。同一进程重复获取直接成功。
+
+调试/测试模式（绕过锁）：
+  1. 命令行：app_entry.py / src/ui/__main__.py 加 --no-single-instance
+  2. 环境变量：AUTO_TRADING_ALLOW_MULTI=1 或 AUTO_TRADING_DEBUG=1
+  两种方式都不会弹出"程序已在运行"的错误框。
 """
 
 from __future__ import annotations
@@ -19,6 +24,26 @@ _DEFAULT_NAME = "AutoTrading_SingleInstance"
 _ERROR_ALREADY_EXISTS = 183
 
 _handle: object | None = None
+
+
+def bypassed(argv: list[str] | None = None) -> bool:
+    """当前进程是否处于绕过单实例锁的调试/测试模式。
+
+    触发条件（任一命中即生效）：
+      - argv 含 --no-single-instance
+      - 环境变量 AUTO_TRADING_ALLOW_MULTI 设为真值
+      - 环境变量 AUTO_TRADING_DEBUG 设为真值
+      - 当前进程是 pytest（PYTEST_CURRENT_TEST 存在）
+    """
+    if argv is not None and "--no-single-instance" in argv:
+        return True
+    for key in ("AUTO_TRADING_ALLOW_MULTI", "AUTO_TRADING_DEBUG"):
+        val = str(os.environ.get(key, "")).strip().lower()
+        if val in ("1", "true", "yes", "on"):
+            return True
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    return False
 
 
 def _acquire_windows(name: str) -> object | None:
@@ -55,11 +80,22 @@ def _acquire_posix(name: str) -> object | None:
     return path
 
 
-def acquire(name: str = _DEFAULT_NAME) -> bool:
-    """获取单实例锁。已持有或获取成功返回 True，已有其它实例返回 False。"""
+def acquire(name: str = _DEFAULT_NAME, *, allow_multi: bool | None = None, argv: list[str] | None = None) -> bool:
+    """获取单实例锁。已持有或获取成功返回 True，已有其它实例返回 False。
+
+    allow_multi=True 或命中 bypassed(argv) 时**跳过加锁**（调试/测试模式），
+    直接返回 True，且不再阻止第二个实例。调用方用这个返回值决定要不要弹拒绝提示。
+    """
     global _handle
     if _handle is not None:
         return True
+
+    if allow_multi is None:
+        allow_multi = bypassed(argv)
+    if allow_multi:
+        logger.warning("调试/测试模式：跳过单实例锁（多实例可并存）")
+        return True
+
     if sys.platform == "win32":
         handle = _acquire_windows(name)
     else:

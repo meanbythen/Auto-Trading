@@ -607,13 +607,13 @@ def test_strategy_compare_keeps_one_symbol_and_ranks_each_engine() -> None:
     assert "sar_flip" not in engines
     assert "morning_gap_c" not in engines
     assert "morning_box_a" not in engines
-    # 含长线趋势加减仓和布林/SAR/多因子；名单跟当前程序策略走。
-    assert "swing_trend" in engines
+    # 含多时间框架和布林/SAR/多因子；名单跟当前程序策略走。
+    assert "multi_tf" in engines
     assert "ema_swing" in engines
     assert "bollinger" in engines
     assert "sar_trend" in engines
     assert "multi_factor" in engines
-    assert "multi_vote" not in engines
+    assert "multi_vote" in engines  # multi_vote 在 60.21.10 作为 VnPy 复刻重新引入
     assert "multi_hybrid" not in engines
     assert "jesse_casper" not in engines
     assert "daily_body_expand" not in engines
@@ -925,14 +925,15 @@ def test_cross_uses_config_contracts_and_strategies() -> None:
         {"strategy": {"cross_engines": ["daily_body", "supertrend", "custom", "nope", "daily_body"]}}
     )
     # 配置里点名的就测这些；已删的名字忽略。没写名单时才用全部策略。
+    # 注：supertrend 别名会被规范成 keltner（VnPy 复刻）。
     codes = [code for code, _label in engines]
-    assert codes == ["daily_body", "supertrend"]
+    assert codes == ["daily_body", "keltner"]
     assert "custom" not in codes
     assert "sar_flip" not in codes
     assert len(engines_for_cross({})) == len(listed_cross_engines())
 
     # 交叉测试本体只跑这两套，用来核对合约名单，不把补全后的整份名单再测一遍。
-    engines = [("daily_body", "日内实体"), ("supertrend", "SuperTrend趋势")]
+    engines = [("daily_body", "日内实体"), ("keltner", "Keltner通道")]
     result = screen_cross(
         {"strategy": {}, "trade": {}, "risk": {}},
         {"fixed_volume": 1},
@@ -942,11 +943,11 @@ def test_cross_uses_config_contracts_and_strategies() -> None:
     )
     assert seen == [
         ("rb2701", "daily_body"),
-        ("rb2701", "supertrend"),
+        ("rb2701", "keltner"),
         ("SA2701", "daily_body"),
-        ("SA2701", "supertrend"),
+        ("SA2701", "keltner"),
         ("wr2601", "daily_body"),
-        ("wr2601", "supertrend"),
+        ("wr2601", "keltner"),
     ]
     assert {row["timeframe"] for row in result["rows"]} == {"5"}
     assert "rb0" not in {row["symbol"] for row in result["rows"]}

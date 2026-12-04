@@ -21,6 +21,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from src.timeutil import to_db_index, to_db_timestamp
+
 
 # 程序里统一的 K 线列。各家下载之后都收成这一张表，避免换源时列名、时区对不上。
 OHLC_COLUMNS = ("open", "high", "low", "close", "volume")
@@ -52,10 +54,7 @@ def canonicalize_ohlc(
     if not isinstance(out.index, pd.DatetimeIndex):
         out = out.copy()
         out.index = pd.to_datetime(out.index)
-    index = pd.DatetimeIndex(out.index)
-    if index.tz is not None:
-        index = index.tz_convert("Asia/Shanghai").tz_localize(None)
-    index = index.floor("s")
+    index = to_db_index(out.index).floor("s")
     code = canonical_period(period) if period else ""
     if code == "D":
         index = index.normalize()
@@ -589,10 +588,7 @@ def bars_from_session_clock(
     if not columns or "close" not in columns:
         return pd.DataFrame(columns=list(dict.fromkeys(columns + ["minute_count"])))
 
-    index = pd.DatetimeIndex(data.index)
-    if index.tz is not None:
-        index = index.tz_convert("Asia/Shanghai").tz_localize(None)
-    index = index.floor("min")
+    index = to_db_index(data.index).floor("min")
     hm = (index.hour * 60 + index.minute).to_numpy(dtype=np.int64)
     n = len(index)
     close_hm = np.full(n, -1, dtype=np.int64)
@@ -700,10 +696,7 @@ def bars_from_trading_minutes(
         return empty
 
     data = minutes.sort_index()
-    index = pd.DatetimeIndex(data.index)
-    if index.tz is not None:
-        index = index.tz_convert("Asia/Shanghai").tz_localize(None)
-    index = index.floor("min")
+    index = to_db_index(data.index).floor("min")
     if index.duplicated().any():
         keep = ~index.duplicated(keep="last")
         data = data.loc[keep]
@@ -753,8 +746,7 @@ def continuous_fill_minutes(
         return None
     if pd.isna(stamp):
         return None
-    if stamp.tzinfo is not None:
-        stamp = stamp.tz_convert("Asia/Shanghai").tz_localize(None)
+    stamp = to_db_timestamp(stamp)
     moment = stamp.to_pydatetime().replace(second=0, microsecond=0)
     segments = trading_segments_for_symbol(symbol)
     night = [(start, end) for start, end in segments if start > end or start.hour >= 18]

@@ -113,7 +113,13 @@ class CtpTrader(TraderBase):
         self._books_match = False
         self._last_note = reason
 
-    def reconcile(self, internal: dict[str, int], ledger: dict[str, int] | None = None) -> tuple[bool, str]:
+    def reconcile(
+        self,
+        internal: dict[str, int],
+        ledger: dict[str, int] | None = None,
+        *,
+        gateway_timeout: float | None = None,
+    ) -> tuple[bool, str]:
         """
         查询柜台真实持仓和资金。
 
@@ -123,6 +129,9 @@ class CtpTrader(TraderBase):
 
         ledger 传入时按「柜台 / 信号账户 / 程序内存」三方比较；
         不传时保持旧行为，只比程序和柜台。
+
+        gateway_timeout 覆盖本次查询的等待上限（秒）。登录恢复场景不传（默认 20 秒）；
+        常驻 scan 上下文传短一点（5 秒），避免柜台慢时卡主循环。
         """
         memory = {symbol_key(k): int(v or 0) for k, v in (internal or {}).items()}
         ledger_nets = {symbol_key(k): int(v or 0) for k, v in (ledger or {}).items()}
@@ -150,7 +159,7 @@ class CtpTrader(TraderBase):
             return _unavailable("还没登录成功，先停止开新仓")
         now = time.time()
         if now - self._last_query >= self.settings.query_interval_sec:
-            ok = self.gateway.refresh()
+            ok = self.gateway.refresh(timeout=gateway_timeout)
             self._last_query = now
             if not ok:
                 return _unavailable("查询柜台持仓或资金失败，先停止开新仓")

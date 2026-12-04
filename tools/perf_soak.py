@@ -86,6 +86,94 @@ def _outbox_counts(db_path: Path) -> tuple[int | None, int | None]:
         return None, None
 
 
+_COUNT_KEYS = (
+    "positions",
+    "last_entry_bars",
+    "used_sessions",
+    "used_bars",
+    "frozen_symbols",
+    "manual_holdings",
+)
+_DB_TABLES = ("orders", "fills", "signals", "audit_log")
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _len_of(raw: Any) -> int:
+    if isinstance(raw, (dict, list, str, tuple, set)):
+        return len(raw)
+    return 0
+
+
+def _table_counts(db_path: Path) -> dict[str, int | None]:
+    """只读统计账本投影表行数；库或表不存在记 None。"""
+    out: dict[str, int | None] = {}
+    if not db_path.exists():
+        return dict.fromkeys(_DB_TABLES, None)
+    try:
+        uri = f"file:{db_path.as_posix()}?mode=ro"
+        with sqlite3.connect(uri, uri=True, timeout=2) as conn:
+            for table in _DB_TABLES:
+                try:
+                    out[table] = int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+                except sqlite3.Error:
+                    out[table] = None
+    except (sqlite3.Error, OSError):
+        return dict.fromkeys(_DB_TABLES, None)
+    return out
+
+
+def collect_runtime(root: Path) -> dict[str, Any]:
+    """
+    采集运行态表的规模，全部只读。
+
+    目的是审计隐性增长：状态文件里的持仓、当日已用K线/时段等字典，
+    以及账本投影表行数。这些数应当随交易笔数走，不随扫描轮次走。
+    """
+    data_dir = root / "data"
+    totals = dict.fromkeys(_COUNT_KEYS, 0)
+    cache_entries = 0
+    cache_mb = 0.0
+    files: dict[str, Any] = {}
+    try:
+        candidates = sorted(data_dir.glob("bot_state*.json"))
+    except OSError:
+        candidates = []
+    for path in candidates:
+        if ".tmp" in path.name:
+            continue
+        state = _read_json(path)
+        if state is None:
+            continue
+        row: dict[str, Any] = {}
+        for key in _COUNT_KEYS:
+            size = _len_of(state.get(key))
+            row[key] = size
+            totals[key] += size
+        row["orders_today"] = int(state.get("orders_today") or 0)
+        row["open_orders_today"] = int(state.get("open_orders_today") or 0)
+        perf = state.get("perf") or {}
+        row["fetch_cache_entries"] = int(perf.get("fetch_cache_entries") or 0)
+        row["fetch_cache_mb"] = round(float(perf.get("fetch_cache_mb") or 0), 2)
+        cache_entries += row["fetch_cache_entries"]
+        cache_mb += row["fetch_cache_mb"]
+        files[path.name] = row
+    return {
+        "state_files": len(files),
+        "totals": totals,
+        "fetch_cache_entries": cache_entries,
+        "fetch_cache_mb": round(cache_mb, 2),
+        "files": files,
+        "db_tables": _table_counts(data_dir / "trading.db"),
+    }
+
+
 def collect_storage(root: Path) -> dict[str, Any]:
     """采集存储与积压指标，全部只读。"""
     db_path = root / "data" / "trading.db"
@@ -228,6 +316,33 @@ def build_summary(samples: list[dict[str, Any]], meta: dict[str, Any], reasons: 
         lines.append("采样时长不足 1 小时，没有存储采样。")
     lines.append("")
 
+    runtime_samples = [item for item in samples if item.get("runtime")]
+    lines.append("## 运行态审计（每小时）")
+    lines.append("")
+    if runtime_samples:
+        lines.append(
+            "| 时间 | 持仓 | 已用K线 | 今日报单 | 取数缓存 | 缓存 MB | orders 行 | fills 行 | signals 行 | audit 行 |"
+        )
+        lines.append("|---|---|---|---|---|---|---|---|---|---|")
+        for item in runtime_samples:
+            runtime = item["runtime"]
+            totals = runtime.get("totals") or {}
+            tables = runtime.get("db_tables") or {}
+            lines.append(
+                f"| {str(item.get('ts') or '')[11:19]} | {_fmt(totals.get('positions'), 0)} | "
+                f"{_fmt(totals.get('last_entry_bars'), 0)} | {_fmt(totals.get('orders_today'), 0)} | "
+                f"{_fmt(runtime.get('fetch_cache_entries'), 0)} | "
+                f"{_fmt(runtime.get('fetch_cache_mb'), 2)} | "
+                f"{_fmt(tables.get('orders'), 0)} | {_fmt(tables.get('fills'), 0)} | "
+                f"{_fmt(tables.get('signals'), 0)} | {_fmt(tables.get('audit_log'), 0)} |"
+            )
+        lines.append("")
+        lines.append("判断口径：持仓数跟实际仓位走；已用K线/时段只增不减说明键没有按日清理；")
+        lines.append("orders/fills/signals 行数应随交易笔数增长，不随扫描轮次成比例增长。")
+    else:
+        lines.append("采样时长不足 1 小时，没有运行态采样。")
+    lines.append("")
+
     checkpoints = [item for item in samples if item.get("checkpoint")]
     lines.append("## 检查点")
     lines.append("")
@@ -256,6 +371,8 @@ def build_summary(samples: list[dict[str, Any]], meta: dict[str, Any], reasons: 
         lines.append("没有采集到样本，先检查目标进程是否启动成功。")
     elif reasons:
         lines.append("未通过：触发自动终止条件，请保留上述原因与原始 JSONL，按检查表排查。")
+    elif runtime_samples:
+        lines.append("运行态审计已采集；复核持仓、已用K线与账本表行数是否随交易笔数增长。")
     else:
         lines.append("采样期间未触发自动终止条件。仍需按 `docs/perf-soak-checklist.md` 复核内存/句柄趋势、")
         lines.append("SQLite/WAL 增长、日志轮转与发件箱积压后再给出最终结论。")
@@ -355,6 +472,7 @@ def run(args: argparse.Namespace) -> int:
 
                 if now >= next_storage:
                     record["storage"] = collect_storage(root)
+                    record["runtime"] = collect_runtime(root)
                     next_storage = now + STORAGE_SEC
                 if now >= next_checkpoint:
                     record["checkpoint"] = True

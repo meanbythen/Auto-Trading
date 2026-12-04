@@ -618,10 +618,15 @@ class CtpGateway:
             live = [row for row in self.table.orders.values() if not is_terminal(row.status)]
         return True, live
 
-    def refresh(self) -> bool:
-        """向柜台查一次持仓和可用资金。查持仓完成后再查资金，避免两次查询挤在一起被拒绝。"""
+    def refresh(self, *, timeout: float | None = None) -> bool:
+        """向柜台查一次持仓和可用资金。查持仓完成后再查资金，避免两次查询挤在一起被拒绝。
+
+        timeout 可单独覆盖本次查询的等待上限（秒）。默认用 settings.login_timeout_sec（登录/恢复场景 20 秒够）；
+        常驻 scan 上下文传更短的（5 秒），避免柜台慢时卡主循环 41 秒。
+        """
         if not self.session.ready or self.client is None:
             return False
+        wait_sec = float(timeout or self.settings.login_timeout_sec)
         self._pos_event.clear()
         self._begin_position_query()
         try:
@@ -629,7 +634,7 @@ class CtpGateway:
         except Exception as exc:  # noqa: BLE001
             logger.warning("查询持仓失败: {}", exc)
             return False
-        if not self._pos_event.wait(self.settings.login_timeout_sec):
+        if not self._pos_event.wait(wait_sec):
             return False
         if self._position_query_error:
             return False
@@ -642,7 +647,7 @@ class CtpGateway:
         except Exception as exc:  # noqa: BLE001
             logger.warning("查询资金失败: {}", exc)
             return False
-        if not self._account_event.wait(self.settings.login_timeout_sec):
+        if not self._account_event.wait(wait_sec):
             return False
         return not self._account_query_error
 

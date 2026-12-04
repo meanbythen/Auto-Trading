@@ -1235,7 +1235,8 @@ class BacktestPanel(QWidget):
         return self.context.root_dir / "data" / "backtest_page_state.json"
 
     def _collect_page_state(self) -> dict[str, Any]:
-        qd = lambda d: (d.year(), d.month(), d.day())
+        def qd(d):
+            return (d.year(), d.month(), d.day())
         return {
             "version": 1,
             "saved_at": datetime.now().isoformat(timespec="seconds"),
@@ -1277,46 +1278,82 @@ class BacktestPanel(QWidget):
         }
 
     def _apply_page_state(self, state: dict[str, Any]) -> None:
-        gd = lambda tup: QDate(tup[0], tup[1], tup[2])
+        def gd(tup):
+            return QDate(tup[0], tup[1], tup[2])
         s = state
         try:
-            if s.get("symbol"): self.symbol.setCurrentText(str(s["symbol"]))
-            if s.get("engine"): self.engine.setCurrentText(str(s["engine"]))
-            if s.get("timeframe"): self.timeframe.setCurrentText(str(s["timeframe"]))
-            if s.get("trail"): self.trail.setCurrentText(str(s["trail"]))
-            if s.get("range"): self.range.setCurrentText(str(s["range"]))
-            if isinstance(s.get("start"), (list, tuple)) and len(s["start"]) == 3: self.start.setDate(gd(s["start"]))
-            if isinstance(s.get("end"), (list, tuple)) and len(s["end"]) == 3: self.end.setDate(gd(s["end"]))
-            if "include_night" in s: self.include_night.setChecked(bool(s["include_night"]))
-            if "flatten" in s: self.flatten.setChecked(bool(s["flatten"]))
-            if "rollover" in s: self.rollover.setChecked(bool(s["rollover"]))
-            if "chain" in s: self.chain.setChecked(bool(s["chain"]))
-            if s.get("source"): self.source.setCurrentText(str(s["source"]))
-            if "fill_next_open" in s: self.fill_next_open.setChecked(bool(s["fill_next_open"]))
-            if "mirror" in s: self.mirror.setChecked(bool(s["mirror"]))
-            if "slippage" in s: self.slippage.setValue(float(s["slippage"]))
-            if "limits_on" in s: self.limits_on.setChecked(bool(s["limits_on"]))
+            if s.get("symbol"):
+                self.symbol.setCurrentText(str(s["symbol"]))
+            if s.get("engine"):
+                self.engine.setCurrentText(str(s["engine"]))
+            if s.get("timeframe"):
+                self.timeframe.setCurrentText(str(s["timeframe"]))
+            if s.get("trail"):
+                self.trail.setCurrentText(str(s["trail"]))
+            if s.get("range"):
+                self.range.setCurrentText(str(s["range"]))
+            if isinstance(s.get("start"), (list, tuple)) and len(s["start"]) == 3:
+                self.start.setDate(gd(s["start"]))
+            if isinstance(s.get("end"), (list, tuple)) and len(s["end"]) == 3:
+                self.end.setDate(gd(s["end"]))
+            if "include_night" in s:
+                self.include_night.setChecked(bool(s["include_night"]))
+            if "flatten" in s:
+                self.flatten.setChecked(bool(s["flatten"]))
+            if "rollover" in s:
+                self.rollover.setChecked(bool(s["rollover"]))
+            if "chain" in s:
+                self.chain.setChecked(bool(s["chain"]))
+            if s.get("source"):
+                self.source.setCurrentText(str(s["source"]))
+            if "fill_next_open" in s:
+                self.fill_next_open.setChecked(bool(s["fill_next_open"]))
+            if "mirror" in s:
+                self.mirror.setChecked(bool(s["mirror"]))
+            if "slippage" in s:
+                self.slippage.setValue(float(s["slippage"]))
+            if "limits_on" in s:
+                self.limits_on.setChecked(bool(s["limits_on"]))
             if "sizing" in s:
                 idx = self.sizing.findData(s["sizing"])
-                if idx >= 0: self.sizing.setCurrentIndex(idx)
-            if "capital" in s: self.capital.setValue(float(s["capital"]))
-            if "risk_pct" in s: self.risk_pct.setValue(float(s["risk_pct"]))
-            if "margin_usage" in s: self.margin_usage.setValue(float(s["margin_usage"]))
-            if "volume_ro" in s: self.volume_ro.setValue(int(s["volume_ro"]))
-            if "min_volume" in s: self.min_volume.setValue(int(s["min_volume"]))
-            if "max_loss" in s: self.max_loss.setValue(float(s["max_loss"]))
-            if "interval" in s: self.interval.setValue(int(s["interval"]))
-            if "max_orders" in s: self.max_orders.setValue(int(s["max_orders"]))
-            if "ev_enabled" in s: self.ev_enabled.setChecked(bool(s["ev_enabled"]))
-            if "ev_stress" in s: self.ev_stress.setChecked(bool(s["ev_stress"]))
-            if "ev_gate" in s: self.ev_gate.setChecked(bool(s["ev_gate"]))
-            if "ev_pf" in s: self.ev_pf.setValue(float(s["ev_pf"]))
-            if "ev_r" in s: self.ev_r.setValue(float(s["ev_r"]))
-            if "ev_calmar" in s: self.ev_calmar.setValue(float(s["ev_calmar"]))
-            if "ev_dd" in s: self.ev_dd.setValue(float(s["ev_dd"]))
-            if "ev_trades" in s: self.ev_trades.setValue(int(s["ev_trades"]))
-            if "ev_observe" in s: self.ev_observe.setValue(int(s["ev_observe"]))
-            if "ev_streak" in s: self.ev_streak.setValue(int(s["ev_streak"]))
+                if idx >= 0:
+                    self.sizing.setCurrentIndex(idx)
+            if "capital" in s:
+                self.capital.setValue(float(s["capital"]))
+            if "risk_pct" in s:
+                self.risk_pct.setValue(float(s["risk_pct"]))
+            if "margin_usage" in s:
+                self.margin_usage.setValue(float(s["margin_usage"]))
+            if "volume_ro" in s:
+                self.volume_ro.setValue(int(s["volume_ro"]))
+            if "min_volume" in s:
+                self.min_volume.setValue(int(s["min_volume"]))
+            if "max_loss" in s:
+                self.max_loss.setValue(float(s["max_loss"]))
+            if "interval" in s:
+                self.interval.setValue(int(s["interval"]))
+            if "max_orders" in s:
+                self.max_orders.setValue(int(s["max_orders"]))
+            if "ev_enabled" in s:
+                self.ev_enabled.setChecked(bool(s["ev_enabled"]))
+            if "ev_stress" in s:
+                self.ev_stress.setChecked(bool(s["ev_stress"]))
+            if "ev_gate" in s:
+                self.ev_gate.setChecked(bool(s["ev_gate"]))
+            if "ev_pf" in s:
+                self.ev_pf.setValue(float(s["ev_pf"]))
+            if "ev_r" in s:
+                self.ev_r.setValue(float(s["ev_r"]))
+            if "ev_calmar" in s:
+                self.ev_calmar.setValue(float(s["ev_calmar"]))
+            if "ev_dd" in s:
+                self.ev_dd.setValue(float(s["ev_dd"]))
+            if "ev_trades" in s:
+                self.ev_trades.setValue(int(s["ev_trades"]))
+            if "ev_observe" in s:
+                self.ev_observe.setValue(int(s["ev_observe"]))
+            if "ev_streak" in s:
+                self.ev_streak.setValue(int(s["ev_streak"]))
         except Exception as exc:  # noqa: BLE001
             logger.warning("恢复回测页配置失败（跳过不匹配的字段）: {}", exc)
 

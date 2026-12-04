@@ -17,6 +17,8 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
+from src.timeutil import to_db_index
+
 # 实盘和回测可能同时写入。用一把锁保证同一时间只有一方在改数据库。
 _STORE_LOCK = threading.Lock()
 
@@ -303,9 +305,7 @@ def rows_needing_write(
 def _normalize_frame(frame: pd.DataFrame) -> pd.DataFrame:
     """时间收成不带时区的索引，价格收成数字，方便和数据库里的旧行对齐。"""
     out = frame.copy()
-    out.index = pd.to_datetime(out.index)
-    if getattr(out.index, "tz", None) is not None:
-        out.index = out.index.tz_localize(None)
+    out.index = to_db_index(out.index)
     out.index.name = "datetime"
     for column in ("open", "high", "low", "close", "volume"):
         if column not in out.columns:
@@ -382,6 +382,21 @@ class BarStore:
                 logger.warning("K线库开启 WAL 失败，退回默认日志模式: {}", exc)
             _CONNECTIONS[key] = conn
         return conn
+
+    def db_size(self) -> dict[str, Any]:
+        """库文件占用：主库、WAL、总根数。只读，不整理磁盘。"""
+        main = self.path.stat().st_size if self.path.exists() else 0
+        wal_path = Path(f"{self.path}-wal")
+        wal = wal_path.stat().st_size if wal_path.exists() else 0
+        with _STORE_LOCK, self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM bars").fetchone()
+        return {
+            "path": str(self.path),
+            "main_bytes": int(main),
+            "wal_bytes": int(wal),
+            "bytes": int(main + wal),
+            "rows": int(row[0] or 0) if row else 0,
+        }
 
     def count(self, symbol: str, period: str) -> int:
         """这个合约、这个周期已经存了多少根。"""
@@ -922,6 +937,21 @@ class RawBarStore:
         left = self.fetch_prev(symbol, period, source, ts)
         right = self.fetch_next(symbol, period, source, ts)
         return _closer_bar(left, right, ts)
+
+    def db_size(self) -> dict[str, Any]:
+        """原样库占用：主库、WAL、总根数。"""
+        main = self.path.stat().st_size if self.path.exists() else 0
+        wal_path = Path(f"{self.path}-wal")
+        wal = wal_path.stat().st_size if wal_path.exists() else 0
+        with _STORE_LOCK, self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM raw_bars").fetchone()
+        return {
+            "path": str(self.path),
+            "main_bytes": int(main),
+            "wal_bytes": int(wal),
+            "bytes": int(main + wal),
+            "rows": int(row[0] or 0) if row else 0,
+        }
 
     def count(self, symbol: str, period: str, source: str) -> int:
         src = str(source or "akshare")

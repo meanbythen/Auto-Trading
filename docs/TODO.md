@@ -1,6 +1,6 @@
-# Auto-Trading 待办清单（TODO）
+﻿# Auto-Trading 待办清单（TODO）
 
-对应版本 **60.14.13**（2026-12-02）。最新审查结论见 [项目全面审查报告-2026-11-21.md](项目全面审查报告-2026-11-21.md)，系统全貌见 [auto-trading-architecture.html](auto-trading-architecture/自动交易系统完整架构.html)，历史审查与演进决策见 [整体设计方案.html](project-review-2026/整体设计方案.html)。
+对应版本 **60.22.0**（2026-12-04）。最新审查结论见 [项目全面审查报告-2026-11-21.md](项目全面审查报告-2026-11-21.md)，系统全貌见 [auto-trading-architecture.html](auto-trading-architecture/自动交易系统完整架构.html)，历史审查与演进决策见 [整体设计方案.html](project-review-2026/整体设计方案.html)。
 
 这份文档只收「**还没做**」的事。已经做完的功能去 [CHANGELOG.md](../CHANGELOG.md) 查，操作步骤去 [实盘交易简易说明书.md](实盘交易简易说明书.md) 查。
 
@@ -122,6 +122,14 @@ P0 四项（成交回报并发、关窗等待、三方对账、看门狗/退出�
 - [ ] `docs/策略迭代进化说明.md`：README 引用中，文件当前缺失。要么补写，要么并入 README「7.5 挂机优化流程」。
 - [ ] 测试报告目录（见第二节）。
 
+## 七、交接遗留（60.22.0 起）
+
+详细分组、现状与建议负责人见 [协作文档第 11.1 节](协作文档.md)。
+
+- [ ] **清理 17 条策略/UI 遗留测试**：旧 `swing_trend` API、旧引擎名、规则卡注册表、策略参数面板数量；另有 `test_backtest_fill.py` 2 条待单独确认。
+- [ ] **清理 102 处 ruff**：`src/strategy/indicators.py` 60、`src/qt_ui/pages/backtest_page.py` 37、`src/research/scan.py` 2、`tools/_fix_lint.py` 3（临时脚本建议直接删）。
+- [ ] **给重指标引擎补 PERF 用例**：keltner / multi_tf 的增量改造已实测约 2.1×/2.2×，尚未进 PERF 基线。
+
 ---
 
 ## 相关文档
@@ -139,3 +147,4 @@ P0 四项（成交回报并发、关窗等待、三方对账、看门狗/退出�
 | [整体设计方案.html](project-review-2026/整体设计方案.html) | 整体架构审阅、P0 状态与目标设计（已冻结） |
 | [auto-trading-architecture/](auto-trading-architecture/自动交易系统完整架构.html) | 最新分层架构、实盘/回测/模拟三条数据流与调用关系 |
 | [archive/](archive/) | 已完成或过时的阶段性文档存档（含 `plan-docs/` 里的实施计划、`specs/` 里的旧规格） |
+

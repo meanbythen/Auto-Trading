@@ -629,9 +629,9 @@ def test_label_sheet_rows_are_split_by_strategy(tmp_path) -> None:
     daily_keys = set()
     for depth in DEPTHS:
         daily_keys.update(default_grid_for_engine("daily_body", depth))
-    daily_rows = {key for name, key, _ in rows if name == "日内实体（主推）"}
+    daily_rows = {key for name, key, _ in rows if name == "日内实体"}
     assert daily_rows == daily_keys
-    assert ("日内实体（主推）", "eth_minutes", "第一ETH窗口（分钟）") in rows
+    assert ("日内实体", "eth_minutes", "第一ETH窗口（分钟）") in rows
     # 同一策略内同一个参数键只出现一次；读表仍能拿到中文名。
     assert len(rows) == len({(name, key) for name, key, _ in rows})
     assert read_param_table(path).labels["eth_minutes"] == "第一ETH窗口（分钟）"

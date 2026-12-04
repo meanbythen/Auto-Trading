@@ -8,11 +8,12 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from src.data.bar_store import BarStore, RawBarStore
+from src.timeutil import to_db_time
 from src.data.periods import cache_tag, canonical_period, csv_skip_marker, period_label
 from src.data.quote_check import normalize_source, product_code, storage_symbol, stored_source_label
 
@@ -181,6 +182,8 @@ def collect_kline_inventory(root: Path | str) -> dict[str, Any]:
     contract_rows.sort(key=lambda row: str(row["合约"]))
     return {
         "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "clean_db": clean_store.db_size(),
+        "raw_db": raw_store.db_size(),
         "clean_groups": len(clean_rows),
         "clean_bars": sum(int(row["根数"]) for row in clean_rows),
         "raw_groups": len(raw_rows),
@@ -191,6 +194,39 @@ def collect_kline_inventory(root: Path | str) -> dict[str, Any]:
         "by_source": [by_source[name] for name in sorted(by_source)],
         "by_contract": contract_rows,
         "ingests": clean_store.list_ingests(200),
+    }
+
+
+def kline_storage_overview(root: Path | str) -> dict[str, Any]:
+    """只读概览：清洗库、原样库各占多少空间、多少组、多少根。"""
+    base = Path(root)
+    cache_dir = base / "data" / "klines"
+    clean_store = BarStore(cache_dir / "market.sqlite")
+    raw_store = RawBarStore(cache_dir / "raw.sqlite")
+    clean = clean_store.db_size()
+    raw = raw_store.db_size()
+    clean_groups = clean_store.summarize()
+    raw_groups = raw_store.summarize()
+    return {
+        "clean": {
+            "path": clean["path"],
+            "bytes": clean["bytes"],
+            "main_bytes": clean["main_bytes"],
+            "wal_bytes": clean["wal_bytes"],
+            "groups": len(clean_groups),
+            "bars": clean["rows"],
+        },
+        "raw": {
+            "path": raw["path"],
+            "bytes": raw["bytes"],
+            "main_bytes": raw["main_bytes"],
+            "wal_bytes": raw["wal_bytes"],
+            "groups": len(raw_groups),
+            "bars": raw["rows"],
+        },
+        "groups": len(clean_groups) + len(raw_groups),
+        "bars": int(clean["rows"]) + int(raw["rows"]),
+        "total_bytes": int(clean["bytes"]) + int(raw["bytes"]),
     }
 
 
@@ -645,6 +681,145 @@ def purge_klines(
         "clean_n": preview["clean_n"],
         "raw_n": preview["raw_n"],
     }
+
+
+def retention_cutoff(days: float, *, now: datetime | None = None) -> str:
+    """把「保留最近 N 天」换成库里的截止时间字符串。"""
+    if days < 0:
+        raise ValueError("保留天数不能为负")
+    moment = to_db_time(now or datetime.now().astimezone())
+    return (moment - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _parse_cutoff(cutoff: str) -> str:
+    """校验截止时间：格式必须能认，且不能晚于现在，避免一次删空整库。"""
+    text = str(cutoff or "").strip()
+    if not text:
+        raise ValueError("截止时间不能为空")
+    try:
+        moment = to_db_time(datetime.fromisoformat(text))
+    except ValueError as exc:
+        raise ValueError(f"截止时间格式不对：{text}") from exc
+    if moment > to_db_time(datetime.now().astimezone()):
+        raise ValueError("截止时间不能晚于现在，否则会删掉全部K线")
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def preview_retention_purge(
+    root: Path | str,
+    cutoff: str,
+    *,
+    layers: str = "both",
+) -> dict[str, Any]:
+    """数一数按保留期会删多少根，不真删。"""
+    if layers not in {"both", "clean", "raw"}:
+        raise ValueError("layers 只能是 both / clean / raw")
+    cut = _parse_cutoff(cutoff)
+    base = Path(root)
+    cache_dir = base / "data" / "klines"
+    clean_store = BarStore(cache_dir / "market.sqlite")
+    raw_store = RawBarStore(cache_dir / "raw.sqlite")
+    groups: list[dict[str, Any]] = []
+    clean_n = 0
+    raw_n = 0
+    if layers in {"both", "clean"}:
+        for item in clean_store.summarize():
+            old = clean_store.count_where(
+                "symbol = ? AND period = ? AND ts <= ?",
+                (item["symbol"], item["period"], cut),
+            )
+            if not old:
+                continue
+            clean_n += old
+            groups.append(
+                {
+                    "layer": "clean",
+                    "symbol": item["symbol"],
+                    "period": item["period"],
+                    "delete_n": old,
+                    "keep_n": max(0, int(item["n"]) - old),
+                }
+            )
+    if layers in {"both", "raw"}:
+        for item in raw_store.summarize():
+            old = raw_store.count_where(
+                "symbol = ? AND period = ? AND source = ? AND ts <= ?",
+                (item["symbol"], item["period"], item["source"], cut),
+            )
+            if not old:
+                continue
+            raw_n += old
+            groups.append(
+                {
+                    "layer": "raw",
+                    "source": item["source"],
+                    "symbol": item["symbol"],
+                    "period": item["period"],
+                    "delete_n": old,
+                    "keep_n": max(0, int(item["n"]) - old),
+                }
+            )
+    return {"cutoff": cut, "clean_n": clean_n, "raw_n": raw_n, "groups": groups}
+
+
+def purge_before(
+    root: Path | str,
+    cutoff: str,
+    *,
+    apply: bool = False,
+    layers: str = "both",
+) -> dict[str, Any]:
+    """
+    按截止时间清旧K线。默认只预览；apply=True 才真删，并同步清理对应 CSV。
+
+    只删截止时间及更早的行，保留更近的数据。整库清空请走界面上的「清库」。
+    """
+    preview = preview_retention_purge(root, cutoff, layers=layers)
+    result: dict[str, Any] = {
+        **preview,
+        "applied": bool(apply),
+        "deleted": 0,
+        "clean_deleted": 0,
+        "raw_deleted": 0,
+        "csv_touched": 0,
+        "csv_locked": [],
+    }
+    if not apply or not preview["groups"]:
+        return result
+
+    if layers in {"both", "clean"}:
+        clean_layers = "both" if layers == "both" else "clean"
+        for item in preview["groups"]:
+            if item["layer"] != "clean":
+                continue
+            one = purge_klines(
+                root,
+                symbol=item["symbol"],
+                period=item["period"],
+                ts_to=preview["cutoff"],
+                layers=clean_layers,
+            )
+            result["clean_deleted"] += int(one.get("clean_deleted") or 0)
+            result["raw_deleted"] += int(one.get("raw_deleted") or 0)
+            result["csv_touched"] += int(one.get("csv_touched") or 0)
+            result["csv_locked"].extend(one.get("csv_locked") or [])
+
+    if layers in {"both", "raw"}:
+        for item in preview["groups"]:
+            if item["layer"] != "raw":
+                continue
+            contract = split_stored_symbol(item["symbol"])[0]
+            one = purge_klines(
+                root,
+                source=item["source"],
+                symbol=contract,
+                period=item["period"],
+                ts_to=preview["cutoff"],
+                layers="raw",
+            )
+            result["raw_deleted"] += int(one.get("raw_deleted") or 0)
+    result["deleted"] = int(result["clean_deleted"]) + int(result["raw_deleted"])
+    return result
 
 
 def _tick_bar_path(base: Path, tick_store: str | Path | None) -> Path:

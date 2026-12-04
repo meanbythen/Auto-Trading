@@ -28,12 +28,12 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from loguru import logger
 
-from src.indicators.basic import rsi as _rsi
-
 from .base import StrategyBase
+from .incremental import WilderRSI
 from .session_scope import scope_allows, scope_from_cfg
 from .types import (
     STOP_MODE_TOUCH,
@@ -96,6 +96,35 @@ class MultiTimeframeStrategy(StrategyBase):
         }
         self._pending: dict[str, dict[str, Any]] = {}
         self._ma_trend: dict[str, int] = {}
+        # RSI 逐根增量：只保留 O(1) 状态，避免每根拿整段历史重算 rolling+ewm。
+        self._rsi_state: dict[str, WilderRSI] = {}
+        self._rsi_seen: dict[str, int] = {}
+        self._rsi_last_ts: dict[str, Any] = {}
+
+    def _rsi_last(self, symbol: str, bars: pd.DataFrame) -> float:
+        """当前窗口最后一根的 RSI。状态能续算就增量，不能就整段重算。"""
+        closes = pd.to_numeric(bars["close"], errors="coerce")
+        state = self._rsi_state.get(symbol)
+        seen = self._rsi_seen.get(symbol, 0)
+        head_ok = (
+            state is not None
+            and 0 < seen <= len(bars)
+            and bars.index[seen - 1] == self._rsi_last_ts.get(symbol)
+        )
+        if head_ok:
+            patch = closes.iloc[seen:].to_numpy(dtype=float)
+            if np.isfinite(patch).all():
+                for value in patch:
+                    state.update(value)
+                self._rsi_seen[symbol] = len(bars)
+                self._rsi_last_ts[symbol] = bars.index[-1]
+                return float("nan") if state.value is None else float(state.value)
+        state = WilderRSI(self.rsi_window)
+        state.seed(closes.to_numpy(dtype=float))
+        self._rsi_state[symbol] = state
+        self._rsi_seen[symbol] = len(bars)
+        self._rsi_last_ts[symbol] = bars.index[-1]
+        return float("nan") if state.value is None else float(state.value)
 
     def is_flatten_time(self, now: datetime | None = None) -> bool:
         if not self.flatten_at_close:
@@ -163,27 +192,26 @@ class MultiTimeframeStrategy(StrategyBase):
         # 大周期算方向
         ma_trend = 0
         if trail_bars is not None and len(trail_bars) >= self.slow_window + 2:
-            fast_ma = _sma(trail_bars["close"], self.fast_window)
-            slow_ma = _sma(trail_bars["close"], self.slow_window)
+            trail_close = pd.to_numeric(trail_bars["close"], errors="coerce")
+            fast_ma = _sma(trail_close.tail(self.fast_window), self.fast_window)
+            slow_ma = _sma(trail_close.tail(self.slow_window), self.slow_window)
             if not (pd.isna(fast_ma) or pd.isna(slow_ma)):
                 ma_trend = 1 if fast_ma > slow_ma else -1
         self._ma_trend[symbol] = ma_trend
 
         # 小周期 RSI
-        close_s = pd.to_numeric(bars["close"], errors="coerce")
         need = self.rsi_window + 5
         if bars is None or len(bars) < need:
             return StrategyDecision(
                 StrategyAction.HOLD, symbol, f"K线不足（需要 {need} 根），Multi-TF 还没算稳",
             )
-        rsi_series = _rsi(close_s, self.rsi_window)
-        if pd.isna(rsi_series.iloc[-1]):
+        rsi = self._rsi_last(symbol, bars)
+        if pd.isna(rsi):
             return StrategyDecision(StrategyAction.HOLD, symbol, "RSI 还没算稳")
-        rsi = float(rsi_series.iloc[-1])
 
         bar = bars.iloc[-1]
         bar_id = str(bar.name)
-        close = float(close_s.iloc[-1])
+        close = float(bar["close"])
 
         if ma_trend == 0:
             return StrategyDecision(

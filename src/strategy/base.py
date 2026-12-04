@@ -17,7 +17,19 @@ def same_signal_bar(left: Any, right: Any) -> bool:
 
 
 class StrategyBase:
-    """保存信号去重和最近开仓 K 线；外部运行层不得直接改私有字典。"""
+    """保存信号去重和最近开仓 K 线；外部运行层不得直接改私有字典。
+
+    Phase 4 安全版事件驱动新增：
+      - parameters / variables：vn.py 风格参数反射，UI 自动生成表单
+      - 生命周期钩子：on_init / on_start / on_stop（默认空实现，子类覆盖）
+      - 事件钩子：on_bar_closed / on_tick_update（默认空实现，子类覆盖）
+    """
+
+    # ── Phase 4：参数反射（vn.py 风格） ───────────────────────
+    # 子类可覆盖这两个类属性，UI 自动生成表单
+    # parameters 列出可编辑参数名；variables 列出只读显示变量名
+    parameters: list[str] = []
+    variables: list[str] = []
 
     def __init__(self) -> None:
         self._signaled_bar: dict[str, str] = {}
@@ -26,6 +38,9 @@ class StrategyBase:
         # 未绑定时为 None，全部走逐根重算（实盘路径）。
         self._hist_index: pd.DatetimeIndex | None = None
         self._hist_prep: list[dict[str, Any] | None] | None = None
+        # Phase 4：标记 on_init 是否已调用（runner 负责调 on_init）
+        self._initialized: bool = False
+        self._started: bool = False
 
     def bind_history(
         self,
@@ -156,3 +171,72 @@ class StrategyBase:
         if side == "short" and stop <= current:
             return current + pad
         return stop
+
+    # ── Phase 4：生命周期钩子（默认空实现，子类覆盖） ─────────
+
+    def on_init(self) -> None:
+        """策略加载时调用一次。可在此预热指标、加载外部数据等。"""
+        self._initialized = True
+
+    def on_start(self) -> None:
+        """runner 启动时调用。可在此注册事件订阅、启动后台线程等。"""
+        self._started = True
+
+    def on_stop(self) -> None:
+        """runner 停止时调用。可在此清理资源、注销事件订阅等。"""
+        self._started = False
+
+    # ── Phase 4：事件钩子（默认空实现，子类覆盖） ─────────────
+    # 这些钩子是可选的。不覆盖的策略继续走 scan_once 里的 evaluate() 路径。
+
+    def on_bar_closed(self, symbol: str, bars: pd.DataFrame) -> Any:
+        """K 线收盘触发（Phase 3 BAR_CLOSED 事件通道）。
+
+        返回 StrategyDecision 时，runner 会立即执行；返回 None 时，
+        runner 继续走 evaluate() 兜底。默认空实现，让 evaluate() 处理。
+        """
+        return None
+
+    def on_tick_update(
+        self,
+        symbol: str,
+        forming_bar: pd.DataFrame,
+    ) -> Any:
+        """forming K 线新 tick 到达（Phase 2 TICK_UPDATE 事件通道）。
+
+        返回 StrategyDecision 时，runner 会立即执行（不等下一轮 scan）。
+        默认空实现，让 scan_symbol 里的 _intraday_stop_decision() 处理。
+        """
+        return None
+
+    # ── Phase 4：参数反射工具 ──────────────────────────────────
+
+    def get_parameters(self) -> dict[str, Any]:
+        """反射读取 parameters 列表里声明的参数当前值。"""
+        return {name: getattr(self, name, None) for name in self.parameters}
+
+    def get_variables(self) -> dict[str, Any]:
+        """反射读取 variables 列表里声明的只读变量当前值。"""
+        return {name: getattr(self, name, None) for name in self.variables}
+
+    def set_parameters(self, values: dict[str, Any]) -> list[str]:
+        """批量设置 parameters 列表里声明的参数。返回设置成功的字段名列表。"""
+        if not isinstance(values, dict):
+            return []
+        applied: list[str] = []
+        for name in self.parameters:
+            if name in values:
+                try:
+                    new_val = values[name]
+                    cur_val = getattr(self, name, None)
+                    # 类型尽量对齐（子类可能用 int / float 不同）
+                    if cur_val is not None and not isinstance(cur_val, bool):
+                        try:
+                            new_val = type(cur_val)(new_val)
+                        except (TypeError, ValueError):
+                            pass
+                    setattr(self, name, new_val)
+                    applied.append(name)
+                except Exception:  # noqa: BLE001
+                    pass
+        return applied

@@ -51,7 +51,7 @@ if __name__ == "__main__":
     if not _view_only():
         from src.utils.single_instance import acquire
 
-        if not acquire():
+        if not acquire(argv=sys.argv[1:]):
             _refuse_second_instance()
             sys.exit(2)
 

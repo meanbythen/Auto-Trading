@@ -495,7 +495,7 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     )
     assert "已熔断：当日亏损超限" in run_page._cards["risk"][1].text()
     # 非 CTP 账是当日已实现累计（含手续费）；CTP 账跟柜台动态权益（含浮盈）。
-    assert run_page._cards["risk"][0].text() == "当日累计盈亏 -5,200"
+    assert run_page._cards["risk"][0].text() == "今日累计盈亏 -5,200"
     # 国内交易习惯：亏损绿、盈利红；通道正常/故障仍绿/红。
     assert "#30D158" in run_page._cards["risk"][0].styleSheet()
     monkeypatch.setattr(run_page, "_account_funded_by_ctp", lambda: True)
@@ -504,7 +504,7 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
         {"daily_pnl": 120},
         True,
     )
-    assert run_page._cards["risk"][0].text() == "当日动态盈亏 +120"
+    assert run_page._cards["risk"][0].text() == "今日累计盈亏 +120"
     assert "#FF453A" in run_page._cards["risk"][0].styleSheet()
     monkeypatch.setattr(run_page, "_account_funded_by_ctp", lambda: False)
     # 10 万以下不给「万」，直接写实际金额。

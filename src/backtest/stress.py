@@ -122,12 +122,19 @@ def _engine_box(cfg: dict[str, Any], engine: str | None) -> dict[str, Any]:
     if not name:
         return {}
     # 引擎名和参数节不一定同名：macd_swing 的参数写在 ema_swing 这一节。
-    # 以前拿引擎名直接找，找不到就返回空，压力测试直接跳过。
+    # 60.21.10 起旧引擎名 alias 到新名（trend_follow→turtle, supertrend→keltner, swing_trend→multi_tf），
+    # 配置里可能还留着旧节名，先找 alias 后名字，找不到再找原名。
     from src.strategy.factory import param_section
 
     section = param_section(name)
     box = st.get(section)
-    return box if isinstance(box, dict) else {}
+    if isinstance(box, dict):
+        return box
+    if section != name:
+        box = st.get(name)
+        if isinstance(box, dict):
+            return box
+    return {}
 
 
 def perturb_param_set(
@@ -187,16 +194,22 @@ def _is_number(value: Any) -> bool:
 def _apply_patch(cfg: dict[str, Any], patch: dict[str, Any], engine: str | None) -> dict[str, Any]:
     out = copy.deepcopy(cfg)
     st = out.setdefault("strategy", {})
-    name = str(engine or st.get("engine") or "").strip()
-    if name:
+    raw_name = str(engine or st.get("engine") or "").strip()
+    if raw_name:
         from src.strategy.factory import param_section
 
-        # 引擎名和参数节不一定同名（macd_swing → ema_swing），写到参数节才真的生效。
-        name = param_section(name) or name
-    box = st.get(name) if name else None
-    if not isinstance(box, dict):
-        box = st.setdefault(name, {}) if name else st
-    box.update(patch)
+        section = param_section(raw_name) or raw_name
+        # 先写 alias 后的参数节（turtle/keltner/multi_tf），同时保留旧节名的向后兼容。
+        box = st.get(section)
+        if not isinstance(box, dict):
+            box = st.setdefault(section, {})
+        box.update(patch)
+        if section != raw_name:
+            legacy_box = st.get(raw_name)
+            if isinstance(legacy_box, dict) and legacy_box is not box:
+                legacy_box.update(patch)
+    else:
+        st.update(patch)
     return out
 
 

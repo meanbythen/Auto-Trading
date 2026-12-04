@@ -530,6 +530,53 @@ class DashboardMixin:
         self._set_lot_reconcile_buttons(reconcile_needs_human(rec))
 
 
+    def _auto_paint_ctp_fund_panel(self) -> None:
+        """启动常驻后，账户分析的 CTP 资金面板直接读 runner.trader 的缓存，不用开交易台。
+
+        runner._maybe_broker_heartbeat 每 30 秒刷一次柜台数据进 trader.last_broker_snapshot，
+        这里只读缓存、不发新 query。节流：距离上次面板更新超过 10 秒才真正重画。
+        """
+        import time as _t
+
+        from src.account.workspace import is_ctp_book, load_active_id
+
+        if getattr(self, "_ctp_fund_panel_last_paint", 0) + 10 > _t.time():
+            return
+        if not is_ctp_book(load_active_id(self.root_dir)):
+            return
+        worker = getattr(self, "worker", None)
+        if worker is None or not getattr(worker, "running", False):
+            return
+        bot = getattr(worker, "bot", None)
+        if bot is None:
+            return
+        trader = getattr(bot, "trader", None)
+        if trader is None:
+            return
+        snap = getattr(trader, "last_broker_snapshot", None)
+        if not isinstance(snap, dict) or not snap:
+            return
+        try:
+            from src.account.signal_book import load_book
+
+            book = load_book(self.root_dir)
+            if book is None:
+                return
+            old_snap = book.get("ctp_snapshot") if isinstance(book, dict) else None
+            # 只有 trader 缓存比账本里的新，才写回去（避免频繁写文件）
+            if isinstance(old_snap, dict):
+                old_time = str(old_snap.get("time") or "")
+                new_time = str(snap.get("time") or "")
+                if old_time and new_time and old_time >= new_time:
+                    # runner 还没刷新数据，账本里的已经是最新了——仍重画面板（值没变但保险）
+                    pass
+            self._paint_ctp_fund_panel(book)
+            self._paint_account_hint()
+            self._ctp_fund_panel_last_paint = _t.time()
+        except Exception:  # noqa: BLE001
+            # 账户分析相关文件缺失或账本被锁：静默跳过，不影响主心跳链
+            pass
+
     def _position_card_text(self, snap: dict[str, Any] | None) -> str:
         """
         顶部「程序持仓」的字。
@@ -578,6 +625,13 @@ class DashboardMixin:
             self._refresh_tick_card()
         except Exception as exc:  # noqa: BLE001
             logger.debug("tick 卡片刷新跳过一轮: {}", exc)
+        # CTP 账本 + 常驻开着：账户分析柜台资金面板跟随 runner 已刷好的缓存。
+        # runner._maybe_broker_heartbeat 每 30s 刷一次柜台，这里读 last_broker_snapshot，
+        # 不发新 query，也不抢 runner 的查询节流。UI 每 2s tick 一次但只有账本/运行中才进。
+        try:
+            self._auto_paint_ctp_fund_panel()
+        except Exception:  # noqa: BLE001
+            logger.debug("CTP 面板自动刷新跳过一轮")
         finally:
             if not self._closing:
                 try:

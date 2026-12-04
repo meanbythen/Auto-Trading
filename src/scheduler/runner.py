@@ -28,7 +28,13 @@ from src.data.periods import (
     stale_after_minutes,
 )
 from src.kernel.commands import Command, CommandBus, FLATTEN, SCAN, STOP
-from src.kernel.events import EventBus, SIGNAL
+from src.kernel.events import (
+    BAR_CLOSED,
+    EventBus,
+    INTRADAY_STOP,
+    SIGNAL,
+    TICK_UPDATE,
+)
 from src.kernel.trace import new_trace_id, set_trace_id
 from src.login import AppLoginManager
 from src.ops import journal
@@ -257,6 +263,27 @@ def _intraday_stop_decision(
     )
 
 
+# ── Phase 2：安全版事件驱动工具 ──────────────────────────────────
+
+
+def _is_near_close_window(now: datetime | None = None) -> bool:
+    """现在是否在某个品种的收盘前 10 分钟窗口里。
+
+    用来决定 forming K 线推送是否高频。DCE 日盘 15:00 收 → 14:50-15:00；
+    燃油夜盘 23:00 收 → 22:50-23:00。取两个窗口的并集。
+    """
+    now = now or datetime.now()
+    t = now.time()
+    # 日盘收盘前 10 分钟（14:50 - 15:00）
+    if t.hour == 14 and t.minute >= 50:
+        return True
+    # 夜盘收盘前 10 分钟（22:50 - 23:00）
+    if t.hour == 22 and t.minute >= 50:
+        return True
+    # 日盘中间休市不做；夜盘中间休息段是 02:30-09:00，不在任何收盘前窗口
+    return False
+
+
 class TradingBot(
     LoginFlowMixin,
     OrderExecutorMixin,
@@ -381,6 +408,21 @@ class TradingBot(
         # 事件只做旁路通知，账本落库仍在同步链路里完成，顺序不变。
         self.commands = CommandBus()
         self.events = EventBus()
+        # ── Phase 2：安全版事件驱动 ──────────────────────────────
+        # forming K 线实时推送节流：每个 symbol 上次 publish 的 monotonic 时间
+        # 收盘前 10 分钟（14:50-15:00 / 22:50-23:00）每轮 scan 都推送，
+        # 其余时间 30 秒最多推一次，防止 tick 密集时事件风暴。
+        self._tick_throttle: dict[str, float] = {}
+        self._tick_throttle_sec: float = 30.0
+        # 实时 forming 止损是否开启：默认 True，可用 cfg 关掉（data.realtime_stop_enabled=false）
+        self._realtime_stop_enabled: bool = bool(
+            (cfg.get("data") or {}).get("realtime_stop_enabled", True)
+        )
+        # 注册 Phase 2 事件 handler — publish_safe 同步调用，单线程内立即执行
+        # TICK_UPDATE：forming K 线触线止损（不等下一轮 scan）
+        self.events.subscribe(TICK_UPDATE, self._on_tick_update_handler)
+        # BAR_CLOSED：K 线收盘立即触发策略（Phase 3 预留，handler 空实现）
+        self.events.subscribe(BAR_CLOSED, self._on_bar_closed_handler)
         # 暂停报单：扫描还在跑，开平仓、止损、清仓都不发出去。和交易台「暂停报单」同一标志。
         self._orders_paused = False
         # 窗口点击真下单前，必须先把价格改成对手价。没改成就不允许点买卖。
@@ -703,6 +745,21 @@ class TradingBot(
         except Exception:  # noqa: BLE001
             logger.exception("写心跳停滞告警失败")
 
+    def _on_watchdog_resumed(self) -> None:
+        """看门狗检测到心跳恢复：自动解除 stale_heartbeat 熔断。"""
+        try:
+            self.risk.clear_halt("stale_heartbeat")
+        except Exception:  # noqa: BLE001
+            logger.exception("看门狗恢复时清熔断失败")
+        # 注意：_unprotected_flag（退出保护标记）仍由 reconcile_ctp 对账成功后清，
+        # 那是独立于看门狗熔断的另一条恢复路径。看门狗只负责解冻自己设的 halt。
+        try:
+            self.set_orders_paused(False)
+        except Exception:  # noqa: BLE001
+            logger.exception("看门狗恢复时恢复报单失败")
+        logger.info("看门狗：心跳恢复，已自动解除 stale_heartbeat 熔断")
+        self._record_event("watchdog_resumed")
+
     def _start_watchdog(self) -> None:
         """启动主循环心跳看门狗。界面关掉也照跑。"""
         if not bool((self.cfg.get("runtime") or {}).get("watchdog_enabled", True)):
@@ -716,6 +773,7 @@ class TradingBot(
             get_snapshot=self._watchdog_snapshot,
             stale_after_sec=threshold,
             on_stale=self._on_watchdog_stale,
+            on_resumed=self._on_watchdog_resumed,
         )
         self._watchdog.start()
         self._record_event("watchdog_started", stale_after_sec=threshold)
@@ -1282,10 +1340,21 @@ class TradingBot(
         ctp = (trade.get("ctp") or {}) if isinstance(trade, dict) else {}
         return bool((ctp or {}).get("reconcile_repair", True))
 
-    def _call_reconcile(self) -> Any:
-        """向柜台对一次账并取回最近报告。旧通道不支持 ledger 参数时退回单参调用。"""
+    def _call_reconcile(self, *, gateway_timeout: float | None = None) -> Any:
+        """向柜台对一次账并取回最近报告。旧通道不支持 ledger 参数时退回单参调用。
+
+        gateway_timeout 传给 ctp_trader.reconcile，控制柜台查询的等待上限（秒）。
+        登录恢复场景不传（默认 20 秒）；scan 上下文传 5 秒，避免柜台慢时卡主循环。
+        """
         try:
-            self.trader.reconcile(self._internal_nets(), ledger=self._ledger_nets())
+            try:
+                self.trader.reconcile(
+                    self._internal_nets(),
+                    ledger=self._ledger_nets(),
+                    gateway_timeout=gateway_timeout,
+                )
+            except TypeError:
+                self.trader.reconcile(self._internal_nets(), gateway_timeout=gateway_timeout)
         except TypeError:
             self.trader.reconcile(self._internal_nets())
         return getattr(self.trader, "last_report", None)
@@ -1638,6 +1707,21 @@ class TradingBot(
         self._apply_reconcile(self._call_reconcile(), phase="startup")
         self._startup_reconcile_pending = False
 
+    def _perf_snapshot(self) -> dict[str, Any]:
+        """长稳采样用的轻量内存指标；取不到时留空，不影响运行态落盘。"""
+        try:
+            from src.data.kline import fetch_cache_info
+
+            cache = fetch_cache_info()
+        except Exception:  # noqa: BLE001 - 采样辅助信息不能影响主流程
+            cache = {}
+        positions = snapshot_positions(getattr(self, "strategy", None))
+        return {
+            "fetch_cache_entries": cache.get("entries"),
+            "fetch_cache_mb": round(float(cache.get("bytes") or 0) / (1024 * 1024), 2),
+            "positions_count": len(positions),
+        }
+
     def _persist_state(self) -> None:
         """把关键运行态写盘。"""
         save_risk = getattr(self.risk, "save_state", None)
@@ -1675,6 +1759,7 @@ class TradingBot(
                 "manual_holdings": dict(self._manual_holdings or {}),
                 "protective": str(getattr(self, "_protective_state", "none")),
                 "unprotected": self._unprotected_flag_path().exists(),
+                "perf": self._perf_snapshot(),
             },
         )
 
@@ -2331,6 +2416,59 @@ class TradingBot(
         if bars is not None and closed is not None and len(bars) > len(closed):
             forming = bars.iloc[len(closed) :]
 
+        # ── Phase 2/3：事件驱动实时推送 ──────────────────────
+        # 先判断上一轮 forming 和这一轮 forming 是不是同一根——不一样说明 K 线刚收盘
+        prev_form_id = getattr(self, "_last_form_bar_id", {}).get(str(symbol).lower(), "")
+        curr_form_id = str(forming.index[-1]) if forming is not None and len(forming) > 0 else ""
+        # BAR_CLOSED：forming bar 变了且之前有 forming → K 线刚收盘
+        if (
+            prev_form_id
+            and curr_form_id
+            and prev_form_id != curr_form_id
+            and closed is not None
+            and len(closed) > 0
+            and self.events.has_handlers(BAR_CLOSED)
+        ):
+            last_closed_label = str(closed.index[-1])
+            self.events.publish_safe(
+                BAR_CLOSED,
+                {
+                    "symbol": symbol,
+                    "bar_label": last_closed_label,
+                    "bar_start": last_closed_label,
+                },
+                suppress_log=True,
+            )
+        self._last_form_bar_id = getattr(self, "_last_form_bar_id", {})
+        self._last_form_bar_id[str(symbol).lower()] = curr_form_id
+
+        # TICK_UPDATE：forming bar 每轮 scan 都推送（节流控制频率）
+        if (
+            forming is not None
+            and len(forming) > 0
+            and self._realtime_stop_enabled
+            and self._should_publish_tick(symbol)
+            and self.events.has_handlers(TICK_UPDATE)
+        ):
+            try:
+                last_row = forming.iloc[-1]
+                self.events.publish_safe(
+                    TICK_UPDATE,
+                    {
+                        "symbol": symbol,
+                        "bar_id": curr_form_id,
+                        "close_price": float(last_row["close"]),
+                        "high": float(last_row["high"]),
+                        "low": float(last_row["low"]),
+                        "open": float(last_row["open"]),
+                        "volume": float(last_row.get("volume", 0) or 0),
+                    },
+                    suppress_log=True,
+                )
+                self._mark_tick_published(symbol)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("TICK_UPDATE publish 跳过（forming bar 列缺失）: {}", exc)
+
         trail_closed = None
         if str(trail_tf) != str(signal_tf):
             trail_bars = self.kline.fetch(symbol, period=str(trail_tf))
@@ -2902,10 +3040,7 @@ class TradingBot(
         self._refresh_sessions()
 
         if not force and not self._scan_session_active():
-            # 非交易时段也要：(1) 心跳时间戳持续跳动，别让界面上的"心跳"卡死；
-            # (2) broker heartbeat 轻量刷新柜台权益快照和当日盈亏。
-            now_s = datetime.now().isoformat(timespec="seconds")
-            self.heartbeat_at = now_s
+            # 非交易时段也要刷新柜台权益快照和当日盈亏（心跳已由独立线程每秒刷）。
             self._maybe_broker_heartbeat()
             # 同一段连续暂停只记一次，避免每分钟刷屏；重新进入交易时段后才再记。
             if not self._session_skip_active:
@@ -2943,11 +3078,15 @@ class TradingBot(
             return
 
         now_s = datetime.now().isoformat(timespec="seconds")
-        self.heartbeat_at = now_s
+        # heartbeat_at 和 last_scan_at 合并：每次 scan_once 进入时一起写同一个值。
+        # 看门狗只看 last_scan_at，heartbeat_at 只给 UI 展示。
+        # scan_once 被 reconcile_ctp 阻塞时两者一起停——这是预期行为，
+        # 看门狗会在超过阈值后触发熔断阻止开仓。
         self.last_scan_at = now_s
+        self.heartbeat_at = now_s
         self._dynamic_note = ""
 
-        self._reconcile_ctp()
+        self._reconcile_ctp(gateway_timeout=5.0)
         for symbol in self.scan_symbols:
             try:
                 self.scan_symbol(symbol, force=force)
@@ -3010,6 +3149,97 @@ class TradingBot(
         for t in times:
             schedule.every().day.at(t).do(self.do_login)
             logger.info("已注册每日登录时间: {}", t)
+
+    # ── Phase 2/3：事件驱动 handler ──────────────────────────
+
+    def _should_publish_tick(self, symbol: str) -> bool:
+        """节流判断：收盘前 10 分钟每轮 scan 都推送，其余 30 秒最多一次。"""
+        if _is_near_close_window():
+            return True
+        last = self._tick_throttle.get(str(symbol).lower(), 0.0)
+        return time.monotonic() - last >= self._tick_throttle_sec
+
+    def _mark_tick_published(self, symbol: str) -> None:
+        self._tick_throttle[str(symbol).lower()] = time.monotonic()
+
+    def _on_tick_update_handler(self, event) -> None:
+        """
+        TICK_UPDATE handler：forming K 线实时止损（不等下一轮 scan）。
+
+        publish_safe 同步调用 → handler 在 publish 栈里立即执行 → 零额外延迟。
+        不跑完整 scan_once，只调 _intraday_stop_decision 判触线。
+        scan_symbol 里原有那段 _intraday_stop_decision 继续作为兜底。
+        """
+        if not self._realtime_stop_enabled:
+            return
+        if self._orders_paused:
+            return
+        symbol = str(event.data.get("symbol") or "")
+        if not symbol or self._symbol_is_flat(symbol):
+            return
+        leg = self._strategy_for(symbol)
+        pos = self._position_for(symbol)
+        if pos is None or str(getattr(pos, "side", "flat")) == "flat":
+            return
+        # event.data 里已经带了 forming bar 的 high/low/close
+        forming_high = float(event.data.get("high") or 0)
+        forming_low = float(event.data.get("low") or 0)
+        forming_close = float(event.data.get("close_price") or 0)
+        if forming_high <= 0 or forming_low <= 0:
+            return
+        period = str(getattr(leg, "timeframe", "15") or "15")
+        # 构造一个极简 forming bar（只有 high/low/close + index[-1]）
+        # _intraday_stop_decision 需要 forming.index[-1] 和 forming.iloc[-1]
+        import pandas as pd  # 局部导入，不污染模块级
+
+        try:
+            bar_id = str(event.data.get("bar_id") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            forming_df = pd.DataFrame(
+                {"open": [0], "high": [forming_high], "low": [forming_low], "close": [forming_close]},
+                index=pd.DatetimeIndex([pd.Timestamp(bar_id)]),
+            )
+            decision = _intraday_stop_decision(
+                leg, symbol, pos, forming_df, period=period
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("TICK_UPDATE handler 评估 forming 止损失败: {}", exc)
+            return
+        if decision is None:
+            return
+        bar_id = str((decision.meta or {}).get("bar_id") or "")
+        last = self._intraday_stop_sent.get(symbol)
+        too_soon = (
+            last is not None
+            and last[0] == bar_id
+            and time.monotonic() - last[1] < _INTRADAY_STOP_RETRY_SEC
+        )
+        if too_soon:
+            return
+        # 执行平仓（用 _execute，不是直接发单，走完整风控链）
+        self._execute(decision)
+        self._record_event(
+            "intraday_stop_event",
+            symbol=symbol,
+            stop=decision.stop_price,
+            bar_id=bar_id,
+            reason="tick_update_handler",
+        )
+        self.events.publish_safe(
+            INTRADAY_STOP,
+            {"symbol": symbol, "stop": decision.stop_price, "bar_id": bar_id},
+            suppress_log=True,
+        )
+
+    def _on_bar_closed_handler(self, event) -> None:
+        """
+        BAR_CLOSED handler：K 线收盘立即触发策略评估（Phase 3 占位）。
+
+        Phase 2 先注册但不做实际事——让 scan_symbol 里的 evaluate() 正常走。
+        Phase 3 完成后，这里会调 strategy.on_bar_closed() 钩子，
+        实现"收盘立即触发，不等 scan_interval"。
+        """
+        # Phase 3 扩展点
+        return
 
     def stop(self) -> None:
         """请求停止主循环（供图形界面使用）。"""
@@ -3134,6 +3364,7 @@ class TradingBot(
         try:
             # P2：第一拍立即扫描；之后由命令队列的超时等待驱动，不再每秒 sleep。
             next_scan_at = time.monotonic()
+            _loop_tick = 0
             while self._running:
                 try:
                     schedule.run_pending()
@@ -3162,7 +3393,13 @@ class TradingBot(
                         self.scan_once()
                         # 可选：当日最后收盘后预约关机（有夜盘不会在下午就关）
                         self._maybe_shutdown_after_close()
-                        next_scan_at = time.monotonic() + max(self.scan_interval, 1)
+                        # 固定节拍：不是 time.monotonic() + interval（那会把 reconcile_ctp 耗时加进去），
+                        # 而是 next_scan_at += interval，让调度节奏稳定在 scan_interval 间隔上。
+                        # 万一某轮 scan 花了超过 interval，立即补进下一轮，不积压。
+                        interval = max(self.scan_interval, 1)
+                        next_scan_at += interval
+                        if time.monotonic() >= next_scan_at:
+                            next_scan_at = time.monotonic() + interval
                 except Exception as exc:  # noqa: BLE001
                     # 单轮异常不能让常驻线程整体退出（磁盘、登录、日志都可能偶发失败）。
                     self.last_error = str(exc)
