@@ -315,6 +315,9 @@ _DYNAMIC_KEY_PREFIXES = (
     "risk.contracts",
     # 档案由账号注册表物化，档案名和字段都是程序生成的，不参与键名比对。
     "trade.ctp.ctp_profiles",
+    # 各策略的自定义参数节（strategy.atr_rsi.* / strategy.turtle.* / ...）
+    # 由策略代码里 box.get() 自己读，示例不枚举所有策略。
+    "strategy",
 )
 
 # 启动时写入的运行时键：不在示例里，也不该算用户拼错。
