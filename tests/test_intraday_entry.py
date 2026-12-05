@@ -7,7 +7,6 @@ from datetime import datetime, timedelta
 import pandas as pd
 
 from src.backtest.engine import _trigger_entry_price
-from src.scheduler.runner import TradingBot
 from src.strategy.bollinger_break import BollingerBreakStrategy
 from src.strategy.daily_body import DailyBodyStrategy
 from src.strategy.dual_donchian import DualDonchianStrategy
@@ -393,16 +392,32 @@ def test_dual_ma_has_no_forming_parameter() -> None:
 
 
 class _FakeBot:
-    """只借用 TradingBot 的两个方法，不启动交易循环。"""
+    """只借用 TradingBot 的 evaluate 路径，不启动交易循环。
 
-    _evaluate_accepts = TradingBot._evaluate_accepts
-    _evaluate_symbol = TradingBot._evaluate_symbol
+    P3 重构后 Runner 不再自己做签名探测（_evaluate_accepts 已删除），
+    统一走 StrategyBase.dispatch_evaluate 自动过滤 kwargs。
+    """
 
     def __init__(self, strategy) -> None:
         self.strategy = strategy
 
     def _strategy_for(self, symbol: str):
         return self.strategy
+
+    def _evaluate_symbol(
+        self,
+        symbol: str,
+        bars,
+        *,
+        trail_bars=None,
+        trend_bars=None,
+        now=None,
+        forming=None,
+    ):
+        target = self._strategy_for(symbol)
+        return target.dispatch_evaluate(
+            symbol, bars, now=now, trail_bars=trail_bars, trend_bars=trend_bars, forming=forming
+        )
 
 
 def test_runner_passes_forming_only_when_strategy_accepts() -> None:
@@ -417,6 +432,8 @@ def test_runner_passes_forming_only_when_strategy_accepts() -> None:
     # 双均线不接受 forming：传了也不会进 kwargs，照旧按收盘评估。
     long_bars = _frame(_quiet(70))
     dual = _FakeBot(DualMaStrategy(_simple_cfg("dual_ma")))
-    assert dual._evaluate_accepts("forming", dual.strategy) is False
+    # P3 重构后签名探测走 StrategyBase._evaluate_kwargs：
+    filtered = dual.strategy._evaluate_kwargs(now=NOW, trail_bars=None, forming=_forming(105, 99, 104))
+    assert "forming" not in filtered  # DualMaStrategy.evaluate 不收 forming
     decision = dual._evaluate_symbol(SYMBOL, long_bars, now=NOW, forming=_forming(105, 99, 104))
     assert decision.action == StrategyAction.HOLD

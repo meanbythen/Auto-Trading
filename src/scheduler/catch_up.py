@@ -162,14 +162,9 @@ def _probe_open(
 ) -> StrategyDecision | None:
     """临时策略实例评估前缀；只有开仓动作才返回。"""
     probe = create_strategy(strategy_cfg or cfg)
-    kwargs: dict[str, Any] = {"trail_bars": trail_prefix, "now": bar_time}
-    if getattr(probe, "uses_trend_bars", False):
-        kwargs["trend_bars"] = trend_prefix
-    try:
-        decision = probe.evaluate(symbol, prefix, **kwargs)
-    except TypeError:
-        # 个别策略不收 trend_bars / now，退回最小参数。
-        decision = probe.evaluate(symbol, prefix, trail_bars=trail_prefix)
+    decision = probe.dispatch_evaluate(
+        symbol, prefix, now=bar_time, trail_bars=trail_prefix, trend_bars=trend_prefix
+    )
     if decision.action not in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
         return None
     return decision

@@ -3106,28 +3106,6 @@ class TradingBot(
         getter = getattr(self.strategy, "cfg_for", None)
         return getter(symbol) if callable(getter) else None
 
-    def _evaluate_accepts(self, name: str, strategy: Any = None) -> bool:
-        """策略的 evaluate 是否真的接受这个关键字参数。
-
-        以前用 `except TypeError: pass` 回调一次，会把策略内部的 TypeError
-        （真正的 bug）也吞掉，还会让同一根K线被评估两次。这里只看签名。
-        """
-        target = strategy or self.strategy
-        cache_key = f"_evaluate_accepts_{id(target)}_{name}"
-        cached = getattr(self, cache_key, None)
-        if cached is None:
-            import inspect
-
-            try:
-                params: Any = inspect.signature(target.evaluate).parameters
-            except (TypeError, ValueError):
-                params = {}
-            cached = name in params or any(
-                param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
-            )
-            setattr(self, cache_key, cached)
-        return bool(cached)
-
     def _evaluate_symbol(
         self,
         symbol: str,
@@ -3138,18 +3116,20 @@ class TradingBot(
         now: datetime | None = None,
         forming: Any = None,
     ) -> StrategyDecision:
-        """调用正式策略。回溯时可能带上信号时刻；策略不支持就不传。"""
+        """调用正式策略（P3：统一走 StrategyBase.dispatch_evaluate，自动过滤 kwargs）。
+
+        以前这里用 uses_trend_bars 反射 + _evaluate_accepts 签名探测 + 手工拼 kwargs，
+        现在 dispatch_evaluate 自动根据 strategy.evaluate 签名过滤，一行搞定。
+        """
         target = self._strategy_for(symbol)
-        uses_trend = bool(getattr(target, "uses_trend_bars", False))
-        kwargs: dict[str, Any] = {"trail_bars": trail_bars}
-        if uses_trend:
-            kwargs["trend_bars"] = trend_bars
-        if now is not None and self._evaluate_accepts("now", target):
-            kwargs["now"] = now
-        # trigger 模式才传 forming；策略不支持这个参数时自然回退收盘确认。
-        if forming is not None and self._evaluate_accepts("forming", target):
-            kwargs["forming"] = forming
-        return target.evaluate(symbol, bars, **kwargs)
+        return target.dispatch_evaluate(
+            symbol,
+            bars,
+            now=now,
+            trail_bars=trail_bars,
+            trend_bars=trend_bars,
+            forming=forming,
+        )
 
     def _halt_on_unknown_dispatch(self, exc: Exception) -> None:
         """发单阶段异常且委托结果未知：停开新仓 + 持久化 + 告警，等人工确认。

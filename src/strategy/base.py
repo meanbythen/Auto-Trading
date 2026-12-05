@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 from datetime import datetime
 from typing import Any
@@ -215,6 +216,76 @@ class StrategyBase:
         默认空实现，让 scan_symbol 里的 _intraday_stop_decision() 处理。
         """
         return None
+
+    # ── P3：evaluate 签名适配器（统一 Runner / catch_up / replay 调用方式） ─
+    #
+    # 31 个策略的 evaluate 签名不统一：
+    #   17 个：(symbol, bars, now, trail_bars)
+    #    3 个：+ trend_bars
+    #   11 个：+ trend_bars + forming
+    #
+    # 调用方不能直接 evaluate(symbol, bars, now=..., trail_bars=..., trend_bars=..., forming=...)
+    # 否则窄签名策略会 TypeError。这里封装签名探测 + kwargs 过滤，
+    # 所有调用方统一调 dispatch_evaluate()。
+
+    def _evaluate_kwargs(self, target: Any = None, **all_possible: Any) -> dict[str, Any]:
+        """根据 target.evaluate 实际接受的参数，从 all_possible 里挑出能传的。
+
+        target 默认 self（策略实例）。返回 dict，可直接 `**` 展开。
+        签名探测缓存到实例上（target.__dict__[cache_key]），避免每次 introspect。
+
+        注意：target 必须是策略**实例**（StrategyBase 子类），不能是 bound method。
+        bound method 没有 __dict__ 也不能 setattr，会导致缓存失效。
+        """
+        target = target if target is not None else self
+        if target is None:
+            return {}
+
+        # 如果 target 已经是 bound method（被误传进来），回退到它的 __self__
+        if hasattr(target, "__self__"):
+            target = target.__self__
+
+        cache_key = f"_eval_sig_{type(target).__name__}"
+        cached_info = target.__dict__.get(cache_key)
+        if cached_info is None:
+            try:
+                sig = inspect.signature(target.evaluate)
+                names: set[str] = set()
+                has_var_keyword = False
+                for p in sig.parameters.values():
+                    names.add(p.name)
+                    if p.kind is inspect.Parameter.VAR_KEYWORD:
+                        has_var_keyword = True
+                cached_info = (names, has_var_keyword)
+            except (TypeError, ValueError, AttributeError):
+                cached_info = (set(), False)
+            try:
+                target.__dict__[cache_key] = cached_info
+            except Exception:  # noqa: BLE001
+                pass  # 少数对象不可 setattr，缓存跳过
+
+        names, has_var_keyword = cached_info
+        if has_var_keyword:
+            return dict(all_possible)
+
+        accepted: dict[str, Any] = {}
+        for name, val in all_possible.items():
+            if name in names:
+                accepted[name] = val
+        return accepted
+
+    def dispatch_evaluate(self, symbol: str, bars: Any, **all_possible: Any) -> Any:
+        """统一 evaluate 入口。
+
+        代替 Runner 里手工的 `_evaluate_accepts("forming", ...)` + try/except TypeError。
+        所有调用方（Runner / catch_up / replay）都走这个，不再各自做签名探测。
+        """
+        if not callable(getattr(self, "evaluate", None)):
+            raise NotImplementedError(
+                f"{type(self).__name__} 没有 evaluate 方法，无法决策"
+            )
+        kwargs = self._evaluate_kwargs(**all_possible)
+        return self.evaluate(symbol, bars, **kwargs)
 
     # ── Phase 4：参数反射工具 ──────────────────────────────────
 

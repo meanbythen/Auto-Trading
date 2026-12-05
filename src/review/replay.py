@@ -321,12 +321,9 @@ def _walk(
             trend_df = _trend_frame_for_signal(bars_trend, signal_df.index[-1], trend_tf)
             if not in_window:
                 continue
-            if getattr(strategy, "uses_trend_bars", False):
-                decision = strategy.evaluate(
-                    symbol, signal_df, now=now, trail_bars=trail_df, trend_bars=trend_df
-                )
-            else:
-                decision = strategy.evaluate(symbol, signal_df, now=now, trail_bars=trail_df)
+            decision = strategy.dispatch_evaluate(
+                symbol, signal_df, now=now, trail_bars=trail_df, trend_bars=trend_df
+            )
             price = float(signal_df["close"].iloc[-1])
             pos_before = strategy.positions.get(symbol)
             stop_before = 0.0
