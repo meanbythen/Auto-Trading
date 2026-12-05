@@ -30,6 +30,7 @@ from src.data.bar_store import (
     merge_local_and_download,
     rows_needing_write,
 )
+from src.data.datafeed import BaseDatafeed, DatafeedRouter
 from src.data.periods import (
     bars_from_minutes,
     cache_tag,
@@ -243,8 +244,8 @@ DEFAULT_SYMBOL_MAP = {
 }
 
 
-class KlineProvider:
-    """统一的 K 线提供者。"""
+class KlineProvider(BaseDatafeed):
+    """统一的 K 线提供者（BaseDatafeed 的完整实现）。"""
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         root = Path(cfg.get("_project_root", "."))
@@ -676,48 +677,47 @@ class KlineProvider:
         reason: str,
     ) -> pd.DataFrame | None:
         """
-        天勤失败后改拉备用源（默认新浪）。
+        主源失败后改拉备用源。
 
-        回退数据按备用源自己的库存名存放（新浪原名），不会写进 @tq，
+        回退数据按备用源自己的库存名存放，不会写进 @主源；
         返回表带上 fallback_from / fallback_reason / allow_entry，供风控和界面追溯。
         备用源也失败就返回 None，由调用方报错，不做第二轮回退。
         """
         target = self.fallback_source
         if target in {"", "tq", "tick", "ths", "demo", "csv"}:
-            logger.warning("天勤不可用，但备用数据源是 {}，不回退", target or "未配置")
+            logger.warning("主源不可用，但备用数据源是 {}，不回退", target or "未配置")
             return None
+
+        # 构造换源后的 KlineProvider 作为 fallback 候选
         cfg = dict(self._cfg)
         data_cfg = dict(self._cfg.get("data") or {})
         data_cfg["source"] = target
         cfg["data"] = data_cfg
-        try:
-            provider = KlineProvider(cfg)
-            frame = provider.fetch(
-                symbol,
-                period,
-                max_bars=None if keep_history else limit,
-                keep_history=keep_history,
-                start=start,
-                end=end,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("天勤失败（{}），备用源 {} 也没连上：{}", reason, target, exc)
-            return None
-        if frame is None or len(frame) == 0:
-            return None
-        out = frame.copy()
-        out.attrs["fallback_from"] = "tq"
-        out.attrs["fallback_reason"] = reason
-        out.attrs["source"] = target
-        out.attrs["allow_entry"] = bool(self.fallback_allow_entry)
-        logger.warning(
-            "天勤失败（{}），已回退 {}：{} 根，允许开仓={}",
-            reason,
-            target,
-            len(out),
-            self.fallback_allow_entry,
+        fallback_provider = KlineProvider(cfg)
+
+        # 用 DatafeedRouter 处理异常 + 挂 attrs（替代原来手动 try/except + copy + attrs 赋值）
+        router = DatafeedRouter([
+            (fallback_provider, target, bool(self.fallback_allow_entry)),
+        ])
+        frame = router.fetch(
+            symbol,
+            period,
+            max_bars=None if keep_history else limit,
+            keep_history=keep_history,
+            start=start,
+            end=end,
+            fallback_from=self.source,
+            fallback_reason=reason,
         )
-        return out
+        if frame is not None and len(frame) > 0:
+            logger.warning(
+                "主源失败（{}），已回退 {}：{} 根，允许开仓={}",
+                reason,
+                target,
+                len(frame),
+                self.fallback_allow_entry,
+            )
+        return frame
 
     def _local_covers_requested(
         self,
