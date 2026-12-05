@@ -23,7 +23,8 @@ def _want_legacy_ui(argv: list[str]) -> bool:
 
 def _want_gui(argv: list[str]) -> bool:
     """无参数或显式 --gui → 开界面；--once / --sim-test / tick 命令 → 命令行。"""
-    if "--gui" in argv or "--legacy-ui" in argv or "--view-only" in argv:
+    gui_flags = ("--gui", "--legacy-ui", "--view-only", "--no-single-instance")
+    if any(f in argv for f in gui_flags):
         return True
     cli_flags = (
         "--once",
@@ -47,6 +48,13 @@ def main() -> int:
 
     ensure_runtime_layout()
     argv = sys.argv[1:]
+
+    # 调试/测试模式 flag：跳过单实例锁。从 argv 剔掉不让后面 argparse 看到，
+    # 但显式把意图传给 acquire 的 allow_multi 参数。
+    allow_multi = False
+    if "--no-single-instance" in argv:
+        argv = [a for a in argv if a != "--no-single-instance"]
+        allow_multi = True
 
     if "--sim-counter" in argv:
         # 程序自测柜台由交易台在独立进程里启动；不能走单实例拦截，否则会被主界面挡住。
@@ -79,7 +87,7 @@ def main() -> int:
 
     from src.utils.single_instance import acquire
 
-    if not view_only() and not acquire(argv=argv):
+    if not view_only() and not acquire(allow_multi=allow_multi, argv=argv):
         message = "程序已在运行：同一时间只能有一个实例操作交易账户，请先关闭另一个窗口。"
         print(message, file=sys.stderr)
         if _want_gui(argv):
