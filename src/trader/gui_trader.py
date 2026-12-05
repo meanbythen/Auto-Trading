@@ -1078,6 +1078,73 @@ class GuiTrader(TraderBase):
                 logger.warning("恢复鼠标位置失败: {}", exc)
             _TRADE_LOCK.release()
 
+    # ── 生命周期 ────────────────────────────────────────────
+
+    def connect(self) -> tuple[bool, str]:
+        # GUI 交易没有柜台会话，不需要主动连接。窗口存在与否在 place_order 里检查。
+        return True, "gui_trader 无需主动连接同花顺"
+
+    def shutdown(self) -> None:
+        pass
+
+    # ── 回报注册 ────────────────────────────────────────────
+
+    def set_fill_handler(self, handler) -> None:
+        # GUI 交易无柜台回报；可以存一下但不会触发
+        self._fill_handler = handler
+
+    # ── 撤单 ────────────────────────────────────────────────
+    # GUI 下单走鼠标点击，撤单只能人工到同花顺里操作。
+
+    def cancel_ref(self, order_ref: str) -> OrderResult:
+        return OrderResult(
+            ok=False,
+            message="gui_trader 不支持程序撤单，请在同花顺窗口里手动操作",
+            order_id=order_ref,
+        )
+
+    def cancel_all_working(self, symbol: str = "") -> OrderResult:
+        return OrderResult(
+            ok=False,
+            message=f"gui_trader 不支持程序撤单（{symbol or '全部'}）",
+        )
+
+    def cancel_latest(self, symbol: str = "") -> OrderResult:
+        return OrderResult(
+            ok=False,
+            message=f"gui_trader 不支持程序撤单（{symbol or ''}）",
+        )
+
+    # ── 查询 ────────────────────────────────────────────────
+
+    def fetch_account_snapshot(self) -> tuple[bool, str]:
+        return False, "gui_trader 不支持查询账户快照"
+
+    def fetch_contracts(self, keyword: str = "") -> tuple[bool, str]:
+        return False, "gui_trader 不支持查询合约列表"
+
+    def fetch_contract_costs(self, symbol: str) -> tuple[bool, dict[str, Any]]:
+        return False, {}
+
+    def fetch_working_orders(self) -> tuple[bool, str]:
+        return False, "gui_trader 不支持查询未完成委托"
+
+    def fetch_trades(self) -> tuple[bool, str]:
+        return False, "gui_trader 不支持查询成交明细"
+
+    # ── 状态 ────────────────────────────────────────────────
+
+    def has_working_order(self, symbol: str | None = None) -> bool:
+        return False
+
+    def blocks_new_opens(self) -> bool:
+        return False
+
+    # ── 对账 ────────────────────────────────────────────────
+
+    def reconcile(self, **kwargs) -> tuple[bool, str]:
+        return False, "gui_trader 无柜台会话，无法对账"
+
     def _order_sent_unclean(self, order_id: str, req: OrderRequest, detail: str) -> OrderResult:
         """
         点击已经发出、但收尾步骤出错时的结果。

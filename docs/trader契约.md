@@ -1,6 +1,6 @@
 # 交易通道契约（TraderBase）
 
-> 版本：60.21.14（2026-12-04）
+> 版本：60.22.24（2026-12-05）
 > 适用对象：`sim` / `gui` / `ctp` 以及以后新增的任何 `TraderBase` 实现
 > 自动校验：`python -m pytest tests/test_trader_contract.py -q`
 
@@ -27,6 +27,8 @@
 |------|------|------|
 | C5 | 构造只准备状态：不连接柜台、不加载 CTP 动态库、不抢窗口、不点击 | `test_constructor_has_no_connection_side_effect` / `test_dry_run_gui_does_not_pin_window` |
 | C6 | `dry_run=True` 时 `connect()` 必须拒绝并返回可读原因，不能静默连接 | `test_constructor_has_no_connection_side_effect` |
+| C18 | 所有注册通道必须具备 TraderBase 声明的公共方法（默认实现也算） | `test_all_executors_have_every_base_declared_method` |
+| C19 | TraderBase 默认实现（connect/shutdown/has_working_order/blocks_new_opens/reconcile）必须是安全 no-op | `test_base_default_implementations_are_noop` |
 
 ### 2.3 下单与结果（自动校验）
 
@@ -52,29 +54,51 @@
 | C14 | 通道不负责风控、仓位、资金校验 | 这些在 `src/kernel/risk_chain.py` 前置完成，通道不得绕过 |
 | C15 | 通道不得静默修改 `symbol` / `side` / `volume` / `price` | 有转换需求必须写进 `OrderResult.raw` 并留日志 |
 | C16 | 生产通道必须线程安全 | 调度线程与交易台可能共用同一实例；由实现自查与代码评审保证，契约测试不做并发压测 |
-| C17 | 断线重连、回报去重、对账属于增强能力 | 用 `capabilities` 声明；CTP 另提供 `has_working_order()` / `blocks_new_opens()` / `reconcile()` |
+| C17 | 断线重连、回报去重、对账属于增强能力 | 用 `capabilities` 声明 |
+
+### 2.6 查询、撤单、回报、对账（2026-12-05 基类统一声明）
+
+| 编号 | 方法 | 默认实现 | 说明 |
+|------|------|----------|------|
+| C20 | `connect() -> (bool, str)` | `(True, "no-op")` | 柜台通道覆盖真实连接；sim/gui 返回就绪 |
+| C21 | `shutdown() -> None` | `pass` | 柜台通道覆盖断开 |
+| C22 | `set_fill_handler(handler) -> None` | 存一个 attr | 柜台通道在回报里回调；sim/gui 不触发 |
+| C23 | `cancel_ref(order_ref)` / `cancel_all_working(symbol)` / `cancel_latest(symbol)` | `OrderResult(ok=False, message="not supported")` | 柜台通道覆盖真实撤单；sim 因为立即成交也返回 ok=True；gui 只能人工操作 |
+| C24 | `fetch_account_snapshot()` / `fetch_contracts(keyword)` / `fetch_contract_costs(symbol)` | `(False, "...")` 或 `(False, {})` | 柜台通道覆盖真实查询 |
+| C25 | `fetch_working_orders()` / `fetch_trades()` | `(False, "...")` | 柜台通道覆盖真实查询 |
+| C26 | `has_working_order(symbol=None) -> bool` | `False` | 柜台通道返回真实状态；sim 立即成交永远 False |
+| C27 | `blocks_new_opens() -> bool` | `False` | 柜台通道在熔断/对账异常时返回 True |
+| C28 | `reconcile(**kwargs) -> (bool, str)` | `(True, "no-op")` | 柜台通道覆盖三方对账 |
+
+> **关键设计**：所有新方法在 TraderBase 里都有**默认实现**（非 abstractmethod），所以新增通道不覆盖也不会 AttributeError。默认实现故意返回 `(False, "not supported")` 或 `False`，调用方看到 ok=False 就知道这条通道不支持该操作，不会误判。
 
 ## 3. 当前通道符合情况
 
 | 通道 | 自动校验 | 人工检查 | 说明 |
 |------|----------|----------|------|
-| `sim` | C1-C4、C7-C8、C11-C12 | C9-C10、C14-C16 | 纯内存 + JSONL 记录，不连任何外部服务 |
-| `gui` | C1-C4、C5、C7 | C9-C10、C14-C16 | 构造不抢窗口；真实点击行为依赖桌面，只能人工演练 |
-| `ctp` | C1-C6、C7 | C9-C10、C13-C17 | 构造不加载动态库；重连、对账、回报去重由现有 CTP 用例覆盖 |
+| `sim` | C1-C4、C5、C7-C8、C11-C12、C18-C19、C20-C28 全有默认实现 | C9-C10、C14-C16 | 纯内存 + JSONL 记录；connect/shutdown/has_working_order/blocks_new_opens/reconcile 返回 sim 专属值；撤单返回 ok=True 但提示无意义（立即成交） |
+| `gui` | C1-C4、C5、C7、C18-C19、C20-C28 全有默认实现 | C9-C10、C14-C16 | 构造不抢窗口；connect 返回 True（无需主动连同花顺）；撤单/查询全部返回 not supported |
+| `ctp` | C1-C6、C7、C18-C19、C20-C28 **全覆盖真实实现** | C9-C10、C13-C17 | 构造不加载动态库；所有新方法都是真实 CTP 查询/撤单/对账逻辑 |
 
 ## 4. 新增通道怎么做
 
 1. 在 `src/trader/base.py` 的 `DEFAULT_CAPABILITIES` 里声明新通道能力；认不出来的通道按「只能下单、不能查询」处理。
 2. 新建实现类，继承 `TraderBase`，实现 `place_order()` 与 `capabilities`；构造阶段不要连接外部服务。
-3. 在 `src/trader/factory.py` 的 `REGISTRY` 注册通道名，确保 `dry_run=True` 可离线构造。
-4. 跑契约测试：
+3. **评估哪些默认实现需要覆盖**：
+   - 有柜台会话 → 覆盖 `connect` / `shutdown` / `set_fill_handler` / `has_working_order` / `blocks_new_opens`
+   - 支持撤单 → 覆盖 `cancel_ref` / `cancel_all_working` / `cancel_latest`
+   - 支持查询 → 覆盖 `fetch_account_snapshot` / `fetch_contracts` / `fetch_contract_costs` / `fetch_working_orders` / `fetch_trades`
+   - 支持对账 → 覆盖 `reconcile`
+   - 不需要某类能力 → 用基类默认实现即可（调用方看到 ok=False 就知道不支持）
+4. 在 `src/trader/factory.py` 的 `REGISTRY` 注册通道名，确保 `dry_run=True` 可离线构造。
+5. 跑契约测试：
 
    ```bash
    python -m pytest tests/test_trader_contract.py -q
    ```
 
-5. 补通道专属测试：模拟柜台用 `tests/fixtures/`，窗口通道只做 dry-run 路径，真实柜台用现有 `CtpGateway` 注入假 client。
-6. 更新本文第 3 节表格，写清哪些条目是自动校验、哪些只能人工检查。
+6. 补通道专属测试：模拟柜台用 `tests/fixtures/`，窗口通道只做 dry-run 路径，真实柜台用现有 `CtpGateway` 注入假 client。
+7. 更新本文第 3 节表格，写清哪些条目是自动校验、哪些只能人工检查。
 
 ## 5. 契约不保证什么
 

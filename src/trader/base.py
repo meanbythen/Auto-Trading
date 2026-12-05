@@ -9,7 +9,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from src.trader.order_timeline import new_trace_id
 
@@ -122,3 +122,73 @@ class TraderBase(ABC):
     def close_position(self, symbol: str, volume: int, price: float | None = None) -> OrderResult:
         """平仓。"""
         return self.place_order(OrderRequest(symbol, "close", volume, price))
+
+    # ── 生命周期 ────────────────────────────────────────────
+    # 默认实现都是 no-op，通道自己覆盖。dry-run / 模拟场景下 connect() 直接 True。
+
+    def connect(self) -> tuple[bool, str]:
+        """建立柜台/会话连接。失败返回 (False, 可读原因)。"""
+        return True, "no-op: executor 无需主动连接"
+
+    def shutdown(self) -> None:
+        """关闭柜台/会话连接。默认 no-op。"""
+
+    # ── 回报注册 ────────────────────────────────────────────
+
+    def set_fill_handler(self, handler: Callable[..., Any] | None) -> None:
+        """注册成交/回报回调。None 表示取消。默认实现存一个 attr。"""
+        self._fill_handler: Callable[..., Any] | None = handler
+
+    # ── 撤单 ────────────────────────────────────────────────
+    # 默认实现返回 not supported（gui_trader 默认能力）。CTP 覆盖。
+
+    def cancel_ref(self, order_ref: str) -> OrderResult:
+        """按本地引用号撤单。"""
+        return OrderResult(ok=False, message="not supported: cancel_ref")
+
+    def cancel_all_working(self, symbol: str = "") -> OrderResult:
+        """撤销所有未完成委托。symbol 为空撤全部。"""
+        return OrderResult(ok=False, message="not supported: cancel_all_working")
+
+    def cancel_latest(self, symbol: str = "") -> OrderResult:
+        """撤销最新一笔未完成委托。"""
+        return OrderResult(ok=False, message="not supported: cancel_latest")
+
+    # ── 查询 ────────────────────────────────────────────────
+    # 默认实现返回 not supported（tuple[False, ...]）。CTP 覆盖真实查询。
+
+    def fetch_account_snapshot(self) -> tuple[bool, str]:
+        """拉取账户快照（资金、持仓、可用资金等）。"""
+        return False, "not supported: fetch_account_snapshot"
+
+    def fetch_contracts(self, keyword: str = "") -> tuple[bool, str]:
+        """按关键字拉取合约列表。"""
+        return False, "not supported: fetch_contracts"
+
+    def fetch_contract_costs(self, symbol: str) -> tuple[bool, dict[str, Any]]:
+        """拉取某合约的手续费/保证金/乘数等。"""
+        return False, {}
+
+    def fetch_working_orders(self) -> tuple[bool, str]:
+        """拉取所有未完成委托。"""
+        return False, "not supported: fetch_working_orders"
+
+    def fetch_trades(self) -> tuple[bool, str]:
+        """拉取当日成交明细。"""
+        return False, "not supported: fetch_trades"
+
+    # ── 状态查询 ────────────────────────────────────────────
+
+    def has_working_order(self, symbol: str | None = None) -> bool:
+        """是否存在未完成委托。symbol=None 全量检查。"""
+        return False
+
+    def blocks_new_opens(self) -> bool:
+        """通道是否在熔断/对账异常状态，应暂停开新仓。"""
+        return False
+
+    # ── 对账 ────────────────────────────────────────────────
+
+    def reconcile(self, *args: Any, **kwargs: Any) -> tuple[bool, str]:
+        """触发三方对账（本地/柜台/交易通道）。默认 no-op。"""
+        return True, "no-op: executor 无需对账"

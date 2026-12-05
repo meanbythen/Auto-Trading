@@ -127,3 +127,42 @@ def test_request_and_rejection_result_defaults_are_isolated() -> None:
     assert failed.order_id == ""
     assert failed.raw == {}
     assert failed.assumed_fill is False
+
+
+# ── 基类接口强制校验（60.22.24 引入 TraderBase 完整声明）────────────
+
+def test_all_executors_have_every_base_declared_method(channel) -> None:
+    """所有已注册通道必须具备 TraderBase 声明的公共方法。默认实现也算。"""
+    name, trader = channel
+
+    # 从基类提取所有非私有、非属性方法名（排除 place_order 已是 abstractmethod）
+    base_methods = sorted(
+        {
+            m
+            for m in dir(TraderBase)
+            if not m.startswith("_")
+            and m not in {"capabilities"}
+            and callable(getattr(TraderBase, m, None))
+        }
+    )
+
+    missing = [m for m in base_methods if not hasattr(trader, m) or not callable(getattr(trader, m, None))]
+    assert missing == [], f"executor={name} 缺少基类声明方法: {missing}"
+
+
+def test_base_default_implementations_are_noop() -> None:
+    """TraderBase 默认实现对 dry-run / 空壳执行器必须安全，不能真调柜台。"""
+
+    class _Empty(TraderBase):
+        @property
+        def capabilities(self) -> Capabilities:
+            return Capabilities()
+
+        def place_order(self, req: OrderRequest) -> OrderResult:
+            return OrderResult(ok=False, message="stub")
+
+    base_only = _Empty()
+    assert base_only.connect() == (True, "no-op: executor 无需主动连接")
+    assert base_only.has_working_order() is False
+    assert base_only.blocks_new_opens() is False
+    assert base_only.reconcile() == (True, "no-op: executor 无需对账")
