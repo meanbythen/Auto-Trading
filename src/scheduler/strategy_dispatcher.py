@@ -1,0 +1,361 @@
+"""P4 拆分：策略 dispatcher + tick/bar 事件 handler + 盘中止损工具函数。
+
+从 runner.py 迁出的模块级常量/函数 + Mixin 方法：
+
+模块级函数（scan_symbol 和事件 handler 都在用）：
+  _INTRADAY_STOP_RETRY_SEC, _ENTRY_BAR_GRACE_SEC
+  _entry_dt, _bar_start, _intraday_stop_decision, _is_near_close_window
+
+StrategyDispatcherMixin 方法（8 个）：
+  _strategy_for, _strategy_cfg_for, _evaluate_symbol
+  _should_publish_tick, _mark_tick_published
+  setup_schedule
+  _on_tick_update_handler, _on_bar_closed_handler
+
+所有方法体保持原样。self.cfg / self.strategy / self.events / self.trader_capabilities
+等属性由 Runner __init__ 初始化。
+"""
+
+from __future__ import annotations
+
+import schedule
+import time
+from datetime import datetime, timedelta
+from typing import Any
+
+import pandas as pd
+from loguru import logger
+
+from src.data.periods import canonical_period
+from src.kernel.events import INTRADAY_STOP
+from src.strategy import StrategyAction, StrategyDecision
+from src.strategy.types import (
+    STOP_MODE_TOUCH,
+    normalize_stop_mode,
+    stop_triggered,
+)
+
+# ── 模块级常量 ────────────────────────────────────────
+
+_INTRADAY_STOP_RETRY_SEC = 120.0
+# 开仓就在这根开盘后几十秒内（正常是收线后下一轮扫描成交）时，仍允许判这根；
+# 超出这个宽限说明这根里有较长一段是开仓前的行情，整根跳过，避免被进场前的针扫掉。
+_ENTRY_BAR_GRACE_SEC = 60.0
+
+
+# ── 模块级函数 ────────────────────────────────────────
+
+
+def _entry_dt(pos: Any) -> datetime | None:
+    """程序账的开仓时刻；没有或解析不了返回 None（盘中判定按保守跳过处理）。"""
+    raw = getattr(pos, "opened_at", None)
+    if not raw:
+        return None
+    try:
+        stamp = pd.Timestamp(raw)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(stamp):
+        return None
+    if getattr(stamp, "tzinfo", None) is not None:
+        stamp = stamp.tz_localize(None)
+    return stamp.to_pydatetime()
+
+
+def _bar_start(bar_label: Any, period: str) -> datetime | None:
+    """右标签 K 线的开始时刻。日线/周线或解析失败返回 None。"""
+    code = canonical_period(period)
+    if not code.isdigit():
+        return None
+    try:
+        stamp = pd.Timestamp(bar_label)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(stamp):
+        return None
+    if getattr(stamp, "tzinfo", None) is not None:
+        stamp = stamp.tz_localize(None)
+    return stamp.to_pydatetime() - timedelta(minutes=int(code))
+
+
+def _intraday_stop_decision(
+    leg: Any,
+    symbol: str,
+    pos: Any,
+    forming: Any,
+    *,
+    period: str,
+) -> StrategyDecision | None:
+    """
+    持仓期间用还在走的那根 K 线判一次「触及止损」。
+
+    止损线仍只由已收盘 K 线算出（存在持仓的 trail_stop / initial_stop 上），
+    forming 只负责碰线：最高/最低越过止损位就平，不再等这根收线。
+    开仓那根若含较长一段开仓前行情（超过宽限 60 秒），整根跳过，避免刚进场就被进场前的针扫掉；
+    正常「收线后下一轮扫描成交」只差几秒，这根照判，和回测的成交根一致。
+    """
+    if pos is None:
+        return None
+    side = str(getattr(pos, "side", "flat") or "flat")
+    if side not in {"long", "short"}:
+        return None
+    if normalize_stop_mode(getattr(leg, "stop_mode", "touch")) != STOP_MODE_TOUCH:
+        return None
+    if forming is None or len(forming) == 0:
+        return None
+    stop = float(getattr(pos, "trail_stop", 0) or getattr(pos, "initial_stop", 0) or 0)
+    if stop <= 0:
+        return None
+    bar_start = _bar_start(forming.index[-1], period)
+    if bar_start is None:
+        return None
+    entry = _entry_dt(pos)
+    if entry is None or entry > bar_start + timedelta(seconds=_ENTRY_BAR_GRACE_SEC):
+        return None
+    row = forming.iloc[-1]
+    try:
+        high = float(row["high"])
+        low = float(row["low"])
+        close = float(row["close"])
+    except (TypeError, ValueError, KeyError):
+        return None
+    if pd.isna(high) or pd.isna(low) or pd.isna(close):
+        return None
+    if not stop_triggered(
+        side=side, stop=stop, close=close, high=high, low=low, mode=STOP_MODE_TOUCH
+    ):
+        return None
+    label = str(getattr(leg, "label", "") or getattr(leg, "engine", "") or "策略")
+    return StrategyDecision(
+        StrategyAction.CLOSE,
+        symbol,
+        f"{label}止损 {stop:.2f} 盘中触及离场",
+        stop_price=stop,
+        entry_price=float(getattr(pos, "entry_price", 0) or 0),
+        meta={"intraday_stop": True, "bar_id": str(forming.index[-1])},
+    )
+
+
+def _is_near_close_window(now: datetime | None = None) -> bool:
+    """现在是否在某个品种的收盘前 10 分钟窗口里。
+
+    用来决定 forming K 线推送是否高频。DCE 日盘 15:00 收 → 14:50-15:00；
+    燃油夜盘 23:00 收 → 22:50-23:00。取两个窗口的并集。
+    """
+    now = now or datetime.now()
+    t = now.time()
+    # 日盘收盘前 10 分钟（14:50 - 15:00）
+    if t.hour == 14 and t.minute >= 50:
+        return True
+    # 夜盘收盘前 10 分钟（22:50 - 23:00）
+    if t.hour == 22 and t.minute >= 50:
+        return True
+    # 日盘中间休市不做；夜盘中间休息段是 02:30-09:00，不在任何收盘前窗口
+    return False
+
+
+# ── StrategyDispatcherMixin ──────────────────────────────
+
+
+class StrategyDispatcherMixin:
+    """策略 dispatcher + tick/bar 事件 handler + 盘中止损。"""
+
+    # ── 策略定位 ──────────────────────────────────────
+
+    def _strategy_for(self, symbol: str) -> Any:
+        """这个品种该用哪条策略腿。单策略时就是原来的全局策略。"""
+        picker = getattr(self.strategy, "strategy_for", None)
+        if callable(picker):
+            return picker(symbol)
+        return self.strategy
+
+    def _strategy_cfg_for(self, symbol: str) -> dict[str, Any] | None:
+        """这个品种的腿配置；没有腿路由时返回 None，回溯仍用全局配置。"""
+        getter = getattr(self.strategy, "cfg_for", None)
+        return getter(symbol) if callable(getter) else None
+
+    def _evaluate_symbol(
+        self,
+        symbol: str,
+        bars: Any,
+        *,
+        trail_bars: Any = None,
+        trend_bars: Any = None,
+        now: datetime | None = None,
+        forming: Any = None,
+    ) -> StrategyDecision:
+        """调用正式策略（P3：统一走 StrategyBase.dispatch_evaluate，自动过滤 kwargs）。
+
+        以前这里用 uses_trend_bars 反射 + _evaluate_accepts 签名探测 + 手工拼 kwargs，
+        现在 dispatch_evaluate 自动根据 strategy.evaluate 签名过滤，一行搞定。
+        """
+        target = self._strategy_for(symbol)
+        return target.dispatch_evaluate(
+            symbol,
+            bars,
+            now=now,
+            trail_bars=trail_bars,
+            trend_bars=trend_bars,
+            forming=forming,
+        )
+
+    # ── tick 推送节流 ──────────────────────────────────
+
+    def _should_publish_tick(self, symbol: str) -> bool:
+        """节流判断：收盘前 10 分钟每轮 scan 都推送，其余 30 秒最多一次。"""
+        if _is_near_close_window():
+            return True
+        last = self._tick_throttle.get(str(symbol).lower(), 0.0)
+        return time.monotonic() - last >= self._tick_throttle_sec
+
+    def _mark_tick_published(self, symbol: str) -> None:
+        self._tick_throttle[str(symbol).lower()] = time.monotonic()
+
+    # ── 定时登录 ──────────────────────────────────────
+
+    def setup_schedule(self) -> None:
+        """注册每日登录时间点。柜台通道不点交易软件，所以不注册这些钟点。"""
+        if self.trader_capabilities.orders_via_broker:
+            logger.info("执行通道直接连柜台，跳过 GUI 定时登录")
+            return
+        times = self.cfg.get("schedule", {}).get("login_times", [])
+        for t in times:
+            schedule.every().day.at(t).do(self.do_login)
+            logger.info("已注册每日登录时间: {}", t)
+
+    # ── 事件驱动 handler ─────────────────────────────────
+
+    def _on_tick_update_handler(self, event) -> None:
+        """
+        TICK_UPDATE handler：forming K 线实时止损（不等下一轮 scan）。
+
+        publish_safe 同步调用 → handler 在 publish 栈里立即执行 → 零额外延迟。
+        不跑完整 scan_once，只调 _intraday_stop_decision 判触线。
+        scan_symbol 里原有那段 _intraday_stop_decision 继续作为兜底。
+        """
+        if not self._realtime_stop_enabled:
+            return
+        if self._orders_paused:
+            return
+        symbol = str(event.data.get("symbol") or "")
+        if not symbol or self._symbol_is_flat(symbol):
+            return
+        leg = self._strategy_for(symbol)
+        pos = self._position_for(symbol)
+        if pos is None or str(getattr(pos, "side", "flat")) == "flat":
+            return
+        # event.data 里已经带了 forming bar 的 high/low/close
+        forming_high = float(event.data.get("high") or 0)
+        forming_low = float(event.data.get("low") or 0)
+        forming_close = float(event.data.get("close_price") or 0)
+        if forming_high <= 0 or forming_low <= 0:
+            return
+        period = str(getattr(leg, "timeframe", "15") or "15")
+        # 构造一个极简 forming bar（只有 high/low/close + index[-1]）
+        # _intraday_stop_decision 需要 forming.index[-1] 和 forming.iloc[-1]
+        try:
+            bar_id = str(event.data.get("bar_id") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            forming_df = pd.DataFrame(
+                {"open": [0], "high": [forming_high], "low": [forming_low], "close": [forming_close]},
+                index=pd.DatetimeIndex([pd.Timestamp(bar_id)]),
+            )
+            # ── on_tick_update 前置钩子（先让策略自己决定要不要做盘中动作） ──
+            # 返回 StrategyDecision 就立即 _execute；返回 None 时走下面的硬编码止损兜底
+            _hook_decision = None
+            try:
+                hook = getattr(leg, "on_tick_update", None)
+                if callable(hook):
+                    _hook_decision = hook(symbol, forming_df)
+            except Exception as _exc:  # noqa: BLE001 - 钩子异常不影响硬编码止损
+                logger.debug("TICK_UPDATE on_tick_update 钩子异常（继续硬编码止损）: {}", _exc)
+            if _hook_decision is not None:
+                # 钩子自己发信号，走完整风控链执行
+                self._execute(_hook_decision)
+                return  # 钩子已处理，不走下面的硬编码止损兜底
+            # ── 兜底：硬编码 forming 触线止损（不覆盖策略钩子返回） ──
+            decision = _intraday_stop_decision(
+                leg, symbol, pos, forming_df, period=period
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("TICK_UPDATE handler 评估 forming 止损失败: {}", exc)
+            return
+        if decision is None:
+            return
+        bar_id = str((decision.meta or {}).get("bar_id") or "")
+        last = self._intraday_stop_sent.get(symbol)
+        too_soon = (
+            last is not None
+            and last[0] == bar_id
+            and time.monotonic() - last[1] < _INTRADAY_STOP_RETRY_SEC
+        )
+        if too_soon:
+            return
+        # 执行平仓（用 _execute，不是直接发单，走完整风控链）
+        self._execute(decision)
+        self._record_event(
+            "intraday_stop_event",
+            symbol=symbol,
+            stop=decision.stop_price,
+            bar_id=bar_id,
+            reason="tick_update_handler",
+        )
+        self.events.publish_safe(
+            INTRADAY_STOP,
+            {"symbol": symbol, "stop": decision.stop_price, "bar_id": bar_id},
+            suppress_log=True,
+        )
+
+    def _on_bar_closed_handler(self, event) -> None:
+        """
+        BAR_CLOSED handler：K 线收盘立即触发策略 on_bar_closed() 钩子（L3 实施）。
+
+        publish_safe 同步调用 → handler 在 publish 栈里立即执行 → 零额外延迟。
+        保持 scan_once 定时轮询为主通道、事件驱动为旁路——钩子返回 None 时，
+        scan_symbol 里的 evaluate() 继续兜底；钩子返回 StrategyDecision 时，
+        立即 _execute，并把 (symbol, bar_label) 放进 _bar_closed_this_scan，
+        让 scan_symbol 里的 evaluate() 对同一根 K 线跳过开仓评估（防重复）。
+        """
+        if self._orders_paused:
+            return
+        symbol = str(event.data.get("symbol") or "")
+        if not symbol:
+            return
+        bar_label = str(event.data.get("bar_label") or "")
+        # 防重：_bar_closed_this_scan 在 scan_once 开头清空
+        bar_key = (symbol.lower(), bar_label)
+        if bar_key in self._bar_closed_this_scan:
+            return  # 同一根 K 线已经处理过
+        closed = event.data.get("closed")
+        if closed is None or len(closed) == 0:
+            return
+        try:
+            leg = self._strategy_for(symbol)
+            hook = getattr(leg, "on_bar_closed", None)
+            if not callable(hook):
+                return  # 腿不支持事件驱动钩子，让 evaluate() 兜底
+            decision = hook(symbol, closed)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("BAR_CLOSED handler 调 on_bar_closed 异常: {}", exc)
+            return
+        if decision is None:
+            return  # 钩子返回 None → 没信号，让 scan_symbol evaluate() 兜底
+
+        # HOLD/FLATTEN 也算有效返回，标记防重但不立即执行（清仓走 scan_symbol 自己的清仓逻辑）
+        # 只有开仓类动作（LONG/SHORT/CLOSE 等）才立即 _execute + 防重
+        if getattr(decision, "action", None) in (StrategyAction.HOLD, StrategyAction.FLATTEN):
+            # 标记防重但不执行：scan_symbol 里的止损/清仓逻辑仍要走
+            self._bar_closed_this_scan.add(bar_key)
+            return
+        try:
+            sent = bool(self._execute(decision))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("BAR_CLOSED handler _execute 失败: {}", exc)
+            return
+        if sent:
+            self._bar_closed_this_scan.add(bar_key)
+            logger.debug(
+                "BAR_CLOSED handler 触发策略 on_bar_closed → {} {} @ {}",
+                decision.action.value if hasattr(decision.action, "value") else decision.action,
+                symbol,
+                bar_label,
+            )

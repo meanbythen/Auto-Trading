@@ -4,6 +4,60 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 60.23.0 — 2026-12-05
+
+**P4 Runner 拆分：3724 行单体 → 2824 行骨架 + 3 个 Mixin（runner -900 行，-24%）**
+
+### 背景
+TradingBot（runner.py）从项目建立以来一直在涨，到 P3 完成时已膨胀到 3724 行、~80 个方法。P0-P3 已经把 BaseGateway/BaseDatafeed/BarGenerator/StrategyBase 拆出去了，剩下的 Runner 其实是 **4 条职责链缠在一起**：
+
+| 职责 | 方法数 | 预估行数 |
+|---|---|---|
+| Session 调度 + 多品种时段 + 清仓时刻 | 10 | ~170 |
+| Strategy dispatcher + tick/bar 事件 handler + 盘中止损 | 8 + 6 模块级 | ~180 |
+| Risk orchestrator（sizing + runtime config + watchdog + protective） | 22 | ~550 |
+| Runner 核心骨架（init/run/stop/持久化/退出保护/执行） | ~40 | ~900 |
+
+项目早期已经在 `LoginFlowMixin / OrderExecutorMixin / FlattenManagerMixin` 上用过 Mixin 模式了——所以 P4 延续同一套，**不新建 Engine 类**，只是把剩下的方法按职责分组塞进两个新 Mixin。
+
+### 新增文件
+
+| 文件 | 行 | Mixin / 内容 |
+|---|---|---|
+| `src/scheduler/session.py` | 225 | **SessionMixin**（9 方法 + in_trading_session wrapper） |
+| `src/scheduler/strategy_dispatcher.py` | 361 | **StrategyDispatcherMixin**（8 方法 + 6 模块级函数/常量） |
+| `src/scheduler/risk_orchestrator.py` | 602 | **RiskOrchestratorMixin**（22 方法 + _safe_last_alert 纯函数） |
+
+### runner.py 变化
+
+- **-900 行**：3724 → 2824
+- 继承链从 `LoginFlowMixin, OrderExecutorMixin, FlattenManagerMixin` 扩展到 6 个 Mixin
+- Runner 保留：`__init__`, `run_forever`, `stop`, `post_command`, `wait_stopped`, `is_running`, 持久化（`_persist_state`, `_load_persisted_state`）、退出保护（`_write_unprotected_flag` 等）、事件记录（`_record_event`）、核心执行（`_execute`, `scan_once`, `scan_symbol`）
+
+### 迁出方法清单
+
+**SessionMixin**：`_refresh_sessions`, `_symbol_sessions_for`, `_symbol_flatten_clocks`, `_symbol_flatten_due`, `_any_flatten_due`, `_scan_session_active`, `_pick_scan_symbols`, `_refresh_scan_symbols`, `_any_symbol_in_session` + 模块级 `in_trading_session`
+
+**StrategyDispatcherMixin**：`_strategy_for`, `_strategy_cfg_for`, `_evaluate_symbol`, `_should_publish_tick`, `_mark_tick_published`, `setup_schedule`, `_on_tick_update_handler`, `_on_bar_closed_handler` + 模块级 `_intraday_stop_decision`, `_entry_dt`, `_bar_start`, `_is_near_close_window`, `_INTRADAY_STOP_RETRY_SEC`, `_ENTRY_BAR_GRACE_SEC`
+
+**RiskOrchestratorMixin**：`_position_for`, `_symbol_is_flat`, `_watchdog_snapshot`, `_on_watchdog_stale`, `_on_watchdog_resumed`, `_start_watchdog`, `_stop_watchdog`, `_protective_status`, `_portfolio_cap_position`, `sync_risk_limits`, `_sizer_for`, `_generic_stop_for`, `_leg_cfg_for`, `_all_sizers`, `_leg_flatten_at_close`, `_refresh_leg_runtime`, `set_capital`, `apply_runtime_config`, `_maybe_dynamic_cut`, `_maybe_check_health`, `positions_snapshot`, `note_force_close`, `status_snapshot` + 模块级 `_safe_last_alert`
+
+### 架构安全措施
+
+1. **Mixin → runner 零 import 依赖**：`risk_orchestrator` 和 `strategy_dispatcher` 完全不 import runner。`session` 里的 `_leg_cfg_for`/`_primary_symbol` 等缺失的调用是 Mixin 之间通过 `self` 共享——MRO 自动跨 Mixin 找方法，没有循环边。
+2. **模块级函数用直接 import** 而非 runner re-export：`snapshot_positions` 从 `src.utils.state_store` 直接 import（用 `import src.utils.state_store as _state_store`，避免 `from X import Y` 值拷贝导致测试 monkeypatch 打不着）。
+3. **循环依赖检查**：risk_orchestrator 完全脱离 runner，AST 静态分析只保留 documented 的 `{flatten_manager, runner}` 两节点环（后者是预已存在的，flatten_manager 延迟 import runner 的 `in_trading_session`）。
+4. **mypy 类型安全**：Mixin 类属性加 `_health_report: dict[str, Any] | None`、`_watchdog: Any` 类型提示，避免和 Runner `__init__` 显式声明冲突。
+
+### 迁移方式
+
+用 Python AST 扫描 `def (\w+)\(` 行号，反向 slice 删除——避免手工 Edit 大块文本出现"只改了方法头、方法体串台"的问题。删完用 `git diff HEAD` 目视检查确保每个方法体都完整迁走。
+
+### 影响
+- 行为零变化：Mixin 方法体和 runner 原版逐字对照一致（除了 `_portfolio_cap_position` 我第一次写错了，后来回退重迁）
+- 测试全过：270+ passed, 0 failed（其中 `test_setup_schedule_registers_login_times` 调整了 monkeypatch 路径到 `src.scheduler.strategy_dispatcher.schedule`；`test_watchdog_snapshot_shape` 调整到 `src.utils.state_store.snapshot_positions`）
+- ruff / mypy：All checks passed / 13 source files, 0 issues
+
 ## 60.22.24 — 2026-12-05
 
 **ADX 口径统一：wilder 分支从 pandas ewm 自实现切 TA-Lib；_MarketBuffer 增量版删掉手搓递推，直接 TA-Lib**

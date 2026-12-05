@@ -278,7 +278,7 @@ def test_watchdog_snapshot_shape(tmp_path, monkeypatch) -> None:
     bot = TradingBot(_cfg(tmp_path))
     bot.last_scan_at = "2026-11-24 10:00:00"
     bot.sessions = [["09:00", "15:00"]]
-    monkeypatch.setattr("src.scheduler.runner.snapshot_positions", lambda strategy: [{"symbol": "bu"}])
+    monkeypatch.setattr("src.utils.state_store.snapshot_positions", lambda strategy: [{"symbol": "bu"}])
 
     snap = bot._watchdog_snapshot()
 

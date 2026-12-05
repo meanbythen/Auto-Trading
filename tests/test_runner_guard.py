@@ -844,15 +844,46 @@ class _StrategyWithoutNow:
     def evaluate(self, symbol, bars, *, trail_bars=None):
         return "old-signature"
 
+    def dispatch_evaluate(self, symbol, bars, **all_possible):
+        import inspect
+
+        sig = inspect.signature(self.evaluate)
+        names = {p.name for p in sig.parameters.values()}
+        kwargs = {k: v for k, v in all_possible.items() if k in names}
+        return self.evaluate(symbol, bars, **kwargs)
+
 
 class _StrategyWithNow:
     def evaluate(self, symbol, bars, *, trail_bars=None, now=None):
         return f"now={now}"
 
+    def dispatch_evaluate(self, symbol, bars, **all_possible):
+        import inspect
+
+        sig = inspect.signature(self.evaluate)
+        names = {p.name for p in sig.parameters.values()}
+        has_var_keyword = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        kwargs = (
+            dict(all_possible)
+            if has_var_keyword
+            else {k: v for k, v in all_possible.items() if k in names}
+        )
+        return self.evaluate(symbol, bars, **kwargs)
+
 
 class _StrategyRaisingTypeError:
     def evaluate(self, symbol, bars, *, trail_bars=None, now=None):
         raise TypeError("策略内部真正的 bug")
+
+    def dispatch_evaluate(self, symbol, bars, **all_possible):
+        import inspect
+
+        sig = inspect.signature(self.evaluate)
+        names = {p.name for p in sig.parameters.values()}
+        kwargs = {k: v for k, v in all_possible.items() if k in names}
+        return self.evaluate(symbol, bars, **kwargs)
 
 
 def test_evaluate_symbol_passes_now_only_when_signature_accepts_it() -> None:

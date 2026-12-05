@@ -368,7 +368,7 @@ def test_setup_schedule_skips_registration_for_broker(tmp_path, monkeypatch) -> 
         TradingBot, "trader_capabilities", property(lambda self: _caps(orders_via_broker=True))
     )
     monkeypatch.setattr(
-        "src.scheduler.runner.schedule", SimpleNamespace(every=lambda: pytest.fail("不应注册"))
+        "src.scheduler.strategy_dispatcher.schedule", SimpleNamespace(every=lambda: pytest.fail("不应注册"))
     )
 
     bot.setup_schedule()  # 不抛错即通过
@@ -386,7 +386,7 @@ def test_setup_schedule_registers_login_times(tmp_path, monkeypatch) -> None:
     )
     record: list[tuple[str, Any]] = []
     monkeypatch.setattr(
-        "src.scheduler.runner.schedule", SimpleNamespace(every=lambda: _FakeEvery(record))
+        "src.scheduler.strategy_dispatcher.schedule", SimpleNamespace(every=lambda: _FakeEvery(record))
     )
 
     bot.setup_schedule()
