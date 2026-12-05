@@ -88,8 +88,17 @@ class CtpTrader(TraderBase):
         self.gateway.close()
 
     def set_fill_handler(self, handler: Callable[[dict[str, Any]], None] | None) -> None:
-        """全部成交时回调。用来把真实成交写进程序自己的账，并且只写一次。"""
+        """全部成交时回调。用来把真实成交写进程序自己的账，并且只写一次。
+
+        事件化（60.22.24）：EventBus 注入后 gateway 会优先 publish_safe("order_filled")。
+        这个旧 handler 只在 EventBus 没有订阅者时 fallback 生效。
+        """
         self.gateway.fill_handler = handler
+
+    def set_event_bus(self, bus) -> None:
+        """注入 EventBus。gateway 成交回报优先 publish_safe('order_filled', ...)。"""
+        self._event_bus = bus
+        self.gateway.event_bus = bus
 
     def has_working_order(self, symbol: str | None = None) -> bool:
         """这一笔还在柜台里，没有全部成交、拒单或撤单。"""

@@ -50,6 +50,9 @@ class SimTrader(TraderBase):
         }
         self.orders.append(payload)
 
+        # 事件化（60.22.24）：双轨成交通知——EventBus 优先，旧 fill_handler fallback
+        self._notify_fill(payload)
+
         # 追加写入文件，方便你用记事本查看历史
         with self.record_file.open("a", encoding="utf-8") as f:
             f.write(json.dumps(payload, ensure_ascii=False) + "\n")

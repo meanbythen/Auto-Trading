@@ -2,6 +2,10 @@
 交易执行抽象层
 功能：定义「下单请求 / 回报」统一接口，方便在 模拟、GUI点击、CTP 之间切换。
 原理：策略只依赖 TraderBase，不关心底层怎么成交（依赖倒置 / 策略模式）。
+
+事件化（60.22.24）：通道的成交回报 / 持仓变化等通知优先 publish 到 EventBus，
+上层 subscribe("order_filled") 即可收到。同时保留 set_fill_handler 作为 fallback——
+没有 EventBus 的场景（探针工具、单测、外部直接调 trader）照常工作。
 """
 
 from __future__ import annotations
@@ -9,9 +13,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, TYPE_CHECKING
+
+from loguru import logger
 
 from src.trader.order_timeline import new_trace_id
+
+if TYPE_CHECKING:
+    from src.kernel.events import EventBus
 
 
 Side = Literal["buy_open", "sell_open", "close"]
@@ -102,6 +111,25 @@ class OrderResult:
 class TraderBase(ABC):
     """所有交易执行器的基类。"""
 
+    # ── 事件名常量（与 src.kernel.events 对齐） ─────────────
+    FILL_EVENT = "order_filled"
+    ORDER_EVENT = "order_changed"
+    POSITION_EVENT = "position_changed"
+    ACCOUNT_EVENT = "account_changed"
+
+    # ── 事件总线注入 ────────────────────────────────────────
+    # 通道有成交/持仓变化时优先 publish 到 EventBus；没有 EventBus 时 fallback 到 set_fill_handler。
+
+    def set_event_bus(self, bus: EventBus | None) -> None:
+        """注入 EventBus。None 表示清除。"""
+        self._event_bus: EventBus | None = bus
+
+    # ── 构造时就初始化 handler / event_bus slot ────────────
+
+    def __init__(self) -> None:
+        self._fill_handler: Callable[..., Any] | None = None
+        self._event_bus: EventBus | None = None
+
     @property
     def capabilities(self) -> Capabilities:
         """通道能力。默认只能下单：不查柜台、不确认成交、不依赖窗口。"""
@@ -136,8 +164,36 @@ class TraderBase(ABC):
     # ── 回报注册 ────────────────────────────────────────────
 
     def set_fill_handler(self, handler: Callable[..., Any] | None) -> None:
-        """注册成交/回报回调。None 表示取消。默认实现存一个 attr。"""
+        """注册成交/回报回调。None 表示取消。默认实现存一个 attr。
+
+        事件化（60.22.24）：EventBus 注入后，通道会优先 publish_safe("order_filled")。
+        这个旧 handler 只在 EventBus 没有订阅者时 fallback 生效。
+        """
         self._fill_handler: Callable[..., Any] | None = handler
+
+    def _notify_fill(self, report: dict[str, Any]) -> None:
+        """双轨成交通知（60.22.24）。
+
+        EventBus 有订阅者 → publish_safe("order_filled", report, suppress_log=True)
+        否则 fallback 调 self._fill_handler(report)（如果有）
+        两条都没有 → 跳过，不做任何事
+
+        注意：用 getattr 拿 _event_bus / _fill_handler，兼容子类没调 super().__init__() 的情况。
+        """
+        bus = getattr(self, "_event_bus", None)
+        handler = getattr(self, "_fill_handler", None)
+        if bus is not None and bus.has_handlers(self.FILL_EVENT):
+            try:
+                bus.publish_safe(self.FILL_EVENT, report, suppress_log=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "EventBus {} publish 异常: {}", self.FILL_EVENT, exc
+                )
+        elif handler is not None:
+            try:
+                handler(report)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("fill_handler 异常: {}", exc)
 
     # ── 撤单 ────────────────────────────────────────────────
     # 默认实现返回 not supported（gui_trader 默认能力）。CTP 覆盖。

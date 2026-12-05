@@ -290,6 +290,8 @@ class CtpGateway:
         self.account: dict[str, Any] = {}
         self.contracts: list[dict[str, Any]] = []
         self.fill_handler: Callable[[dict[str, Any]], None] | None = None
+        # 事件化（60.22.24）：优先 publish 到 EventBus，没有时 fallback 到 fill_handler。
+        self.event_bus: Any | None = None
         # 只读时间线监听器，和真实成交入账 handler 分开；记录异常不能影响报单。
         self.order_event_handler: Callable[[str, dict[str, Any]], None] | None = None
         self._last_quote_book: tuple[str, ...] | None = None
@@ -1314,22 +1316,39 @@ class CtpGateway:
         # 否则内部持仓会一直比柜台少一截，对账永远不通过。
         # 只记「还没记过的那部分」：回调可能在部分成交时就记过一次。
         report: dict[str, Any] | None = None
-        if leftover > 0 and not order.foreign and self.fill_handler is not None:
+        if leftover > 0 and not order.foreign and (self.fill_handler is not None or self.event_bus is not None):
             report = order.to_dict()
         return report, waiter
 
     def _account_fill(self, report: dict[str, Any] | None) -> None:
-        """在锁外记账。出错只记日志，下一轮回调或对账还会再补。"""
-        if not report or self.fill_handler is None:
+        """在锁外记账。出错只记日志，下一轮回调或对账还会再补。
+
+        事件化（60.22.24）：EventBus 有订阅者时优先 publish_safe，
+        没有时 fallback 调 fill_handler。两条都没有就跳过。
+        """
+        if not report or (self.fill_handler is None and self.event_bus is None):
             return
         ref = str(report.get("order_ref") or "")
-        try:
-            done = self.fill_handler(report)
-        except Exception:  # noqa: BLE001
-            logger.exception("成交记账失败，报单 {}", ref)
-            return
+        done: bool | None = None
+
+        # 双轨：EventBus 优先
+        if self.event_bus is not None and self.event_bus.has_handlers("order_filled"):
+            try:
+                self.event_bus.publish_safe("order_filled", report, suppress_log=True)
+                done = True  # EventBus 不返回 bool，视为成功
+            except Exception:  # noqa: BLE001
+                logger.exception("EventBus order_filled publish 异常，报单 {}", ref)
+                done = None  # 不确定成功与否，不影响 accounted_volume 更新
+        elif self.fill_handler is not None:
+            try:
+                done = self.fill_handler(report)
+            except Exception:  # noqa: BLE001
+                logger.exception("成交记账失败，报单 {}", ref)
+                return  # handler 异常就不更新 accounted_volume，下一轮回调再补
+
         if done is False:
-            return
+            return  # handler 显式返回 False 表示不记账
+
         with self._lock:
             order = self.table.get(ref)
             if order is not None:

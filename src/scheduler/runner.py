@@ -563,6 +563,13 @@ class TradingBot(
         if self.trader_capabilities.orders_via_broker and hasattr(self.trader, "set_fill_handler"):
             self.trader.set_fill_handler(self._on_ctp_fill)
 
+        # 事件化（60.22.24）：给 trader 注入 EventBus，让 CtpGateway 在成交回报时可以
+        # publish_safe("order_filled", report)。Runner 自己的记账走上面的 set_fill_handler
+        # （fill_handler 是 Gateway 的热备：EventBus 没订阅者或 publish 异常时自动 fallback）。
+        # UI / 风控层如果要实时推送自己 subscribe order_filled 即可，不用 runner 转发。
+        if hasattr(self.trader, "set_event_bus"):
+            self.trader.set_event_bus(self.events)
+
     def _position_for(self, symbol: str) -> Any | None:
         """按品种找程序记账持仓，大小写不敏感。"""
         positions = getattr(self.strategy, "positions", {}) or {}
