@@ -462,7 +462,7 @@ class _TurnoverPie(QWidget):
         dist = (dx * dx + dy * dy) ** 0.5
         if dist < hole_r or dist > radius:
             return None
-        angle = -QPointF(dx, dy).toQPointF().angle()  # 0°=右，逆时针为正
+        angle = -QPointF(dx, dy).angle()  # 0°=右，逆时针为正
         # Qt pie 从 90°（上方）顺时针开始；我们存的 span 是顺时针负角度
         start = 90.0
         for idx, (_name, _amount, share) in enumerate(self._items):

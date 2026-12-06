@@ -4,6 +4,18 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 60.34.3 — 2026-12-06
+
+**[紧急修复] 账户统计饼图鼠标悬停 AttributeError**
+
+`src/qt_ui/widgets/account_stats.py` 第 465 行：`QPointF(dx, dy).toQPointF().angle()` 链式调用是多余的——`QPointF(dx, dy)` 本身就是 `QPointF`，PySide6 里 `QPointF` 没有 `.toQPointF()` 方法（只有 `.toPoint()` 转整数 `QPoint`）。鼠标在饼图上移动时 `mouseMoveEvent` 高频触发，每条都抛异常，日志被刷爆。去掉冗余的 `.toQPointF()` 即可。
+
+### 改动
+
+| 文件 | 改动 |
+|------|------|
+| `src/qt_ui/widgets/account_stats.py:465` | `.toQPointF()` 去掉，直接 `.angle()` |
+
 ## 60.34.2 — 2026-12-06
 
 **PBO (CSCV) + DSR (Deflated Sharpe Ratio) 接入优化链路作为硬门**
