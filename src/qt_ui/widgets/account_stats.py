@@ -415,19 +415,67 @@ def _value_range(values: list[float], *, include_zero: bool) -> tuple[float, flo
 
 
 class _TurnoverPie(QWidget):
-    """品种结构：按成交额占比画环形图，右侧列品种和占比。"""
+    """品种结构：环形图，右侧列品种和占比；鼠标悬停显示精确浮窗。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setMinimumHeight(220)
+        self.setMouseTracking(True)
         self._items: list[tuple[str, float, float]] = []
+        self._hover_index: int | None = None
+        self._hover_point: QPointF | None = None
 
     def set_data(self, items: list[tuple[str, float]]) -> None:
         total = sum(max(amount, 0.0) for _name, amount in items)
         self._items = [
             (name, amount, amount / total) for name, amount in items if total > 0
         ]
+        self._hover_index = None
         self.update()
+
+    def mouseMoveEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        pos = event.position()
+        self._hover_point = pos
+        idx = self._hit_test(float(pos.x()), float(pos.y()))
+        if idx != self._hover_index:
+            self._hover_index = idx
+            self.update()
+
+    def leaveEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        self._hover_index = None
+        self._hover_point = None
+        self.update()
+        super().leaveEvent(event)
+
+    def _hit_test(self, px: float, py: float) -> int | None:
+        """返回命中的扇形下标；没命中返回 None。"""
+        if not self._items:
+            return None
+        size = min(max(self.height() - 24, 80), max(int(self.width() * 0.46), 80), 190)
+        rect = QRectF(10, (self.height() - size) / 2, size, size)
+        cx = rect.center().x()
+        cy = rect.center().y()
+        radius = size / 2
+        hole_r = radius * 0.31
+        dx = px - cx
+        dy = py - cy
+        dist = (dx * dx + dy * dy) ** 0.5
+        if dist < hole_r or dist > radius:
+            return None
+        angle = -QPointF(dx, dy).toQPointF().angle()  # 0°=右，逆时针为正
+        # Qt pie 从 90°（上方）顺时针开始；我们存的 span 是顺时针负角度
+        start = 90.0
+        for idx, (_name, _amount, share) in enumerate(self._items):
+            span = share * 360.0
+            end = start + span
+            if start <= end:
+                if start <= angle <= end:
+                    return idx
+            else:  # 跨过 360/0
+                if angle >= start or angle <= end:
+                    return idx
+            start = end % 360.0
+        return None
 
     def paintEvent(self, _event: Any) -> None:  # noqa: N802 - Qt 命名
         painter = QPainter(self)
@@ -447,11 +495,18 @@ class _TurnoverPie(QWidget):
         for index, (_name, _amount, share) in enumerate(self._items):
             span = int(round(-share * 360 * 16))
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(PIE_COLORS[index % len(PIE_COLORS)]))
+            color = QColor(PIE_COLORS[index % len(PIE_COLORS)])
+            if self._hover_index == index:
+                # 悬停高亮：同色加亮描边
+                painter.setBrush(color.lighter(115))
+                painter.setPen(QPen(color, 2))
+            else:
+                painter.setBrush(color)
             painter.drawPie(rect, start, span)
             start += span
         hole = rect.adjusted(size * 0.31, size * 0.31, -size * 0.31, -size * 0.31)
         painter.setBrush(QColor(tokens.SURFACE_1))
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.drawEllipse(hole)
 
         legend_x = int(rect.right()) + 22
@@ -462,7 +517,7 @@ class _TurnoverPie(QWidget):
         painter.drawText(
             QRectF(legend_x + legend_w - 80, 18, 80, 16),
             int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-            "成交额占比",
+            "占比",
         )
         painter.setFont(QFont("Microsoft YaHei UI", 9))
         row_y = 52
@@ -479,21 +534,83 @@ class _TurnoverPie(QWidget):
                 f"{share * 100:.2f}%",
             )
             row_y += 22
+
+        self._draw_pie_hover(painter)
         painter.end()
+
+    def _draw_pie_hover(self, painter: QPainter) -> None:
+        if self._hover_index is None or self._hover_point is None:
+            return
+        if self._hover_index < 0 or self._hover_index >= len(self._items):
+            return
+        name, amount, share = self._items[self._hover_index]
+        painter.setFont(QFont("Microsoft YaHei UI", 9))
+        metrics = painter.fontMetrics()
+        title = name
+        value_text = f"{amount:,.2f}  ({share * 100:.2f}%)"
+        w = max(
+            metrics.horizontalAdvance(title),
+            metrics.horizontalAdvance(value_text),
+        ) + 28
+        box_w = float(max(w, 156))
+        box_h = 42.0
+        px = float(self._hover_point.x()) + 14
+        py = float(self._hover_point.y()) - box_h - 6
+        if px + box_w > self.width() - 6:
+            px = float(self._hover_point.x()) - box_w - 14
+        px = max(6.0, px)
+        py = min(max(py, 6.0), max(self.height() - box_h - 6.0, 6.0))
+        painter.setPen(QPen(QColor(tokens.BORDER), 1))
+        painter.setBrush(QColor(tokens.SURFACE_2))
+        painter.drawRoundedRect(QRectF(px, py, box_w, box_h), 5, 5)
+        painter.setPen(QColor(tokens.TEXT))
+        painter.drawText(int(px + 10), int(py + 18), title)
+        painter.setPen(QColor(tokens.TEXT_SECONDARY))
+        painter.drawText(int(px + 10), int(py + 35), value_text)
 
 
 class _SymbolChart(QWidget):
-    """品种盈亏与胜率：柱子是盈亏，点是胜率。"""
+    """品种盈亏与胜率：柱子是盈亏，点是胜率；鼠标悬停显示精确浮窗。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setMinimumHeight(220)
+        self.setMouseTracking(True)
         self._rows: list[tuple[str, float, float | None]] = []
+        self._hover_index: int | None = None
+        self._hover_point: QPointF | None = None
 
     def set_data(self, rows: list[tuple[str, float, float | None]]) -> None:
         self._rows = list(rows)
         self.setMinimumWidth(max(360, len(rows) * 76))
+        self._hover_index = None
         self.update()
+
+    def mouseMoveEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        pos = event.position()
+        self._hover_point = pos
+        idx = self._hit_test(float(pos.x()))
+        if idx != self._hover_index:
+            self._hover_index = idx
+            self.update()
+
+    def leaveEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        self._hover_index = None
+        self._hover_point = None
+        self.update()
+        super().leaveEvent(event)
+
+    def _hit_test(self, px: float) -> int | None:
+        if not self._rows:
+            return None
+        left_pad, right_pad = 58, 58
+        plot_w = max(self.width() - left_pad - right_pad, 10)
+        gap = plot_w / max(len(self._rows), 1)
+        if gap <= 0:
+            return None
+        index = int((px - left_pad) / gap)
+        index = min(max(index, 0), len(self._rows) - 1)
+        return index
 
     def paintEvent(self, _event: Any) -> None:  # noqa: N802 - Qt 命名
         painter = QPainter(self)
@@ -542,13 +659,20 @@ class _SymbolChart(QWidget):
             x = left_pad + gap * index + (gap - bar_w) / 2
             y = y_of(pnl)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(tokens.PNL_PROFIT if pnl >= 0 else tokens.PNL_LOSS))
+            color = tokens.PNL_PROFIT if pnl >= 0 else tokens.PNL_LOSS
+            if self._hover_index == index:
+                # 悬停高亮：描边 + 加亮
+                painter.setBrush(QColor(color).lighter(115))
+                painter.setPen(QPen(QColor(color), 2))
+            else:
+                painter.setBrush(QColor(color))
             if pnl >= 0:
                 painter.drawRect(QRectF(x, y, bar_w, max(zero_y - y, 1)))
             else:
                 painter.drawRect(QRectF(x, zero_y, bar_w, max(y - zero_y, 1)))
             if rate is not None:
                 dot_y = top + plot_h * (1 - max(0.0, min(rate, 1.0)))
+                painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor(tokens.WARN))
                 painter.drawEllipse(QPointF(x + bar_w / 2, dot_y), 3.5, 3.5)
             painter.setPen(QColor(tokens.TEXT_SECONDARY))
@@ -557,7 +681,62 @@ class _SymbolChart(QWidget):
                 int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter),
                 symbol,
             )
+
+        self._draw_symbol_hover(painter, gap, left_pad, right_pad, top, plot_h)
         painter.end()
+
+    def _draw_symbol_hover(
+        self,
+        painter: QPainter,
+        gap: float,
+        left_pad: int,
+        right_pad: int,
+        top: int,
+        plot_h: int,
+    ) -> None:
+        if self._hover_index is None or self._hover_point is None:
+            return
+        idx = self._hover_index
+        if idx < 0 or idx >= len(self._rows):
+            return
+        symbol, pnl, rate = self._rows[idx]
+        px = float(self._hover_point.x())
+        line_x = left_pad + gap * idx + gap / 2
+        painter.setPen(QPen(QColor("#D7DEEA"), 1))
+        painter.drawLine(QPointF(line_x, top), QPointF(line_x, top + plot_h))
+
+        painter.setFont(QFont("Microsoft YaHei UI", 9))
+        metrics = painter.fontMetrics()
+        lines = [(symbol, None), ("盈亏", "#4C8DFF", f"{pnl:+,.2f}")]
+        if rate is not None:
+            lines.append(("胜率", tokens.WARN, f"{rate * 100:.2f}%"))
+        # 算宽
+        body_w = 0
+        for _label, _c, text in lines[1:]:
+            body_w = max(body_w, metrics.horizontalAdvance("盈亏") + metrics.horizontalAdvance(text) + 28)
+        body_w = max(body_w, metrics.horizontalAdvance(symbol) + 24)
+        box_w = float(max(body_w, 128))
+        box_h = float(28 + 18 * len(lines[1:]))
+        box_x = px + 14
+        if box_x + box_w > self.width() - 6:
+            box_x = px - box_w - 14
+        box_x = max(6.0, box_x)
+        box_y = min(max(float(self._hover_point.y()) - box_h / 2, 6.0), max(self.height() - box_h - 6.0, 6.0))
+        painter.setPen(QPen(QColor(tokens.BORDER), 1))
+        painter.setBrush(QColor(tokens.SURFACE_2))
+        painter.drawRoundedRect(QRectF(box_x, box_y, box_w, box_h), 5, 5)
+        painter.setPen(QColor(tokens.TEXT))
+        painter.drawText(int(box_x + 10), int(box_y + 18), symbol)
+        for i, (label, color, text) in enumerate(lines[1:]):
+            row_y = box_y + 38 + i * 18
+            painter.setPen(QColor(tokens.TEXT_SECONDARY))
+            painter.drawText(int(box_x + 10), int(row_y), label)
+            painter.setPen(QColor(color))
+            painter.drawText(
+                QRectF(box_x + 10, row_y - 13, box_w - 20, 16),
+                int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                text,
+            )
 
 
 class AccountStatsPanel(QWidget):
@@ -574,6 +753,7 @@ class AccountStatsPanel(QWidget):
         self._return_mode = "累计收益率"
         self._pnl_mode = "当日盈亏"
         self._cal_mode = "金额"
+        self._structure_tab = "按成交额"  # 按成交额 / 按盈利占比 / 按亏损占比
         self._report: SignalReport | None = None
         self._cal_month = futures_trading_day().replace(day=1)
         self._detail_values: dict[str, QLabel] = {}
@@ -857,10 +1037,25 @@ class AccountStatsPanel(QWidget):
     def _build_structure_row(self) -> QHBoxLayout:
         row = QHBoxLayout()
         row.setSpacing(12)
-        pie_card = Card("品种结构", "按成交额占比")
+        pie_card = Card("品种结构", "环形图展示各品种贡献占比")
+        pie_tabs = QHBoxLayout()
+        pie_tabs.setSpacing(6)
+        pie_tabs.addStretch(1)
+        self._pie_tabs: dict[str, QPushButton] = {}
+        for name in ("按成交额", "按盈利占比", "按亏损占比"):
+            button = QPushButton(name)
+            button.setMinimumWidth(96)
+            button.clicked.connect(
+                lambda _checked=False, key=name: self._on_structure_tab(key)
+            )
+            self._pie_tabs[name] = button
+            pie_tabs.addWidget(button)
+        pie_tabs.addStretch(1)
+        pie_card.body().addLayout(pie_tabs)
         self.pie = _TurnoverPie()
         pie_card.body().addWidget(self.pie, 1)
         row.addWidget(pie_card, 1)
+        self._style_choices(self._pie_tabs, self._structure_tab)
 
         chart_card = Card("品种盈亏与胜率", "柱是盈亏（左轴），点是胜率（右轴）")
         legend = QHBoxLayout()
@@ -1183,15 +1378,45 @@ class AccountStatsPanel(QWidget):
         self.chart.set_bars("当日盈亏", points, False, "这段时间还没有平仓盈亏")
 
     def _fill_structure(self, report: SignalReport) -> None:
-        turnover = sorted(
-            report.turnover.items(), key=lambda item: item[1], reverse=True
-        )
-        self.pie.set_data(turnover)
+        self.pie.set_data(self._pie_data(report))
         rows = [
             (item.symbol, item.stat.net_pnl, item.stat.win_rate)
             for item in report.symbols
         ]
         self.symbol_chart.set_data(rows)
+
+    def _pie_data(self, report: SignalReport) -> list[tuple[str, float]]:
+        """按当前 tab 生成饼图数据。"""
+        tab = self._structure_tab
+        if tab == "按成交额":
+            return sorted(
+                report.turnover.items(), key=lambda item: item[1], reverse=True
+            )
+        # 按盈利占比：只放 net_pnl > 0 的品种，数值是 net_pnl
+        if tab == "按盈利占比":
+            items = [
+                (item.symbol, item.stat.net_pnl)
+                for item in report.symbols
+                if item.stat.net_pnl > 0
+            ]
+            return sorted(items, key=lambda item: item[1], reverse=True)
+        # 按亏损占比：只放 net_pnl < 0 的品种，数值取绝对值
+        if tab == "按亏损占比":
+            items = [
+                (item.symbol, abs(item.stat.net_pnl))
+                for item in report.symbols
+                if item.stat.net_pnl < 0
+            ]
+            return sorted(items, key=lambda item: item[1], reverse=True)
+        return []
+
+    def _on_structure_tab(self, name: str) -> None:
+        self._structure_tab = name
+        self._style_choices(self._pie_tabs, name)
+        if self._report is not None:
+            self.pie.set_data(self._pie_data(self._report))
+        else:
+            self.pie.set_data([])
 
     def _fill_symbols(self, report: SignalReport) -> None:
         rows = report.symbols

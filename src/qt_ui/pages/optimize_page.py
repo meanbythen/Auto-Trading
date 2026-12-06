@@ -6,12 +6,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 import threading
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from loguru import logger
@@ -32,6 +34,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -48,7 +51,7 @@ from src.qt_ui.pages.backtest_page import (
     symbols_from_cfg as _symbols_from_cfg,
 )
 from src.qt_ui.widgets.card import Card, FormGrid
-from src.qt_ui.widgets.dialogs import confirm, error, info, warn
+from src.qt_ui.widgets.dialogs import confirm, error, info, warn, wrap_slot
 
 RANGE_PRESETS = ("全部可用", "最近3天", "最近7天", "最近14天", "自定义")
 RECENT_DAYS = {"最近3天": 3, "最近7天": 7, "最近14天": 14}
@@ -136,8 +139,7 @@ class OptimizePanel(QWidget):
         left.setWidgetResizable(True)
         left.setFrameShape(QFrame.Shape.NoFrame)
         left.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        left.setMinimumWidth(470)
-        left.setMaximumWidth(640)
+        left.setMinimumWidth(420)
         content = QWidget()
         box = QVBoxLayout(content)
         box.setContentsMargins(0, 0, 8, 0)
@@ -149,7 +151,6 @@ class OptimizePanel(QWidget):
         box.addWidget(self._build_history_card())
         box.addStretch(1)
         left.setWidget(content)
-        root.addWidget(left, 2)
 
         result_card = Card("策略优化结果", "报告保存在 data/optimize_last.json")
         self.progress_label = QLabel("尚未开始")
@@ -176,7 +177,16 @@ class OptimizePanel(QWidget):
         surface_note.setWordWrap(True)
         surface_row.addWidget(surface_note, 1)
         result_card.body().addLayout(surface_row)
-        root.addWidget(result_card, 3)
+
+        # 用 QSplitter 组合左右分栏（用户可拖动中间分隔线）
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(left)
+        splitter.addWidget(result_card)
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 3)
+        splitter.setSizes([500, 750])
+        root.addWidget(splitter, 1)
 
         self.output.setPlainText(
             "点左侧「开始策略优化」。第一次选旋钮：开关关掉即可。\n"
@@ -248,6 +258,28 @@ class OptimizePanel(QWidget):
         self.depth.setCurrentText("标准")
         form.add("搜索深度", self.depth)
 
+        self.algorithm = QComboBox()
+        self.algorithm.addItem("穷举", "穷举")
+        self.algorithm.addItem("遗传", "遗传")
+        self.algorithm.setCurrentText("穷举")
+        self.algorithm.currentIndexChanged.connect(self._on_algorithm_changed)
+        form.add("搜索算法", self.algorithm, "穷举=遍历；遗传=DEAP GA，大空间快3000x，自动回退穷举")
+
+        self.ga_pop = QSpinBox()
+        self.ga_pop.setRange(20, 500)
+        self.ga_pop.setValue(100)
+        self.ga_pop.setSingleStep(10)
+        form.add("GA种群大小", self.ga_pop, "每代个体数。默认100；大空间可拉到200-300")
+
+        self.ga_ngen = QSpinBox()
+        self.ga_ngen.setRange(5, 100)
+        self.ga_ngen.setValue(30)
+        self.ga_ngen.setSingleStep(5)
+        form.add("GA进化代数", self.ga_ngen, "迭代代数。默认30；复杂空间可到50-80")
+
+        self._ga_param_boxes = (self.ga_pop, self.ga_ngen)
+        self._on_algorithm_changed(self.algorithm.currentIndex())
+
         self.open_table_btn = QPushButton("打开优化参数表")
         self.open_table_btn.setObjectName("Ghost")
         self.open_table_btn.clicked.connect(self._open_optimizer_file)
@@ -259,7 +291,7 @@ class OptimizePanel(QWidget):
         self.trials = QSpinBox()
         # 旧版只要求至少 5 组，不设上限；这里也放宽到实际跑不动的量级。
         self.trials.setRange(5, 100_000)
-        self.trials.setValue(80)
+        self.trials.setValue(1600)
         form.add("最多试几组", self.trials, "理论组合超过这个数就随机抽；没超过就全跑")
 
         self.holdout = QDoubleSpinBox()
@@ -289,6 +321,23 @@ class OptimizePanel(QWidget):
         form.add("冻结天数", self.freeze_days, "默认180天。这段只验收一次，搜索碰不到；看过就不能再当验收")
 
         card.body().addWidget(form)
+        # 持久化按钮行：保存/加载页面配置（和历史回测、交叉测试页一致）
+        btn_row = QHBoxLayout()
+        self.save_state_btn = QPushButton("保存当前页配置")
+        self.save_state_btn.setObjectName("Ghost")
+        self.save_state_btn.setToolTip(
+            "把当前优化参数（品种/引擎/周期/日期/搜索深度/最多试几组/检验方式/开仓限制等）"
+            "存到 data/optimize_page_state.json；下次打开页面自动恢复"
+        )
+        self.save_state_btn.clicked.connect(self._save_page_state)
+        btn_row.addWidget(self.save_state_btn)
+        self.load_state_btn = QPushButton("加载已保存")
+        self.load_state_btn.setObjectName("Ghost")
+        self.load_state_btn.setToolTip("恢复上次保存的优化页配置")
+        self.load_state_btn.clicked.connect(lambda: self._load_page_state(show_message=True))
+        btn_row.addWidget(self.load_state_btn)
+        btn_row.addStretch(1)
+        card.body().addLayout(btn_row)
         card.body().addWidget(
             self._note(
                 "一次切断：按比例切一刀。滚动前进：把检验段拆成多段，走一步再验一步。"
@@ -299,6 +348,12 @@ class OptimizePanel(QWidget):
             )
         )
         return card
+
+    def _on_algorithm_changed(self, _index: int) -> None:
+        """穷举时禁用 GA 参数框，遗传时启用。"""
+        is_ga = self.algorithm.currentText() == "遗传"
+        for box in self._ga_param_boxes:
+            box.setEnabled(is_ga)
 
     def _build_limits_card(self) -> Card:
         card = Card(
@@ -497,6 +552,8 @@ class OptimizePanel(QWidget):
         if not self._loaded:
             self._load_from_cfg()
             self._loaded = True
+        # 如果用户保存过页面配置，用它覆盖默认值；否则保持从配置文件抄一份。
+        self._load_page_state(show_message=False)
         prefill = getattr(self.context, "research_prefill", None)
         if prefill:
             self.context.research_prefill = {}
@@ -629,6 +686,7 @@ class OptimizePanel(QWidget):
         )
 
     # ---------- 主流程 ----------
+    @wrap_slot
     def run(self) -> None:
         if self._running:
             return
@@ -748,6 +806,10 @@ class OptimizePanel(QWidget):
                 )
                 from src.backtest.robustness import analyze_experiment, format_robustness_lines
 
+                algorithm = self.algorithm.currentText().strip() or "穷举"
+                ga_pop_size = int(self.ga_pop.value())
+                ga_ngen = int(self.ga_ngen.value())
+
                 result = optimize_strategy(
                     cfg,
                     symbol=symbol,
@@ -761,6 +823,9 @@ class OptimizePanel(QWidget):
                     walk_steps=walk_steps,
                     cross_symbols=cross_symbols,
                     progress=_progress,
+                    algorithm=algorithm,
+                    ga_pop_size=ga_pop_size,
+                    ga_ngen=ga_ngen,
                 )
                 path = self.context.root_dir / "data" / "optimize_last.json"
                 save_optimization_report(result, path)
@@ -1108,6 +1173,7 @@ class OptimizePanel(QWidget):
             self.write_btn.style().polish(self.write_btn)
 
     # ---------- 写入配置 ----------
+    @wrap_slot
     def _on_apply_opt_params(self) -> None:
         """按「写入第几组」写入：第 1 组直接写；其它组先重新复核检验，过了再写。"""
         if self.context.running:
@@ -1843,6 +1909,161 @@ class OptimizePanel(QWidget):
         green = int(88 + (160 - 88) * ratio)
         blue = int(80 + (96 - 80) * ratio)
         return f"#{red:02x}{green:02x}{blue:02x}"
+
+    # ---------- 页面配置持久化 ----------
+    def _page_state_path(self) -> Path:
+        return self.context.root_dir / "data" / "optimize_page_state.json"
+
+    def _collect_page_state(self) -> dict[str, Any]:
+        def qd(d):
+            return (d.year(), d.month(), d.day())
+        sizing_data = self.sizing.currentData()
+        return {
+            "version": 1,
+            "saved_at": datetime.now().isoformat(timespec="seconds"),
+            "symbol": self.symbol.currentText().strip(),
+            "engine": self.engine.currentData(),
+            "timeframe": self.timeframe.currentText(),
+            "trail": self.trail.currentText(),
+            "source": self.source.currentText(),
+            "range": self.range.currentText(),
+            "start": qd(self.start.date()),
+            "end": qd(self.end.date()),
+            "include_night": self.include_night.isChecked(),
+            "depth": self.depth.currentText(),
+            "algorithm": self.algorithm.currentText(),
+            "ga_pop": int(self.ga_pop.value()),
+            "ga_ngen": int(self.ga_ngen.value()),
+            "trials": int(self.trials.value()),
+            "holdout": float(self.holdout.value()),
+            "mode": self.mode.currentText(),
+            "walk_steps": int(self.walk_steps.value()),
+            "freeze": self.freeze.isChecked(),
+            "freeze_days": int(self.freeze_days.value()),
+            "limits_on": self.limits_on.isChecked(),
+            "sizing": sizing_data if sizing_data is not None else "",
+            "capital": float(self.capital.value()),
+            "risk_pct": float(self.risk_pct.value()),
+            "margin_usage": float(self.margin_usage.value()),
+            "volume_ro": int(self.volume_ro.value()),
+            "min_volume": int(self.min_volume.value()),
+            "max_loss": float(self.max_loss.value()),
+            "interval": int(self.interval.value()),
+            "max_orders": int(self.max_orders.value()),
+            "flatten": self.flatten.isChecked(),
+            "chain": self.chain.isChecked(),
+            "fill_next_open": self.fill_next_open.isChecked(),
+            "mirror": self.mirror.isChecked(),
+            "slippage": float(self.slippage.value()),
+        }
+
+    def _apply_page_state(self, state: dict[str, Any]) -> None:
+        def gd(tup):
+            return QDate(tup[0], tup[1], tup[2])
+        s = state
+        try:
+            if s.get("symbol"):
+                self.symbol.setCurrentText(str(s["symbol"]))
+            if s.get("engine"):
+                idx = self.engine.findData(str(s["engine"]))
+                if idx >= 0:
+                    self.engine.setCurrentIndex(idx)
+            if s.get("timeframe"):
+                self.timeframe.setCurrentText(str(s["timeframe"]))
+            if s.get("trail"):
+                self.trail.setCurrentText(str(s["trail"]))
+            if s.get("source"):
+                self.source.setCurrentText(str(s["source"]))
+            if s.get("range"):
+                self.range.setCurrentText(str(s["range"]))
+            if isinstance(s.get("start"), (list, tuple)) and len(s["start"]) == 3:
+                self.start.setDate(gd(s["start"]))
+            if isinstance(s.get("end"), (list, tuple)) and len(s["end"]) == 3:
+                self.end.setDate(gd(s["end"]))
+            for key, widget in [
+                ("include_night", self.include_night),
+                ("freeze", self.freeze),
+                ("limits_on", self.limits_on),
+                ("flatten", self.flatten),
+                ("chain", self.chain),
+                ("fill_next_open", self.fill_next_open),
+                ("mirror", self.mirror),
+            ]:
+                if key in s:
+                    widget.setChecked(bool(s[key]))
+            if s.get("depth"):
+                self.depth.setCurrentText(str(s["depth"]))
+            if s.get("algorithm"):
+                self.algorithm.setCurrentText(str(s["algorithm"]))
+            if "ga_pop" in s:
+                self.ga_pop.setValue(int(s["ga_pop"]))
+            if "ga_ngen" in s:
+                self.ga_ngen.setValue(int(s["ga_ngen"]))
+            if "trials" in s:
+                self.trials.setValue(int(s["trials"]))
+            if "holdout" in s:
+                self.holdout.setValue(float(s["holdout"]))
+            if s.get("mode"):
+                self.mode.setCurrentText(str(s["mode"]))
+            if "walk_steps" in s:
+                self.walk_steps.setValue(int(s["walk_steps"]))
+            if "freeze_days" in s:
+                self.freeze_days.setValue(int(s["freeze_days"]))
+            if s.get("sizing"):
+                idx = self.sizing.findData(str(s["sizing"]))
+                if idx >= 0:
+                    self.sizing.setCurrentIndex(idx)
+            if "capital" in s:
+                self.capital.setValue(float(s["capital"]))
+            for key, widget in [
+                ("risk_pct", self.risk_pct),
+                ("margin_usage", self.margin_usage),
+                ("max_loss", self.max_loss),
+                ("slippage", self.slippage),
+            ]:
+                if key in s:
+                    widget.setValue(float(s[key]))
+            for key, widget in [
+                ("volume_ro", self.volume_ro),
+                ("min_volume", self.min_volume),
+                ("interval", self.interval),
+                ("max_orders", self.max_orders),
+            ]:
+                if key in s:
+                    widget.setValue(int(s[key]))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("恢复优化页配置失败（跳过不匹配的字段）: {}", exc)
+
+    def _save_page_state(self) -> None:
+        path = self._page_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            state = self._collect_page_state()
+            path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            self.status.setText(f"✓ 已保存到 {path.name}（{state.get('saved_at', '')}）")
+        except Exception as exc:  # noqa: BLE001
+            logger.error("保存优化页配置失败: {}", exc)
+            from src.qt_ui.helpers import error
+
+            error(self, "保存失败", f"写 {path} 出错：{exc}")
+
+    def _load_page_state(self, show_message: bool = True) -> None:
+        path = self._page_state_path()
+        if not path.exists():
+            if show_message:
+                from src.qt_ui.helpers import info
+
+                info(self, "没有已保存的配置", "先填好参数，点「保存当前页配置」存一份。")
+            return
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            self._apply_page_state(state)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("加载优化页配置失败: {}", exc)
+            if show_message:
+                from src.qt_ui.helpers import error
+
+                error(self, "加载失败", f"读 {path} 出错：{exc}")
 
 
 __all__ = ["OptimizePanel"]

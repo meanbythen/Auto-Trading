@@ -44,6 +44,8 @@ class BacktestResult:
     evaluation: EvaluationReport | None = None
     # 有信号但没开成的记录。为空表示这段行情里每个开仓信号都成交了。
     rejected: list[RejectedSignal] = field(default_factory=list)
+    # 被策略过滤器拦住的开仓信号快照（供事后"过滤器贡献度"分析）。
+    filter_blocks: list[dict[str, Any]] = field(default_factory=list)
     # 同一根 OHLC 内止损与离场先后不明时，保守成交及其相对乐观口径的影响。
     ambiguities: list[dict[str, Any]] = field(default_factory=list)
     # 多参数联合扰动结果。没跑或参数不足两个时为空。
@@ -66,6 +68,7 @@ class BacktestResult:
             "performance": self.performance.to_dict(),
             "trades": [t.to_dict() for t in self.trades],
             "rejected": [r.to_dict() for r in self.rejected],
+            "filter_blocks": self.filter_blocks,
             "ambiguities": self.ambiguities,
             "equity_last": self.equity[-1] if self.equity else None,
             # 完整权益曲线随归档保存，复盘页和审计视图不用重跑回测。

@@ -32,10 +32,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from PySide6.QtCore import QTimer
+
 from src.qt_ui.context import AppContext
 from src.qt_ui.models.config_model import STOP_MODE_LABELS, apply_combo, read_combo, text_to_clocks
 from src.qt_ui.widgets.card import Card, FormGrid
-from src.qt_ui.widgets.dialogs import confirm, error, info, warn
+from src.qt_ui.widgets.dialogs import confirm, error, info, warn, wrap_slot
 from src.utils.log_center import CHANNEL_SYSTEM
 from src.strategy.generic_stop import GENERIC_STOP_LABELS
 from src.strategy.session_scope import SCOPE_LABELS
@@ -130,7 +132,7 @@ class ConfigPage(QWidget):
         root.setContentsMargins(22, 14, 22, 14)
         root.setSpacing(10)
 
-        self.status = QLabel("修改后点「保存配置」写回 config.yaml；切到其他页会自动保存")
+        self.status = QLabel("修改后点「保存当前页配置」写回 config.yaml；切到其他页会自动保存")
         self.status.setObjectName("CardNote")
         root.addWidget(self.status)
 
@@ -168,7 +170,7 @@ class ConfigPage(QWidget):
         reload_btn.setObjectName("Ghost")
         reload_btn.clicked.connect(self.reload)
         controls.addWidget(reload_btn)
-        save_btn = QPushButton("保存配置")
+        save_btn = QPushButton("保存当前页配置")
         save_btn.setObjectName("Primary")
         save_btn.clicked.connect(lambda: self.save())
         controls.addWidget(save_btn)
@@ -191,6 +193,7 @@ class ConfigPage(QWidget):
         layout.addWidget(self._build_shared_card())
         layout.addWidget(self._build_entry_card())
         layout.addWidget(self._build_stop_card())
+        layout.addWidget(self._build_alert_card())
         layout.addStretch(1)
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
@@ -433,6 +436,224 @@ class ConfigPage(QWidget):
             "单位 ATR，默认 1.0；越小越早保本，也越容易被正常回踩扫掉",
         )
 
+    def _build_alert_card(self) -> Card:
+        """通知通道卡片：external 开关 + 单通道编辑 + min_level + 限流 + 测试发送 + stats。"""
+
+        card = Card(
+            "通知通道",
+            "熔断、断线、对账差异等事件推到手机；支持多通道同时发。"
+            "通道凭据只存本地 config/config.yaml，日志不打印。",
+        )
+        form = FormGrid()
+
+        # external 下拉
+        self._combo_widgets["alert_external"] = external = QComboBox()
+        external.addItem("关闭", "off")
+        external.addItem("单通道（webhook 兼容）", "webhook")
+        external.addItem("多通道", "channels")
+        form.add("外发开关", external, "关闭后任何告警都不外发；重启进程生效")
+        external.currentIndexChanged.connect(lambda *_: self.mark_dirty())
+
+        # kind 下拉
+        self._combo_widgets["alert_kind"] = kind_combo = QComboBox()
+        kind_labels = {
+            "feishu": "飞书机器人",
+            "dingtalk": "钉钉机器人",
+            "serverchan": "Server酱（微信）",
+            "pushplus": "PushPlus（微信）",
+            "email": "邮件 SMTP",
+        }
+        for k, label in kind_labels.items():
+            kind_combo.addItem(label, k)
+        form.add("通道类型", kind_combo)
+
+        # 凭据面板：按 kind 动态显示不同字段
+        creds_container = QWidget()
+        creds_layout = QVBoxLayout(creds_container)
+        creds_layout.setContentsMargins(0, 0, 0, 0)
+        creds_layout.setSpacing(6)
+
+        # 飞书 url（独立）
+        self.alert_feishu_url = QLineEdit()
+        self.alert_feishu_url.setPlaceholderText("https://open.feishu.cn/open-apis/bot/v2/hook/xxx")
+        self.alert_feishu_url.textEdited.connect(lambda *_: self.mark_dirty())
+
+        # 钉钉 url（独立）
+        self.alert_dingtalk_url = QLineEdit()
+        self.alert_dingtalk_url.setPlaceholderText("https://oapi.dingtalk.com/robot/send?access_token=xxx")
+        self.alert_dingtalk_url.textEdited.connect(lambda *_: self.mark_dirty())
+
+        # Server酱：key
+        self.alert_serverchan_key = QLineEdit()
+        self.alert_serverchan_key.setPlaceholderText("SCT123456Tabcdefghijk")
+        self.alert_serverchan_key.textEdited.connect(lambda *_: self.mark_dirty())
+
+        # PushPlus：token
+        self.alert_pushplus_token = QLineEdit()
+        self.alert_pushplus_token.setPlaceholderText("abcdefghijklmnop")
+        self.alert_pushplus_token.textEdited.connect(lambda *_: self.mark_dirty())
+
+        # 邮件：host + port + user + pass + from + to + tls
+        self.alert_smtp_host = QLineEdit()
+        self.alert_smtp_host.setPlaceholderText("smtp.qq.com")
+        self.alert_smtp_host.textEdited.connect(lambda *_: self.mark_dirty())
+
+        self.alert_smtp_port = QSpinBox()
+        self.alert_smtp_port.setRange(1, 65535)
+        self.alert_smtp_port.setValue(465)
+        self.alert_smtp_port.setSuffix(" 端口")
+        self.alert_smtp_port.valueChanged.connect(lambda *_: self.mark_dirty())
+
+        self.alert_smtp_user = QLineEdit()
+        self.alert_smtp_user.setPlaceholderText("xxx@qq.com")
+        self.alert_smtp_user.textEdited.connect(lambda *_: self.mark_dirty())
+
+        self.alert_smtp_pass = QLineEdit()
+        self.alert_smtp_pass.setEchoMode(QLineEdit.Password)
+        self.alert_smtp_pass.setPlaceholderText("SMTP 授权码")
+        self.alert_smtp_pass.textEdited.connect(lambda *_: self.mark_dirty())
+
+        self.alert_smtp_from = QLineEdit()
+        self.alert_smtp_from.setPlaceholderText("xxx@qq.com（可选，默认同 user）")
+        self.alert_smtp_from.textEdited.connect(lambda *_: self.mark_dirty())
+
+        self.alert_smtp_to = QLineEdit()
+        self.alert_smtp_to.setPlaceholderText("b@163.com, c@gmail.com")
+        self.alert_smtp_to.textEdited.connect(lambda *_: self.mark_dirty())
+
+        self.alert_smtp_use_tls = QCheckBox("启用 TLS（465 默认启用，587 STARTTLS）")
+        self.alert_smtp_use_tls.setChecked(True)
+        self.alert_smtp_use_tls.toggled.connect(lambda *_: self.mark_dirty())
+
+        # 用 QStackedWidget 按 kind 切换
+        self.alert_creds_stack = QStackedWidget()
+
+        feishu_page = QWidget()
+        fl = QVBoxLayout(feishu_page)
+        fl.setContentsMargins(0, 0, 0, 0)
+        fl.addWidget(QLabel("飞书 Webhook URL："))
+        fl.addWidget(self.alert_feishu_url)
+
+        dingtalk_page = QWidget()
+        dl = QVBoxLayout(dingtalk_page)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.addWidget(QLabel("钉钉 Webhook URL："))
+        dl.addWidget(self.alert_dingtalk_url)
+
+        # serverchan
+        sc_page = QWidget()
+        scl = QVBoxLayout(sc_page)
+        scl.setContentsMargins(0, 0, 0, 0)
+        scl.addWidget(QLabel("Server酱 SendKey："))
+        scl.addWidget(self.alert_serverchan_key)
+
+        # pushplus
+        pp_page = QWidget()
+        ppl = QVBoxLayout(pp_page)
+        ppl.setContentsMargins(0, 0, 0, 0)
+        ppl.addWidget(QLabel("PushPlus Token："))
+        ppl.addWidget(self.alert_pushplus_token)
+
+        # email
+        email_page = QWidget()
+        el = QVBoxLayout(email_page)
+        el.setContentsMargins(0, 0, 0, 0)
+        el.setSpacing(6)
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        row1.addWidget(QLabel("SMTP 服务器"))
+        self.alert_smtp_host.setMinimumWidth(200)
+        row1.addWidget(self.alert_smtp_host, 1)
+        row1.addWidget(self.alert_smtp_port)
+        el.addLayout(row1)
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        row2.addWidget(QLabel("用户"))
+        self.alert_smtp_user.setMinimumWidth(180)
+        row2.addWidget(self.alert_smtp_user, 1)
+        row2.addWidget(QLabel("授权码"))
+        self.alert_smtp_pass.setMinimumWidth(180)
+        row2.addWidget(self.alert_smtp_pass, 1)
+        el.addLayout(row2)
+        row3 = QHBoxLayout()
+        row3.setSpacing(8)
+        row3.addWidget(QLabel("发件人"))
+        self.alert_smtp_from.setMinimumWidth(180)
+        row3.addWidget(self.alert_smtp_from, 1)
+        row3.addWidget(QLabel("收件人（逗号分隔）"))
+        self.alert_smtp_to.setMinimumWidth(240)
+        row3.addWidget(self.alert_smtp_to, 1)
+        el.addLayout(row3)
+        el.addWidget(self.alert_smtp_use_tls)
+
+        self.alert_creds_stack.addWidget(feishu_page)    # index 0
+        self.alert_creds_stack.addWidget(dingtalk_page)  # index 1
+        self.alert_creds_stack.addWidget(sc_page)        # index 2
+        self.alert_creds_stack.addWidget(pp_page)        # index 3
+        self.alert_creds_stack.addWidget(email_page)     # index 4
+
+        # kind → stack index 映射
+        self._alert_kind_to_stack = {
+            "feishu": 0,
+            "dingtalk": 1,
+            "serverchan": 2,
+            "pushplus": 3,
+            "email": 4,
+        }
+
+        kind_combo.currentIndexChanged.connect(
+            lambda *_: self.alert_creds_stack.setCurrentIndex(
+                self._alert_kind_to_stack.get(kind_combo.currentData() or "feishu", 0)
+            )
+        )
+
+        form.add("凭据", self.alert_creds_stack)
+
+        # min_level
+        self._combo_widgets["alert_min_level"] = level_combo = QComboBox()
+        level_combo.addItem("警告（warning）", "warning")
+        level_combo.addItem("错误（error）", "error")
+        form.add("最低级别", level_combo, "低于此级别的告警不外发")
+        level_combo.currentIndexChanged.connect(lambda *_: self.mark_dirty())
+
+        # rate_limit
+        self._combo_widgets["alert_rate_limit"] = rate = QSpinBox()
+        rate.setRange(0, 9999)
+        rate.setValue(10)
+        rate.setSuffix(" 条/小时")
+        rate.setSpecialValueText("不限")
+        form.add("每小时限流", rate, "0 表示不限；同一 code 超过就只记本地")
+        rate.valueChanged.connect(lambda *_: self.mark_dirty())
+
+        card.body().addWidget(form)
+
+        # 底部行：测试发送按钮 + stats
+        bottom = QHBoxLayout()
+        bottom.setSpacing(10)
+
+        test_btn = QPushButton("测试发送")
+        test_btn.setObjectName("Primary")
+        test_btn.setToolTip("保存后点这里会立即发一条测试告警到已配置通道")
+        test_btn.clicked.connect(self._on_alert_test_send)
+        bottom.addWidget(test_btn)
+
+        self._alert_stats = QLabel("已发 0 · 失败 0 · 队列丢 0")
+        self._alert_stats.setObjectName("CardNote")
+        bottom.addWidget(self._alert_stats, 1)
+
+        card.body().addLayout(bottom)
+
+        # 定时刷新 stats（每 2 秒）
+        self._alert_stats_timer = QTimer(self)
+        self._alert_stats_timer.setInterval(2000)
+        self._alert_stats_timer.timeout.connect(self._refresh_alert_stats)
+        self._alert_stats_timer.start()
+
+        # 初始填充（等 reload）
+        self._alert_loading = False
+
+        return card
+
     def _on_stop_kind_changed(self, *_args: object) -> None:
         kind = str(self._combo_widgets["generic_stop_kind"].currentData() or "off")  # type: ignore[attr-defined]
         if kind not in self._stop_panels:
@@ -460,13 +681,14 @@ class ConfigPage(QWidget):
         self.stop_panel_note.setText(notes.get(kind, ""))
 
     # ---------- 数据 ----------
+    @wrap_slot
     def reload(self) -> None:
         # 记下当前选中的存档：重新读配置后仍停在那一份，不要跳回第一条。
-        # 一键应用后「保存配置」再触发本页 reload 时，下拉也必须留在刚应用的那份。
+        # 一键应用后「保存当前页配置」再触发本页 reload 时，下拉也必须留在刚应用的那份。
         keep_preset = self._preset_ids.get(self.preset_combo.currentText()) or None
         self.context.reload()
         self._dirty = False
-        self.status.setText("修改后点「保存配置」写回 config.yaml；切到其他页会自动保存")
+        self.status.setText("修改后点「保存当前页配置」写回 config.yaml；切到其他页会自动保存")
         self.status.setStyleSheet("")
         values = read_combo(self.context.cfg)
         self._loading = True
@@ -524,6 +746,7 @@ class ConfigPage(QWidget):
         self._combo_widgets["generic_sar_step"].setValue(float(values["generic_sar_step"]))  # type: ignore[attr-defined]
         self._combo_widgets["generic_sar_max"].setValue(float(values["generic_sar_max"]))  # type: ignore[attr-defined]
         self._combo_widgets["generic_be_atr_mult"].setValue(float(values["generic_be_atr_mult"]))  # type: ignore[attr-defined]
+        self._fill_alert(values)
         self._on_stop_kind_changed()
 
     def _combo_values(self) -> dict[str, Any]:
@@ -568,7 +791,192 @@ class ConfigPage(QWidget):
     def _collect_cfg(self) -> dict[str, Any]:
         cfg = copy.deepcopy(self.context.cfg)
         apply_combo(cfg, self._combo_values())
+        # alerts 是 runtime.alerts 嵌套结构，apply_combo 不处理，单独组装
+        alert_cfg = self._collect_alerts_from_ui()
+        runtime = cfg.setdefault("runtime", {})
+        if alert_cfg is not None:
+            if alert_cfg:
+                runtime["alerts"] = alert_cfg
+            elif "alerts" in runtime:
+                del runtime["alerts"]
         return cfg
+
+    # ---------- 通知通道：UI ↔ 配置 ----------
+    def _fill_alert(self, _values: dict[str, Any]) -> None:
+        """reload 时把 runtime.alerts 回填到卡片。"""
+        runtime = self.context.cfg.get("runtime") or {}
+        alerts = runtime.get("alerts") or {}
+        if not isinstance(alerts, dict):
+            alerts = {}
+
+        external = str(alerts.get("external") or "off").strip().lower()
+        ext_combo = self._combo_widgets["alert_external"]
+        ext_index = ext_combo.findData(external)
+        ext_combo.setCurrentIndex(max(0, ext_index))
+
+        # 单通道 webhook 兼容旧格式；多通道只显示第一个通道的 kind/凭据（简化）
+        kind = "feishu"
+        channel_raw: dict[str, Any] = {}
+        if external == "webhook":
+            webhook = alerts.get("webhook") or {}
+            if isinstance(webhook, dict):
+                kind = str(webhook.get("kind") or "feishu").strip().lower()
+                channel_raw = dict(webhook)
+        elif external == "channels":
+            channels = alerts.get("channels") or []
+            if isinstance(channels, list) and channels:
+                first = channels[0]
+                if isinstance(first, dict):
+                    kind = str(first.get("kind") or "feishu").strip().lower()
+                    channel_raw = dict(first)
+
+        kind_combo = self._combo_widgets["alert_kind"]
+        kind_index = kind_combo.findData(kind)
+        kind_combo.setCurrentIndex(max(0, kind_index))
+        self.alert_creds_stack.setCurrentIndex(self._alert_kind_to_stack.get(kind, 0))
+
+        # 凭据
+        url_val = str(channel_raw.get("url") or "")
+        self.alert_feishu_url.setText(url_val)
+        self.alert_dingtalk_url.setText(url_val)  # reload 时两个都填，collect 时按 kind 取
+        self.alert_serverchan_key.setText(str(channel_raw.get("key") or channel_raw.get("sct_key") or ""))
+        self.alert_pushplus_token.setText(str(channel_raw.get("token") or channel_raw.get("push_token") or ""))
+        self.alert_smtp_host.setText(str(channel_raw.get("smtp_host") or channel_raw.get("host") or ""))
+        try:
+            self.alert_smtp_port.setValue(int(channel_raw.get("smtp_port") or channel_raw.get("port") or 465))
+        except (TypeError, ValueError):
+            self.alert_smtp_port.setValue(465)
+        self.alert_smtp_user.setText(str(channel_raw.get("smtp_user") or channel_raw.get("user") or ""))
+        self.alert_smtp_pass.setText(str(channel_raw.get("smtp_pass") or channel_raw.get("password") or ""))
+        self.alert_smtp_from.setText(str(channel_raw.get("smtp_from") or channel_raw.get("from") or ""))
+        to_raw = channel_raw.get("smtp_to") or channel_raw.get("to") or []
+        if isinstance(to_raw, list):
+            self.alert_smtp_to.setText(", ".join(str(t) for t in to_raw))
+        elif isinstance(to_raw, str):
+            self.alert_smtp_to.setText(to_raw)
+        self.alert_smtp_use_tls.setChecked(bool(channel_raw.get("smtp_use_tls", channel_raw.get("use_tls", True))))
+
+        # min_level
+        level = str(alerts.get("min_level") or "error").strip().lower()
+        level_combo = self._combo_widgets["alert_min_level"]
+        level_index = level_combo.findData(level)
+        level_combo.setCurrentIndex(max(0, level_index))
+
+        # rate_limit
+        try:
+            self._combo_widgets["alert_rate_limit"].setValue(int(alerts.get("rate_limit_per_hour", 10)))
+        except (TypeError, ValueError):
+            self._combo_widgets["alert_rate_limit"].setValue(10)
+
+    def _collect_alerts_from_ui(self) -> dict[str, Any] | None:
+        """把 UI 里的通知卡片内容组装成 runtime.alerts dict。external=off 返回 None。"""
+        external = str(self._combo_widgets["alert_external"].currentData() or "off").strip().lower()
+        if external == "off":
+            return None
+
+        kind = str(self._combo_widgets["alert_kind"].currentData() or "feishu").strip().lower()
+        ch: dict[str, Any] = {"kind": kind}
+
+        if kind == "feishu":
+            url = self.alert_feishu_url.text().strip()
+            if url:
+                ch["url"] = url
+        elif kind == "dingtalk":
+            url = self.alert_dingtalk_url.text().strip()
+            if url:
+                ch["url"] = url
+        elif kind == "serverchan":
+            key = self.alert_serverchan_key.text().strip()
+            if key:
+                ch["key"] = key
+        elif kind == "pushplus":
+            token = self.alert_pushplus_token.text().strip()
+            if token:
+                ch["token"] = token
+        elif kind == "email":
+            host = self.alert_smtp_host.text().strip()
+            user = self.alert_smtp_user.text().strip()
+            pwd = self.alert_smtp_pass.text().strip()
+            if not (host and user and pwd):
+                return {"external": external}  # 凭据不完整就只写 external，通道自动无效
+            ch["smtp_host"] = host
+            ch["smtp_port"] = int(self.alert_smtp_port.value())
+            ch["smtp_user"] = user
+            ch["smtp_pass"] = pwd
+            ch["smtp_use_tls"] = bool(self.alert_smtp_use_tls.isChecked())
+            frm = self.alert_smtp_from.text().strip()
+            if frm:
+                ch["smtp_from"] = frm
+            to_text = self.alert_smtp_to.text().strip()
+            if to_text:
+                ch["smtp_to"] = [s.strip() for s in to_text.split(",") if s.strip()]
+
+        min_level = str(self._combo_widgets["alert_min_level"].currentData() or "error").strip().lower()
+        rate_limit = int(self._combo_widgets["alert_rate_limit"].value())
+
+        if external == "webhook":
+            return {
+                "external": "webhook",
+                "min_level": min_level,
+                "rate_limit_per_hour": rate_limit,
+                "webhook": ch,
+            }
+        else:  # channels
+            # 保留原配置里其他通道——UI 只编辑第一个；如果原来有 channels 列表，保留其余项
+            runtime = self.context.cfg.get("runtime") or {}
+            old_channels = (runtime.get("alerts") or {}).get("channels") or []
+            rest = [c for c in old_channels if isinstance(c, dict) and str(c.get("kind")) != kind] if isinstance(old_channels, list) else []
+            # 如果原来就有同 kind 的其他条目，把它们也带上（简化处理：只保留 kind 相同的第一个 + 其他 kind）
+            return {
+                "external": "channels",
+                "min_level": min_level,
+                "rate_limit_per_hour": rate_limit,
+                "channels": [ch] + rest,
+            }
+
+    def _on_alert_test_send(self) -> None:
+        """点测试按钮：用当前 UI 值组装 alerts → configure → 发一条测试告警。"""
+        from src.ops.notify import configure as notify_configure, notify as notify_send
+
+        try:
+            alerts = self._collect_alerts_from_ui()
+            if alerts is None or not alerts:
+                self.status.setText("测试失败：外发开关是「关闭」")
+                self.status.setStyleSheet("color: #f33;")
+                return
+
+            notify_configure({"runtime": {"alerts": alerts}})
+            sent = notify_send({
+                "level": "error",
+                "code": "gui_test",
+                "message": f"来自 config_page.py 的测试发送（{alerts.get('external')}）",
+                "run_id": self.context.run_id if hasattr(self.context, "run_id") else "",
+            })
+            if sent:
+                self.status.setText("测试告警已入队，2 秒后看右下角 stats 变化")
+                self.status.setStyleSheet("color: #0a0;")
+            else:
+                cfg = notify_configure({"runtime": {"alerts": alerts}})
+                self.status.setText(f"测试告警未入队（{cfg.problem or '配置校验未通过'}）")
+                self.status.setStyleSheet("color: #f33;")
+        except Exception as exc:  # noqa: BLE001
+            self.status.setText(f"测试异常：{exc}")
+            self.status.setStyleSheet("color: #f33;")
+
+    def _refresh_alert_stats(self) -> None:
+        """定时刷新 stats 标签（每 2 秒）。"""
+        from src.ops.notify import stats as notify_stats
+
+        try:
+            s = notify_stats()
+            channels = s.get("channels", {})
+            per_ch = " · ".join(f"{n}: {v['sent']}发/{v['failed']}败" for n, v in channels.items())
+            self._alert_stats.setText(
+                f"已发 {s.get('total_sent', 0)} · 失败 {s.get('total_failed', 0)} · 队列丢 {s.get('dropped', 0)}"
+                + (f" ｜ {per_ch}" if per_ch else "")
+            )
+        except Exception:  # noqa: BLE001
+            self._alert_stats.setText("已发 0 · 失败 0 · 队列丢 0")
 
     def _refresh_universe_summary(self) -> None:
         risk = self.context.cfg.get("risk") or {}
@@ -614,12 +1022,13 @@ class ConfigPage(QWidget):
         # 存档名变化后重新按内容计算宽度。
         self.preset_combo.updateGeometry()
 
+    @wrap_slot
     def toggle_rename_preset(self) -> None:
         """同一个按钮两态：先「修改名称」进入编辑，再「保存名称」写回。"""
         if not self._preset_renaming:
             vid = self._preset_ids.get(self.preset_combo.currentText())
             if not vid:
-                warn(self, "还没有存档", "请先点「保存配置」，再来修改名称。")
+                warn(self, "还没有存档", "请先点「保存当前页配置」，再来修改名称。")
                 return
             self._renaming_id = vid
             self._set_rename_mode(True)
@@ -662,13 +1071,14 @@ class ConfigPage(QWidget):
         self.status.setStyleSheet("color: #30D158;")
         self.context.emit_log(f"配置存档已改名: {saved}", CHANNEL_SYSTEM)
 
+    @wrap_slot
     def apply_preset(self) -> None:
         """把选中的整页存档写回配置页和 config.yaml；常驻正在跑时不应用。"""
         from src.ui.config_presets import apply_preset_to_config, get_preset, switch_summary
 
         vid = self._preset_ids.get(self.preset_combo.currentText())
         if not vid:
-            warn(self, "还没有存档", "请先点「保存配置」，再来一键应用。")
+            warn(self, "还没有存档", "请先点「保存当前页配置」，再来一键应用。")
             return
         if self.context.running:
             warn(
@@ -710,6 +1120,7 @@ class ConfigPage(QWidget):
             note = ""
         info(self, "已应用", f"配置页已经换成这一份{note}。请再看一眼开关，然后启动常驻。")
 
+    @wrap_slot
     def delete_preset(self) -> None:
         """删掉下拉里选中的那一份整页存档；不改当前正在用的配置。"""
         from src.ui.config_presets import delete_preset as remove_preset
@@ -740,6 +1151,7 @@ class ConfigPage(QWidget):
 
         return resolve_universe_path(cfg or self._collect_cfg(), root=self.context.root_dir)
 
+    @wrap_slot
     def open_universe_table(self) -> None:
         from src.risk.universe_table import ensure_universe_table
 
@@ -777,6 +1189,7 @@ class ConfigPage(QWidget):
             )
         return True
 
+    @wrap_slot
     def refresh_universe_from_tq(self) -> None:
         """后台刷新全市场主力，完成后回主线程重新读表。"""
         if not confirm(
@@ -823,6 +1236,7 @@ class ConfigPage(QWidget):
             warn(self, "刷新完成但读表失败", "主力合约已刷新，但重新读取品种表失败，请点「重新读取」。")
 
     # ---------- 保存 ----------
+    @wrap_slot
     def factory_reset(self) -> None:
         """用 config.example.yaml 还原可编辑设置；账户/连接/本金等运行必需项保留。"""
         example = self.context.config_path.parent / "config.example.yaml"
@@ -860,7 +1274,7 @@ class ConfigPage(QWidget):
         if self._loading or self._dirty:
             return
         self._dirty = True
-        self.status.setText("有未保存修改：点「保存配置」写回；切到其他页会自动保存")
+        self.status.setText("有未保存修改：点「保存当前页配置」写回；切到其他页会自动保存")
         self.status.setStyleSheet("color: #FF9F0A;")
 
     def _bind_combo_dirty(self) -> None:
@@ -874,6 +1288,7 @@ class ConfigPage(QWidget):
             elif isinstance(widget, QLineEdit):
                 widget.textEdited.connect(lambda *_: self.mark_dirty())
 
+    @wrap_slot
     def save(self, *, auto: bool = False) -> None:
         try:
             cfg = self._collect_cfg()

@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 
 from src.qt_ui.context import AppContext
 from src.qt_ui.widgets.card import Card
-from src.qt_ui.widgets.dialogs import error, warn
+from src.qt_ui.widgets.dialogs import error, warn, wrap_slot
 
 LOG_MAX_BLOCKS = 4000
 # 脚本用 loguru 输出带颜色的日志；去掉 ANSI 转义，页面里才看得懂。
@@ -81,6 +81,7 @@ class FullSelfTestPage(QWidget):
     def on_show(self) -> None:
         self._sync_buttons()
 
+    @wrap_slot
     def start_test(self) -> None:
         if self._process is not None:
             return
@@ -117,6 +118,7 @@ class FullSelfTestPage(QWidget):
         process.start(sys.executable, ["-u", str(script)])
         self.context.emit_log("完整自检已启动（模拟通道，不点真实登录）。")
 
+    @wrap_slot
     def stop_test(self) -> None:
         process = self._process
         if process is None:
@@ -133,6 +135,7 @@ class FullSelfTestPage(QWidget):
         process.waitForFinished(2000)
         self._process = None
 
+    @wrap_slot
     def _read_output(self) -> None:
         process = self._process
         if process is None:
@@ -142,6 +145,7 @@ class FullSelfTestPage(QWidget):
             text = _ANSI_RE.sub("", raw.decode("utf-8", errors="replace")).rstrip()
             self.log_view.appendPlainText(text)
 
+    @wrap_slot
     def _finished(self, exit_code: int, _status: QProcess.ExitStatus) -> None:
         self._process = None
         ok = exit_code == 0
@@ -152,6 +156,7 @@ class FullSelfTestPage(QWidget):
         self.context.emit_log(f"完整自检结束，exit={exit_code}。")
         self._sync_buttons()
 
+    @wrap_slot
     def _failed(self, _error: QProcess.ProcessError) -> None:
         process = self._process
         message = process.errorString() if process is not None else "未知错误"

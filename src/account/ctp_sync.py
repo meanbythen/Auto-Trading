@@ -251,9 +251,21 @@ def resident_book_guard(root: str | Path, cfg: dict[str, Any] | None) -> str:
         snap: dict[str, Any] = snap_raw if isinstance(snap_raw, dict) else {}
         stored = str(snap.get("user_id") or "").strip()
     if stored and stored != user:
+        # 空账本（还没有实际成交记录）允许换账号——连上后 apply_ctp_equity 会自动覆盖 user_id。
+        trades = (book or {}).get("trades") if isinstance(book, dict) else None
+        cashflows = (book or {}).get("cashflows") if isinstance(book, dict) else None
+        if not trades and not cashflows:
+            logger.info(
+                "本地「{}」空账本旧账号 {} 与当前配置 {} 不一致，允许自动覆盖",
+                display_label(needed, root),
+                stored,
+                user,
+            )
+            return ""
         return (
             f"本地「{display_label(needed, root)}」记下的资金账号是 {stored}，"
-            f"这次 CTP 要连 {user}。请先对上配置页账号，再启动常驻。"
+            f"这次 CTP 要连 {user}。账本已有交易记录，不能随意换账号。"
+            f"请先清理/归档旧账本，再启动常驻。"
         )
     return ""
 

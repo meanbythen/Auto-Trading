@@ -49,7 +49,8 @@ def test_default_is_off() -> None:
 def test_empty_url_disables_it() -> None:
     cfg = notify.NotifyConfig.from_cfg(_cfg(webhook={"kind": "feishu", "url": ""}))
     assert cfg.enabled is False
-    assert "url" in cfg.problem
+    assert not cfg.channels  # 空 url → 无有效通道
+    assert cfg.problem == ""  # 空 url 不产生 problem，只是 channels 空 → enabled=False
 
 
 def test_unknown_channel_is_disabled() -> None:

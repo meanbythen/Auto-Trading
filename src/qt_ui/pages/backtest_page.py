@@ -12,7 +12,7 @@ import json
 from typing import Any, Callable
 
 from loguru import logger
-from PySide6.QtCore import QDate
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -33,7 +34,7 @@ from PySide6.QtWidgets import (
 from src.qt_ui.context import AppContext
 from src.qt_ui.models.catalog import engine_choices, period_combo, read_period, universe_symbols
 from src.qt_ui.widgets.card import Card
-from src.qt_ui.widgets.dialogs import confirm, error, info, warn
+from src.qt_ui.widgets.dialogs import confirm, error, info, warn, wrap_slot
 
 
 def symbols_from_cfg(cfg: dict[str, Any]) -> list[str]:
@@ -196,8 +197,7 @@ class BacktestPanel(QWidget):
         left = QScrollArea()
         left.setWidgetResizable(True)
         left.setFrameShape(QFrame.NoFrame)
-        left.setMinimumWidth(450)
-        left.setMaximumWidth(560)
+        left.setMinimumWidth(400)
         left_content = QWidget()
         left_box = QVBoxLayout(left_content)
         left_box.setContentsMargins(0, 0, 8, 0)
@@ -210,14 +210,22 @@ class BacktestPanel(QWidget):
         left_box.addWidget(self._build_actions())
         left_box.addStretch(1)
         left.setWidget(left_content)
-        root.addWidget(left, 2)
 
         result_card = Card("历史回测结果", "最近一次报告保存在 data/backtest_last.json")
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
         self.output.setPlaceholderText("点「开始历史回测」后在这里显示绩效、评估与成交明细")
         result_card.body().addWidget(self.output, 1)
-        root.addWidget(result_card, 3)
+
+        # 用 QSplitter 组合左右分栏（用户可拖动中间分隔线）
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(left)
+        splitter.addWidget(result_card)
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 3)
+        splitter.setSizes([480, 720])
+        root.addWidget(splitter, 1)
 
     def _build_condition_card(self) -> Card:
         card = Card("回测条件", "按策略腿参数跑；没匹配到腿时用组合默认模板")
@@ -384,7 +392,7 @@ class BacktestPanel(QWidget):
         layout.addWidget(self.status)
 
         row0 = QHBoxLayout()
-        save_btn = QPushButton("保存配置")
+        save_btn = QPushButton("保存当前页配置")
         save_btn.setObjectName("Ghost")
         save_btn.clicked.connect(self._save_page_state)
         row0.addWidget(save_btn)
@@ -657,6 +665,7 @@ class BacktestPanel(QWidget):
         )
 
     # ---------- 主流程 ----------
+    @wrap_slot
     def run(self) -> None:
         if self._running:
             return
@@ -1374,7 +1383,7 @@ class BacktestPanel(QWidget):
         if not path.exists():
             if show_message:
                 from src.qt_ui.helpers import info
-                info(self, "没有已保存的配置", "先填好参数，点「保存配置」存一份。")
+                info(self, "没有已保存的配置", "先填好参数，点「保存当前页配置」存一份。")
             return
         try:
             state = json.loads(path.read_text(encoding="utf-8"))

@@ -212,7 +212,15 @@ def evaluate_factor(
     """一站式评估：算 IC、ICIR、IC 衰减、分位收益差、多空 Sharpe、换手率。"""
     f = pd.to_numeric(factor, errors="coerce")
     c = pd.to_numeric(close, errors="coerce")
+    # 强制 f 和 c 对齐到共同 index + 共同 dropna（尾部 fwd_ret 天然 NaN），
+    # 保证下游所有布尔索引同源等长，不依赖调用方。
+    common = f.index.intersection(c.index)
+    f = f.loc[common]
+    c = c.loc[common]
     fwd_ret = forward_return(c, horizon, mode)
+    both = pd.concat([f, fwd_ret], axis=1, keys=["f", "fr"]).dropna()
+    f = both["f"]
+    fwd_ret = both["fr"]
 
     ic_m = ic_mean(f, fwd_ret)
     icir_val = icir(f, fwd_ret, window=max(20, window))
@@ -272,7 +280,16 @@ def tear_sheet(
 
     f = pd.to_numeric(factor, errors="coerce")
     c = pd.to_numeric(close, errors="coerce")
+    # 关键对齐：factor 可能已 dropna（压缩了 index），close 是全量。
+    # 取共同有值的索引交集，保证后续所有布尔索引都同源等长。
+    common = f.index.intersection(c.index)
+    f = f.loc[common]
+    c = c.loc[common]
     fwd_ret = forward_return(c, horizon, mode)
+    # fwd_ret 尾部 horizon 行天然是 NaN（shift(-horizon) 越界），和 f 共同 dropna。
+    both = pd.concat([f, fwd_ret], axis=1, keys=["f", "fr"]).dropna()
+    f = both["f"]
+    fwd_ret = both["fr"]
 
     perf = evaluate_factor(f, c, horizon=horizon, mode=mode, window=window, n_quantile=n_quantile)
 

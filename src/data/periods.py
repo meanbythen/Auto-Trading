@@ -148,6 +148,7 @@ PERIOD_LABELS = {
     "15": "15分钟",
     "30": "30分钟",
     "60": "60分钟",
+    "240": "240分钟(4H)",
     "D": "日线",
     "W": "周线",
 }
@@ -169,10 +170,12 @@ _SESSION_CLOSE_MINUTES = (
 
 def canonical_period(text: str, custom: str = "") -> str:
     """
-    把「15分钟」「日线」「120」「4小时」收成 15 / D / 120 / 240。
+    把「15分钟」「日线」「120」「4小时」「240分钟(4H)」收成 15 / D / 120 / 240 / 240。
 
     选了「自定义」时，真正的数字在 custom 里。空的或看不懂的，退回 15，避免程序崩掉。
     """
+    import re as _re
+
     raw = str(text or "").strip().replace(" ", "")
     if raw in ("自定义", "custom"):
         raw = str(custom or "").strip().replace(" ", "")
@@ -193,18 +196,23 @@ def canonical_period(text: str, custom: str = "") -> str:
     }
     if key in aliases:
         return aliases[key]
+    # 先尝试抠出前缀数字 —— 兼容 "240分钟(4H)"、"15min (default)" 等带注释的写法
+    m = _re.match(r"(\d+)", key)
+    number = int(m.group(1)) if m else 0
     for suffix, mult in (("小时", 60), ("时", 60), ("h", 60)):
-        if key.endswith(suffix) and key[: -len(suffix)].isdigit():
-            number = int(key[: -len(suffix)])
+        if key.endswith(suffix):
             if number > 0:
                 return str(number * mult)
     for suffix in ("分钟", "分", "min", "m"):
-        if key.endswith(suffix) and key[: -len(suffix)].isdigit():
-            number = int(key[: -len(suffix)])
+        if suffix in key:
             if number > 0:
                 return str(number)
     if key.isdigit() and int(key) > 0:
         return str(int(key))
+    if number > 0:
+        # 纯数字开头但没匹配到任何后缀（比如 "4h" 已经被转成 240 了），
+        # 或者只是单独一个数字 —— 直接返回
+        return str(number)
     return "15"
 
 

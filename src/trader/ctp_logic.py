@@ -341,35 +341,77 @@ def plan_close(
     today: int,
     yesterday: int,
     split_products: tuple[str, ...] = DEFAULT_CLOSE_SPLIT_PRODUCTS,
+    prefer: str = "yd",
+    frozen_today: int = 0,
+    frozen_yesterday: int = 0,
 ) -> list[CloseSlice]:
     """
     把要平的手数拆成柜台认的开平标志。
 
-    上期所、能源中心、大商所先平昨仓，剩下的再平今仓。
+    Args:
+        symbol: 合约代码
+        volume: 要平仓数（手）
+        today: 今仓（手）
+        yesterday: 昨仓（手）
+        split_products: 必须拆平今/平昨的产品列表
+        prefer: 优先级 "yd"（先平昨，默认）或 "td"（先平今，省手续费）
+            平今手续费通常是平昨的 2-10 倍（上期所），prefer="td" 能省手续费。
+            但先平昨能先锁老盈利，是策略意图问题。
+        frozen_today: 已发未平的今仓平仓量（冻结，不能再发）
+        frozen_yesterday: 已发未平的昨仓平仓量（冻结，不能再发）
+
+    上期所、能源中心、大商所必须拆平今/平昨，柜台不认普通平仓。
     昨仓和今仓都不够时，多出来的仍按平今报，让柜台拒单，避免悄悄少平。
     郑商所、中金所用普通平仓，由交易所自己处理今昨。
     """
     lots = max(0, int(volume))
     if lots <= 0:
         return []
+
     listed = {p.lower() for p in split_products}
-    if product_code(symbol) not in listed and not needs_close_split(symbol):
+    need_split = product_code(symbol) in listed or needs_close_split(symbol)
+
+    # 不需要拆分（郑商所、中金所）—— 直接返回一笔普通平仓
+    if not need_split:
         return [CloseSlice(OFFSET_CLOSE, lots)]
-    yd = max(0, int(yesterday))
-    td = max(0, int(today))
-    use_yd = min(lots, yd)
-    rest = lots - use_yd
-    use_td = min(rest, td)
-    leftover = rest - use_td
+
+    # 可用量 = 持仓量 - 已冻结量（防止多笔平仓同时发导致超量）
+    yd_avail = max(0, int(yesterday) - int(frozen_yesterday))
+    td_avail = max(0, int(today) - int(frozen_today))
+
     slices: list[CloseSlice] = []
-    if use_yd:
-        slices.append(CloseSlice(OFFSET_CLOSE_YESTERDAY, use_yd))
-    if use_td:
-        slices.append(CloseSlice(OFFSET_CLOSE_TODAY, use_td))
-    if leftover:
-        slices.append(CloseSlice(OFFSET_CLOSE_TODAY, leftover))
-    if not slices:
-        slices.append(CloseSlice(OFFSET_CLOSE_TODAY, lots))
+
+    if prefer == "td":
+        # ── 平今优先（省手续费）──
+        use_td = min(lots, td_avail)
+        rest = lots - use_td
+        use_yd = min(rest, yd_avail)
+        leftover = rest - use_yd
+        if use_td:
+            slices.append(CloseSlice(OFFSET_CLOSE_TODAY, use_td))
+        if use_yd:
+            slices.append(CloseSlice(OFFSET_CLOSE_YESTERDAY, use_yd))
+    else:
+        # ── 平昨优先（默认，锁老盈利）──
+        use_yd = min(lots, yd_avail)
+        rest = lots - use_yd
+        use_td = min(rest, td_avail)
+        leftover = rest - use_td
+        if use_yd:
+            slices.append(CloseSlice(OFFSET_CLOSE_YESTERDAY, use_yd))
+        if use_td:
+            slices.append(CloseSlice(OFFSET_CLOSE_TODAY, use_td))
+
+    # 极端情况：今昨全 0 还硬要平（柜台会拒单，只是报哪一个 offset 都一样）
+    # 放在 leftover 检查之前，避免空仓时被 prefer 方向意外截走
+    if yd_avail == 0 and td_avail == 0:
+        return [CloseSlice(OFFSET_CLOSE_TODAY, lots)]
+
+    # 超量仍按 prefer 的方向报，让柜台拒单（避免悄悄少平）
+    if leftover > 0:
+        over_offset = OFFSET_CLOSE_TODAY if prefer == "td" else OFFSET_CLOSE_YESTERDAY
+        slices.append(CloseSlice(over_offset, leftover))
+
     return slices
 
 

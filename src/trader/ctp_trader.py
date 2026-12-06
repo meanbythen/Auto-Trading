@@ -37,6 +37,8 @@ from src.trader.ctp_logic import (
     product_code,
     symbol_key,
     three_way_diff,
+    OFFSET_CLOSE_TODAY,
+    OFFSET_CLOSE_YESTERDAY,
 )
 from src.trader.order_timeline import OrderTimeline, elapsed_ms, now_iso
 
@@ -639,6 +641,21 @@ class CtpTrader(TraderBase):
         held = int(today) + int(yesterday)
         if not self.settings.desk_session and held <= 0:
             return [], "", "没有可平仓位，未向柜台报平仓"
+
+        # ── 冻结量：该合约已发未平的平仓单占用的今/昨仓量 ────────
+        # 遍历 gateway.table.orders（TrackedOrder 列表），统计 offset=3/4 的未完成量
+        frozen_td = 0
+        frozen_yd = 0
+        for order in self.gateway.table.orders.values():
+            if not order or getattr(order, "symbol", "") != req.symbol:
+                continue
+            if getattr(order, "status", "") in ("cancelled", "rejected", "done"):
+                continue
+            if getattr(order, "offset", None) == OFFSET_CLOSE_TODAY:
+                frozen_td += int(getattr(order, "volume", 0)) - int(getattr(order, "filled", 0))
+            elif getattr(order, "offset", None) == OFFSET_CLOSE_YESTERDAY:
+                frozen_yd += int(getattr(order, "volume", 0)) - int(getattr(order, "filled", 0))
+
         # 交易台空仓仍发平仓，好让华泰截到柜台「持仓不足」。
         slices = plan_close(
             req.symbol,
@@ -646,6 +663,9 @@ class CtpTrader(TraderBase):
             today=today,
             yesterday=yesterday,
             split_products=self.settings.close_split,
+            prefer=getattr(self.settings, "close_prefer", "yd"),
+            frozen_today=frozen_td,
+            frozen_yesterday=frozen_yd,
         )
         return slices, close_direction(side), ""
 

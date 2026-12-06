@@ -28,6 +28,7 @@ def _cfg(
             "trail_timeframe": "5",
             "symbols": symbols,
             "market_filter": {"enabled": True, "mode": "trend"},
+            "flatten_at_close": True,
         },
         "schedule": {"scan_interval_sec": 30, "trading_sessions": [["09:00", "15:00"]]},
         "risk": {

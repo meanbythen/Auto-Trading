@@ -157,17 +157,29 @@ def _check_ast(node: ast.AST, allowed_vars: set[str]) -> None:
 
 # ── 主入口 ───────────────────────────────────────────────────────────────────
 
-def eval_factor_expr(expr: str, df: pd.DataFrame) -> pd.Series:
+def eval_factor_expr(
+    expr: str,
+    df: pd.DataFrame,
+    shift_protection: bool = True,
+) -> pd.Series:
     """把表达式字符串解析成因子值 Series。
 
     用法：
         factor = eval_factor_expr("ts_rank(close, 20) - ts_mean(close, 60)", df)
+        # 默认自动 shift(1) 防前视偏差：用昨天收盘时能算出的因子值，预测今天开始的未来收益
 
     约束：
     - 只允许 src.indicators 里 ~55 个函数
     - 变量名只能是 df 的列名
     - 不允许属性访问、下标、lambda、import、生成器表达式
     - 数学运算符仅允许 + - * / // % ** 和一元 +/-
+
+    shift_protection:
+        True  (默认) → 返回结果 .shift(1)，把因子值对齐到"t-1 根"，
+                       避免用当前 bar 的 close/high/low/volume 直接预测未来收益。
+                       这是防因子泄露的核心机制：因子和未来收益时间轴互斥。
+        False → 不 shift，返回表达式原生结果（仅当你确定表达式本身已含滞后时使用，
+                       例如 ts_delay(close, 5) 或已手动 .shift(2)）。
     """
     if not isinstance(expr, str) or not expr.strip():
         raise ValueError("因子表达式必须是非空字符串")
@@ -196,22 +208,35 @@ def eval_factor_expr(expr: str, df: pd.DataFrame) -> pd.Series:
             "该函数返回 tuple，请取单个元素（例如 bollinger_bands(close, 20)[0] → middle）。"
             "或者改用 bollinger_position(close) 这样直接返回 Series 的函数。"
         )
-    if isinstance(result, pd.Series):
-        return result
+    # 统一转 Series（如果是纯数值常量）
     if isinstance(result, (int, float, np.integer, np.floating)):
-        return pd.Series(float(result), index=df.index)
-    raise ValueError(f"表达式结果类型 {type(result).__name__} 不是 Series/数值，无法用作因子")
+        result = pd.Series(float(result), index=df.index)
+    if not isinstance(result, pd.Series):
+        raise ValueError(f"表达式结果类型 {type(result).__name__} 不是 Series/数值，无法用作因子")
+
+    # ── 前视偏差防护 ────────────────────────────────────────────────────────
+    # 把因子值整体向后移 1 根：因子在 bar t 收盘时才算完，
+    # 用它预测 bar t+1 → t+N 的收益。避免用 close[t] 直接预测 forward_return(t)。
+    # rolling 窗口的前几根天然是 NaN，shift(1) 最多让 NaN 多 1 根，对因子有效样本数影响微乎其微。
+    if shift_protection:
+        result = result.shift(1)
+
+    return result
 
 
 def build_factor_frame_from_exprs(
     exprs: dict[str, str],
     df: pd.DataFrame,
+    shift_protection: bool = True,
 ) -> pd.DataFrame:
-    """批量算多条表达式因子，返回 DataFrame。key=因子名，value=Series。"""
+    """批量算多条表达式因子，返回 DataFrame。key=因子名，value=Series。
+
+    shift_protection: 透传给 eval_factor_expr，默认 True（自动 shift(1) 防泄露）。
+    """
     out = pd.DataFrame(index=df.index)
     for name, expr in exprs.items():
         try:
-            out[name] = eval_factor_expr(expr, df)
+            out[name] = eval_factor_expr(expr, df, shift_protection=shift_protection)
         except Exception:  # noqa: BLE001
             out[name] = np.nan
     return out

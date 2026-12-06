@@ -54,6 +54,7 @@ NAV_GROUPS: NavGroups = [
         "策略研究",
         [
             ("research_backtest", "历史回测"),
+            ("research_portfolio", "组合回测"),
             ("research_cross", "交叉测试"),
             ("research_optimize", "策略优化"),
             ("research_review", "复盘"),
@@ -82,6 +83,7 @@ PAGE_META: dict[str, tuple[str, str]] = {
     "risk_manage": ("风控管理", "全局资金配额、日亏、凯利、动态减仓与下单频率"),
     "rule_editor": ("策略编辑器", "规则 YAML 编辑、指标库、校验与规则回测"),
     "research_backtest": ("历史回测", "单品种/换月回测，报告写 data/backtest_last.json"),
+    "research_portfolio": ("组合回测", "多品种/多腿组合回测，共享保证金池 vn.py 风格；ML 因子加权组合 Walk-forward"),
     "research_cross": ("交叉测试", "策略 × 合约 × 周期组合测试与优选"),
     "research_optimize": ("策略优化", "网格搜索训练/检验分段，只出报告不自动写配置"),
     "research_review": ("复盘", "用当天真实行情检验策略并保存基线"),
@@ -195,6 +197,7 @@ class MainWindow(QMainWindow):
             NAV_GROUPS,
             title="Auto-Trading",
             subtitle=f"期货自动交易台 v{__version__}",
+            default_open_groups={"监控", "交易"},
         )
         self.sidebar.navigate.connect(self.navigate)
         layout.addWidget(self.sidebar)
@@ -260,6 +263,7 @@ class MainWindow(QMainWindow):
         from src.qt_ui.pages.research_factor_page import FactorMiningPage
         from src.qt_ui.pages.research_governance_page import GovernancePage
         from src.qt_ui.pages.research_page import ResearchBacktestPage, ResearchOptimizePage
+        from src.qt_ui.pages.research_portfolio_page import PortfolioBacktestPage
         from src.qt_ui.pages.research_review_page import ReviewPage
         from src.qt_ui.pages.risk_page import RiskPage
         from src.qt_ui.pages.rule_editor_page import RuleEditorPage
@@ -277,6 +281,7 @@ class MainWindow(QMainWindow):
         _add("risk_manage", lambda: RiskPage(self.context, self), "风控管理")
         _add("rule_editor", lambda: RuleEditorPage(self.context, self), "策略编辑器")
         _add("research_backtest", lambda: ResearchBacktestPage(self.context, self), "历史回测")
+        _add("research_portfolio", lambda: PortfolioBacktestPage(self.context, self), "组合回测")
         _add("research_cross", lambda: CrossTestPage(self.context), "交叉测试")
         _add("research_optimize", lambda: ResearchOptimizePage(self.context, self), "策略优化")
         _add("research_review", lambda: ReviewPage(self.context), "复盘")

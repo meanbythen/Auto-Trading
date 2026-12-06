@@ -95,6 +95,62 @@ class DualMaStrategy(StrategyBase):
         self._close_side: dict[str, str] = {}
         self._close_entry: dict[str, float] = {}
 
+    @property
+    def required_bars(self) -> int:
+        """最长均线根数 + ATR + 几根缓冲，算不出稳定就不跑。"""
+        base = max(self.long_period, self.atr_period)
+        extra = 2
+        if self.market_filter.enabled:
+            extra = max(extra, self.market_filter.params.need_bars)
+        return base + extra + 1
+
+    def bind_history(
+        self,
+        bars: pd.DataFrame | None,
+        trend_bars: pd.DataFrame | None = None,
+    ) -> None:
+        """回测开始前把整段指标算一遍，逐根 evaluate 只取预计算结果。"""
+        _ = trend_bars
+        self._hist_index = None
+        self._hist_prep = None
+        if bars is None or len(bars) < self.required_bars:
+            return
+        if not {"close", "high", "low"}.issubset(bars.columns):
+            return
+
+        n = len(bars)
+        close_s = pd.to_numeric(bars["close"], errors="coerce")
+        short_s = ema_series(close_s, self.short_period)
+        long_s = ema_series(close_s, self.long_period)
+        atr_s = average_true_range(
+            bars["high"], bars["low"], bars["close"], period=self.atr_period
+        )
+        atr_v = pd.to_numeric(atr_s, errors="coerce").to_numpy(dtype=float, copy=False)
+        close_v = close_s.to_numpy(dtype=float, copy=False)
+        short_v = short_s.to_numpy(dtype=float, copy=False)
+        long_v = long_s.to_numpy(dtype=float, copy=False)
+
+        prep: list[dict[str, Any] | None] = [None] * n
+        short_ok = not (pd.isna(short_s.iloc[-1]) or pd.isna(short_s.iloc[-2]))
+        long_ok = not (pd.isna(long_s.iloc[-1]) or pd.isna(long_s.iloc[-2]))
+        if not (short_ok and long_ok):
+            # 指标还没热，放弃预计算
+            return
+
+        for i in range(1, n):
+            prep[i] = {
+                "close": float(close_v[i]),
+                "high": float(bars["high"].iloc[i]),
+                "low": float(bars["low"].iloc[i]),
+                "short": float(short_v[i]),
+                "short_p": float(short_v[i - 1]),
+                "long": float(long_v[i]),
+                "long_p": float(long_v[i - 1]),
+                "atr": float(atr_v[i]) if not pd.isna(atr_v[i]) else None,
+            }
+        self._hist_index = pd.DatetimeIndex(bars.index)
+        self._hist_prep = prep
+
     def is_flatten_time(self, now: datetime | None = None) -> bool:
         if not self.flatten_at_close:
             return False
@@ -174,21 +230,33 @@ class DualMaStrategy(StrategyBase):
             return StrategyDecision(StrategyAction.HOLD, symbol, "K线没有收盘价")
 
         close_s = pd.to_numeric(bars["close"], errors="coerce")
-        short = ema_series(close_s, self.short_period)
-        long = ema_series(close_s, self.long_period)
-        if (
-            pd.isna(short.iloc[-1])
-            or pd.isna(short.iloc[-2])
-            or pd.isna(long.iloc[-1])
-            or pd.isna(long.iloc[-2])
-        ):
-            return StrategyDecision(StrategyAction.HOLD, symbol, "双均线还没算稳")
 
-        bar = bars.iloc[-1]
-        bar_id = str(bar.name)
-        close = float(close_s.iloc[-1])
-        s_now, s_prev = float(short.iloc[-1]), float(short.iloc[-2])
-        l_now, l_prev = float(long.iloc[-1]), float(long.iloc[-2])
+        # 回测已 bind_history 预计算整段指标时按位置取；实盘/单根调用返回 None，走下面重算。
+        prep = self._prep_at(bars)
+        if prep is not None:
+            close = float(prep["close"])
+            s_now, s_prev = float(prep["short"]), float(prep["short_p"])
+            l_now, l_prev = float(prep["long"]), float(prep["long_p"])
+            bar = bars.iloc[-1]
+            bar_id = str(bar.name)
+            atr_now = prep.get("atr")
+        else:
+            short = ema_series(close_s, self.short_period)
+            long = ema_series(close_s, self.long_period)
+            if (
+                pd.isna(short.iloc[-1])
+                or pd.isna(short.iloc[-2])
+                or pd.isna(long.iloc[-1])
+                or pd.isna(long.iloc[-2])
+            ):
+                return StrategyDecision(StrategyAction.HOLD, symbol, "双均线还没算稳")
+
+            bar = bars.iloc[-1]
+            bar_id = str(bar.name)
+            close = float(close_s.iloc[-1])
+            s_now, s_prev = float(short.iloc[-1]), float(short.iloc[-2])
+            l_now, l_prev = float(long.iloc[-1]), float(long.iloc[-2])
+            atr_now = None
 
         # 金叉 / 死叉：短线相对长线刚换边
         cross_up = s_prev <= l_prev and s_now > l_now
@@ -203,7 +271,7 @@ class DualMaStrategy(StrategyBase):
                 f"收盘清仓时间到，双均线{self.short_period}/{self.long_period}强制平仓",
             )
 
-        pad = self._atr_stop_pad(bars, close)
+        pad = self._atr_stop_pad(bars, close, atr_now=atr_now)
         if pos.side != "flat":
             return self._manage(
                 symbol,
@@ -237,7 +305,7 @@ class DualMaStrategy(StrategyBase):
                 stop_price=l_now,
             )
 
-        pad = self._atr_stop_pad(bars, close)
+        pad = self._atr_stop_pad(bars, close, atr_now=atr_now)
 
         # 文档方向过滤：金叉还要站上长均线才多，死叉还要跌破长均线才空。
         if cross_up and close >= l_now:
@@ -365,15 +433,16 @@ class DualMaStrategy(StrategyBase):
             entry_price=pos.entry_price,
         )
 
-    def _atr_stop_pad(self, bars: pd.DataFrame, close: float) -> float:
+    def _atr_stop_pad(self, bars: pd.DataFrame, close: float, *, atr_now: float | None = None) -> float:
         """开仓和反手共用的止损距离：优先 2×ATR，算不出时用价格的千分之五。"""
-        atr = float(
-            average_true_range(
-                bars["high"], bars["low"], bars["close"], period=self.atr_period
-            ).iloc[-1]
-        )
-        if not pd.isna(atr) and atr > 0:
-            return self.atr_stop_mult * atr
+        if atr_now is None:
+            atr_now = float(
+                average_true_range(
+                    bars["high"], bars["low"], bars["close"], period=self.atr_period
+                ).iloc[-1]
+            )
+        if atr_now and not pd.isna(atr_now) and atr_now > 0:
+            return self.atr_stop_mult * atr_now
         return max(abs(close) * 0.005, 1.0)
 
     def _open(
@@ -435,15 +504,18 @@ class DualMaStrategy(StrategyBase):
         now: datetime,
         bar_id: str,
         reason: str,
+        *,
+        stop_price: float | None = None,
+        entry_price: float | None = None,
     ) -> StrategyDecision:
         self._pending[symbol] = {"time": now, "bar_id": bar_id}
         self._signaled_bar[symbol] = bar_id
         self._close_side[symbol] = pos.side
-        self._close_entry[symbol] = float(pos.entry_price or 0.0)
+        self._close_entry[symbol] = float(entry_price or pos.entry_price or 0.0)
         return StrategyDecision(
             StrategyAction.CLOSE,
             symbol,
             reason,
-            stop_price=pos.trail_stop or pos.initial_stop,
-            entry_price=pos.entry_price,
+            stop_price=float(stop_price or pos.trail_stop or pos.initial_stop or 0.0),
+            entry_price=entry_price or pos.entry_price,
         )

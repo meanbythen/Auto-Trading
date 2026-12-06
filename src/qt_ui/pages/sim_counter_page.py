@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 from src.qt_ui.context import AppContext
 from src.qt_ui.theme import tokens
 from src.qt_ui.widgets.card import Card
+from src.qt_ui.widgets.dialogs import wrap_slot
 from src.trader.ctp_logic import direction_cn, offset_cn
 from src.trader.sim_counter import SCENARIO_LABELS, request_once
 from src.ui.sim_counter import counter_for
@@ -397,6 +398,7 @@ class SimCounterPage(QWidget):
         self._follow_guard = False
 
     # ---------- 动作 ----------
+    @wrap_slot
     def start(self) -> None:
         if self._action_busy:
             return

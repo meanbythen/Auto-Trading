@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSplitter,
     QTimeEdit,
     QVBoxLayout,
     QWidget,
@@ -40,7 +41,7 @@ from src.qt_ui.pages.backtest_page import date_edit, date_text, symbols_from_cfg
 from src.qt_ui.models.catalog import period_combo, symbol_combo
 from src.qt_ui.theme import tokens as T
 from src.qt_ui.widgets.card import Card, FormGrid
-from src.qt_ui.widgets.dialogs import confirm, error, info, warn
+from src.qt_ui.widgets.dialogs import confirm, error, info, warn, wrap_slot
 
 PLACEHOLDER_SYMBOL = "（还没有）"
 _TICK_AUTOSTART_RETRY_DELAY_MS = 30_000
@@ -68,6 +69,7 @@ class OptionalDateTime(QWidget):
         self.any_check.toggled.connect(self._on_toggle)
         self._on_toggle(True)
 
+    @wrap_slot
     def _on_toggle(self, checked: bool) -> None:
         self.date_edit.setEnabled(not checked)
         self.time_edit.setEnabled(not checked)
@@ -110,7 +112,7 @@ class DataPage(QWidget):
     # ------------------------------ 构建 ------------------------------
 
     def _build_ui(self) -> None:
-        root = QHBoxLayout(self)
+        root = QVBoxLayout(self)
         root.setContentsMargins(22, 14, 22, 14)
         root.setSpacing(10)
 
@@ -137,7 +139,6 @@ class DataPage(QWidget):
         left.addWidget(self._build_cache_card())
         left.addStretch(1)
         scroll.setWidget(content)
-        root.addWidget(scroll, 1)
 
         log_card = Card("读图与库存状态", "每次读图、采集、删除和质检的结果都会追加在这里")
         self.log_box = QPlainTextEdit()
@@ -145,7 +146,16 @@ class DataPage(QWidget):
         self.log_box.setPlaceholderText("本地 K 线库状态会显示在这里。")
         self.log_box.setMinimumWidth(340)
         log_card.body().addWidget(self.log_box, 1)
-        root.addWidget(log_card, 1)
+
+        # 用 QSplitter 组合左右分栏（用户可拖动中间分隔线）
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(scroll)
+        splitter.addWidget(log_card)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([500, 500])
+        root.addWidget(splitter, 1)
 
     def _build_scrape_card(self) -> Card:
         card = Card("从同花顺读取K线", "打开合约 K 线主图并选好同一合约、同一周期")
@@ -526,6 +536,7 @@ class DataPage(QWidget):
         self.tick_auto.setChecked(bool(tick.get("enabled", False)))
         self.tick_auto.blockSignals(False)
 
+    @wrap_slot
     def _save_quote(self) -> None:
         from src.utils import save_secrets
 
@@ -589,6 +600,7 @@ class DataPage(QWidget):
             self._dm_progress_logged = read_n
             self._dm_write(f"读图进度 {detail}")
 
+    @wrap_slot
     def _on_stop_scrape(self) -> None:
         from src.data.ths_chart import request_ths_stop
 
@@ -625,6 +637,7 @@ class DataPage(QWidget):
             cancel_text="取消",
         )
 
+    @wrap_slot
     def _on_scrape_ths(self) -> None:
         from src.data.kline import KlineProvider
         from src.data.periods import period_label
@@ -728,6 +741,7 @@ class DataPage(QWidget):
         }.get(tone, T.TEXT_MUTED)
         self.tick_backfill_label.setStyleSheet(f"color: {color};")
 
+    @wrap_slot
     def _refresh_tick_card(self) -> None:
         from src.data.tick.downloader import download_settings
         from src.data.tick.recorder import read_status
@@ -799,6 +813,7 @@ class DataPage(QWidget):
         else:
             self.tick_inventory_label.setText("tick 库存：空，先启动采集或下载历史 tick")
 
+    @wrap_slot
     def _on_toggle_tick_auto(self, enabled: bool) -> None:
         cfg = self.context.cfg
         data_cfg = cfg.setdefault("data", {})
@@ -853,6 +868,7 @@ class DataPage(QWidget):
         self._dm_write("自动 tick 采集已启动：仅交易时段连接，收盘后自动合成K线")
         self._refresh_tick_card()
 
+    @wrap_slot
     def _on_toggle_tick_record(self) -> None:
         from src.data.tick.recorder import TickRecorder
 
@@ -975,6 +991,7 @@ class DataPage(QWidget):
 
         threading.Thread(target=work, name="QtTickDownload", daemon=True).start()
 
+    @wrap_slot
     def _on_backfill_history_tick(self) -> None:
         from src.data.tick.downloader import (
             download_settings,
@@ -1061,6 +1078,7 @@ class DataPage(QWidget):
             on_wake=pause_record,
         )
 
+    @wrap_slot
     def _on_synth_tick_bars(self) -> None:
         from src.data.tick.recorder import tick_settings
         from src.data.tick.synthesize import synthesize_symbol
@@ -1103,6 +1121,7 @@ class DataPage(QWidget):
 
         threading.Thread(target=work, name="QtTickSynth", daemon=True).start()
 
+    @wrap_slot
     def _on_download_history_tick(self) -> None:
         from src.data.tick.downloader import (
             download_settings,
@@ -1193,6 +1212,7 @@ class DataPage(QWidget):
             logger.warning("打开本地文件失败 {}: {}", path, exc)
             return False
 
+    @wrap_slot
     def _on_show_kline_inventory(self) -> None:
         from src.data.inventory import (
             collect_kline_inventory,
@@ -1216,6 +1236,7 @@ class DataPage(QWidget):
                 f"表已经写好，但系统没能打开 Excel。\n请自己打开：\n{path}",
             )
 
+    @wrap_slot
     def _on_clear_rebuilt_klines(self) -> None:
         from src.data.inventory import preview_rebuilt_klines, purge_rebuilt_klines
         from src.data.periods import period_label
@@ -1264,6 +1285,7 @@ class DataPage(QWidget):
         self._dm_write(msg.replace("\n", " | "))
         info(self, "已清除", msg)
 
+    @wrap_slot
     def _on_purge_local_klines(self) -> None:
         from src.data.inventory import preview_purge, purge_klines
         from src.data.periods import PERIOD_MENU, canonical_period
@@ -1400,6 +1422,7 @@ class DataPage(QWidget):
         box.addLayout(buttons)
         dialog.exec()
 
+    @wrap_slot
     def _on_inspect_local_kline(self) -> None:
         from src.data.bar_inspect import format_kline_inspect, inspect_kline
         from src.data.periods import PERIOD_MENU, canonical_period, period_label
@@ -1526,6 +1549,7 @@ class DataPage(QWidget):
         box.addLayout(buttons)
         dialog.exec()
 
+    @wrap_slot
     def _on_check_quote_quality(self) -> None:
         from src.data.quality import inspect_quote_book, write_quality_report
 
@@ -1550,6 +1574,7 @@ class DataPage(QWidget):
         self._open_local_file(path)
         self._dm_write(f"行情质量 {symbol} {report.status} | {path}")
 
+    @wrap_slot
     def _on_audit_oi_coverage(self) -> None:
         from src.data.bar_store import BarStore
 
@@ -1594,6 +1619,7 @@ class DataPage(QWidget):
         self._open_local_file(out)
         self._dm_write(f"持仓量覆盖审计 {ok}/{len(rows)} 组达标 | {out}")
 
+    @wrap_slot
     def _on_show_tick_inventory(self) -> None:
         from src.data.tick.downloader import download_settings
         from src.data.tick.inventory import (
@@ -1624,6 +1650,7 @@ class DataPage(QWidget):
                 f"表已经写好，但系统没能打开 Excel。\n请自己打开：\n{path}",
             )
 
+    @wrap_slot
     def _on_inspect_ticks(self) -> None:
         from src.data.tick.downloader import download_settings
         from src.data.tick.manage import format_tick_inspect, inspect_ticks
@@ -1694,6 +1721,7 @@ class DataPage(QWidget):
         box.addLayout(buttons)
         dialog.exec()
 
+    @wrap_slot
     def _on_purge_ticks(self) -> None:
         from src.data.tick.downloader import download_settings
         from src.data.tick.manage import preview_purge_ticks, purge_ticks
@@ -1830,6 +1858,7 @@ class DataPage(QWidget):
 
     # ------------------------------ 缓存与目录 ------------------------------
 
+    @wrap_slot
     def refresh(self) -> None:
         from src.data.kline import fetch_cache_info
 
@@ -1845,6 +1874,7 @@ class DataPage(QWidget):
             f"{float(info_row.get('max_bytes') or 0) / (1024 * 1024):.0f} MB"
         )
 
+    @wrap_slot
     def _clear_cache(self) -> None:
         from src.data.kline import clear_fetch_cache
 
@@ -1852,6 +1882,7 @@ class DataPage(QWidget):
         self.catalog_status.setText("进程缓存已清空")
         self.refresh()
 
+    @wrap_slot
     def _refresh_catalog(self) -> None:
         try:
             from src.data.catalog import refresh_all

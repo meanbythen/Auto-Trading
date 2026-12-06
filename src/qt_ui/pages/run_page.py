@@ -26,7 +26,7 @@ from src.data.quote_check import source_label
 from src.qt_ui.context import AppContext
 from src.qt_ui.theme import tokens
 from src.qt_ui.widgets.card import Card
-from src.qt_ui.widgets.dialogs import confirm, error, warn
+from src.qt_ui.widgets.dialogs import confirm, error, warn, wrap_slot
 from src.strategy.factory import ENGINE_LABELS, engine_label
 from src.ui.app_common import format_exec_card
 
@@ -273,6 +273,7 @@ class RunPage(QWidget):
         self._timer.stop()
         super().hideEvent(event)
 
+    @wrap_slot
     def refresh(self) -> None:
         cfg = self.context.cfg or {}
         running = self.context.running
@@ -894,6 +895,7 @@ class RunPage(QWidget):
         ]
 
     # ---------- 动作 ----------
+    @wrap_slot
     def _on_dry_run_toggled(self, checked: bool) -> None:
         """运行页是模拟开关的唯一入口；改完立即写回配置，启动时再以开关为准。"""
         if self.context.running:
@@ -911,12 +913,14 @@ class RunPage(QWidget):
         self._append_log("已切换为模拟模式（不连柜台、不发真单）" if checked else "已关闭模拟模式（实盘会真发单）")
         self.refresh()
 
+    @wrap_slot
     def _on_toggle(self) -> None:
         if self.context.running:
             self.stop()
         else:
             self.start()
 
+    @wrap_slot
     def start(self, *, auto: bool = False) -> None:
         if self.context.running:
             return
@@ -1061,6 +1065,7 @@ class RunPage(QWidget):
         self._append_log(f"到点 {current}：自动启动常驻。")
         self.start(auto=True)
 
+    @wrap_slot
     def stop(self) -> None:
         if not self.context.running:
             return
@@ -1068,6 +1073,7 @@ class RunPage(QWidget):
         self._append_log("已请求停止常驻")
         QTimer.singleShot(800, self.refresh)
 
+    @wrap_slot
     def _on_pause_orders(self) -> None:
         """只停开新仓；扫描、止损和收盘清仓继续。与旧版「暂停报单」一致。"""
         if not self.context.running:

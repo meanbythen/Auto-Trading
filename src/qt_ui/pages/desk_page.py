@@ -36,6 +36,7 @@ from src.qt_ui.context import AppContext
 from src.qt_ui.models.catalog import symbol_combo
 from src.qt_ui.theme import tokens as T
 from src.qt_ui.widgets.card import Card
+from src.qt_ui.widgets.dialogs import wrap_slot
 from src.trader.ctp_display import (
     account_headline,
     order_matches_filter,
@@ -328,6 +329,7 @@ class DeskPage(QWidget):
         self._timer.stop()
         super().hideEvent(event)
 
+    @wrap_slot
     def _tick(self) -> None:
         self._check_attached()
         # 常驻在后台启动/登录：等它拿到连接后自动接管，不必让用户再点「连接登录」。
@@ -454,6 +456,7 @@ class DeskPage(QWidget):
         self.kind_combo.setEnabled(True)
         return ""
 
+    @wrap_slot
     def _on_kind_change(self, _index: int) -> None:
         if self._attached_resident:
             self._say("正在看常驻柜台，不能在这里换操作账。要换请先停止常驻。")
@@ -686,6 +689,7 @@ class DeskPage(QWidget):
             return
         self._follow_symbols_list(trader, symbols)
 
+    @wrap_slot
     def _resub(self) -> None:
         trader = self._need_login()
         if trader is None:
@@ -700,6 +704,7 @@ class DeskPage(QWidget):
 
         self._run_bg("正在订阅行情。", work)
 
+    @wrap_slot
     def _sub_diagnose(self) -> None:
         """逐合约报柜台应答：有没有被接受、多久没来行情。"""
         if self.md is None:
@@ -884,6 +889,7 @@ class DeskPage(QWidget):
             return
         self._clear_quote_row(item.row())
 
+    @wrap_slot
     def _on_quote_cell_clicked(self, row: int, col: int) -> None:
         if col not in PRICE_COLUMNS:
             return

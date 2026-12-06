@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -34,7 +35,7 @@ from src.qt_ui.pages.backtest_page import date_edit, date_text
 from src.qt_ui.pages.research_page import _symbols_from_cfg
 from src.qt_ui.theme import tokens
 from src.qt_ui.widgets.card import Card, FormGrid
-from src.qt_ui.widgets.dialogs import confirm, error, info, warn
+from src.qt_ui.widgets.dialogs import confirm, error, info, warn, wrap_slot
 from src.review.replay import ENGINE_BY_LABEL, engine_from_label
 
 SCOPES = ("日盘", "夜盘", "前夜盘+日盘")
@@ -135,16 +136,23 @@ class ReviewPage(QWidget):
         root.setContentsMargins(22, 14, 22, 14)
         root.setSpacing(10)
 
-        columns = QHBoxLayout()
-        columns.setSpacing(10)
         # 条件区比页面高时滚动，不压缩控件间距。
         left = QScrollArea()
         left.setWidgetResizable(True)
         left.setFrameShape(QFrame.NoFrame)
         left.setWidget(self._build_form_card())
-        columns.addWidget(left, 2)
-        columns.addWidget(self._build_result_card(), 3)
-        root.addLayout(columns, 1)
+
+        result_widget = self._build_result_card()
+
+        # 用 QSplitter 组合左右分栏（用户可拖动中间分隔线）
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(left)
+        splitter.addWidget(result_widget)
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 3)
+        splitter.setSizes([450, 700])
+        root.addWidget(splitter, 1)
 
     def _build_form_card(self) -> Card:
         card = Card(
@@ -294,6 +302,7 @@ class ReviewPage(QWidget):
         self.sources_label.setText("\n".join(sources_hint_lines(symbol)))
 
     # ---------- 生成复盘 ----------
+    @wrap_slot
     def generate(self) -> None:
         values = self._read_form()
         if values is None or self._running:
@@ -359,6 +368,7 @@ class ReviewPage(QWidget):
         error(self, "复盘失败", message)
 
     # ---------- 保存基线 ----------
+    @wrap_slot
     def save_baseline(self) -> None:
         values = self._read_form()
         if values is None or self._running:

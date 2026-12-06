@@ -28,7 +28,7 @@ STATUS_ARCHIVED = "archived"
 STATUSES = (STATUS_ENABLED, STATUS_DISABLED, STATUS_ARCHIVED)
 
 # 只属于仿真柜台的地址标记。真实账号误填这些前置时直接拦住，避免把真单发到仿真环境。
-SIM_ONLY_MARKERS = ("simnow", "180.168.146.187", "59.36.3.115")
+SIM_ONLY_MARKERS = ("simnow", "182.254.243.31", "180.168.146.187", "59.36.3.115")
 
 # 内置程序自测账号。local:// 前置不会交给真实 CTP SDK，只路由到本机独立仿真柜台。
 SELF_TEST_ACCOUNT_ID = "acc_program_selftest"
@@ -36,6 +36,16 @@ SELF_TEST_CONNECTION_ID = "program_selftest"
 SELF_TEST_FRONT = "local://program-selftest"
 SELF_TEST_BOOK_ID = "self_test"
 SELF_TEST_INVESTOR_ID = "SELFTEST"
+
+# --- SimNow 仿真柜台（上期所官方仿真，真实撮合引擎）---
+# broker_id=9999 是 SimNow 固定经纪商代码；app_id 和 auth_code 是 SimNow 专属认证值
+SIMNOW_BROKER_ID = "9999"
+SIMNOW_APP_ID = "simnow_client_test"
+SIMNOW_AUTH_CODE = "0000000000000000"
+SIMNOW_TD_FRONT_PRIMARY = "tcp://182.254.243.31:40001"
+SIMNOW_TD_FRONT_BACKUP = "tcp://182.254.243.31:40002"
+SIMNOW_MD_FRONT_PRIMARY = "tcp://182.254.243.31:40011"
+SIMNOW_MD_FRONT_BACKUP = "tcp://182.254.243.31:40012"
 SELF_TEST_LABEL = "程序自测仿真柜台"
 
 _ACCOUNT_ID_RE = re.compile(r"^acc_[a-z0-9_]{2,64}$")

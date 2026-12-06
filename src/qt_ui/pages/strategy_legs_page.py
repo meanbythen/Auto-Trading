@@ -36,7 +36,7 @@ from src.qt_ui.models.catalog import symbol_combo as _symbol_combo
 from src.qt_ui.models.config_model import STOP_MODE_LABELS, validate_legs
 from src.qt_ui.models.param_form import ParamForm
 from src.qt_ui.widgets.card import FormGrid
-from src.qt_ui.widgets.dialogs import confirm
+from src.qt_ui.widgets.dialogs import confirm, wrap_slot
 from src.strategy.generic_stop import GENERIC_STOP_LABELS
 from src.strategy.leg_config import (
     LEG_PARAMS_VERSION,
@@ -298,6 +298,7 @@ class FlattenEditor(_Editor):
         self.at_close.toggled.connect(self._sync_times_enabled)
         self._sync_times_enabled()
 
+    @wrap_slot
     def _sync_times_enabled(self, *_args: object) -> None:
         """隔夜持有时时刻用不上，灰掉避免误以为还会平仓。"""
         self.times.setEnabled(self.at_close.isChecked())
@@ -570,7 +571,7 @@ class StrategyLegsPage(QWidget):
         reload_btn.setObjectName("Ghost")
         reload_btn.clicked.connect(self.reload)
         bar.addWidget(reload_btn)
-        save_btn = QPushButton("保存策略腿")
+        save_btn = QPushButton("保存当前页配置")
         save_btn.setObjectName("Primary")
         save_btn.clicked.connect(lambda: self.save())
         bar.addWidget(save_btn)
@@ -699,6 +700,7 @@ class StrategyLegsPage(QWidget):
         finally:
             self._applying_sizes = False
 
+    @wrap_slot
     def _on_splitter_moved(self, *_args: object) -> None:
         if not self._applying_sizes:
             self._splitter_dirty = True
@@ -806,6 +808,7 @@ class StrategyLegsPage(QWidget):
         if section:
             self.active_row.params[section] = self.param_form.values()
 
+    @wrap_slot
     def add_leg(self) -> None:
         self._flush()
         strategy = self.context.cfg.get("strategy") or {}
@@ -850,6 +853,7 @@ class StrategyLegsPage(QWidget):
             self.active_row = None
             self.select(self.rows[min(index, len(self.rows) - 1)], "params")
 
+    @wrap_slot
     def remove_active_field(self) -> None:
         row = self.active_row
         section = self.active_section
@@ -863,6 +867,7 @@ class StrategyLegsPage(QWidget):
         self.select(row, "params")
 
     # ---------- 数据 ----------
+    @wrap_slot
     def reload(self) -> None:
         self.context.reload()
         self._dirty = False
@@ -900,10 +905,11 @@ class StrategyLegsPage(QWidget):
         if self._loading or self._dirty:
             return
         self._dirty = True
-        self.status.setText("有未保存修改：点「保存策略腿」写回；切到其他页会自动保存")
+        self.status.setText("有未保存修改：点「保存当前页配置」写回；切到其他页会自动保存")
         self.status.setStyleSheet("color: #FF9F0A;")
 
     # ---------- 保存 ----------
+    @wrap_slot
     def save(self, *, auto: bool = False) -> None:
         self._flush()
         legs = [row.collect() for row in self.rows]

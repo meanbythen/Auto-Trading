@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.qt_ui.widgets.dialogs import wrap_slot
 from src.qt_ui.context import AppContext
 from src.qt_ui.widgets.card import Card, FormGrid
 from src.risk import dynamic as dynamic_mod
@@ -406,6 +407,7 @@ class RiskPage(QWidget):
                 result["errors"].append(f"{sym}: {e}")
         return result
 
+    @wrap_slot
     def _on_advanced_compute(self) -> None:
         tab = self.adv_analysis.currentData()
         confidence = float(self.adv_confidence.value())
@@ -510,6 +512,7 @@ class RiskPage(QWidget):
         table.resizeColumnsToContents()
 
     # ---------- 读写 ----------
+    @wrap_slot
     def reload(self) -> None:
         cfg = self.context.cfg or {}
         risk = cfg.get("risk") or {}
@@ -671,6 +674,7 @@ class RiskPage(QWidget):
         self.status.setText("有未保存修改：点「保存风控配置」写回；切页会自动保存")
         self.status.setStyleSheet("color: #FF9F0A;")
 
+    @wrap_slot
     def save(self, *, auto: bool = False) -> None:
         try:
             cfg = self._collect()

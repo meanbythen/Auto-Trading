@@ -29,6 +29,7 @@ from src.qt_ui.context import AppContext
 from src.qt_ui.pages.research_page import _symbols_from_cfg
 from src.qt_ui.theme import tokens as T
 from src.qt_ui.widgets.card import Card, FormGrid
+from src.qt_ui.widgets.dialogs import wrap_slot
 
 MISSING = "—"
 PLACEHOLDER_SYMBOL = "（还没有）"
@@ -564,6 +565,7 @@ class GovernancePage(QWidget):
 
     # ------------------------------ 容量估算 ------------------------------
 
+    @wrap_slot
     def _run_capacity(self) -> None:
         """按启用合约取最近 K 线成交量估算容量。取数在后台线程，界面只显示结果。"""
         if self._cap_running:

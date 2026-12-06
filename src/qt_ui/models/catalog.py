@@ -2,9 +2,144 @@
 
 from __future__ import annotations
 
-from PySide6.QtWidgets import QComboBox
+import json
+from pathlib import Path
+
+from PySide6.QtWidgets import QComboBox, QMenu
 
 from src.data.periods import PERIOD_MENU, canonical_period, period_label
+
+
+# 用户收藏的自定义周期存这里（全局，不依赖项目路径）
+_FAVORITES_PATH = Path.home() / ".autotrading" / "period_favorites.json"
+
+
+def _load_favorites() -> list[str]:
+    """读用户收藏的自定义周期标签（中文）。"""
+    try:
+        if not _FAVORITES_PATH.exists():
+            return []
+        data = json.loads(_FAVORITES_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [str(x) for x in data if isinstance(x, str) and str(x).strip()]
+    except Exception:
+        pass
+    return []
+
+
+def _save_favorites(labels: list[str]) -> None:
+    try:
+        _FAVORITES_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _FAVORITES_PATH.write_text(
+            json.dumps(labels, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass  # 写失败不影响主流程
+
+
+class PeriodComboBox(QComboBox):
+    """可编辑周期下拉 + 右键收藏自定义值。
+
+    列表构成（从上到下）：
+      PERIOD_MENU 官方项（1分钟 … 周线）→ 「自定义」 → 用户收藏的自定义项
+    用户临时敲的值不会永久进列表（NoInsertPolicy），但可以右键收藏。
+    """
+
+    def __init__(self, code: str) -> None:
+        super().__init__()
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.NoInsert)
+
+        # 先加官方项
+        self.addItems(PERIOD_MENU)
+
+        # 清理旧版本（无 NoInsertPolicy）污染的残留项
+        self._favorites: list[str] = _load_favorites()
+        self._cleanup_stale_items()
+
+        # 在"自定义"后面插收藏
+        idx = self.findText("自定义")
+        if idx < 0:
+            idx = self.count() - 1
+        for fav in self._favorites:
+            if self.findText(fav) < 0:
+                self.insertItem(idx + 1, fav)
+                idx += 1
+
+        # 默认选中
+        label = period_label(code)
+        if self.findText(label) < 0:
+            self.addItem(label)
+        self.setCurrentText(label)
+
+    # ── 清理旧残留 ──
+
+    def _cleanup_stale_items(self) -> None:
+        """反向遍历：不是官方、也不在收藏里的 → 删。"""
+        keeper = set(PERIOD_MENU) | set(self._favorites)
+        for i in range(self.count() - 1, -1, -1):
+            if self.itemText(i) not in keeper:
+                self.removeItem(i)
+
+    # ── 右键收藏 ──
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        menu = QMenu(self)
+
+        current = self.currentText().strip()
+        eff_code = canonical_period(current)
+        eff_label = period_label(eff_code)
+        is_official = eff_label in PERIOD_MENU
+        is_fav = eff_label in self._favorites
+
+        if is_fav:
+            act = menu.addAction(f"★ 取消收藏「{eff_label}」")
+            act.triggered.connect(lambda: self._unfavorite(eff_label))
+        elif not is_official:
+            act = menu.addAction(f"☆ 收藏当前值「{eff_label}」")
+            act.triggered.connect(lambda: self._favorite(eff_label))
+        else:
+            # 官方项不提供收藏菜单
+            menu.setEnabled(False)
+
+        if self._favorites:
+            menu.addSeparator()
+            header = menu.addAction("已收藏的自定义周期：")
+            header.setEnabled(False)
+            for fav in list(self._favorites):
+                sub = menu.addMenu(f"  {fav}")
+                sub.addAction("选中").triggered.connect(
+                    lambda _=False, f=fav: self.setCurrentText(f)
+                )
+                sub.addAction("✕ 取消收藏").triggered.connect(
+                    lambda _=False, f=fav: self._unfavorite(f)
+                )
+
+        menu.exec(event.globalPos())
+
+    def _favorite(self, label: str) -> None:
+        if label in self._favorites or label in PERIOD_MENU:
+            return
+        self._favorites.append(label)
+        _save_favorites(self._favorites)
+        # UI 里"自定义"后面插进去
+        idx = self.findText("自定义")
+        self.insertItem(idx + 1 if idx >= 0 else self.count(), label)
+
+    def _unfavorite(self, label: str) -> None:
+        if label not in self._favorites:
+            return
+        self._favorites.remove(label)
+        _save_favorites(self._favorites)
+        i = self.findText(label)
+        if i >= 0:
+            self.removeItem(i)
+
+
+def period_combo(code: str) -> PeriodComboBox:
+    """周期下拉（可编辑 + 右键收藏自定义值）。"""
+    return PeriodComboBox(code)
 
 
 def engine_choices() -> list[tuple[str, str]]:
@@ -23,18 +158,6 @@ def engine_choices() -> list[tuple[str, str]]:
     return [(ENGINE_LABELS.get(code, code), code) for code in ENGINE_CHOICES]
 
 
-def period_combo(code: str) -> QComboBox:
-    """周期下拉：允许手填，选项沿用数据层的周期菜单。"""
-    combo = QComboBox()
-    combo.setEditable(True)
-    combo.addItems(PERIOD_MENU)
-    label = period_label(code)
-    if combo.findText(label) < 0:
-        combo.addItem(label)
-    combo.setCurrentText(label)
-    return combo
-
-
 def read_period(combo: QComboBox) -> str:
     return canonical_period(combo.currentText())
 
@@ -49,7 +172,6 @@ def universe_symbols(cfg: dict | None = None) -> list[str]:
         )
 
         cfg = cfg or {}
-        # 只有配置带着项目根目录时才读总表；单元测试用临时 cfg 时不去碰真实工作区的表格。
         root = cfg.get("_project_root")
         if not root:
             return []

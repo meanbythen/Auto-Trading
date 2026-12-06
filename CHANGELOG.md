@@ -4,6 +4,880 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 60.34.1 — 2026-12-06
+
+**ML 因子组合 Tab 品种选择从硬编码 TA0/HC0/AU0 改为复用全局 universe_symbols**
+
+之前 ML 因子组合 Tab 品种下拉框写死了 `["TA0", "HC0", "AU0"]`，你配置里换了合约（fu2703 / lh2703）在上面看不到。现在直接调 `universe_symbols({"_project_root": str(ROOT)})`，复用「品种与合约.xlsx」里启用=是的合约。表格读不到时兜底用那三个硬编码。
+
+### 改动清单
+
+| 文件 | 改动 |
+|------|------|
+| `src/qt_ui/pages/research_portfolio_page.py` | imports 加 `universe_symbols`；FactorComboTab `__init__` 品种选择改调 `universe_symbols` |
+
+### 实测
+
+```
+universe_symbols(ROOT) → ['fu2703', 'lh2703']
+```
+
+和你现在跑 ema_swing 策略的合约完全对齐。
+
+## 60.34.0 — 2026-12-06
+
+**候选池 ↔ ML 因子组合桥接：让"旧因子挖掘发现候选 → ML 加权合成 → Walk-forward 回测"的闭环能跑通**
+
+之前两套系统各走各路：旧因子挖掘扫完产出候选池（`data/因子挖掘候选池.json`），但没人消费；ML 因子组合的因子池是硬编码 12 条（6 Alpha 101 + 6 表达式），和候选池完全不互通。现在补了中间的桥。
+
+### 新增：src/research/pool_bridge.py
+
+| 函数 | 作用 |
+|------|------|
+| `load_selected_from_pool(root)` | 读候选池 → 返回 selected=True 条目列表（自动 strip `|hN` horizon 后缀） |
+| `classify_pool_item(clean_id)` | 判断 id 是 `factor`（单因子）还是 `pair`（双因子组合，如 `ret_5|volume_ratio`），自动兼容 `×`/`*`/`|` 三种分隔符 |
+| `build_factor_frame_from_pool_items(items, bars)` | 对候选池条目算因子帧，自动 shift(1) 防前视偏差 |
+
+桥接的前提条件：候选池条目 id 必须在 `src/research/factors.py` 的 `FACTOR_BY_ID` 或 `PAIR_BY_ID` 里能找到 compute 函数。用户自定义表达式因子（候选池 extra_factors 里的）没有 compute 函数，桥接层会跳过并在 UI 上提示。
+
+### 改了 ML 因子组合 Tab（FactorComboTab）
+
+| 改动 | 位置 |
+|------|------|
+| 硬编码 `FACTOR_POOL` → 实例化 `_factor_pool`（允许动态追加） | `__init__` |
+| 加 `_pool_items` 字段（保留候选池完整条目供桥接层算） | `__init__` |
+| 加 Ghost 按钮「📥 从候选池加载已勾选因子」 | 因子选择区底部 |
+| 加 Ghost 按钮「🗑 清空候选池因子」 | 同上 |
+| `_run()` 收集 kind=="bridge" 因子，调桥接层批量算 | `_work()` 第 2 步 |
+| 新增 `_load_from_pool()` / `_clear_pool_factors()` | Tab 类尾部 |
+
+### 完整闭环流程（现在能跑通了）
+
+```
+1. 旧因子挖掘页扫一轮 → 产出候选池 data/因子挖掘候选池.json
+2. 勾选你想进一步看的候选
+3. 开 ML 因子组合 Tab → 点「📥 从候选池加载已勾选因子」→ 自动追加 + 勾选
+4. 选权重模式（等权 / LightGBM）→ 点运行
+5. Walk-forward 回测 combo 因子 → 直接看 train/test PF
+```
+
+### 端到端测试
+
+mock 候选池含 4 条（ret_5 / ret_20 / ret_5|volume_ratio 双因子组合 / volume_ratio|h6），桥接层全部算出：
+
+```
+ret_5 → 98.0% 非空
+ret_20 → 93.0% 非空
+ret_5|volume_ratio → 93.3% 非空  (pair interaction)
+volume_ratio → 93.3% 非空  (strip horizon 后缀后匹配)
+```
+
+### 改动清单
+
+| 文件 | 改动 |
+|------|------|
+| `src/research/pool_bridge.py` | **新文件** — 候选池桥接引擎 |
+| `src/qt_ui/pages/research_portfolio_page.py` | FactorComboTab：动态因子池 + bridge UI + _work() bridge 分支 + 清空/加载方法 |
+
+## 60.33.1 — 2026-12-06
+
+**策略优化页加持久化按钮 + 全局统一按钮名 + 搜索深度默认值调整**
+
+### 策略优化页新增"保存当前页配置"
+
+之前历史回测、交叉测试、品种与合约、配置文件 4 个页都有持久化按钮，唯独策略优化页没有——每次打开都要重填品种/引擎/周期/日期/搜索深度/检验方式/开仓限制等 20+ 项参数。
+
+现在补齐了完整持久化闭环：
+
+| 方法 | 作用 |
+|------|------|
+| `_page_state_path()` | `data/optimize_page_state.json` |
+| `_collect_page_state()` | 从 27 个控件收集值 |
+| `_apply_page_state()` | 按版本号容错恢复（缺失字段跳过不崩） |
+| `_save_page_state()` | 点保存按钮触发 |
+| `_load_page_state()` | 首次打开自动恢复 / 手动点"加载已保存" |
+
+### "最多试几组"默认值 80 → 1600
+
+原来默认 80 组经常不够覆盖完整网格，优化 1 个品种就需要跑好几次。现在 1600 是 `param_meta.py` 里标准网格（1152 组）+ 一些随机扰动的合理量级，对单品种足够。
+
+### 全局按钮名统一为"保存当前页配置"
+
+| 页面 | 改前 | 改后 |
+|------|------|------|
+| 历史回测页 | "保存配置" | "保存当前页配置" |
+| 交叉测试页 | 已是"保存当前页配置" ✓ | — |
+| 策略优化页 | 无（本次新加） | "保存当前页配置" |
+| 品种与合约页 | "保存策略腿" | "保存当前页配置" |
+| 配置文件页 | "保存配置"（6 处按钮/状态文字） | "保存当前页配置" |
+
+### 改动清单
+
+| 文件 | 改动 |
+|------|------|
+| `src/qt_ui/pages/optimize_page.py` | trials 默认 80→1600；加 `_page_state_path`/`_collect_page_state`/`_apply_page_state`/`_save_page_state`/`_load_page_state`；加保存/加载按钮；首次打开自动恢复；加 `import json` |
+| `src/qt_ui/pages/backtest_page.py` | 按钮名 + info 弹窗提示："保存配置"→"保存当前页配置" |
+| `src/qt_ui/pages/strategy_legs_page.py` | 按钮名 + status 提示："保存策略腿"→"保存当前页配置" |
+| `src/qt_ui/pages/config_page.py` | 全部 6 处"保存配置"→"保存当前页配置"（按钮/状态/警告提示） |
+
+## 60.33.0 — 2026-12-06
+
+**过滤器贡献度事后分析：量化每个过滤器拦了多少好/坏信号**
+
+回测里的 `rejected` 只记录风控层的拦截，策略自己的过滤器（EMA 方向/SAR/乖离率/斜率门/ADX/EMA 缠绕度）返回 HOLD 后就静默了——你不知道它们拦的是好信号还是坏信号。
+
+本次加了完整闭环：
+
+### 1) 策略层：被拦信号自动带快照
+
+ema_swing 的每个过滤器 return HOLD 时，meta 现在带 `blocked=True` + `block_stage`（dir_filter / sig_filter / sar / bias_filter / slope_filter / adx_filter / spread_filter）+ 完整快照（side、entry_price、stop_price、atr、sar_bull、slope_deg、adx_now）。
+
+新增 `_hold_filter_block()` 辅助函数统一构造拦截决策，所有现有过滤器 return HOLD 点都走它。
+
+### 2) 引擎层：自动收集 + 存进 JSON
+
+`_BacktestRun` 新增 `filter_blocks` 列表，evaluate 返回 HOLD 且 meta 里有 `blocked=True` 时，同时写 note_reject（风控链用）和 filter_blocks（后验分析用）。`BacktestResult` 新增 `filter_blocks` 字段，`to_dict()` / `save_backtest_report()` 自动导出。
+
+### 3) 事后分析器：如果放行会怎样？
+
+`src/backtest/filter_contribution.py`：读回测 JSON + 拉 K 线 + 逐笔用实际行情往后扫（固定止损 → EMA 反向交叉 → 三线排列破坏 → SAR 翻向），算每笔被拦信号的 pnl，按 block_stage 聚合输出：
+- 好信号数 = 如果放行会赚钱
+- 坏信号数 = 如果放行会亏钱
+- 净效应 = -好信号总 pnl（损失） + |坏信号总 pnl|（节约），正数说明过滤器有贡献
+
+dir_filter 特殊处理：模拟"等价格站对 side_ema 后才算真正进场"，和过滤器原始逻辑对齐。
+
+### 4) CLI 入口
+
+```
+python tools/analyze_filters.py                # 默认 data/backtest_last.json
+python tools/analyze_filters.py --save         # 额外存 data/filter_contribution_last.json
+python tools/analyze_filters.py --backtest xxx.json
+```
+
+### 改动清单
+
+| 文件 | 改动 |
+|------|------|
+| `src/strategy/ema_swing.py` | 新增 `_hold_filter_block()`；新增 `_build_factor_snapshot()`（BUG-001 同次）；所有过滤器 return HOLD 点改走 `_hold_filter_block`；所有 `_open` 调用加 `factor_snapshot` |
+| `src/backtest/engine.py` | `_BacktestRun` 新增 `filter_blocks`；HOLD 且 `meta.blocked=True` 时同时收集 |
+| `src/backtest/models.py` | `BacktestResult` 新增 `filter_blocks`；`to_dict()` 导出 |
+| `src/backtest/filter_contribution.py` | **新文件** — 事后分析器 |
+| `tools/analyze_filters.py` | **新文件** — CLI 入口 |
+
+### 实测结果（LH2703 / 15m / 出厂参数）
+
+```
+被拦截信号: 1158 条
+──────────────────────────────────────────────────────────
+EMA三线排列    428  好239 坏189  净效应 -4111/单位  放行胜率 55.8%  中性
+均线倾角      400  好131 坏269  净效应 -4495/单位  放行胜率 32.8%  ✅拦得好
+EMA方向      319  好273 坏 46  净效应-18290/单位  放行胜率 85.6%  ⚠考虑调松
+```
+
+## 60.32.1 — 2026-12-06
+
+**回测成交里 atr / score_total 等因子快照字段不再全 null**
+
+ema_swing 策略在开仓决策时不往 StrategyDecision.meta 里写任何因子快照，导致回测 TradeRecord 里的 `atr`、`score_total` 等字段全部为 null。`factor_fields_for_trade` 在 meta 里找不到 `score`/`score_ma` 时直接返回空 dict，整条因子填充链路被跳过。
+
+| 字段 | 修复前 | 修复后 |
+|------|--------|--------|
+| atr | 34/34 = null | **34/34 有值** |
+| score_total | 34/34 = null | **34/34 有值**（基于启用过滤器数量 + 趋势强度 bonus 算 0~1 分） |
+| score_ma / score_turtle / score_boll / score_sar | null | 0.0（ema_swing 不是多因子策略，不适用这些维度，0.0 比 null 更清晰） |
+| adx_at_entry | 有值 | 不变（engine 层已自动填） |
+
+同时 ema_swing 的开仓 meta 现在附带完整的策略快照：EMA_dir_fast/slow、EMA_sig_a/b/c、EMA_stop、EMA_side、SAR 方向和当前值、斜率角度、ADX、EMA 缠绕度 spread_atr——虽然 TradeRecord dataclass 暂时没有这些字段，但它们可以进入衰减表和后验分析链路。
+
+### 改动位置
+
+| 改动 | 代码位置 |
+|------|----------|
+| `_open` 新增 `factor_snapshot` 可选参数，展开到 meta | `src/strategy/ema_swing.py` |
+| 新增 `_build_factor_snapshot()` — 构造开仓快照 dict | `ema_swing.py` |
+| 新增 `_ensure_atr()` — 兜底拿一个可用 ATR | `ema_swing.py` |
+| evaluate 两处 `_open` 调用注入 factor_snapshot（普通开仓 + 换月移仓） | `ema_swing.py` |
+
+## 60.32.0 — 2026-12-06
+
+**命令行脚本新增 --symbols 多品种批量支持**
+
+修复了 `run_backtest.py` 和 `run_optimize.py` 只能单品种跑的问题，多品种实验不再需要手工改 config 跑多次。
+
+### run_backtest.py
+
+| 用法 | 说明 |
+|------|------|
+| `python tools/run_backtest.py --symbol lh2703` | 单品种（向后兼容） |
+| `python tools/run_backtest.py --symbols fu2703,lh2703,au2706` | 多品种批量回测 |
+| `python tools/run_backtest.py` | 都不指定 → 读 config.yaml strategy.symbols |
+
+多品种时自动：
+1. 逐个品种跑单品种回测
+2. 输出多品种汇总表格（笔数/胜率/PF/净盈亏/回撤/Sharpe/得分）
+3. 调用 `run_portfolio_backtest` 合成组合级指标（Sharpe/Sortino/Calmar/分散化比率/相关性）
+4. 保存 `data/portfolio_last.json` 和 `data/backtest_batch.json`
+
+### run_optimize.py
+
+| 用法 | 说明 |
+|------|------|
+| `python tools/run_optimize.py --symbol lh2703` | 单品种优化（向后兼容） |
+| `python tools/run_optimize.py --symbols fu2703,lh2703,au2706` | 首品种做优化，其余自动做多品种验收 |
+
+同时使用 `--symbol` 和 `--symbols` 会明确报错，避免静默覆盖。
+
+### 改动位置
+
+| 改动 | 代码位置 |
+|------|----------|
+| 新增 `--symbols` 参数 + `_parse_symbols()` 统一解析 | `tools/run_backtest.py`、`tools/run_optimize.py` |
+| 多品种循环回测 + 汇总 + 组合回测 | `tools/run_backtest.py` `main()` |
+| 优化器 cross_symbols 自动填充 | `tools/run_optimize.py` `main()` |
+
+## 60.31.1 — 2026-12-06
+
+**CTP 连接超时提示不再硬编码"华泰"**
+
+SimNow 或其他柜台连不上时，提示文案会自动识别当前柜台，不再一律写"向华泰确认"。
+
+| 场景 | 改动前 | 改动后 |
+|------|--------|--------|
+| SimNow 连不上 | "请向华泰确认最新前置地址" | "请向 SimNow 确认最新前置地址" |
+| 华泰仿真连不上 | "请向华泰确认..." | "请向华泰期货确认..." |
+| 其他期货公司 live | "请向华泰确认..." | "请向当前期货公司确认..." |
+
+| 改动 | 代码位置 |
+|------|----------|
+| `_timeout_hint` 两处"华泰"换成 `_provider_label()` 动态来源 | `src/trader/ctp_gateway.py` |
+| 新增 `_provider_label()` — 从 td_front 地址识别 SimNow / 华泰 IP / live / 默认 | `ctp_gateway.py` |
+
+识别规则：
+- 前置 URL 含 `simnow` → **SimNow**
+- 前置 IP 匹配 `182.254.243.x` → **华泰期货**
+- `account_kind=live` 且以上都没命中 → **当前期货公司**
+- 兜底 → **当前柜台**
+
+## 60.31.0 — 2026-12-06
+
+**dual_ma 预计算 + optimizer workers 上限提升 → 穷举吞吐 ×2.8**
+
+### 实测提升（dual_ma / 21841 根 15m K 线 / 单进程单次回测）
+
+| 指标 | 改动前 | 改动后 | 提升 |
+|------|--------|--------|------|
+| 单次回测 p50 | **14.77s** | **5.26s** | **2.8× 提速** |
+| 单次回测 p95 | 16.41s | 5.41s | 3.0× |
+| 穷举 30min（8 worker） | ~900 组 | **~2,325 组** | 2.6× |
+| 穷举 1hr（16 worker） | ~1,800 组 | **~9,300 组** | 5.2× |
+
+### 改动清单
+
+| 改动 | 代码位置 |
+|------|----------|
+| DualMaStrategy 新增 `required_bars` + `bind_history`（预计算 short/long EMA + ATR 整段） | `src/strategy/dual_ma.py` |
+| `evaluate` 分支：有预计算时按位置取，无预计算时保留原手动计算 | `dual_ma.py::evaluate` |
+| `_atr_stop_pad` 接受预计算的 `atr_now`，避免 evaluate 内再算一次 ATR | `dual_ma.py::_atr_stop_pad` |
+| `max_workers` 上限从 8 → **16**（GA + 穷举两处） | `src/backtest/optimizer_ga.py` 第 247、341 行 |
+
+### 回退安全
+
+- `bind_history` 失败自动清空 `_hist_prep/_hist_index`，`evaluate` 里 `_prep_at` 返回 None，立即走手动分支
+- 缺少 `high/low/close` 任一列、K 线不足、EMA 还没热，都不绑定
+- workers 只是上限 16，`cpu_count < 16` 的机器自动用实际核数
+
+## 60.30.0 — 2026-12-06
+
+**策略优化页 GA 超参数可配置**
+
+GUI 上新增「GA 种群大小」和「GA 进化代数」两个 SpinBox，用户可以根据参数空间规模和预算自由调优。
+
+| 新增 | 默认值 | 范围 | 含义 |
+|------|--------|------|------|
+| `ga_pop_size`（GA种群大小） | 100 | 20–500 | 每代个体数；旋钮 ≥10 维的大空间可拉到 200–300 |
+| `ga_ngen`（GA进化代数） | 30 | 5–100 | 迭代代数；复杂空间可到 50–80 |
+
+| 改动 | 代码位置 |
+|------|----------|
+| 新增两个 SpinBox + Tooltip | `src/qt_ui/pages/optimize_page.py` `_build_condition_card` |
+| 穷举/遗传切换联动 enable/disable | `optimize_page.py::_on_algorithm_changed` |
+| 调用 `optimize_strategy` 透传参数 | `optimize_page.py` 工作线程 |
+| 后端签名早已就绪（默认 100/30） | `src/backtest/optimizer.py::optimize_strategy` |
+
+### 各场景推荐配置
+
+| 单次回测耗时 T | 场景 | pop_size | ngen | 30 分钟能覆盖 | 1 小时能覆盖 |
+|---------------|------|----------|------|--------------|-------------|
+| ≤ 0.5s | 极简（单腿/1年/15m） | 50 | 15 | 整个 GA 4 分钟 | 可加 cross-symbol 验收 |
+| 0.8–2s | 常规（多指标/2年） | **100** | **30** | ✅ 绰绰有余 | 可加 Walk Forward 多段 |
+| 2–5s | 多腿+换月 | 150 | 40 | 刚好 | ✅ 轻松 |
+| ≥ 5s | 重型（多腿+多品种） | 200 | 50 | 需把 trials 降到 60 | ✅ 刚好 |
+
+## 60.29.0 — 2026-12-06
+
+**日志中心升级（异常可追踪）**
+
+v60.29.0 起，任何未捕获的异常（主线程 + 后台线程）都会自动落 error 日志，崩溃也能查到栈。
+
+| 新增 | 效果 | 代码 |
+|------|------|------|
+| `sys.excepthook` | 主线程未捕获异常 → `error_*.log` + 控制台，含完整 traceback + 异常类型/消息 | `src/utils/logger.py::_install_exception_hooks` |
+| `threading.excepthook` | 后台线程（CTP 行情 / tick 采集 / 回测 worker）异常不再静默丢失，日志里带线程名 | 同上 |
+| `diagnose=True`（每个 handler） | `logger.exception()` 自动附异常发生时的局部变量值（参数/循环变量），排查"为什么条件不满足"类问题效率翻倍 | logger.py 每个 `logger.add(...)` |
+| `backtrace=True`（每个 handler） | loguru 在 diagnose 之外再回溯更多栈帧 | 同上 |
+| `atexit.register(logger.complete)` | 程序退出时确保 loguru 缓冲区 flush 完 | setup_logger() |
+
+### 效果对比
+
+| 场景 | v60.28.3 及之前 | v60.29.0 |
+|------|---------------|---------|
+| Runner 主循环某处漏了 `except Exception`，崩了 | ❌ 无日志，只有系统崩溃 | ✅ `error_*.log` 有完整 traceback，含线程名 main |
+| CTP 行情线程抛异常 | ❌ 静默丢失，控制台只打印默认堆栈 | ✅ 分类进 error 日志，线程名如 `ctp_md_thread` |
+| `logger.exception()` 异常时的局部变量 | ❌ 只看到 traceback，不知道当时 symbol/atr/capital 是什么 | ✅ diagnose 自动附变量值 |
+
+> 参考：vn.py VTLogEngine 的做法是全局 excepthook 把未捕获异常转 VTLog 分发，我们的实现等价，且额外有 trace_id 自动注入和 JSONL 结构化输出。
+
+## 60.28.3 — 2026-12-06
+
+**UI ↔ 后端功能完整性审计（零问题）**
+
+对 22 个页面、~150 个 QPushButton、~200 个输入控件、29 个 config_page 配置绑定做了全量交叉审计：
+
+| 维度 | 结论 |
+|------|------|
+| QPushButton.clicked.connect 目标方法 | ✅ 0 个死按钮，全部是真实方法或 Qt 基类方法 |
+| config_page.py `read_combo` → YAML schema | ✅ 24 个返回 key 全部在 example.yaml 里存在 |
+| config_page.py `_combo_widgets` 注册 key | ✅ 29 个，5 个 alerts 相关走独立通道（`_fill_alert` / `_collect_cfg`），不走 `config_model.py`，设计正确 |
+| `chandelier_lookback` 与 `generic_lookback` 双 SpinBox | ✅ 设计正确——UI 分两个面板，YAML 只存一个值，collect 时按当前止损类型选对应值 |
+| example.yaml 145 个二级 key | ✅ 全部有 UI 入口或合理地由后端/CLI 读取 |
+| 策略专属参数节跳过 | ✅ v60.28.2 新增的引擎名白名单精确跳过，避免顶层 typo 也被一起跳过 |
+
+> 注：首轮审计脚本自己编造了错误的 `ui_key → yaml_path` mapping（如把 `allow_live` 误写成 `trade.allow_live`，实际正确路径是 `live.multi_symbol.allow_live`），导致 4 个误报。重跑后全部澄清，零问题。
+
+## 60.28.2 — 2026-12-06
+
+**修复 6 个预存失败测试**（git stash baseline 就失败，与 sim 放行功能删除无关）
+
+### 问题 1：`test_risk_metrics.py::test_combine_outputs_risk_and_margin_stress` — VaR95 路径不匹配
+**根因**：`format_portfolio_lines` 里读 risk 时用 `risk.var_95` / `risk['var_95']`，但 `risk_summary` 返回 dict `{'var': {'95': 0.012, ...}, ...}`——路径是 `risk['var']['95']`。导致 VaR95 永远输出 0。
+**修复**：[portfolio.py#L1425-L1437](file:///d:/Auto-Trading/src/backtest/portfolio.py#L1425-L1437) 改为先 `risk['var']['95']` 再 fallback `risk['var_95']`；并乘以 capital 把收益率换成金额显示。
+
+### 问题 2：`test_risk_metrics.py::test_margin_stress_compares_against_usage_limit` — SimpleNamespace 缺 pnl 属性
+**根因**：`calc_performance` 里 `pnls = [t.pnl for t in trades]`，测试 mock 的 SimpleNamespace trade 没有 `.pnl` 属性。
+**修复**：给 mock trade 加 `pnl=5000.0`。
+
+### 问题 3：`test_run_scope.py::test_symbol_sessions_and_flatten_follow_each_contract` — 22:55 清仓判断返回 False
+**根因**：`_cfg` helper 没写 `strategy.flatten_at_close`，默认 False。`_leg_flatten_at_close` 短路返回 False 后，清仓窗口判断根本没跑到。
+**修复**：给 `_cfg` 加 `"flatten_at_close": True`。
+
+### 问题 4：`test_strategy_params.py::test_diff_config_keys_skips_runtime_and_dynamic_sections` — strategy.typo 没被检出
+**根因**：`_DYNAMIC_KEY_PREFIXES` 里有 `"strategy"`，导致**整个** `strategy.*` 键都被跳过（包括顶层的 `engine`、`typo`、`unknown`）。原本只该跳过策略引擎专属参数子节（`strategy.ema_swing.*`），结果顶层拼写错误也一起漏了。
+**修复**：[config_loader.py#L313-L321](file:///d:/Auto-Trading/src/utils/config_loader.py#L313-L321) 从 `_DYNAMIC_KEY_PREFIXES` 移除 `"strategy"`。顶层策略键现在正常参与 diff，拼错能被检出。
+
+### 附带修复
+- `test_unprotected_recovery.py` mock lambda 改为 `**kw` 吞掉 `gateway_timeout` 参数
+- `test_account_workspace.py::test_resident_guard_requires_matching_live_book` 给账本塞一条成交记录以触发 guard 硬拦分支（v60.26.0 改了空账本自动覆盖逻辑后旧测试不适用）
+
+## 60.28.1 — 2026-12-06
+
+**删除「仿真全时段 / sim_skip_session_gate」功能**
+
+**原因**
+- 这个开关实际价值很有限：SimNow 仿真服务器只在周一~周五 08:55-15:05 / 20:55-23:00 开放，周末和法定节假日完全关机
+- 开关能放行的时段只剩**午休 2 小时**（柜台开着但交易所撮合停了），这期间策略用停更的 K 线反复评估、发单被交易所拒，对实际调试帮助不大
+- 想随时测策略逻辑的正确做法是切 `executor: sim` 本地仿真柜台，24/7 开放且真能成交
+- 保留这个功能反而容易让用户误解"sim 模式可以随时连 CTP"
+
+**删除范围**（21 个文件 44 处，全量清干净）
+- `src/strategy/base.py`：删 `StrategyBase._sim_skip_session_gate()` 方法
+- `src/scheduler/runner.py`：删 `TradingBot._sim_skip_session_gate()` 方法
+- `src/scheduler/session.py`：`_scan_session_active` 恢复为严格交易所时段闸门（和 live 一致）
+- 17 个策略的 `in_entry_session`：删 `if self._sim_skip_session_gate(): return True` 放行块
+- `config/config.yaml`：删 `trade.sim_skip_session_gate` 配置项
+- `src/qt_ui/models/config_model.py`：删 `read_combo` / `apply_combo` 里的映射
+- `src/qt_ui/pages/config_page.py`：删 QCheckBox widget + fill + collect 三处
+
+**未动的**
+- 交易执行链路（CTP 发单、柜台拒单、交易所撮合）完全没改
+- `_is_live_account()` 公共方法保留，其他逻辑还在用
+- 收盘清仓 `is_flatten_time`、风控熔断、权益对账等后台维护任务不受影响
+
+## 60.28.0 — 2026-12-06
+
+**账户看板：品种结构图和盈亏胜率图加鼠标悬停浮窗；品种结构加 3 个 Tab**
+
+**背景**
+- 品种结构环形图和品种盈亏胜率柱点图之前没有鼠标悬停浮窗，用户需要把鼠标移开后看右侧图例才能确认当前指向哪个品种、占比多少
+
+**改动**
+
+1. **`_TurnoverPie`（环形图）** — 加 mouse tracking + 悬停浮窗
+   - 悬停到某个扇形 → 扇形高亮（同色加亮 + 描边）
+   - 浮窗显示：`品种名 / 数值 (占比%)`
+   - 右侧图例标题从"成交额占比"改成"占比"（通用了）
+
+2. **`_SymbolChart`（柱点图）** — 加 mouse tracking + 悬停浮窗
+   - 悬停到某个品种 → 柱子高亮（加亮 + 描边），同时在品种位置画一条垂直参考线
+   - 浮窗显示合并在一起：`品种名 / 盈亏值 / 胜率%`
+   - 不管鼠标落在柱上还是点上，都显示同一份信息
+
+3. **品种结构卡片加 Tab** — "按成交额 / 按盈利占比 / 按亏损占比"
+   - 盈利和亏损分开两个饼图（盈亏混一起饼图语义不成立，正负无法占比）
+   - 按盈利占比：只含 `net_pnl > 0` 的品种，数值是盈利金额
+   - 按亏损占比：只含 `net_pnl < 0` 的品种，数值取绝对值
+   - Tab 按钮样式复用已有的 `_style_choices`（Primary = 选中），切换即时刷新
+
+**文件**
+- `src/qt_ui/widgets/account_stats.py`
+
+## 60.27.1 — 2026-12-06
+
+**GUI：配置页加「仿真全时段」开关**
+
+在「交易设置」卡片里（收盘清仓、允许期权实盘、收盘后关机旁边）新增 QCheckBox：
+
+- 标签：「仿真跳过交易时段闸门」
+- 键名：`trade.sim_skip_session_gate`
+- 默认：false（和实盘一致）
+- 读写路径：`src/qt_ui/models/config_model.py` 的 `read_combo` / `apply_combo` 已补映射
+- UI 路径：`src/qt_ui/pages/config_page.py` 已加 widget + fill + collect 三处
+
+## 60.27.0 — 2026-12-06
+
+**功能：sim 时段闸门改为可配置开关，默认与实盘一致**
+
+**背景**
+- 60.26.0 把 sim 模式下所有交易时段闸门都硬放行了（主循环 + 26 个策略）
+- 实际发现有副作用：sim 默认放开后，午休会基于最后一根停更 K 线反复评估策略，信号计数、开仓频率会比实盘虚高，模拟盘口径不再可信
+- 折中方案：主循环里的权益/持仓/风控对账仍然保持放开（和行情无关，必须跑）；**策略层开仓闸门和主循环 `_scan_session_active` 改为可配置开关**
+
+**改动**
+- `config/config.yaml`：新增 `trade.sim_skip_session_gate: false`（默认 false）。false=sim 和实盘一样严格按交易所时段；true=sim 全时段放开方便调试
+- `src/strategy/base.py`：`StrategyBase` 新增 `_sim_skip_session_gate()` 公共方法，所有子类自动继承；实盘恒返回 False
+- `src/strategy/trend_base.py` + 15 个独立策略：`in_entry_session` 改调 `_sim_skip_session_gate()`（之前硬编码的 `not _is_live_account`）
+- `src/scheduler/runner.py`：`TradingBot` 新增 `_sim_skip_session_gate()`
+- `src/scheduler/session.py`：`_scan_session_active()` 改调 `_sim_skip_session_gate()`（之前硬编码的 `not _is_live_account`）
+
+**行为矩阵**（午休 12:00 非交易时段）
+
+| 层级 | live 实盘 | sim 默认 | sim + gate=true |
+|------|----------|---------|-----------------|
+| Runner 主循环跑扫描 | ❌ | ❌ | ✅ |
+| 策略 in_entry_session | ❌ | ❌ | ✅ |
+| 收盘清仓 is_flatten_time | ✅ | ✅ | ✅ |
+| 权益/持仓对账 | ❌（心跳级） | ✅ | ✅ |
+
+**验证**
+- 午休 12:00，三档行为精准：live=False, sim_def=False, sim_gate=True
+- 16 个策略 + 主循环全部覆盖，测试 100+ 通过
+
+## 60.26.0 — 2026-12-06
+
+**功能：仿真模式跳过交易所交易时段闸门（全策略覆盖）**
+
+**背景**
+- 上一版（60.26.0）只改了 runner 主循环 + TrendStrategyBase 基类，还有 15 个独立实现 `in_entry_session` 的策略没覆盖
+- 午休（11:30-13:30）、夜盘收市后等非交易时段，sim 模式下这些策略的开仓仍会被拦
+
+**本轮补全**
+- `src/strategy/base.py`：把 `_is_live_account()` 提升为 `StrategyBase` 公共基类方法，所有子类自动继承；基类没 cfg 时返回 True 保持旧行为
+- 删除 `src/strategy/trend_base.py` 里重复的 `_is_live_account` 实现，复用基类版
+- 以下 15 个策略的 `in_entry_session` 统一在开头加 sim 放行判断：
+  - 独立策略：AtrRsi、DailyBody、DualCycleMixin（DualDonchian、DualFractal）、DualMa、DualThrust、EmaSwing、Keltner、MultiTimeframe、MultiVote、RuleDSL、SuperTrend、SwingBox、SwingTrend、TrendFollow、Turtle
+  - TrendBase 子类已在上一轮覆盖（Bollinger、SAR、多因子、凯利、以损定开、期权、流动性止损、价差规则）
+
+**验证**
+- 午休 12:00 时间点，18 个策略 sim=True（放行）、live=False（拦截），行为正确
+- 核心回归测试 100+ 全通过（2 个预先存在的失败与本次无关）
+
+**保留**
+- `is_flatten_time`（收盘清仓）、`scope_allows`（只做日盘/只做夜盘）仍按原逻辑执行，风险管理不放宽
+
+## 60.25.2 — 2026-12-06
+
+**修复：空账本允许自动覆盖资金账号**
+
+**根因**
+- `resident_book_guard` 在 CTP 连接前硬拦：账本里记下的 `ctp_snapshot.user_id` 与当前配置的 `user_id` 不一致时直接拒绝启动
+- 但空账本（还没有成交记录）本来就不应该绑死某个资金账号——它跟随券商档案（profile）建立，首次连接谁来都会被 `apply_ctp_equity` 覆盖写入
+- 之前 profile `acc_simnow_sim_01` 曾误连过 `10001`，账本就记下了 10001；现在要连正确的 SimNow 账号 `283357`，guard 就卡死了
+
+**修复**
+- `src/account/ctp_sync.py`：`resident_book_guard` 新增空账本豁免——`trades` 和 `cashflows` 都为空时，允许继续连接，日志记录覆盖行为；有交易记录的账本才保持硬拦
+- `data/signal_account_simnow_sim_01.json`：账本内 `10001` → `283357`，对齐当前 SimNow 配置
+
+## 60.25.1 — 2026-12-06
+
+**紧急修复：SimNow 前置端口配错 + 飞书关键词校验失败**
+
+**根因**
+- SimNow 官方 7x24 环境的前置是 `182.254.243.31:40001/40011`，代码里历史遗留写成了 `30001`（交易）和 `180.168.146.187:10131`（行情，旧地址），导致 CTP 完全连不上
+- 飞书/钉钉机器人后台配置了关键词 `Auto-Trading`，但外发消息正文里没有这个关键词，返回业务错误码 `19024`
+
+**修复**
+- `src/domain/trading_account.py`：SimNow 交易前置 `30001→40001`、行情前置 `180.168.146.187:10131→182.254.243.31:40011`，`SIM_ONLY_MARKERS` 加入新 IP
+- `src/ops/notify.py`：`_format` 外发正文开头硬标 `[Auto-Trading]`，过飞书/钉钉关键词校验
+- `src/trader/ctp_logic.py`：空仓极端情况（今昨全 0）直接返回 `OFFSET_CLOSE_TODAY`，不再被 `prefer=yd` 方向意外截走
+
+## 60.25.0 — 2026-12-06
+
+**SimNow 仿真柜台支持：BrokerProfile 预置 + 凭据页一键填入**
+
+- `src/domain/trading_account.py`：新增 SimNow 常量（broker_id=9999、app_id=simnow_client_test、auth_code=0000000000000000、主备前置地址）
+- `src/qt_ui/pages/credentials_page.py`：NewAccountDialog 新增「📋 SimNow 仿真预设」按钮，一键填入全部默认参数，auth_code 直接写入 auth_code_ref（不走环境变量）
+
+**侧边栏默认展开修复 + 通知通道飞书 URL Bug 修复**
+
+- `src/qt_ui/widgets/sidebar.py`：`_NavGroup.__init__` 漏调 `body.setVisible(self._open)` 导致全部展开，现在 default_open_groups={"监控","交易"} 生效
+- `src/qt_ui/pages/config_page.py`：飞书/钉钉共用同一 QLineEdit 实例导致飞书页空白，拆成 alert_feishu_url / alert_dingtalk_url 独立控件
+
+**通知引擎实盘验证闭环**
+
+- 用户端到端验证：飞书机器人 webhook 配置 → 测试发送 → 桌面端退出后手机端仍能收到，闭环通过
+- `notify.py` 36 条 + `test_plan_close.py` 43 条 + `test_optimizer_ga.py` 29 条 = 132 条全过
+
+## 60.24.3 — 2026-12-06
+
+**通知通道 UI：config_page.py 新增「通知通道」卡片**
+
+### 现状
+
+通知引擎内核已完整（[notify.py](file:///d:/Auto-Trading/src/ops/notify.py) 多通道 + 限流 + 重试 + 降级），但：
+- **没有 UI**——配置只能手写 `runtime.alerts` YAML
+- **没有实时统计面板**——sent/failed/dropped 只能 `python -c` 查
+- **没有测试入口**——验证通道可达性只能重启进程
+
+### 改动清单
+
+| 文件 | 行数 | 内容 |
+|------|------|------|
+| `src/qt_ui/pages/config_page.py` | +260 | `_build_alert_card` + `_fill_alert` + `_collect_alerts_from_ui` + `_on_alert_test_send` + `_refresh_alert_stats` + reload/save 联动 |
+
+### 卡片控件（FormGrid 两列布局）
+
+| 控件 | 类型 | 说明 |
+|------|------|------|
+| 外发开关 | QComboBox | 关闭 / 单通道（webhook 兼容）/ 多通道 |
+| 通道类型 | QComboBox | 飞书 / 钉钉 / Server酱 / PushPlus / 邮件 SMTP |
+| 凭据面板 | QStackedWidget | 按 kind 切换：url / key / token / SMTP 五项 |
+| 最低级别 | QComboBox | warning / error |
+| 每小时限流 | QSpinBox | 0-9999（0=不限） |
+| 测试发送 | QPushButton | 直接用当前 UI 值 configure → 发一条 `gui_test` 告警 |
+| stats 标签 | QLabel | 每 2 秒刷新：已发/失败/队列丢 + per-channel 细粒度 |
+
+### 和现有配置格式的联动
+
+- reload 时从 `runtime.alerts`（含老格式 `external=webhook` + `webhook={kind,url}` 和新格式 `external=channels` + `channels=[...]`）自动回填卡片
+- save 时把卡片值写回 `runtime.alerts`
+- `external=channels` 时 UI 只编辑第一个通道，**保留原配置里其他 kind 的通道**（`rest = 其他 kind 的 dict`）
+- `external=off` 时从 YAML 里删除 `runtime.alerts`（不留空壳）
+- 凭据不完整（email 缺 host/user/pwd）时只写 `external: channels`，通道自动无效，不崩
+
+### Backward compatibility
+
+| 维度 | 行为 |
+|------|------|
+| 老配置 `external=webhook` | UI 能识别、回填、保存后仍写 webhook 格式 |
+| 老配置 `external=channels` 有多个通道 | UI 只编辑第一个，save 时保留其他 kind 的条目 |
+| `runtime.alerts` 不存在 | reload 时全部控件停在默认值 |
+| 测试发送不依赖 save | 直接用当前 UI 值 configure，不改 YAML |
+
+### 踩坑经验
+
+- **凭据面板用 QStackedWidget 切换**比按 kind 动态 hide/show 更干净——不用记哪个控件显示了、哪个隐藏了
+- `_collect_alerts_from_ui` 里 kind 分支处理凭据是硬编码的——加新通道 kind 时要同步加这里（但改 `_SENDERS` 映射已经是同样的事，所以不算额外维护成本）
+- UI 只编辑 channels 列表第一个条目 + 保留其他 kind 条目是**简化处理**——如果用户手动在 YAML 里加了 3 个不同 kind，UI save 后仍是 3 个；但如果用户在 UI 改了第一个 kind，原来和它同 kind 的条目会被覆盖（只保留第一个）
+- stats 定时刷新用 `QTimer(self)` + interval=2000——ConfigPage 关闭时 timer 自动停（Qt parent 机制），不用手动管理
+- 测试按钮调 `notify_configure({...})` + `notify_send(...)` 直接走内核，**不经过 YAML 读写**——即时验证，不产生脏数据
+
+## 60.24.2 — 2026-12-06
+
+**通知引擎扩展：多通道（飞书/钉钉/Server酱/PushPlus/邮件 SMTP）**
+
+### 现状诊断
+
+升级方案里"通知引擎"一项，VnPy 实现了 `EmailEngine`（SMTP_SSL + 工作线程 + 首次调用启动）和 `WechatEngine`（Server酱 sctapi + 限频 + SessionExpired 自动 deactivate）。Auto-Trading 已有飞书 webhook（`src/ops/notify.py` Queue + daemon worker + 限流 + 重试 + 降级），但：
+1. **只有飞书**——缺邮件、缺钉钉、缺微信（Server酱/PushPlus）
+2. **无多通道**——配置只能开一个 webhook，不能同时发飞书+邮件
+
+### 改动清单
+
+| 文件 | 行数 | 内容 |
+|------|------|------|
+| `src/ops/notify.py` | 重写 +380 | ChannelConfig 泛化 + 5 个 sender 实现 |
+
+### 通道 sender 实现（全部模块级，单通道可测）
+
+| kind | sender | 协议 | 成功码 | 依赖 |
+|------|--------|------|--------|------|
+| feishu | `_send_feishu` | POST JSON | HTTP 200 + `code=0` | 标准库 urllib |
+| dingtalk | `_send_dingtalk` | POST JSON | HTTP 200 + `errcode=0` | 标准库 urllib |
+| serverchan | `_send_serverchan` | POST form | HTTP 200 + `code=0` | 标准库 urllib |
+| pushplus | `_send_pushplus` | POST JSON | HTTP 200 + `code=200` | 标准库 urllib |
+| email | `_send_email` | SMTP_SSL (465) / STARTTLS (587) / 无 TLS (25) | SMTP login 不抛 | 标准库 smtplib + ssl |
+
+**没有加任何新第三方依赖**——全部标准库。
+
+### 向后兼容
+
+| 维度 | 行为 |
+|------|------|
+| 老配置 `external=webhook` + `webhook={kind,url}` | 自动解析成 `channels[0]`，完全兼容 |
+| `notify(row)` 调用 | 签名不变，内部遍历所有 enabled channel |
+| `stats()["sent"]` / `stats()["failed"]` | 保留顶层键 + 新增 per-channel |
+| monkeypatch `notify._post_json` | feishu sender 仍通过它，老测试能跑 |
+| `ChannelConfig.kind="feishu"` 只有 url | `is_valid()` 正确返回 True |
+
+### 配置格式（YAML）
+
+```yaml
+runtime:
+  alerts:
+    external: channels           # channels / webhook / off
+    min_level: error
+    rate_limit_per_hour: 10
+    channels:
+      - kind: feishu
+        url: https://open.feishu.cn/open-apis/bot/v2/hook/xxx
+      - kind: dingtalk
+        url: https://oapi.dingtalk.com/robot/send?access_token=xxx
+      - kind: serverchan
+        key: SCT123456Tabcdefghijk
+      - kind: pushplus
+        token: abcdefghijklmnop
+      - kind: email
+        smtp_host: smtp.qq.com
+        smtp_port: 465
+        smtp_user: xxx@qq.com
+        smtp_pass: xxxxxx
+        smtp_use_tls: true
+        smtp_from: xxx@qq.com
+        smtp_to: [xxx@163.com]
+
+# 老格式 webhook 仍可用：
+runtime:
+  alerts:
+    external: webhook
+    webhook:
+      kind: feishu
+      url: https://example.test/hook
+```
+
+### 单通道关键设计
+
+- **Queue + daemon worker**：保留现有架构，首次 `notify()` 时自动起线程，永不阻塞调用方
+- **per-code 限流**：同一 code 每小时最多 N 条（多通道共享，不加倍）
+- **失败重试**：每通道独立重试 1 次，一条通道失败不影响其他
+- **降级**：全部通道都失败时走 `_failure_hook`（本地写 `notify_failed` 告警）
+- **队列满丢最旧**：200 上限，满了先丢最旧再放新的，绝不阻塞
+
+### 踩坑经验
+
+- `mock.MagicMock()` 默认没有 `__enter__/__exit__`——mock `urlopen` 返回对象时必须手动补 `__enter__/__exit__`，否则 `with urlopen(...) as resp:` 里 resp 不是 mock
+- `smtplib.SMTP_SSL` / `smtplib.SMTP` mock 后，返回的对象必须有 `__enter__/__exit__`，否则 context manager 里 login/sendmail 不会被调
+- PushPlus 业务成功码是 `code=200` 不是 `0`——通用 `ok_keys=("code",)` 判断 `code!=0` 会误判 PushPlus 失败
+- `stats()` 顶层键名变了（`sent/failed` 现在是总计数而非单通道）——必须保留兼容层，否则老测试 `stats()["sent"]` KeyError
+- monkeypatch `notify._post_json` 要让 feishu sender 走它——feishu 是唯一走 `_post_json` 的 sender，dingtalk/serverchan/pushplus/email 都直接用各自的 HTTP/SMTP 路径
+
+### 单元测试
+
+**新增** `tests/test_notify_channels.py`（26 条） + 老 `tests/test_notify.py`（8 条） + `test_alerts.py`（16 条）+ `test_plan_close.py`（43 条）+ `test_optimizer_ga.py`（29 条）= **122 条全过**
+
+新增 26 条覆盖：
+
+| 分组 | 条数 | 覆盖 |
+|------|------|------|
+| TestConfigParse | 11 | 新 channels 格式 / 老 webhook 格式 / external=off / 未知 external / 全部无效 / serverchan 解析 / pushplus 解析 / email 解析（含 smtp_to 逗号分隔）/ channel.name / is_valid |
+| TestMultiChannelDispatch | 3 | 多通道都收到 / 一通道失败不影响其他 / per-channel stats |
+| TestChannelSenders | 11 | feishu payload 正确 / dingtalk errcode=0 成功 / errcode≠0 失败 / serverchan code=0 / code≠0 / pushplus code=200 / code≠200 / SMTP_SSL 465 / STARTTLS 587 / 无 TLS 25 / SMTP 异常返回 False |
+| test_full_notify_pipeline | 1 | 完整流程：配置 → 入队 → 3 通道发送 → stats |
+
+## 60.24.1 — 2026-12-06
+
+**OffsetConverter 平今/平昨自动拆分升级：优先级可配置 + 冻结量控制**
+
+### 诊断
+
+升级方案"OffsetConverter 平今/平昨自动拆分"一项，Auto-Trading 之前**已经有 `plan_close` 拆分逻辑**（在 `src/trader/ctp_logic.py`），但：
+1. **优先级反了**：先平昨后平今（注释明写）。上期所平今手续费通常是平昨的 2-10 倍，VnPy `convert_order_request_shfe()` 是平今优先，能省手续费
+2. **无冻结量控制**：同合约多笔平仓同时发 working orders 时，可能导致 total close volume 超过实际可平（柜台拒单）
+3. **超量 leftover 方向固定**：永远报平今，不跟随优先级
+
+### 改动清单
+
+| 文件 | 改动 |
+|------|------|
+| `src/trader/ctp_logic.py` `plan_close()` | +4 参数 `prefer="yd"` / `frozen_today=0` / `frozen_yesterday=0`；支持平今优先和冻结量扣减 |
+| `src/trader/ctp_trader.py` `_close_plan()` | 统计 gateway.table.orders 里该合约未完成的平仓单占用量（frozen_td/frozen_yd），连同 `settings.close_prefer` 一起传入 |
+| `src/trader/ctp_profile.py` | +1 配置项 `close_prefer: str = "yd"` — 可选 `"yd"`（先平昨，默认，锁老盈利）或 `"td"`（先平今，省手续费） |
+
+### plan_close 核心逻辑（VnPy OffsetConverter 简化版）
+
+```python
+# 可用量 = 持仓 - 冻结（防止多笔平仓同时发超量）
+yd_avail = max(0, yesterday - frozen_yesterday)
+td_avail = max(0, today - frozen_today)
+
+if prefer == "td":   # 先平今（省手续费）
+    use_td = min(lots, td_avail)
+    use_yd = min(lots - use_td, yd_avail)
+    leftover = lots - use_td - use_yd
+else:                # 先平昨（默认，锁老盈利）
+    use_yd = min(lots, yd_avail)
+    use_td = min(lots - use_yd, td_avail)
+    leftover = lots - use_yd - use_td
+
+# 超量仍按 prefer 方向报，让柜台拒单（避免悄悄少平）
+if leftover > 0:
+    slices.append(CloseSlice(OFFSET_CLOSE_TODAY if prefer == "td" else OFFSET_CLOSE_YESTERDAY, leftover))
+```
+
+### 与 VnPy OffsetConverter 的关系
+
+VnPy 的 `PositionHolding` 类维护了完整的持仓跟踪（`long_td / long_yd / long_td_frozen / ...`），并和 OmsEngine 主缓存绑定。Auto-Trading 的简化版：
+- 不需要独立 PositionHolding 类——直接从 `PositionView(today/yesterday)` 读
+- 冻结量不是持久存储——每次 `_close_plan` 临时扫 `gateway.table.orders` 统计
+- 没有 lock/net position mode（Auto-Trading 只用 SHFE split 模式）
+
+功能等价，代码量少得多（VnPy 370 行 vs Auto-Trading +80 行）。
+
+### 单元测试
+
+`tests/test_plan_close.py`（43 条，新增 29 条）：
+
+**TestPlanClosePrefer（6 条）** — 原有
+**TestPlanCloseFrozen（4 条）** — 原有
+**TestPlanCloseEdge（4 条）** — 原有
+
+| # | 新增类 | 新增数 | 覆盖 |
+|---|--------|--------|------|
+| 新增 | **TestPlanCloseExchangeRouting** | 10 | 上期所 SHFE / 能源中心 INE / 大商所 DCE 强制拆分；郑商所 CZCE / 中金所 CFFEX / 广期所 GFEX 不拆；split_products 白名单路由 |
+| 新增 | **TestPlanCloseBoundaryCombos** | 5 | 刚好够无 leftover；slices 上限 ≤3；prefer 切换总量不变；CloseSlice dataclass 类型；今昨全 0 |
+| 新增 | **TestPlanCloseWithFrozenAndPrefer** | 2 | 两笔平仓同时发冻结不阻塞；prefer+冻结叠加计算 |
+
+`tests/test_optimizer_ga.py`（29 条）— 与上一轮一致
+
+**踩坑经验**：
+- split_products 白名单优先级 **高于** needs_close_split：白名单里写了 "IF" 也会触发拆分（因为 `product_code("IF2412") in listed` 先判断，不走 needs_close_split）
+- 测试 CFFEX bypass 要验证白名单**能**绕过，不能断言"白名单没用"——因为优先级顺序问题
+- 断言 td_slices[-1] - td_slices[0] 来算 leftover 量是错的——直接 sum 所有 td_slice 才对（leftover 和真实可用合并成同一 offset）
+
+## 60.24.0 — 2026-12-06
+
+**引入 DEAP 遗传算法参数优化，从 O(N^d) 暴力收敛到 O(pop×ngen) 进化**
+
+### 背景
+
+之前参数优化走 `optimizer.py` 的网格搜索——`grid_for_engine` 生成每旋钮离散档位，`product(*values)` 全组合穷举，再用 `ProcessPoolExecutor` 并行跑 `_run_train_slice`。
+腿多、每腿多参数时搜索空间爆炸（10 维 × 5 档 = 976 万组合，网格要跑半天）。
+
+VnPy 的 `vnpy/trader/optimize.py` 提供了 GA 解法——`run_ga_optimization` 用 DEAP 的 `eaMuPlusLambda`，
+`Manager.dict` 做跨进程缓存去重，从 100 个体开始进化 30 代，评估次数只有 3000 次但能找到最优区。
+
+### 新增文件
+
+- `src/backtest/optimizer_ga.py`（367 行）— 独立模块，不污染现有 optimizer.py
+  - `run_ga_optimization(grid, evaluate_func, target_name="score", max_workers=..., pop_size=100, ngen=30, ...)`
+  - `run_bf_optimization(grid, evaluate_func, ...)` — 同一返回格式的穷举替代，参数空间 ≤ 10000 组时用
+
+### 硬约束编码设计（来自经验教训）
+
+GA 染色体不编码连续值，**只编码 grid 下标** `[idx0, idx1, ...]`：
+
+1. **变异硬约束** `_ga_mutate_bounded`：高斯扰动后每维 `clamp(0, len(values)-1)` — 从编码层消除不可行解
+2. **交叉硬约束** `_ga_crossover_two_point_bounded`：两点交叉只交换父母合法下标子集，天然无不可行后代
+3. **缓存去重** `Manager.dict[chromosome_key] = (score, (params_dict, full_result))` — 重复评估同一组参数直接返回缓存
+
+### 跨进程通信设计（Windows spawn 模式）
+
+Windows spawn 下闭包不可 pickle，解决方案：
+- 所有 worker 函数（`_ga_evaluate_worker` / `_bf_score_one_worker`）都是**模块级定义**
+- `evaluate_func` 用 `functools.partial` 固定进模块级 worker
+- 并行用 `multiprocessing.get_context("spawn").Pool()` + `pool.map(func, iterable)`
+- 用户的 `evaluate_func` 必须是模块级定义（Auto-Trading 现有回测函数本来就是）
+
+### 依赖
+
+DEAP 1.4 已在项目环境中安装（`pip show deap`）。
+
+### 验证
+
+100 组小空间（3 维 × 5/5/4 档）：GA 冠军参数 `{'a':2, 'b':3, 'c':1} score=100.0`，和穷举完全一致。
+缓存去重：30 个体 × 15 代 = 450 次评估，但只实际跑了 58 组唯一参数（缓存命中率 87%）。
+
+### GUI 接入
+
+`src/qt_ui/pages/optimize_page.py` 的条件卡新增 **搜索算法** QComboBox（穷举 / 遗传），在"搜索深度"和"打开优化参数表"之间。选"遗传"时走 GA 分支：
+- 只在 **once-cut 模式** 生效（walk-forward 暂不支持 GA，避免多段搜索复杂度翻倍）
+- GA 跑完后取 top `max_trials` 组 params 作为候选，然后走完整的训练+检验流程（`_once_cut_search` 原封不动），确保结果可对比可复现
+- GA 内部异常（回测失败、参数爆炸）自动降级回穷举，不中断整个优化
+- 额外参数 `ga_pop_size`（默认 100）和 `ga_ngen`（默认 30）暂只在 API 可调
+
+### optimizer.py 改动
+
+- `optimize_strategy()` 新增 `algorithm` / `ga_pop_size` / `ga_ngen` 参数，默认值保证向后兼容
+- 新增模块级 `_ga_evaluate_strategy_params(cfg, symbol, engine_name, train_signal, train_trail, min_trades, rollover_enabled, params)` — spawn 可 pickle 的评估 wrapper，内部自动 rollover 开关
+- 搜索阶段：GA 先跑、取 top N 作 combos，后续 `_once_cut_search` / `_walk_forward_search` 完全复用
+
+### 单元测试
+
+`tests/test_optimizer_ga.py`（29 条）覆盖 9 组：前 19 条和之前一致，新增 10 条 spawn 并发验证：
+
+| # | 测试 | 验证点 |
+|---|------|--------|
+| 20 | spawn context 源码扫描 | optimizer_ga.py 里必有 `get_context("spawn")`，否则 Windows 闭包炸 |
+| 21 | 多 worker vs 单 worker 确定性 | max_workers=1 和 4，同 seed 冠军参数一致 |
+| 22 | Manager.dict 并发缓存去重 | 4 worker × 600 eval，唯一参数数 < 总评估数 × 0.5 |
+| 23 | spawn Pool 真能跑 | 模块级函数 _square_worker 在 spawn context 里正常执行；Windows 默认 start_method=spawn |
+| 24 | BF spawn 不丢组合 | 2×2×2=8 组合并行评估后 8 条全返回，无重复无遗漏 |
+| 25 | 连续 3 次稳定性 | 同 seed + max_workers=4，GA 冠军参数 3 次一致（deterministic） |
+| 26 | 并行加速 ≥ 串行 | fake_evaluate_with_work sleep=10ms × 500 eval，4 worker < 1 worker × 0.95 |
+| 27 | 100KB payload pickle | manager.dict 里存 25000 int + 10000 str 不炸 |
+| 28 | 并发缓存收敛 | 4 worker × 10 次并发评估同一参数 → cache 只有 1 个 key（所有请求收敛） |
+| 29 | optimizer.py wrapper 可 pickle | `_ga_evaluate_strategy_params` + partial 都能 dumps |
+
+**踩坑经验**：
+- spawn 下闭包函数不可 pickle——所有 evaluate_func、worker、wrapper 必须模块级
+- manager.dict 在 `with ctx.Manager() as manager:` 块退出后代理断开，检查 cache 内容必须在 with 块内
+- Windows spawn 启动有 2-3s 固定开销，加速比阈值要宽松（0.95 而不是 0.5）
+
+## 60.23.30 — 2026-12-06
+
+**Qt 槽异常静默加固：剩余 12 页核心按钮全加 @wrap_slot**
+
+### 背景
+
+PySide6 槽函数抛异常时会被 Qt 静默吞掉——进程不挂、console 没 traceback，用户侧只看到"按钮点了没反应"。
+之前在 9 页（backtest / optimize / research_cross / research_factor / research_governance / research_portfolio / research_review / order_simulator / sim_counter）加了 `@wrap_slot` 装饰器，剩下 12 页没加。这次补齐。
+
+### 改动
+
+每页挑用户最可能点炸的核心按钮槽函数加装饰器，异常时自动打 traceback 到日志 + 弹 error 框：
+
+| 页面 | 加装饰器的槽函数 |
+|------|-----------------|
+| run_page | `refresh`, `_on_dry_run_toggled`, `_on_toggle`, `start`, `stop`, `_on_pause_orders` |
+| desk_page | `_tick`, `_on_kind_change`, `_resub`, `_sub_diagnose` |
+| accounts_page | `_on_export_all`, `_on_position_action`, `cancel_selected`, `reload`, `_on_book_changed` |
+| config_page | `reload`, `apply_preset`, `delete_preset`, `refresh_universe_from_tq`, `factory_reset`, `save` |
+| risk_page | `_on_advanced_compute`, `reload`, `save` |
+| strategy_legs_page | `add_leg`, `remove_active_field`, `reload`, `save` |
+| rule_editor_page | `reload`, `new_rule`, `check`, `save`, `rename`, `delete`, `backtest` |
+| credentials_page | `reload`, `_set_current`, `_new_account`, `_edit_connection` |
+| run_once_page | `_refresh`, `_on_run` |
+| go_live_page | `_on_stage_changed`, `_on_stage_done`, `_on_next_stage` |
+| full_self_test_page | `start_test`, `stop_test` |
+| data_page | `refresh`, `_save_quote`, `_on_stop_scrape`, `_on_scrape_ths`, `_on_toggle_tick_record`, `_on_backfill_history_tick`, `_on_synth_tick_bars`, `_on_download_history_tick`, `_on_purge_local_klines`, `_on_purge_ticks` |
+
+### 涉及文件
+
+- 上述 12 个页面文件，每个只动 import 行（加 `wrap_slot`）和槽函数定义行（加 `@wrap_slot`），不改方法体。
+
+### 补漏（同日追加）
+
+用 `grep .connect(self.xxx)` 全量审计后发现还藏了 27 个 connect 目标没加装饰器（表格点击、下拉切换、后台进程回调等），逐个补齐，现在 12 页共 95 个 connect 目标全覆盖。
+
 ## 60.23.0 — 2026-12-05
 
 **P4 Runner 拆分：3724 行单体 → 2824 行骨架 + 3 个 Mixin（runner -900 行，-24%）**

@@ -46,7 +46,7 @@ def _ready_bot(tmp_path, monkeypatch, *, queried: bool) -> TradingBot:
     bot = TradingBot(_cfg(tmp_path))
     bot.logged_in = True
     bot._running = True
-    monkeypatch.setattr(bot, "_reconcile_ctp", lambda: bot.__setattr__("_reconcile_state", {"queried": queried}))
+    monkeypatch.setattr(bot, "_reconcile_ctp", lambda **kw: bot.__setattr__("_reconcile_state", {"queried": queried}))
     monkeypatch.setattr(bot, "scan_symbol", lambda *a, **k: None)
     monkeypatch.setattr(bot, "_maybe_check_health", lambda *a, **k: None)
     return bot

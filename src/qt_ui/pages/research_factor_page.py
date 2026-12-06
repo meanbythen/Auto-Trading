@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from loguru import logger
-from PySide6.QtCore import QDate
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -34,7 +35,7 @@ from src.qt_ui.pages.backtest_page import date_edit, date_text
 from src.qt_ui.pages.research_page import _symbols_from_cfg
 from src.qt_ui.theme import tokens
 from src.qt_ui.widgets.card import Card, FormGrid
-from src.qt_ui.widgets.dialogs import error, info, warn
+from src.qt_ui.widgets.dialogs import error, info, warn, wrap_slot
 from src.research.expressions import parse_expr_text as _parse_expr_text
 
 SCOPE_CURRENT = "只扫当前这个"
@@ -122,9 +123,6 @@ class FactorMiningPage(QWidget):
         root.setContentsMargins(22, 14, 22, 14)
         root.setSpacing(10)
 
-        body = QHBoxLayout()
-        body.setSpacing(10)
-
         left_scroll = QScrollArea()
         left_scroll.setWidgetResizable(True)
         left_scroll.setFrameShape(QFrame.NoFrame)
@@ -138,7 +136,6 @@ class FactorMiningPage(QWidget):
         left_layout.addWidget(self._build_actions())
         left_layout.addStretch(1)
         left_scroll.setWidget(left_host)
-        body.addWidget(left_scroll, 2)
 
         right_card = Card(
             "因子研究报告",
@@ -148,9 +145,16 @@ class FactorMiningPage(QWidget):
         self.output.setReadOnly(True)
         self.output.setPlaceholderText("点「开始因子挖掘」后在这里显示报告")
         right_card.body().addWidget(self.output, 1)
-        body.addWidget(right_card, 3)
 
-        root.addLayout(body, 1)
+        # 用 QSplitter 组合左右分栏（用户可拖动中间分隔线）
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(left_scroll)
+        splitter.addWidget(right_card)
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 3)
+        splitter.setSizes([450, 700])
+        root.addWidget(splitter, 1)
 
     def _build_data_card(self) -> Card:
         """因子挖掘基础数据：五盏灯、模式、OI 开关、检查与补齐按钮。"""
@@ -451,6 +455,7 @@ class FactorMiningPage(QWidget):
 
     # ------------------------------ 补齐 K 线 ------------------------------
 
+    @wrap_slot
     def _on_backfill_kline(self) -> None:
         """后台补齐当前周期的 K 线。默认交易时段直接等待，不抢实盘连接。"""
         from src.data.quote_check import normalize_source
@@ -602,6 +607,7 @@ class FactorMiningPage(QWidget):
             return [one] if one else []
         return [item for item in _symbols_from_cfg(self.context.cfg) if item and item != "（还没有）"]
 
+    @wrap_slot
     def run(self) -> None:
         if self._running:
             return

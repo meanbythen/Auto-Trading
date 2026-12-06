@@ -169,6 +169,7 @@ from datetime import datetime
 from typing import Any, Callable, Iterable
 
 from loguru import logger
+import pandas as pd
 
 from src.backtest.metrics import calc_performance
 from src.backtest.risk_metrics import risk_summary
@@ -258,6 +259,47 @@ def _daily_returns(curve: list[tuple[str, float]]) -> dict[str, float]:
         if prev is not None and abs(prev) > 1e-12:
             out[day] = value / prev - 1.0
         prev = value
+    return out
+
+
+def _price_daily_returns(result: Any) -> dict[str, float]:
+    """从回测结果的 _experiment_data["signal"] 里提取品种日收盘价收益率。
+
+    口径：按交易日取 close → 当日 close / 前日 close − 1。
+    与 _daily_returns（策略权益日收益）形成对照：
+      - 策略收益相关：衡量两腿组合层面的分散化效果
+      - 品种价格相关：衡量两品种本身产业链联动程度
+    """
+    exp = getattr(result, "_experiment_data", None)
+    if not isinstance(exp, dict):
+        return {}
+    signal = exp.get("signal") if isinstance(exp.get("signal"), pd.DataFrame) else None
+    if signal is None or "close" not in signal.columns:
+        return {}
+    close_col = signal["close"]
+    time_col = None
+    for name in ("datetime", "date", "time"):
+        if name in signal.columns:
+            time_col = name
+            break
+    # 有 datetime index 就用 index
+    if time_col is None and close_col.index is not None:
+        index = close_col.index
+    else:
+        index = signal[time_col] if time_col else close_col.index
+
+    out: dict[str, float] = {}
+    prev: float | None = None
+    prev_day: str | None = None
+    for ts, price in zip(index, close_col):
+        day = _day_key(ts)
+        if not day:
+            continue
+        val = _number(price)
+        if prev is not None and abs(prev) > 1e-12 and prev_day is not None and day != prev_day:
+            out[day] = val / prev - 1.0
+        prev = val
+        prev_day = day
     return out
 
 
@@ -891,6 +933,27 @@ def combine_results(
         left: {right: (1.0 if left == right else _pearson(returns[left], returns[right])) for right in curves}
         for left in curves
     }
+
+    # 品种价格日收益相关（与策略收益相关对照）
+    price_returns_by_symbol = {
+        str(getattr(leg, "symbol", "")): _price_daily_returns(getattr(leg, "result", None))
+        for leg in kept
+    }
+    price_returns_by_symbol = {k: v for k, v in price_returns_by_symbol.items() if v}
+    price_correlation: dict[str, dict[str, float]] = {}
+    if len(price_returns_by_symbol) >= 2:
+        price_correlation = {
+            left: {
+                right: (
+                    1.0
+                    if left == right
+                    else _pearson(price_returns_by_symbol[left], price_returns_by_symbol[right])
+                )
+                for right in price_returns_by_symbol
+            }
+            for left in price_returns_by_symbol
+        }
+
     # 相关性分档：同向越高越像同一笔风险；负相关反而能对冲，算分散有效。
     correlation_pairs: list[dict[str, Any]] = []
     if len(curves) >= 2:
@@ -935,6 +998,7 @@ def combine_results(
             "contributions": contributions,
             "correlation": correlation,
             "correlation_pairs": correlation_pairs,
+            "price_correlation": price_correlation,
             "cash": cash,
             "notes": notes,
         }
@@ -1360,9 +1424,17 @@ def format_portfolio_lines(portfolio: dict[str, Any]) -> list[str]:
             sub_parts.append(f"年化 {ann:+.2%}")
     risk = portfolio.get("risk")
     if risk:
-        var95 = _number(getattr(risk, "var_95", 0.0)) or _number(risk.get("var_95", 0.0)) if isinstance(risk, dict) else 0.0
-        if var95:
-            sub_parts.append(f"VaR95 {var95:,.0f}")
+        # risk_summary 返回 dict：{'var': {'95': ..., '99': ...}, 'cvar': ...}
+        var95_val = 0.0
+        if isinstance(risk, dict):
+            var_box = risk.get("var") if isinstance(risk.get("var"), dict) else {}
+            var95_val = _number(var_box.get("95", 0.0)) or _number(risk.get("var_95", 0.0))
+        else:
+            var95_val = _number(getattr(risk, "var_95", 0.0))
+        if var95_val:
+            # VaR 来自 risk_summary 是收益率（0.012 = 1.2%），乘以资本金变成金额
+            var95_amount = var95_val * capital if capital > 1e-9 else var95_val
+            sub_parts.append(f"VaR95 {var95_amount:,.0f}")
     if sub_parts:
         lines.append("          " + "  ·  ".join(sub_parts))
 

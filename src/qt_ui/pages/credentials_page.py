@@ -35,10 +35,17 @@ from src.domain.trading_account import (
     ENV_LIVE,
     ENV_SIM,
     BrokerProfileTemplate,
+    SIMNOW_BROKER_ID,
+    SIMNOW_APP_ID,
+    SIMNOW_AUTH_CODE,
+    SIMNOW_TD_FRONT_PRIMARY,
+    SIMNOW_TD_FRONT_BACKUP,
+    SIMNOW_MD_FRONT_PRIMARY,
+    SIMNOW_MD_FRONT_BACKUP,
 )
 from src.qt_ui.context import AppContext
 from src.qt_ui.widgets.card import Card, FormGrid
-from src.qt_ui.widgets.dialogs import error, warn
+from src.qt_ui.widgets.dialogs import error, warn, wrap_slot
 from src.utils.log_center import CHANNEL_ACTION
 from src.trader.ctp_fronts import split_fronts
 
@@ -99,6 +106,18 @@ class NewAccountDialog(QDialog):
 
         self.broker_edit = QLineEdit(self.default_broker)
         form.addRow("期货公司", self.broker_edit)
+
+        # --- 快速预设 ---
+        preset_row = QHBoxLayout()
+        self.btn_simnow = QPushButton("📋 SimNow 仿真预设")
+        self.btn_simnow.setToolTip("填入上期所官方仿真柜台 SimNow 的默认参数（BrokerID=9999）")
+        self.btn_simnow.clicked.connect(self._apply_simnow_preset)
+        preset_row.addWidget(self.btn_simnow)
+        preset_row.addStretch(1)
+        preset_wrap = QWidget()
+        preset_wrap.setLayout(preset_row)
+        form.addRow("快速预设", preset_wrap)
+
         self.broker_id_edit = QLineEdit()
         self.broker_id_edit.setPlaceholderText("柜台给的 BrokerID，例如 8080 / 9999")
         form.addRow("BrokerID", self.broker_id_edit)
@@ -154,6 +173,31 @@ class NewAccountDialog(QDialog):
         self.conn_combo.blockSignals(False)
         self._sync_fields()
 
+    @wrap_slot
+    def _apply_simnow_preset(self) -> None:
+        """一键填入 SimNow 默认参数。"""
+        # 环境必须是仿真
+        self.env_combo.setCurrentIndex(0)  # 仿真
+        # 通道必须是 CTP
+        for i in range(self.channel_combo.count()):
+            if self.channel_combo.itemData(i) == CHANNEL_CTP:
+                self.channel_combo.setCurrentIndex(i)
+                break
+        # 选"新建连接"
+        self.conn_combo.setCurrentIndex(0)
+        # 填入 SimNow 默认值
+        self.broker_edit.setText("SimNow 仿真")
+        self.broker_id_edit.setText(SIMNOW_BROKER_ID)
+        self.td_edit.setText(f"{SIMNOW_TD_FRONT_PRIMARY}, {SIMNOW_TD_FRONT_BACKUP}")
+        self.md_edit.setText(f"{SIMNOW_MD_FRONT_PRIMARY}, {SIMNOW_MD_FRONT_BACKUP}")
+        self.app_edit.setText(SIMNOW_APP_ID)
+        # auth_code 从环境变量读（SIMNow 不需要真认证，填 16 位零即可）
+        # SimNow 固定 auth_code，不走环境变量（避免用户漏配导致无法连接）
+        self.auth_env_edit.setText("")
+        # SimNow auth_code 不需要 env，直接填常量值
+        self._simnow_auth_hint = SIMNOW_AUTH_CODE  # 保存供后续写入 profile 用
+
+    @wrap_slot
     def _sync_fields(self) -> None:
         is_ctp = str(self.channel_combo.currentData()) == CHANNEL_CTP
         profile_id = str(self.conn_combo.currentData() or "")
@@ -243,6 +287,11 @@ class NewAccountDialog(QDialog):
                     auth_code_env=self.auth_env_edit.text().strip(),
                     max_order_volume=int(self.limit_spin.value()),
                 )
+                # SimNow 预设：auth_code 固定值，写 auth_code_ref（直接存值，不走环境变量）
+                simnow_auth = getattr(self, "_simnow_auth_hint", "")
+                if simnow_auth:
+                    template.auth_code_ref = simnow_auth
+                    template.auth_code_env = ""  # 清掉 env，避免覆盖 ref
         account = self.registry.add_account(
             name,
             env,
@@ -426,6 +475,7 @@ class CredentialsPage(QWidget):
     def on_show(self) -> None:
         self.reload()
 
+    @wrap_slot
     def reload(self) -> None:
         registry = AccountRegistry.load(self.context.root_dir)
         self._accounts = list(registry.accounts) if registry is not None else []
@@ -477,6 +527,7 @@ class CredentialsPage(QWidget):
             f"当前使用：{account.display_name} · {env} · {channel} · 账本 {book}"
         )
 
+    @wrap_slot
     def _set_current(self) -> None:
         account = self._selected_account()
         if account is None:
@@ -495,6 +546,7 @@ class CredentialsPage(QWidget):
         self.context.emit_log(f"当前交易账号：{session.summary}")
         self.reload()
 
+    @wrap_slot
     def _new_account(self) -> None:
         registry = AccountRegistry.load(self.context.root_dir)
         if registry is None:
@@ -507,6 +559,7 @@ class CredentialsPage(QWidget):
         if self._save_registry(registry, "add", account.account_id, account.display_name):
             self._select_account(account.account_id)
 
+    @wrap_slot
     def _edit_connection(self) -> None:
         account = self._selected_account()
         if account is None:
@@ -574,6 +627,7 @@ class CredentialsPage(QWidget):
             return self._accounts[index]
         return None
 
+    @wrap_slot
     def _show_detail(self) -> None:
         if self._detail_form is not None:
             self._detail_form.setParent(None)
@@ -624,6 +678,7 @@ class CredentialsPage(QWidget):
         return {"ctp": "CTP", "gui": "同花顺 GUI", "sim": "模拟"}.get(text, text.upper() or "-")
 
     @staticmethod
+    @wrap_slot
     def _open_legacy() -> None:
         root = Path(__file__).resolve().parents[3]
         QProcess.startDetached(sys.executable, ["-m", "src.ui", "--view-only"], str(root))

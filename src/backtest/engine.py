@@ -573,6 +573,8 @@ class _BacktestRun:
     ambiguities: list[dict[str, Any]] = field(default_factory=list)
     # 打开「实盘镜像」时记下因过期或追价放弃的开仓，默认回测为空。
     gate_hits: list[dict[str, Any]] = field(default_factory=list)
+    # 被策略过滤器拦住的开仓信号快照（供事后"过滤器贡献度"分析）。
+    filter_blocks: list[dict[str, Any]] = field(default_factory=list)
     # 同一交易时段里，同一层、同方向、同一类原因只留第一条。
     seen_rejects: set[tuple[str, str, str, str, str]] = field(default_factory=set)
 
@@ -979,15 +981,33 @@ def _decide_bar(run: _BacktestRun, i: int, view: Any) -> _BarContext:
 
     if decision.action == StrategyAction.HOLD and meta.get("blocked"):
         # 策略已经看到开仓信号，但被自己的一条过滤规则挡回去了
-        # （箱体太宽、开盘跳空太大、急破不追等）。没成交也要记下来。
+        # （箱体太宽、开盘跳空太大、急破不追、SAR 红绿点、乖离率等）。
+        # 同时记进 note_reject（风控链用）和 filter_blocks（后验贡献度分析用）。
+        stage = str(meta.get("block_stage") or "策略过滤")
+        side = str(meta.get("side") or "")
         run.note_reject(
-            str(meta.get("block_stage") or "策略过滤"),
+            stage,
             decision.reason,
-            "多" if str(meta.get("side") or "") == "long" else "空",
+            "多" if side == "long" else ("空" if side == "short" else ""),
             at=now,
             price=px,
             stop=decision.stop_price,
-            key=str(meta.get("block_key") or ""),
+            key=str(meta.get("block_key") or stage),
+        )
+        run.filter_blocks.append(
+            {
+                "time": now.isoformat(timespec="seconds"),
+                "bar_id": str(meta.get("bar_id") or ""),
+                "stage": stage,
+                "side": side,
+                "entry_price": float(meta.get("entry_price") or px),
+                "stop_price": float(meta.get("stop_price") or decision.stop_price or 0),
+                "atr": meta.get("atr"),
+                "sar_bull": meta.get("sar_bull"),
+                "slope_deg": meta.get("slope_deg"),
+                "adx_now": meta.get("adx_now"),
+                "reason": decision.reason,
+            }
         )
     return _BarContext(
         i=i,
@@ -2069,6 +2089,7 @@ def run_backtest(
         equity_times=equity_times,
         params_snapshot=snap,
         rejected=run.rejected,
+        filter_blocks=run.filter_blocks,
         ambiguities=run.ambiguities,
         # 记到秒。同一次回测的摘要和每一笔成交共用这个时间，再导出也不会变。
         ran_at=ran_at,

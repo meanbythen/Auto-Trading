@@ -23,11 +23,11 @@ _CHEVRON_CLOSED = "▸"
 class _NavGroup(QWidget):
     """一个可折叠分组：标题按钮 + 缩进子项容器。"""
 
-    def __init__(self, name: str, parent: QWidget | None = None) -> None:
+    def __init__(self, name: str, parent: QWidget | None = None, *, default_open: bool = True) -> None:
         super().__init__(parent)
         self.name = name
         self.buttons: dict[str, QPushButton] = {}
-        self._open = True
+        self._open = bool(default_open)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -47,6 +47,8 @@ class _NavGroup(QWidget):
         self.body_layout.setContentsMargins(12, 0, 0, 2)
         self.body_layout.setSpacing(2)
         layout.addWidget(self.body)
+        # 根据 default_open 同步初始可见性；Qt 默认 visible=True，不加这行全部展开
+        self.body.setVisible(self._open)
         self._sync_header()
 
     def add_item(self, key: str, label: str, on_click) -> QPushButton:
@@ -90,6 +92,7 @@ class Sidebar(QFrame):
         *,
         title: str = "Auto-Trading",
         subtitle: str = "",
+        default_open_groups: set[str] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -98,6 +101,7 @@ class Sidebar(QFrame):
         self._buttons: dict[str, QPushButton] = {}
         self._groups: dict[str, _NavGroup] = {}
         self._key_group: dict[str, _NavGroup] = {}
+        default_open = default_open_groups or set()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 16, 8, 12)
@@ -125,7 +129,9 @@ class Sidebar(QFrame):
         tree.setSpacing(1)
 
         for group_name, items in groups:
-            group = _NavGroup(group_name, container)
+            # 只有显式声明在 default_open_groups 里的才默认展开；全部收起后 set_active 会自动展开选中项所在分组
+            is_open = group_name in default_open
+            group = _NavGroup(group_name, container, default_open=is_open)
             for key, label in items:
                 button = group.add_item(key, label, self.navigate.emit)
                 self._buttons[key] = button

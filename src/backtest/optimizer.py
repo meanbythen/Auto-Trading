@@ -440,6 +440,52 @@ def _run_train_slice(
     )
 
 
+# ── GA 评估函数（模块级，spawn 可 pickle）──────────────────────────
+
+def _ga_evaluate_strategy_params(
+    cfg: dict[str, Any],
+    symbol: str,
+    engine_name: str,
+    train_signal: pd.DataFrame,
+    train_trail: pd.DataFrame | None,
+    min_trades: int,
+    rollover_enabled: bool,
+    params: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    GA 个体评估：给定一组 params，在训练段上跑回测并打分。
+    模块级函数，Windows spawn 模式下可被 pickle 传到 worker 进程。
+
+    返回 dict，必须包含 'score'（float），其余字段在结果里可作为 full_result 保留。
+    """
+    from src.backtest.metrics import calc_performance
+
+    if rollover_enabled:
+        from src.backtest.rollover import run_backtest_rollover
+        def _run(local_cfg, **call):
+            return run_backtest_rollover(local_cfg, **call)
+    else:
+        _run = None
+
+    try:
+        result = _run_train_slice(
+            cfg,
+            symbol=symbol,
+            engine_name=engine_name,
+            params=params,
+            train_signal=train_signal,
+            train_trail=train_trail,
+            runner=_run,
+        )
+        perf = calc_performance(result.trades, result.equity, min_trades=min_trades)
+        return {"score": perf.score, "performance": perf.to_dict()}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("GA 参数评估失败 {}: {}", params, exc)
+        return {"score": -999.0, "error": str(exc)}
+
+
+# ── optimize_strategy 加 algorithm 参数 ────────────────────────────
+
 def _positions_at(index: int, values: list[list[Any]]) -> tuple[int, ...]:
     """把 0～总组合数 的下标还原成「每个旋钮取第几档」。"""
     picked: list[int] = []
@@ -2509,6 +2555,9 @@ def optimize_strategy(
     walk_steps: int = DEFAULT_WALK_STEPS,
     cross_symbols: list[str] | None = None,
     progress: Callable[[int, int, str], None] | None = None,
+    algorithm: str = "穷举",
+    ga_pop_size: int = 100,
+    ga_ngen: int = 30,
 ) -> OptimizationResult:
     """
     网格搜索最优参数。
@@ -2579,9 +2628,11 @@ def optimize_strategy(
         )
     grid_text = describe_grid(grid)
 
-    # 进度总数：搜索每组算一步，冠军复跑/检验各一步，多品种每个合约一步。
+    # ── 遗传算法分支 ──────────────────────────────────────
+    algorithm = str(algorithm or "穷举").strip()
+
+    # 先定义 _report，GA 分支会提前调它
     cross_n = _cross_symbol_count(cross_symbols, symbol)
-    total_steps = len(combos) + 2 + cross_n
 
     def _report(done: int, total: int, phase: str) -> None:
         if progress is None:
@@ -2590,6 +2641,71 @@ def optimize_strategy(
             progress(int(done), max(1, int(total)), phase)
         except Exception as e:  # noqa: BLE001
             logger.debug("优化进度回调失败: {}", e)
+
+    if algorithm == "遗传" and mode == MODE_ONCE:
+        from functools import partial
+
+        from src.backtest.optimizer_ga import run_ga_optimization
+
+        cut = split_train_holdout(len(bars_signal), train_ratio)
+        train_signal_ga = bars_signal.iloc[:cut]
+        train_trail_ga = (
+            bars_trail.iloc[:cut]
+            if bars_trail is not None and len(bars_trail) > 0
+            else None
+        )
+        rollover_enabled = timeline is not None
+
+        _report(0, max(1, len(combos)), "遗传算法初始化")
+        logger.info(
+            "开始 GA 搜索：pop={} ngen={}，训练段 {} 根",
+            ga_pop_size,
+            ga_ngen,
+            len(train_signal_ga),
+        )
+
+        ga_eval = partial(
+            _ga_evaluate_strategy_params,
+            cfg,
+            symbol,
+            engine_name,
+            train_signal_ga,
+            train_trail_ga,
+            min_trades,
+            rollover_enabled,
+        )
+
+        try:
+            ga_results = run_ga_optimization(
+                grid,
+                ga_eval,
+                target_name="score",
+                seed=seed,
+                pop_size=ga_pop_size,
+                ngen=ga_ngen,
+                output=lambda msg: logger.info("[GA] {}", msg),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("GA 运行失败，回退穷举: {}", exc)
+            ga_results = []
+
+        if ga_results:
+            # 用 GA 找到的 top min(max_trials, len(ga_results)) 组 params 作为 combos
+            # 然后走完整的 once-cut 流程（训练段重打分 + 检验段验收）
+            top_n = min(max_trials, len(ga_results))
+            combos = [
+                tuple(params.get(k) for k in keys)
+                for params, _score, _full in ga_results[:top_n]
+            ]
+            logger.info(
+                "GA 找到 {} 组候选 params，取 top {} 进入完整检验流程",
+                len(ga_results),
+                top_n,
+            )
+        # 如果 GA 失败或没结果，combos 保持原来的 _sample_combos 结果（穷举）
+
+    # 进度总数：搜索每组算一步，冠军复跑/检验各一步，多品种每个合约一步。
+    total_steps = len(combos) + 2 + cross_n
 
     if mode == MODE_WALK:
         outcome = _walk_forward_search(

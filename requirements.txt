@@ -2,8 +2,10 @@
 numpy>=1.24.0                 # 数值计算
 pandas>=3.0.0                 # K线数据处理
 TA-Lib>=0.4.28                # 技术指标核心（RSI/ADX/CCI/BB/SAR/STOCH 等）
-scikit-learn>=1.3.0           # 因子挖掘：状态聚类（KMeans）与后续树模型/GMM
-matplotlib>=3.8.0             # 多因子滚动盈亏衰减图
+scikit-learn>=1.3.0           # 因子挖掘：状态聚类（KMeans）、LassoCV 弱因子筛选、MLP
+lightgbm>=4.0.0                # 因子研究：非线性因子重要性、ML 信号生成（ml.py:129）
+statsmodels>=0.14.0            # 价差交易：Engle-Granger 协整检验、ADF 单位根（spread/engine.py）
+matplotlib>=3.8.0             # 因子 Tear Sheet 可视化、滚动盈亏衰减图
 openpyxl>=3.1.5               # 优化参数导入导出 Excel（pandas 3 要求 >=3.1.5）
 akshare>=1.12.0               # 国内期货分钟K线（算Pinbar/SAR用）
 Pillow>=10.0.0                # 鼠标操作用到的图像库

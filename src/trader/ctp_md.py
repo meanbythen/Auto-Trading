@@ -200,7 +200,7 @@ class CtpMdClient:
             self.close()
             if quote_channel_word(self.settings) == "真实":
                 return False, f"{self._md_name()}登录超时，请检查行情前置和网络"
-            return False, f"{self._md_name()}登录超时。仿真环境白天交易时段才开放"
+            return False, f"{self._md_name()}登录超时。请检查前置地址、网络连通性和账号是否可用"
         if not self.ready:
             reason = self._error or f"{self._md_name()}登录失败"
             self.close()

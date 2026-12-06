@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 
 from src.qt_ui.context import AppContext
 from src.qt_ui.widgets.card import Card
-from src.qt_ui.widgets.dialogs import error, info, warn
+from src.qt_ui.widgets.dialogs import error, info, warn, wrap_slot
 from src.trader.go_live import (
     HUATAI_REQUIRED,
     STAGE_LABELS,
@@ -150,6 +150,7 @@ class GoLivePage(QWidget):
             return False
         return True
 
+    @wrap_slot
     def _on_stage_changed(self, _index: int) -> None:
         chosen = str(self.stage_combo.currentData() or "")
         state = load_go_live(self.context.root_dir)
@@ -161,6 +162,7 @@ class GoLivePage(QWidget):
         if self._commit_stage(state, chosen):
             self._refresh_go_live(state)
 
+    @wrap_slot
     def _on_stage_done(self) -> None:
         state = load_go_live(self.context.root_dir)
         stage = normalize_stage(self.stage_combo.currentData())
@@ -184,6 +186,7 @@ class GoLivePage(QWidget):
             message + (f"\n已进入{STAGE_LABELS[nxt]}" if advanced else ""),
         )
 
+    @wrap_slot
     def _on_next_stage(self) -> None:
         state = load_go_live(self.context.root_dir)
         stage = normalize_stage(self.stage_combo.currentData())

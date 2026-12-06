@@ -84,6 +84,7 @@ class BrokerProfile:
     auth_code_env: str = ""
     flow_dir: str = ""
     close_split_products: list[str] = field(default_factory=lambda: ["bu", "c"])
+    close_prefer: str = "yd"  # "yd"=先平昨（锁老盈利，默认），"td"=先平今（省手续费2-10倍，上期所）
     price_tick: float = 1.0
     max_order_volume: int = 20
     order_wait_sec: float = 8.0

@@ -210,12 +210,14 @@ def test_resident_guard_requires_matching_live_book(tmp_path) -> None:
     set_active_id(tmp_path, CTP_LIVE)
     assert resident_book_guard(tmp_path, cfg) == ""
 
+    # 空账本允许自动覆盖（v60.26.0 改的 guard 逻辑）；加一条成交记录就硬拦
     _, book = apply_ctp_equity(
         None,
         {"balance": 1000, "available": 800},
         user_id="11111111",
         version="0",
     )
+    book["trades"] = [{"trade_id": "t1", "symbol": "fu2703", "pnl": 100}]
     save_named_book(tmp_path, CTP_LIVE, book)
     mismatch = resident_book_guard(tmp_path, cfg)
     assert "11111111" in mismatch

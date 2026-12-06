@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 from src.qt_ui.context import AppContext
 from src.qt_ui.theme import tokens as T
 from src.qt_ui.widgets.card import Card
-from src.qt_ui.widgets.dialogs import confirm, warn
+from src.qt_ui.widgets.dialogs import confirm, warn, wrap_slot
 from src.qt_ui.widgets.indicator_builder import IndicatorBuilder
 
 _DSL_NOTE = (
@@ -213,6 +213,7 @@ class RuleEditorPage(QWidget):
             return
         self._refresh_list(highlight=self._loaded_stem)
 
+    @wrap_slot
     def reload(self) -> None:
         """重读规则文件列表，并载入当前运行策略对应的规则（首次打开时）。"""
         from src.strategy.rule_dsl import list_rule_files
@@ -289,6 +290,7 @@ class RuleEditorPage(QWidget):
                     self.file_list.blockSignals(False)
                     return
 
+    @wrap_slot
     def _on_tree_current(self, current: QTreeWidgetItem | None, _previous: Any) -> None:
         stem = str(current.data(0, Qt.UserRole) or "") if current is not None else ""
         if stem and stem != self._loaded_stem:
@@ -332,6 +334,7 @@ class RuleEditorPage(QWidget):
     def _current_stem(self) -> str:
         return self._loaded_stem or self.name.text().strip().lower()
 
+    @wrap_slot
     def _on_modified(self) -> None:
         if self._loading:
             return
@@ -357,6 +360,7 @@ class RuleEditorPage(QWidget):
             return
         self._load_rule_text(stem)
 
+    @wrap_slot
     def new_rule(self) -> None:
         from src.strategy.rule_dsl import NEW_RULE_TEXT
 
@@ -373,6 +377,7 @@ class RuleEditorPage(QWidget):
 
     # ------------------------------ 动作 ------------------------------
 
+    @wrap_slot
     def check(self) -> bool:
         from src.strategy.rule_dsl import RuleConfigError, compile_rule_text
 
@@ -384,6 +389,7 @@ class RuleEditorPage(QWidget):
         self.status.setText(f"校验通过：{rule.name}。还没写盘，点「保存」才会存成文件。")
         return True
 
+    @wrap_slot
     def save(self) -> bool:
         from src.strategy.rule_dsl import (
             RuleConfigError,
@@ -421,6 +427,7 @@ class RuleEditorPage(QWidget):
         )
         return True
 
+    @wrap_slot
     def rename(self) -> None:
         from src.strategy.rule_dsl import (
             RuleConfigError,
@@ -467,6 +474,7 @@ class RuleEditorPage(QWidget):
         self._load_rule_text(new)
         self.status.setText(f"已把 {old}.yaml 改名为 {new}.yaml。")
 
+    @wrap_slot
     def delete(self) -> None:
         from src.strategy.rule_dsl import (
             RuleConfigError,
@@ -517,6 +525,7 @@ class RuleEditorPage(QWidget):
             self.set_dirty(False, "")
         self.status.setText(f"已删除 {stem}.yaml，并从策略下拉移除。")
 
+    @wrap_slot
     def backtest(self) -> None:
         """按历史回测页的条件跑当前规则，报告显示在编辑框下方。"""
         from src.strategy.rule_dsl import (

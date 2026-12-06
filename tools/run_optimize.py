@@ -1,9 +1,12 @@
 """
 策略优化入口
-用法:
-    python tools/run_optimize.py
-    python tools/run_optimize.py --symbol bu2612 --apply
-    python tools/run_optimize.py --mode 滚动前进 --holdout-pct 30 --walk-steps 3
+
+单品种优化:
+    python tools/run_optimize.py --symbol bu2612
+多品种(首品种优化 + 其余验收):
+    python tools/run_optimize.py --symbols fu2703,lh2703,au2706
+都不指定 → 读 config.yaml 里 strategy.symbols，第一个做 symbol，其余做 cross_symbols
+
 加 --apply 会把通过检验的参数写进 config.yaml。检验段或其它品种大面积大亏时不会写入。
 """
 
@@ -12,6 +15,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -25,32 +29,92 @@ from src.backtest.optimizer import (
 from src.utils.config_loader import load_config, save_config
 
 
+def _parse_symbols(single: str, multi: str, cfg: dict[str, Any]) -> tuple[str | None, list[str]]:
+    """返回 (主品种, cross_symbols 验收列表)。
+
+    语义:
+      - --symbol 与 --symbols 同时给 → 明确报错
+      - 只给 --symbol a → (a, [])  单品种优化
+      - 只给 --symbols a,b,c → (a, [b,c])  首品种优化 + 其余验收
+      - 都没给 → 用 config 里 strategy.symbols
+    """
+    has_single = bool(str(single or "").strip())
+    has_multi = bool(str(multi or "").strip())
+
+    if has_single and has_multi:
+        raise ValueError(
+            "--symbol 与 --symbols 不能同时使用。"
+            "单品种请用 --symbol xxx，多品种请用 --symbols a,b,c"
+        )
+
+    if has_single:
+        primary = str(single).strip()
+        return (primary, [])
+
+    if has_multi:
+        tokens = [t.strip() for t in multi.split(",") if t.strip()]
+        if not tokens:
+            raise ValueError("--symbols 解析为空，请至少提供一个合约")
+        primary = tokens[0]
+        return (primary, tokens[1:])
+
+    # 都没指定 → 读配置
+    watch = list((cfg.get("strategy") or {}).get("symbols") or [])
+    if not watch:
+        return (None, [])
+    primary = watch[0]
+    return (primary, watch[1:])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="策略优化")
-    parser.add_argument("--symbol", default="", help="合约，默认读配置")
+    parser.add_argument(
+        "--symbol",
+        default="",
+        help="单合约（主优化品种），向后兼容",
+    )
+    parser.add_argument(
+        "--symbols",
+        default="",
+        help="多合约逗号分隔，第一个做主优化，其余自动做多品种验收",
+    )
     parser.add_argument("--apply", action="store_true", help="把最优参数写入 config.yaml")
     parser.add_argument("--max-trials", type=int, default=80)
-    parser.add_argument("--holdout-pct", type=float, default=30, help="检验比例%，默认 30")
+    parser.add_argument("--holdout-pct", type=float, default=30, help="检验比例，默认 30")
     parser.add_argument("--mode", default="一次切断", help="一次切断 或 滚动前进")
     parser.add_argument("--walk-steps", type=int, default=3, help="滚动前进段数")
     args = parser.parse_args()
 
     cfg = load_config()
     cfg["_project_root"] = str(ROOT)
-    symbol = args.symbol.strip() or None
-    watch = list((cfg.get("strategy") or {}).get("symbols") or [])
+
+    try:
+        primary, cross = _parse_symbols(args.symbol, args.symbols, cfg)
+    except ValueError as exc:
+        print(f"参数错误: {exc}")
+        return 1
+
+    if not primary:
+        print(
+            "没有找到任何合约。请用 --symbol / --symbols 指定，"
+            "或在 config.yaml 的 strategy.symbols 里配置。"
+        )
+        return 1
 
     print("=" * 52)
     print("策略优化开始（网格搜索，可能需要几分钟）")
+    print(f"主优化品种: {primary}")
+    if cross:
+        print(f"多品种验收: {', '.join(cross)}")
     print("=" * 52)
     result = optimize_strategy(
         cfg,
-        symbol=symbol,
+        symbol=primary,
         max_trials=args.max_trials,
         holdout_pct=args.holdout_pct,
         mode=args.mode,
         walk_steps=args.walk_steps,
-        cross_symbols=watch,
+        cross_symbols=cross or None,
     )
     print("\n===== 挑出的参数 =====")
     print(f"品种: {result.symbol}")

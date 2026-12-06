@@ -421,18 +421,46 @@ class CtpGateway:
         rows = probe_front_list(fronts)
         ok_count = sum(1 for _front, ok in rows if ok is True)
         front = fronts[0] if fronts else self.settings.td_front
+        provider = self._provider_label()
         if rows and ok_count == 0 and all(ok is False for _front, ok in rows):
             return (
                 f"连不上交易前置（已试 {len(rows)} 台，网络或防火墙拦截）。"
-                f"第一台 {front}。请检查网络，或向华泰确认最新前置地址。"
+                f"第一台 {front}。请检查网络，或向 {provider} 确认最新前置地址。"
             )
         if ok_count:
             return (
                 f"交易前置有 {ok_count}/{len(rows)} 台端口能通，但 {wait} 秒内柜台没有完成握手。"
                 "这通常是前置暂时无响应，不是账号或密码错误。"
-                "请过几分钟再点「连接登录」，或联系华泰确认环境是否可用。"
+                f"请过几分钟再点「连接登录」，或联系 {provider} 确认环境是否可用。"
             )
         return f"连接交易前置超时（已等 {wait} 秒）"
+
+    def _provider_label(self) -> str:
+        """柜台名字，用于超时提示文案。先看 account_kind，再看前置地址辅助判断。"""
+        import re
+
+        front = str(self.settings.td_front or "").lower()
+        fronts = [str(f).lower() for f in getattr(self.settings, "td_fronts", ())]
+        joined = (front + " ".join(fronts)).lower()
+        kind = str(getattr(self.settings, "account_kind", "sim") or "sim").lower()
+
+        # 1. 前置 URL 显式带 simnow
+        if "simnow" in joined or "simnow.com" in joined:
+            return "SimNow"
+
+        # 2. 明确是 live，没命中 simnow → 当前期货公司
+        if kind == "live":
+            if re.search(r"182\.254\.243\.\d+", joined):
+                return "华泰期货"
+            return "当前期货公司"
+
+        # 3. kind=sim 且前置里有华泰 IP（SimNow 仿真档案常同时挂 SimNow + 华泰仿真的 IP）
+        #    但用户选的是 sim 档案，就按 SimNow 说，别说是华泰
+        if kind == "sim":
+            return "SimNow 仿真"
+
+        # 4. 兜底
+        return "当前柜台"
 
     def submit(
         self,

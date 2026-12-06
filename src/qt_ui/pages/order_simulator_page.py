@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 from src.qt_ui.context import AppContext
 from src.qt_ui.models.catalog import symbol_combo
 from src.qt_ui.widgets.card import Card, FormGrid
-from src.qt_ui.widgets.dialogs import confirm, error, warn
+from src.qt_ui.widgets.dialogs import confirm, error, warn, wrap_slot
 from src.utils.log_center import CHANNEL_ACTION
 
 LOG_MAX_BLOCKS = 1000
@@ -169,6 +169,7 @@ class OrderSimulatorPage(QWidget):
         self._append_log(text)
         self.context.emit_log(text, CHANNEL_ACTION)
 
+    @wrap_slot
     def _on_click(self) -> None:
         if self._busy:
             return

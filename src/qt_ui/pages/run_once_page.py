@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 from src.qt_ui.context import AppContext
 from src.qt_ui.theme import tokens
 from src.qt_ui.widgets.card import Card
-from src.qt_ui.widgets.dialogs import confirm, warn
+from src.qt_ui.widgets.dialogs import confirm, warn, wrap_slot
 
 LOG_MAX_BLOCKS = 2000
 
@@ -88,6 +88,7 @@ class RunOncePage(QWidget):
     def shutdown(self) -> None:
         self._timer.stop()
 
+    @wrap_slot
     def _refresh(self) -> None:
         cfg = self.context.cfg or {}
         running = self.context.running
@@ -111,6 +112,7 @@ class RunOncePage(QWidget):
         color = tokens.WARN if not bool(cfg.get("dry_run", True)) else tokens.TEXT_SECONDARY
         self.summary_label.setStyleSheet(f"color: {color};")
 
+    @wrap_slot
     def _on_run(self) -> None:
         if self.context.running:
             warn(self, "常驻还在跑", "请先到运行页停止常驻，再试跑一轮。两套一起扫会重复下单。")

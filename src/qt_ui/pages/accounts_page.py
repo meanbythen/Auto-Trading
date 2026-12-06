@@ -45,7 +45,7 @@ from src.qt_ui.context import AppContext
 from src.qt_ui.theme import tokens
 from src.qt_ui.widgets.account_stats import AccountStatsPanel
 from src.qt_ui.widgets.card import Card
-from src.qt_ui.widgets.dialogs import confirm, error, info, warn
+from src.qt_ui.widgets.dialogs import confirm, error, info, warn, wrap_slot
 from src.utils.log_center import CHANNEL_ACTION
 from src.trader.ctp_display import (
     account_pairs,
@@ -362,6 +362,7 @@ class AccountsPage(QWidget):
         bot = getattr(self.context.worker, "bot", None)
         return getattr(bot, "trader", None)
 
+    @wrap_slot
     def _on_export_all(self) -> None:
         """把交易记录、资金变动、复盘、回测等写进同一个 Excel 的不同表。"""
         from src.export.book import default_workbook_path
@@ -661,6 +662,7 @@ class AccountsPage(QWidget):
         )
         return combo
 
+    @wrap_slot
     def _on_position_action(self, symbol: str, combo: QComboBox, previous: str) -> None:
         action = combo.currentText()
         if previous in {"接管", "不接管"} and action == previous:
@@ -785,6 +787,7 @@ class AccountsPage(QWidget):
             self.funds.setItem(index, 1, QTableWidgetItem(value))
 
     # ---------- 合约 ----------
+    @wrap_slot
     def query_contracts(self) -> None:
         trader = self._trader()
         if trader is None:
@@ -903,6 +906,7 @@ class AccountsPage(QWidget):
         else:
             self.contract_detail.setText(f"已选 {code}，但保证金或手续费这次没查到。")
 
+    @wrap_slot
     def write_contract_to_universe(self) -> None:
         """把选中合约的每手数量、最小变动、保证金、手续费写入品种表。"""
         from src.risk.universe_table import resolve_universe_path, sync_ctp_contract_to_universe
@@ -951,6 +955,7 @@ class AccountsPage(QWidget):
         )
 
     # ---------- 撤单 ----------
+    @wrap_slot
     def cancel_selected(self) -> None:
         trader = self._trader()
         if trader is None:
@@ -986,6 +991,7 @@ class AccountsPage(QWidget):
         self._pull_counter(silent=True)
 
     # ---------- 账本 ----------
+    @wrap_slot
     def reload(self) -> None:
         root = self.context.root_dir
         names = labels(root)
@@ -1004,6 +1010,7 @@ class AccountsPage(QWidget):
         self.book_combo.blockSignals(False)
         self._load_selected()
 
+    @wrap_slot
     def _on_book_changed(self, _index: int) -> None:
         # 用户自己下拉 = 临时查看别的账，本次停留期间不再被自动同步拉回当前账号。
         self._follow_active = False

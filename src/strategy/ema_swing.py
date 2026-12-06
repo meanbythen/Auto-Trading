@@ -716,6 +716,14 @@ class EmaSwingStrategy(StrategyBase):
             else:
                 lots = max(1, int(self._carry_volume or 1))
                 self._carry_side = None
+                _atr_for_snap = self._ensure_atr(bars, atr_now)
+                snap = self._build_factor_snapshot(
+                    atr=_atr_for_snap,
+                    e_fast=e_fast, e_slow=e_slow, e_stop=e_stop, e_side=e_side,
+                    va=va, vb=vb, vc=vc,
+                    sar_bull=sar_bull, sar_now=sar_now,
+                    slope_deg=slope_deg, adx_now=adx_now, spread_atr=spread_atr_now,
+                )
                 return self._open(
                     symbol,
                     now,
@@ -728,6 +736,7 @@ class EmaSwingStrategy(StrategyBase):
                     vc,
                     rollover=True,
                     volume=lots,
+                    factor_snapshot=snap,
                 )
 
         if self.is_flatten_time(now):
@@ -764,29 +773,34 @@ class EmaSwingStrategy(StrategyBase):
                     f"价格 {close:.2f} 还在多空分界线 EMA{self.side_ema} {e_side:.2f} 下面，"
                     f"站错边，等站上再开多"
                 )
-            return StrategyDecision(StrategyAction.HOLD, symbol, msg)
+            atr_v = self._ensure_atr(bars, atr_now)
+            return self._hold_filter_block(
+                symbol, bar_id, "dir_filter", msg, side, close, entry_stop(side), atr=atr_v,
+            )
         if self.use_sig_filter and not _fast_stacked(side, va, vb, vc):
-            return StrategyDecision(
-                StrategyAction.HOLD,
-                symbol,
-                (
-                    f"大方向{wait}，等 EMA{self.sig_a}/{self.sig_b}/{self.sig_c} "
-                    f"{'多头' if side == 'long' else '空头'}排列"
-                    f"（现在 {va:.2f}/{vb:.2f}/{vc:.2f}）"
-                ),
+            msg = (
+                f"大方向{wait}，等 EMA{self.sig_a}/{self.sig_b}/{self.sig_c} "
+                f"{'多头' if side == 'long' else '空头'}排列"
+                f"（现在 {va:.2f}/{vb:.2f}/{vc:.2f}）"
+            )
+            atr_v = self._ensure_atr(bars, atr_now)
+            return self._hold_filter_block(
+                symbol, bar_id, "sig_filter", msg, side, close, entry_stop(side), atr=atr_v,
             )
         if self.use_sar and sar_bull is not None:
             if side == "long" and not sar_bull:
-                return StrategyDecision(
-                    StrategyAction.HOLD,
-                    symbol,
-                    "大方向多，但 SAR 还是绿点（价在 SAR 下方），等翻红再做多",
+                msg = "大方向多，但 SAR 还是绿点（价在 SAR 下方），等翻红再做多"
+                atr_v = self._ensure_atr(bars, atr_now)
+                return self._hold_filter_block(
+                    symbol, bar_id, "sar", msg, side, close, entry_stop(side), atr=atr_v,
+                    sar_bull=sar_bull,
                 )
             if side == "short" and sar_bull:
-                return StrategyDecision(
-                    StrategyAction.HOLD,
-                    symbol,
-                    "大方向空，但 SAR 还是红点（价在 SAR 上方），等翻绿再做空",
+                msg = "大方向空，但 SAR 还是红点（价在 SAR 上方），等翻绿再做空"
+                atr_v = self._ensure_atr(bars, atr_now)
+                return self._hold_filter_block(
+                    symbol, bar_id, "sar", msg, side, close, entry_stop(side), atr=atr_v,
+                    sar_bull=sar_bull,
                 )
         if self.use_bias_filter:
             blocked, bias_msg = self._bias_blocks(
@@ -798,34 +812,49 @@ class EmaSwingStrategy(StrategyBase):
                 precomputed=prep,
             )
             if blocked:
-                return StrategyDecision(StrategyAction.HOLD, symbol, bias_msg)
+                atr_v = self._ensure_atr(bars, atr_now)
+                return self._hold_filter_block(
+                    symbol, bar_id, "bias_filter", bias_msg, side, close, entry_stop(side), atr=atr_v,
+                )
         if self.slope_gate_on:
             blocked, slope_msg = self._slope_blocks(side, slope_deg, slope_limit, slope_t)
             if blocked:
-                return StrategyDecision(StrategyAction.HOLD, symbol, slope_msg)
+                atr_v = self._ensure_atr(bars, atr_now)
+                return self._hold_filter_block(
+                    symbol, bar_id, "slope_filter", slope_msg, side, close, entry_stop(side), atr=atr_v,
+                    slope_deg=slope_deg,
+                )
         if self.adx_gate_on and adx_now is not None:
             flat_v = getattr(self, "adx_flat_abs", self.adx_flat)
             if adx_now < flat_v:
-                return StrategyDecision(
-                    StrategyAction.HOLD,
-                    symbol,
-                    (
-                        f"ADX={adx_now:.1f}<{flat_v:.1f}，市场无趋势（震荡），不开新仓"
-                    ),
+                msg = f"ADX={adx_now:.1f}<{flat_v:.1f}，市场无趋势（震荡），不开新仓"
+                atr_v = self._ensure_atr(bars, atr_now)
+                return self._hold_filter_block(
+                    symbol, bar_id, "adx_filter", msg, side, close, entry_stop(side), atr=atr_v,
+                    adx_now=adx_now,
                 )
         if self.spread_gate_on and spread_atr_now is not None:
             mult = self.ema_spread_atr_mult
             if spread_atr_now < mult:
-                return StrategyDecision(
-                    StrategyAction.HOLD,
-                    symbol,
-                    (
-                        f"EMA 缠绕 spread={spread_atr_now:.2f}×ATR < {mult:.2f}×ATR，"
-                        f"三线挤在一起（振荡），不开新仓"
-                    ),
+                msg = (
+                    f"EMA 缠绕 spread={spread_atr_now:.2f}×ATR < {mult:.2f}×ATR，"
+                    f"三线挤在一起（振荡），不开新仓"
                 )
+                atr_v = self._ensure_atr(bars, atr_now)
+                return self._hold_filter_block(
+                    symbol, bar_id, "spread_filter", msg, side, close, entry_stop(side), atr=atr_v,
+                )
+        _atr_for_snap = self._ensure_atr(bars, atr_now)
+        snap = self._build_factor_snapshot(
+            atr=_atr_for_snap,
+            e_fast=e_fast, e_slow=e_slow, e_stop=e_stop, e_side=e_side,
+            va=va, vb=vb, vc=vc,
+            sar_bull=sar_bull, sar_now=sar_now,
+            slope_deg=slope_deg, adx_now=adx_now, spread_atr=spread_atr_now,
+        )
         return self._open(
-            symbol, now, bar_id, close, side, entry_stop(side), va, vb, vc
+            symbol, now, bar_id, close, side, entry_stop(side), va, vb, vc,
+            factor_snapshot=snap,
         )
 
     def _entry_side(
@@ -1142,6 +1171,7 @@ class EmaSwingStrategy(StrategyBase):
         *,
         rollover: bool = False,
         volume: int | None = None,
+        factor_snapshot: dict[str, Any] | None = None,
     ) -> StrategyDecision:
         action = StrategyAction.BUY_OPEN if side == "long" else StrategyAction.SELL_OPEN
         if rollover:
@@ -1170,6 +1200,9 @@ class EmaSwingStrategy(StrategyBase):
         self._signaled_bar[symbol] = bar_id
         logger.info("{} {}", symbol, text)
         meta: dict[str, Any] = {"signal": self.SIGNAL_NAME, "bar_id": bar_id}
+        # 展开开仓因子快照：让回测成交里的 atr / score 等字段有值。
+        if factor_snapshot:
+            meta.update(factor_snapshot)
         if rollover:
             meta["rollover_carry"] = True
             try:
@@ -1183,6 +1216,142 @@ class EmaSwingStrategy(StrategyBase):
             stop_price=stop,
             entry_price=entry,
             meta=meta,
+        )
+
+    def _build_factor_snapshot(
+        self,
+        *,
+        atr: float | None,
+        e_fast: float | None = None,
+        e_slow: float | None = None,
+        e_stop: float | None = None,
+        e_side: float | None = None,
+        va: float | None = None,
+        vb: float | None = None,
+        vc: float | None = None,
+        sar_bull: bool | None = None,
+        sar_now: float | None = None,
+        slope_deg: float | None = None,
+        adx_now: float | None = None,
+        spread_atr: float | None = None,
+    ) -> dict[str, Any]:
+        """构造开仓因子快照 dict。
+
+        填的字段既服务多因子回测成交衰减表（atr / score），
+        也保留 ema_swing 自身的开仓上下文，方便后验分析。
+        """
+        snap: dict[str, Any] = {}
+        if atr is not None and atr > 0:
+            snap["atr"] = float(atr)
+        # score：按"启用的过滤器里实际通过的比例"算一个 0~1 的粗分。
+        # 能走到这里说明所有启用的过滤器都通过了，所以分母就是启用的数量。
+        filters_enabled = 0
+        if self.use_dir_filter:
+            filters_enabled += 1
+        if self.use_sig_filter:
+            filters_enabled += 1
+        if self.use_sar:
+            filters_enabled += 1
+        if self.use_bias_filter:
+            filters_enabled += 1
+        if self.slope_gate_on:
+            filters_enabled += 1
+        if self.adx_gate_on:
+            filters_enabled += 1
+        if self.spread_gate_on:
+            filters_enabled += 1
+        # 基础项（方向 + 信号排列）总是算，避免 0 分母
+        total = max(filters_enabled, 2)
+        # 额外加权：ATR 越大 +0.1，ADX 越高 +0.1，斜率越陡 +0.1
+        strength_bonus = 0.0
+        if adx_now is not None and adx_now > 25:
+            strength_bonus += 0.1
+        if slope_deg is not None and abs(slope_deg) > 5:
+            strength_bonus += 0.1
+        snap["score"] = min(1.0, round(1.0 * (filters_enabled / max(total, 1)) + strength_bonus, 3))
+        # EMA 快照
+        if e_fast is not None:
+            snap["ema_dir_fast"] = float(e_fast)
+        if e_slow is not None:
+            snap["ema_dir_slow"] = float(e_slow)
+        if e_stop is not None:
+            snap["ema_stop"] = float(e_stop)
+        if e_side is not None:
+            snap["ema_side"] = float(e_side)
+        if va is not None:
+            snap["ema_sig_a"] = float(va)
+        if vb is not None:
+            snap["ema_sig_b"] = float(vb)
+        if vc is not None:
+            snap["ema_sig_c"] = float(vc)
+        if sar_bull is not None:
+            snap["sar_bull"] = bool(sar_bull)
+        if sar_now is not None:
+            snap["sar_now"] = float(sar_now)
+        if slope_deg is not None:
+            snap["slope_deg"] = float(slope_deg)
+        if adx_now is not None:
+            snap["adx_now"] = float(adx_now)
+        if spread_atr is not None:
+            snap["spread_atr"] = float(spread_atr)
+        return snap
+
+    def _ensure_atr(self, bars: pd.DataFrame, atr_now: float | None) -> float | None:
+        """拿一个可用的 ATR 值：已经算过就直接用，否则即时算一根。"""
+        if atr_now is not None and atr_now > 0:
+            return float(atr_now)
+        try:
+            close_s = pd.to_numeric(bars["close"], errors="coerce")
+            v = latest_atr(bars, close_s, self.bias_atr_period)
+            if v is not None and v > 0:
+                return float(v)
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def _hold_filter_block(
+        self,
+        symbol: str,
+        bar_id: str,
+        stage: str,
+        reason: str,
+        side: str,
+        close: float,
+        stop: float,
+        *,
+        atr: float | None = None,
+        sar_bull: bool | None = None,
+        slope_deg: float | None = None,
+        adx_now: float | None = None,
+    ) -> StrategyDecision:
+        """被某个过滤器拦截时返回 HOLD，同时 meta 带快照供事后分析用。
+
+        stage 取值（与 evaluate 里的 return 点一一对应）:
+          dir_filter  多空分界线站错边
+          sig_filter  三线排列没成形
+          sar         SAR 红绿点未通过
+          bias_filter 乖离率太远
+          slope_filter 均线倾角不够陡
+          adx_filter  ADX 太低震荡
+          spread_filter EMA 三线挤一起
+        """
+        meta: dict[str, Any] = {
+            "blocked": True,
+            "block_stage": stage,
+            "bar_id": bar_id,
+            "side": side,
+            "entry_price": float(close),
+            "stop_price": float(stop),
+            "atr": float(atr) if atr is not None and atr > 0 else None,
+        }
+        if sar_bull is not None:
+            meta["sar_bull"] = bool(sar_bull)
+        if slope_deg is not None:
+            meta["slope_deg"] = float(slope_deg)
+        if adx_now is not None:
+            meta["adx_now"] = float(adx_now)
+        return StrategyDecision(
+            StrategyAction.HOLD, symbol, reason, meta=meta
         )
 
     def _close_decision(

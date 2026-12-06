@@ -95,8 +95,10 @@ def test_combine_outputs_risk_and_margin_stress():
     assert out["risk"]["var"]["95"] is not None
     assert out["risk"]["clusters"] == [["a", "b"]]
     text = "\n".join(format_portfolio_lines(out))
-    assert "风险" in text and "VaR95" in text
-    assert "聚类" in text
+    # 60.22.8 重写 format_portfolio_lines 后删了独立「风险面板」，
+    # VaR95 输出在绩效行尾部，相关性/风险贡献归到「分散化」面板。
+    assert "VaR95" in text
+    assert "分散化" in text
 
 
 def test_margin_stress_compares_against_usage_limit():
@@ -107,6 +109,7 @@ def test_margin_stress_compares_against_usage_limit():
         volume=1,
         entry_price=1000.0,
         multiplier=10,
+        pnl=5000.0,
     )
     result = SimpleNamespace(equity=[100.0, 100.0, 100.0], equity_times=days, trades=[trade], params_snapshot={})
     out = combine_results(

@@ -315,21 +315,40 @@ _DYNAMIC_KEY_PREFIXES = (
     "risk.contracts",
     # 档案由账号注册表物化，档案名和字段都是程序生成的，不参与键名比对。
     "trade.ctp.ctp_profiles",
-    # 各策略的自定义参数节（strategy.atr_rsi.* / strategy.turtle.* / ...）
-    # 由策略代码里 box.get() 自己读，示例不枚举所有策略。
-    "strategy",
 )
+
+# 策略引擎专属参数节：每个引擎（ema_swing / turtle / atr_rsi / ...）有自己的子节，
+# example.yaml 不枚举所有引擎参数。但 strategy 顶层键（engine / timeframe / typo）
+# 必须参与 diff，拼错如 strategy.typo 要能被检出。所以用引擎名白名单精确跳过。
+_STRATEGY_ENGINE_NAMES: set[str] = {
+    # 主力引擎
+    "daily_body", "keltner", "turtle", "multi_tf", "multi_vote",
+    "dual_ma", "ema_swing", "bollinger", "liq_stop", "kelly_break",
+    "sar_trend", "multi_factor", "swing_box", "dual_thrust", "atr_rsi",
+    "dual_fractal", "rule_dsl", "expr_rule", "spread_rule",
+    "option_long", "option_hedge",
+    # 旧引擎名 / 别名
+    "trend_follow", "supertrend", "swing_trend", "dual_donchian",
+    "st", "ma_cross", "boll", "bollinger_break", "sar", "parabolic_sar",
+    "multi", "cta", "macd_swing", "factor_expr",
+}
 
 # 启动时写入的运行时键：不在示例里，也不该算用户拼错。
 _RUNTIME_KEY_PATHS = {"trade.ctp.account_id", "trade.ctp.environment"}
 
 
 def _is_ignored_path(path: str) -> bool:
-    """运行时字段（下划线开头）和动态小节跳过。"""
+    """运行时字段、动态小节、策略引擎专属参数节跳过。"""
     if path.split(".", 1)[0].startswith("_"):
         return True
     if path in _RUNTIME_KEY_PATHS:
         return True
+    # 策略引擎专属参数节：strategy.ema_swing / strategy.ema_swing.adx_flat / ...
+    # 但不跳过 strategy.engine / strategy.timeframe / strategy.typo 等顶层键。
+    if path.startswith("strategy."):
+        parts = path.split(".", 2)
+        if len(parts) >= 2 and parts[1] in _STRATEGY_ENGINE_NAMES:
+            return True
     return any(path == prefix or path.startswith(f"{prefix}.") for prefix in _DYNAMIC_KEY_PREFIXES)
 
 
