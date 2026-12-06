@@ -4,6 +4,30 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 60.34.4 — 2026-12-06
+
+**[逻辑修正] portfolio 组合回测 rollover 判断从全局 True 改为自动识别**
+
+之前 `portfolio.py` 的 runner 构造函数硬编码 `rollover_main=True`，导致 `run_backtest.py --symbols lh2703,fu2703` 这种**传具体到期合约**的场景，portfolio 内部会偷偷换成主力连续跑一遍换月分段，输出里混了两套数据，用户困惑。
+
+改后：`rollover_main` 默认 `None`（自动判断），逐 symbol 判断——
+- 含「连续」或以「字母+0」结尾（lh0/fu0/au0）→ rollover 主力连续
+- 具体到期合约（lh2703/fu2703）→ 固定合约不换月
+- config 显式设 True/False 时强制覆盖
+
+### 改动
+
+| 文件 | 改动 |
+|------|------|
+| `src/backtest/portfolio.py:1194-1217` | runner 构造：cfg_rollover 默认 None，每次调用根据 call['symbol'] 动态判断 |
+| `docs/均线波段策略优化闭环操作手册.md:1.3` | 加合约口径说明 |
+
+### 验证
+
+- 14 用例自动判断逻辑全部通过（具体合约/主力连续/边界情况）
+- `run_backtest --symbols lh2703,fu2703` 输出干净，不再有 lh2603/lh2605 等换月分段
+- 数值不变：lh2703=25笔 PF=1.50 / fu2703=37笔 PF=1.49
+
 ## 60.34.3 — 2026-12-06
 
 **[紧急修复] 账户统计饼图鼠标悬停 AttributeError**

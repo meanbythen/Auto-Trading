@@ -1196,12 +1196,23 @@ def run_portfolio_backtest(
         from src.backtest.rollover import run_backtest_rollover
 
         backtest_cfg = _box((cfg or {}).get("backtest"))
-        use_rollover = bool(backtest_cfg.get("rollover_main", True))
+        # rollover_main 默认 None = 自动判断（主力连续才 rollover，具体合约固定跑）
+        # True / False 显式强制
+        cfg_rollover = backtest_cfg.get("rollover_main", None)
         chain_capital = bool(backtest_cfg.get("chain_capital", False))
 
         def runner(prepared: dict[str, Any], **call: Any) -> Any:
             call.setdefault("chain_capital", chain_capital)
-            if use_rollover:
+            sym = str(call.get("symbol") or "")
+            if cfg_rollover is None:
+                # 自动判断：含"连续"或以"字母+0"结尾（lh0/fu0/au0）→ rollover
+                s = sym.strip()
+                use_roll = ("连续" in s) or (
+                    len(s) >= 3 and s[-1] == "0" and s[-2].isalpha()
+                )
+            else:
+                use_roll = bool(cfg_rollover)
+            if use_roll:
                 return run_backtest_rollover(prepared, **call)
             return run_backtest(prepared, **call)
 
