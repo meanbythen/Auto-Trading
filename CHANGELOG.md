@@ -4,6 +4,56 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 60.34.2 — 2026-12-06
+
+**PBO (CSCV) + DSR (Deflated Sharpe Ratio) 接入优化链路作为硬门**
+
+之前 `robustness.py` 里 `pbo_cscv()` 和 `deflated_sharpe()` 已经实现并有测试覆盖，但 optimizer.py 里根本没调这两个函数——优化完报告里虽然能看到 PBO/DSR 值，但是否通过由 holdout/freeze/M C 三个门单独决定，PBO/DSR 不拦。现在把它们接进 `_gate_freeze_and_monte_carlo`，变成第四个硬门。
+
+### 实现
+
+| 组件 | 说明 |
+|------|------|
+| `_bucket_trades_by_period(trades, n_periods=8)` | 把参数组合的训练段成交按 exit_time 均匀分成 8 桶，每桶返回 PnL 合计 |
+| `_score_grid_on_slice(..., collect_period_pnls=True)` | 训练段打分时同时收集每期 PnL，试验字典新增 `period_pnls: list[float]` |
+| `_build_pbo_from_trials(trials)` | 从所有试验的 period_pnls 拼 `rows=periods / cols=combos` 矩阵，调 `pbo_cscv()`。period 桶 <8 或有效 trias <2 时自动跳过 |
+| `_build_dsr_from_oos(oos_trades, trial_count)` | 用检验段成交 PnL + 试验次数算 DSR。OOS 成交 <2 时自动跳过 |
+| `judge_robustness(pbo_box, dsr_box, gate)` | 联合判定：`PBO > 0.5 reject`，`0.35 ≤ PBO ≤ 0.5 警告`；`DSR < 0.95 reject`，`0.90 ≤ DSR ≤ 0.95 警告`。skipped 时不拦 |
+| `_gate_freeze_and_monte_carlo(..., robustness_box=None)` | 新增入参，在 freeze + MC 门之后加 PBO/DSR 联合门 |
+
+### 实测 (lh2703, max_trials=50)
+
+```
+PBO=0.457 ≥ 0.35（过拟合风险偏高，建议人工审视）
+DSR=0.000 ≤ 0.95（50 次试验，T=10 成交）：夏普不显著，可能是侥幸
+```
+
+DSR=0.000 是对的：检验段 10 笔 PF=0.49（净亏 2130）。如果前面 holdout/MC 门放行的话，DSR 这道门会把它拦下。
+
+### 存量测试
+
+```
+tests/test_robustness.py         ✅ 全部通过
+tests/test_robustness_display.py  ✅ 全部通过
+```
+
+### 阈值常量
+
+```python
+PBO_GATE_HIGH = 0.50   # > 此值判为明显过拟合
+PBO_GATE_BORDER = 0.35  # > 此值标警告但不硬拦
+DSR_GATE_LOW = 0.95     # < 此值判为显著侥幸
+DSR_GATE_BORDER = 0.90  # < 此值标警告但不硬拦
+```
+
+阈值放在 optimizer.py 顶部，方便你根据品种/周期调整。
+
+### 改动清单
+
+| 文件 | 改动 |
+|------|------|
+| `src/backtest/optimizer.py` | 新增 PBO/DSR imports + 4 个辅助函数；`_score_grid_on_slice` 加 `collect_period_pnls` 参数；`_gate_freeze_and_monte_carlo` 接 `robustness_box` + PBO/DSR 硬门；`run_strategy_optimization` 构建 robustness_box |
+
 ## 60.34.1 — 2026-12-06
 
 **ML 因子组合 Tab 品种选择从硬编码 TA0/HC0/AU0 改为复用全局 universe_symbols**

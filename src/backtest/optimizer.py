@@ -57,6 +57,7 @@ from src.backtest.monte_carlo import (
     run_trade_monte_carlo,
     trade_pnls,
 )
+from src.backtest.robustness import deflated_sharpe, pbo_cscv
 from src.backtest.param_meta import (
     GRID_BODY as GRID_BODY,
     PARAM_LABELS_CN as PARAM_LABELS_CN,
@@ -1045,6 +1046,172 @@ def _prepare_searchable_bars(
     return searchable, search_trail if bars_trail is not None else None, meta
 
 
+def _bucket_trades_by_period(
+    trades: list[Any],
+    *,
+    n_periods: int = 8,
+) -> list[float]:
+    """
+    把交易按 exit_time 均匀分成 n_periods 个时间桶，每桶返回该桶的 PnL 合计。
+
+    返回长度 = n_periods 的列表，每个元素是该期所有平仓盈亏之和。
+    如果成交总数不够分（< n_periods 笔），桶数自动降到 len(trades)。
+    """
+    items: list[tuple[float, pd.Timestamp]] = []
+    for t in trades or []:
+        try:
+            pnl = float(getattr(t, "pnl", 0) or 0)
+            et = getattr(t, "exit_time", None)
+            if et is None:
+                continue
+            ts = pd.Timestamp(et)
+            items.append((pnl, ts))
+        except (TypeError, ValueError):
+            continue
+    if not items:
+        return []
+    items.sort(key=lambda x: x[1])
+    n = min(int(n_periods), len(items))
+    # 按索引均匀分块（不按时间间隔分，保证每桶交易数大致相等，避免某些空桶）
+    block_size = len(items) // n
+    extra = len(items) % n
+    out: list[float] = []
+    idx = 0
+    for i in range(n):
+        size = block_size + (1 if i < extra else 0)
+        bucket = items[idx : idx + size]
+        out.append(sum(pnl for pnl, _ in bucket))
+        idx += size
+    return out
+
+
+PBO_GATE_HIGH = 0.50   # > 此值判为明显过拟合
+PBO_GATE_BORDER = 0.35  # > 此值标警告但不硬拦
+DSR_GATE_LOW = 0.95     # < 此值判为显著侥幸
+DSR_GATE_BORDER = 0.90  # < 此值标警告但不硬拦
+
+
+def judge_robustness(
+    *,
+    pbo_box: dict[str, Any] | None,
+    dsr_box: dict[str, Any] | None,
+    gate: bool,
+) -> tuple[bool, str, dict[str, Any]]:
+    """
+    PBO / CSCV + DSR 联合过拟合闸门。
+
+    返回 (是否通过, 原因, 合并后的 robustness_box)。
+    gate=False 时不拦，只记录原因。
+    任一 skipped 时不拦（数据不足，不下结论）。
+    """
+    pbo = dict(pbo_box or {})
+    dsr = dict(dsr_box or {})
+    box = {"pbo": pbo, "dsr": dsr}
+    reasons: list[str] = []
+    passed = True
+
+    # PBO
+    if not pbo.get("skipped"):
+        pbo_val = float(pbo.get("pbo") or 0)
+        if pbo_val >= PBO_GATE_HIGH:
+            reasons.append(
+                f"PBO={pbo_val:.3f} ≥ {PBO_GATE_HIGH}（CSCV，{int(pbo.get('n_combinations') or 0)} 种 IS/OOS 划分，"
+                f"n_strategies={int(pbo.get('n_strategies') or 0)}）：过拟合概率过高"
+            )
+            passed = False
+        elif pbo_val >= PBO_GATE_BORDER:
+            reasons.append(
+                f"PBO={pbo_val:.3f} ≥ {PBO_GATE_BORDER}（过拟合风险偏高，建议人工审视）"
+            )
+        else:
+            reasons.append(f"PBO={pbo_val:.3f} 过拟合概率可接受")
+    else:
+        reasons.append(f"PBO 跳过: {pbo.get('skip_reason') or '数据不足'}")
+
+    # DSR
+    if not dsr.get("skipped"):
+        dsr_val = float(dsr.get("dsr") or 0)
+        if dsr_val <= DSR_GATE_LOW:
+            reasons.append(
+                f"DSR={dsr_val:.3f} ≤ {DSR_GATE_LOW}（{int(dsr.get('n_trials') or 0)} 次试验，"
+                f"T={int(dsr.get('t_obs') or 0)} 成交）：夏普不显著，可能是侥幸"
+            )
+            passed = False
+        elif dsr_val <= DSR_GATE_BORDER:
+            reasons.append(
+                f"DSR={dsr_val:.3f} ≤ {DSR_GATE_BORDER}（可能有侥幸成分）"
+            )
+        else:
+            reasons.append(f"DSR={dsr_val:.3f} 夏普校正后显著")
+    else:
+        reasons.append(f"DSR 跳过: {dsr.get('skip_reason') or '数据不足'}")
+
+    if not gate:
+        # 不拦但要把 passed=原因写清楚
+        pass
+    reason = "；".join(reasons)
+    return passed, reason, box
+
+
+def _build_pbo_from_trials(trials: list[dict[str, Any]]) -> dict[str, Any]:
+    """
+    把 _score_grid_on_slice 产出的 trials（每 trial 带 period_pnls 列表）
+    拼成 rows=periods / cols=combos 的矩阵，调 pbo_cscv。
+
+    trials 里 period_pnls 长度不一（某些组合期数太少被分到更少桶），
+    这里只保留 period_pnls 长度达标（>= 6 桶）的列，并统一用最短列的桶数做行数。
+    """
+    good_cols: list[list[float]] = []
+    for t in trials:
+        pnls = t.get("period_pnls")
+        if not pnls or not isinstance(pnls, list):
+            continue
+        if len(pnls) < 6:
+            continue
+        good_cols.append([float(x) for x in pnls])
+    if len(good_cols) < 2:
+        return {"skipped": True, "skip_reason": f"有效 trias 只有 {len(good_cols)}，< 2"}
+    # 统一行数 = 最短列长度（保证矩阵方形）
+    n_rows = min(len(c) for c in good_cols)
+    if n_rows < 8:
+        return {"skipped": True, "skip_reason": f"period 桶只有 {n_rows}，< 8"}
+    # 组装：transposed，rows=periods, cols=combos
+    matrix: list[list[float]] = []
+    for row_idx in range(n_rows):
+        matrix.append([col[row_idx] for col in good_cols])
+    try:
+        out = pbo_cscv(matrix, n_partitions=min(16, n_rows), seed=42)
+        out.setdefault("n_strategies", len(good_cols))
+        out.setdefault("n_periods", n_rows)
+        return out
+    except Exception as e:  # noqa: BLE001
+        return {"skipped": True, "skip_reason": f"pbo_cscv 异常: {e}"}
+
+
+def _build_dsr_from_oos(
+    *,
+    oos_trades: list[Any],
+    trial_count: int,
+) -> dict[str, Any]:
+    """
+    用 OOS（holdout / freeze）成交的 PnL 列表 + trial_count 算 Deflated Sharpe Ratio。
+    """
+    pnls: list[float] = []
+    for t in oos_trades or []:
+        try:
+            v = float(getattr(t, "pnl", 0) or 0)
+            pnls.append(v)
+        except (TypeError, ValueError):
+            continue
+    try:
+        out = deflated_sharpe(pnls, n_trials=trial_count)
+        out.setdefault("n_trials", trial_count)
+        out.setdefault("t_obs", len(pnls))
+        return out
+    except Exception as e:  # noqa: BLE001
+        return {"skipped": True, "skip_reason": f"deflated_sharpe 异常: {e}"}
+
+
 def _gate_freeze_and_monte_carlo(
     cfg: dict[str, Any],
     *,
@@ -1061,7 +1228,9 @@ def _gate_freeze_and_monte_carlo(
     gate: bool,
     report: Callable[[str], None] | None = None,
     runner: Callable[..., BacktestResult] | None = None,
-) -> tuple[bool, str, dict[str, Any], dict[str, Any]]:
+    # 新增：稳健性（PBO/DSR）输入；None 时跳过（复核单参数时）
+    robustness_box: dict[str, Any] | None = None,
+) -> tuple[bool, str, dict[str, Any], dict[str, Any], dict[str, Any]]:
     """
     最终半年只验收一次，再把检验段成交打乱。
 
@@ -1184,7 +1353,25 @@ def _gate_freeze_and_monte_carlo(
         accepted = False
     if mc_reason:
         reason = (reason + mc_reason).strip()
-    return accepted, reason, freeze_box, mc_box
+
+    # ── PBO / DSR 过拟合闸门（robustness_box 来自外层 run_strategy_optimization 训练段全量 trias）
+    if report is not None:
+        report("过拟合诊断（PBO/DSR）")
+    rob_box: dict[str, Any] = {"pbo": {"skipped": True, "skip_reason": "未计算"}}
+    if robustness_box is not None:
+        pbo_in = dict(robustness_box.get("pbo") or {})
+        dsr_in = dict(robustness_box.get("dsr") or {})
+        rob_pass, rob_reason, rob_box = judge_robustness(
+            pbo_box=pbo_in,
+            dsr_box=dsr_in,
+            gate=gate,
+        )
+        if gate and not rob_pass:
+            accepted = False
+        if rob_reason:
+            reason = (reason + "  过拟合:" + rob_reason).strip()
+
+    return accepted, reason, freeze_box, mc_box, rob_box
 
 
 def _stamp(value: Any) -> str:
@@ -1631,6 +1818,7 @@ def _score_grid_on_slice(
     fold_tag: str = "",
     on_step: Callable[[int, int], None] | None = None,
     runner: Callable[..., BacktestResult] | None = None,
+    collect_period_pnls: bool = False,
 ) -> list[dict[str, Any]]:
     """只在给定训练段上给每一组参数打分。检验段绝不走进这里。"""
     from src.backtest.metrics import calc_performance
@@ -1650,7 +1838,14 @@ def _score_grid_on_slice(
                 runner=runner,
             )
             perf = calc_performance(result.trades, result.equity, min_trades=min_trades)
-            trials.append({"params": params, "score": perf.score, "performance": perf.to_dict()})
+            entry: dict[str, Any] = {
+                "params": params,
+                "score": perf.score,
+                "performance": perf.to_dict(),
+            }
+            if collect_period_pnls:
+                entry["period_pnls"] = _bucket_trades_by_period(result.trades, n_periods=8)
+            trials.append(entry)
             logger.info(
                 "{}[{}/{}] 训练 score={:.3f} trades={} net={:.0f} | {}",
                 prefix,
@@ -1663,7 +1858,10 @@ def _score_grid_on_slice(
             )
         except Exception as e:  # noqa: BLE001
             logger.warning("{}参数组失败 {}: {}", prefix, params, e)
-            trials.append({"params": params, "score": -999, "error": str(e)})
+            entry = {"params": params, "score": -999, "error": str(e)}
+            if collect_period_pnls:
+                entry["period_pnls"] = []
+            trials.append(entry)
         if on_step is not None:
             try:
                 on_step(i, len(combos))
@@ -1999,7 +2197,7 @@ def check_params_on_holdout(
         if accepted and not cross_ok:
             accepted = False
             reason = cross_reason
-    accepted, reason, freeze_box, mc_box = _gate_freeze_and_monte_carlo(
+    accepted, reason, freeze_box, mc_box, _rob_box = _gate_freeze_and_monte_carlo(
         cfg,
         accepted=accepted,
         reason=reason,
@@ -2014,6 +2212,8 @@ def check_params_on_holdout(
         gate=True,
         report=lambda phase: _report(total_steps, phase),
         runner=runner,
+        # 复核单参数时没跑网格搜索，PBO 没法算（没有 trials 矩阵）；DSR 可以用检验段成交估一个
+        robustness_box=None,
     )
     _report(total_steps, "复核完成")
     return {
@@ -2476,6 +2676,7 @@ def _once_cut_search(
         min_trades=min_trades,
         on_step=_on_step,
         runner=runner,
+        collect_period_pnls=True,
     )
     report(len(combos), total_steps, "检验冠军参数")
     winner = pick_train_winner(trials, engine_name)
@@ -2818,12 +3019,32 @@ def optimize_strategy(
 
     freeze_box: dict[str, Any] = {"enabled": bool(freeze_meta.get("enabled"))}
     mc_box: dict[str, Any] = {}
+    # ── 提前构建 robustness_box（PBO / DSR） ──
+    robustness_box: dict[str, Any] = {
+        "pbo": {"skipped": True, "skip_reason": "未启用"},
+        "dsr": {"skipped": True, "skip_reason": "未启用"},
+    }
     if best_params:
+        # ── PBO (CSCV) ──
+        try:
+            pbo_outcome = _build_pbo_from_trials(trials)
+            robustness_box["pbo"] = pbo_outcome
+        except Exception as _exc:  # noqa: BLE001
+            logger.debug("PBO 计算跳过: {}", _exc)
+        # ── DSR (Deflated Sharpe Ratio) ──
+        try:
+            dsr_outcome = _build_dsr_from_oos(
+                oos_trades=list(outcome.hold_trades or []),
+                trial_count=len(trials),
+            )
+            robustness_box["dsr"] = dsr_outcome
+        except Exception as _exc:  # noqa: BLE001
+            logger.debug("DSR 计算跳过: {}", _exc)
 
         def _anti_phase(phase: str) -> None:
             _report(total_steps, total_steps, phase)
 
-        accepted, reason, freeze_box, mc_box = _gate_freeze_and_monte_carlo(
+        accepted, reason, freeze_box, mc_box, _rob_ignored = _gate_freeze_and_monte_carlo(
             cfg,
             accepted=accepted,
             reason=reason,
@@ -2838,6 +3059,7 @@ def optimize_strategy(
             gate=True,
             report=_anti_phase,
             runner=runner,
+            robustness_box=robustness_box,
         )
 
     experiment_details = {

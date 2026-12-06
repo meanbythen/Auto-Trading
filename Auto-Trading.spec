@@ -110,6 +110,21 @@ for _lib_dir in (ROOT / "ctp" / "vendor_libs", ROOT / "ctp" / "api"):
 # 只对「带资源文件或动态库」的包做 collect_all；pandas/numpy 走官方 hook，避免打进 tests。
 # uiautomation / comtypes 负责交易登录框；curl_cffi 是行情库自带的网络库；tqsdk 带行情配置与数据文件。
 _collect_failures: list[str] = []
+_talib_binaries_to_skip = {
+    # collect_all 会把 Cython 源码 (.c/.pyx/.pxd/.pxi) 也收进来，这些打包运行时不需要，
+    # 且 _ta_lib.c 有 24 MB 会让 dist 膨胀；只保留 .pyd + 纯 Python 源文件。
+    "_ta_lib.c",
+    "_ta_lib.pyx",
+    "_ta_lib.pxd",
+    "_ta_lib.pyi",
+    "_abstract.pxi",
+    "_common.pxi",
+    "_func.pxi",
+    "_stream.pxi",
+    "abstract.pyi",
+    "common.pxd",
+    "stream.pyi",
+}
 for _pkg in (
     "customtkinter",
     "akshare",
@@ -120,9 +135,16 @@ for _pkg in (
     "tqsdk",
     "vnpy_sqlite",
     "matplotlib",
+    "talib",  # TA-Lib 无官方 hook，显式 collect_all 防重构代码导致 PyInstaller 漏抓
 ):
     try:
         _b, _d, _h = collect_all(_pkg)
+        if _pkg == "talib":
+            # 过滤掉 Cython 开发文件（.c/.pyx/.pxd/.pxi/.pyi），只留 .pyd + .py + dist-info
+            _b = [
+                entry for entry in _b
+                if not any(entry[0].endswith(skip) for skip in _talib_binaries_to_skip)
+            ]
     except Exception as exc:  # noqa: BLE001 - 统一在下面汇总报错
         _collect_failures.append(f"{_pkg}: {exc}")
         continue
