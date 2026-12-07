@@ -357,9 +357,16 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             volume = int(getattr(pos, "volume", 0) or 0) if pos is not None else 0
             if pos is None or side not in ("long", "short") or volume <= 0:
                 return False, "没有可认领的持仓"
-            price = float(self.kline.latest_price(symbol) or 0)
+            # 优先柜台实际开仓均价 → 程序 entry_price → 最新价
+            reconcile_price = getattr(self, "_reconcile_price", None)
+            if callable(reconcile_price):
+                price = float(reconcile_price(symbol, volume if side == "long" else -volume) or 0)
+            else:
+                price = 0.0
             if price <= 0:
                 price = float(getattr(pos, "entry_price", 0) or 0)
+            if price <= 0:
+                price = float(self.kline.latest_price(symbol) or 0)
             if price <= 0:
                 return False, "拿不到价格，无法认领"
             positions = getattr(self.strategy, "positions", {}) or {}
