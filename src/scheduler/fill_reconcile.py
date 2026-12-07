@@ -268,33 +268,40 @@ class FillReconcileMixin:
                 symbol, str((decision.meta or {}).get("bar_id", "") or "")
             )
 
-        try:
-            self.risk.on_order_filled(decision.action.value, vol, symbol=symbol)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("风控净仓同步失败: {}", exc)
-            # 净仓同步失败后持仓视图不可信：停开新仓 + 告警，等人工核对。
-            # 不阻断后续成交记账与 POSITION_CHANGED 入队（事实仍需落库）。
-            message = f"风控净仓同步失败，已停止开新仓，请人工核对：{exc}"
+        # ── 风控净仓同步 ──────────────────────────
+        # Phase 6：如果已接 GlobalRiskManager，跳过旧的 on_order_filled
+        # （净仓由 scan 里的 update_leg_positions 同步）。
+        # 系统级熔断（set_halt risk_sync_failed 等）只在旧 guardian 链里保留。
+        _global_mgr = getattr(self, "global_risk", None)
+        if _global_mgr is None:
             try:
-                self.risk.set_halt("risk_sync_failed", message)
-                save = getattr(self.risk, "save_state", None)
-                if callable(save):
-                    save()
-            except Exception:  # noqa: BLE001
-                pass
-            trader = getattr(self, "trader", None)
-            mark = getattr(trader, "mark_reconcile_unknown", None)
-            if callable(mark):
+                self.risk.on_order_filled(decision.action.value, vol, symbol=symbol)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("风控净仓同步失败: {}", exc)
+                # 净仓同步失败后持仓视图不可信：停开新仓 + 告警，等人工核对。
+                # 不阻断后续成交记账与 POSITION_CHANGED 入队（事实仍需落库）。
+                message = f"风控净仓同步失败，已停止开新仓，请人工核对：{exc}"
                 try:
-                    mark(f"risk sync failed: {exc}")
+                    self.risk.set_halt("risk_sync_failed", message)
+                    save = getattr(self.risk, "save_state", None)
+                    if callable(save):
+                        save()
                 except Exception:  # noqa: BLE001
                     pass
-            try:
-                from src.ops.alerts import emit_alert
+                trader = getattr(self, "trader", None)
+                mark = getattr(trader, "mark_reconcile_unknown", None)
+                if callable(mark):
+                    try:
+                        mark(f"risk sync failed: {exc}")
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    from src.ops.alerts import emit_alert
 
-                emit_alert("risk_sync_failed", message, level="error")
-            except Exception:  # noqa: BLE001
-                pass
+                    emit_alert("risk_sync_failed", message, level="error")
+                except Exception:  # noqa: BLE001
+                    pass
+        # 新风控在跑 → 跳过旧的 on_order_filled，由 scan 里的 update_leg_positions 同步
 
         # ── 三层组合风控（61.4）成交回调 ──────────────────────
         mgr = getattr(self, "global_risk", None)
@@ -369,6 +376,8 @@ class FillReconcileMixin:
 
         # 3) 当日盈亏：CTP 跟柜台（下一轮扫描对账时刷新，成交回调里不再查一次，以免拖住报单）。
         # 其它通道跟账本。账本没记上时退回原算法。
+        # Phase 6：如果已接 GlobalRiskManager，跳过 elif 路径的 update_pnl（Layer 1 on_fill 已做）。
+        _gm = getattr(self, "global_risk", None)
         if self._uses_ctp_broker_funds():
             self._apply_broker_equity()
         elif balance is not None:
@@ -379,7 +388,8 @@ class FillReconcileMixin:
                 self.risk.set_daily_pnl(today_realized_pnl(book))
         elif decision.action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
             if fee > 0:
-                self.risk.update_pnl(-fee)
+                if _gm is None:
+                    self.risk.update_pnl(-fee)
                 self._record_event(
                     "commission",
                     symbol=symbol,
@@ -389,7 +399,8 @@ class FillReconcileMixin:
                 )
         elif decision.action == StrategyAction.CLOSE and entry_before > 0 and fill_price > 0:
             pnl = gross - fee
-            self.risk.update_pnl(pnl)
+            if _gm is None:
+                self.risk.update_pnl(pnl)
             self._record_event(
                 "pnl",
                 symbol=symbol,

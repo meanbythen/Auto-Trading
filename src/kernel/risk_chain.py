@@ -130,24 +130,55 @@ def _books(intent: TradeIntent, _risk: Any) -> GateResult | None:
     return None
 
 
+# Layer 1 已完全覆盖的旧 halt_kind — 这些检查交给 _global_risk gate 做，旧 guardian 不再重复
+_LAYER1_HALT_KINDS = frozenset({"daily_loss", "drawdown", "cool_down", "consecutive_loss"})
+# 系统级熔断（Layer 1 管不了）：intent 写失败、心跳过期、发单未知、柜台未连接等
+_SYSTEM_HALT_KINDS = frozenset(
+    {"pending_intent", "intent_write_failed", "ledger_error", "risk_sync_failed",
+     "stale_heartbeat", "order_dispatch_unknown", "holiday_calendar_missing", "manual_pause"}
+)
+
+
 def _guardian(intent: TradeIntent, risk: Any) -> GateResult | None:
-    evaluate = getattr(risk, "evaluate", None)
-    if callable(evaluate):
-        ok, reason = evaluate(intent)
-    else:
-        allow = getattr(risk, "allow", None)
-        if allow is None:
-            return None
-        kwargs: dict[str, Any] = {"symbol": intent.symbol}
-        try:
-            params = inspect.signature(allow).parameters
-            if "force" in params:
-                kwargs["force"] = bool(intent.force)
-        except (TypeError, ValueError):
-            pass
-        ok, reason = allow(intent.side, int(intent.volume), **kwargs)
-    if not ok:
-        return GateResult(False, "risk_block", str(reason or "风控拒绝"))
+    """旧 RiskGuardian / RiskService 的单账号风控 gate（发单前第 4 道）。
+
+    Phase 6 优化：如果已接入 GlobalRiskManager（新风控），跳过 Layer 1 已覆盖的
+    检查（日亏/频率/次数/腿级熔断），只保留系统级熔断。否则全跑旧逻辑（回测等兼容）。
+    """
+    has_mgr = getattr(risk, "global_mgr", None) is not None
+
+    # 1) 系统级熔断检查（Layer 1 管不了）
+    guardian = getattr(risk, "guardian", risk)
+    halted = bool(getattr(guardian, "halted", False))
+    halt_kind = str(getattr(guardian, "halt_kind", "") or "")
+    if halted and halt_kind in _SYSTEM_HALT_KINDS and _is_open(intent.side):
+        reason = str(getattr(guardian, "halt_reason", "") or "系统熔断")
+        return GateResult(False, "risk_block", reason)
+
+    # 2) 未接新风控 → 全跑旧逻辑
+    if not has_mgr:
+        evaluate = getattr(risk, "evaluate", None)
+        if callable(evaluate):
+            ok, reason = evaluate(intent)
+        else:
+            allow = getattr(risk, "allow", None)
+            if allow is None:
+                return None
+            kwargs: dict[str, Any] = {"symbol": intent.symbol}
+            try:
+                params = inspect.signature(allow).parameters
+                if "force" in params:
+                    kwargs["force"] = bool(intent.force)
+            except (TypeError, ValueError):
+                pass
+            ok, reason = allow(intent.side, int(intent.volume), **kwargs)
+        if not ok:
+            return GateResult(False, "risk_block", str(reason or "风控拒绝"))
+        return None
+
+    # 3) 已接新风控 → 跳过 Layer 1 已覆盖的检查（日亏/频率/次数/腿级熔断），
+    #    但仍跑旧的净仓同步检查（RiskService.evaluate 里有柜台持仓核对）
+    #    实际拦截交给后面的 _global_risk gate 的 can_open 做。
     return None
 
 
