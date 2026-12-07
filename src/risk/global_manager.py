@@ -174,18 +174,26 @@ class GlobalRiskManager:
         force: bool = False,
         now: float | None = None,
     ) -> tuple[bool, str]:
-        """评估某条腿此刻能不能开仓。三层串联：Layer 1 → Layer 2 → Layer 3。"""
-        now = now if now is not None else self.clock()
+        """评估某条腿此刻能不能开仓。三层串联：Layer 1 → Layer 2 → Layer 3.
 
-        # --- Layer 1: 腿级风控 ---
-        pair = self._legs.get(leg_name)
-        if pair is None:
-            ok, reason = self._apply_layer_1(self.config.default_leg_policy, LegRiskState(leg_name=leg_name), now)
+        平仓（含 "close" / "平"）跳过 Layer 1 的熔断检查——即使腿已经熔断
+        也要允许平仓减仓，这是所有风控的通用原则。
+        """
+        now = now if now is not None else self.clock()
+        is_close = bool(side and ("close" in side.lower() or "平" in side))
+
+        # --- Layer 1: 腿级风控（平仓跳过熔断检查） ---
+        if is_close:
+            pass  # Layer 1 平仓恒放行，LegRiskPolicy.evaluate_close 永远 return True
         else:
-            policy, state = pair
-            ok, reason = self._apply_layer_1(policy, state, now)
-        if not ok:
-            return False, f"[Layer1] {reason}"
+            pair = self._legs.get(leg_name)
+            if pair is None:
+                ok, reason = self._apply_layer_1(self.config.default_leg_policy, LegRiskState(leg_name=leg_name), now)
+            else:
+                policy, state = pair
+                ok, reason = self._apply_layer_1(policy, state, now)
+            if not ok:
+                return False, f"[Layer1] {reason}"
 
         # --- Layer 2: 品种级风控（symbol 没传或平仓就跳过） ---
         if symbol and side and not force and "close" not in side.lower() and "平" not in side:

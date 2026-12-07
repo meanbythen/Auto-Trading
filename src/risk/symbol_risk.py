@@ -30,27 +30,37 @@ _SECTOR_FALLBACK: dict[str, str] = {
     "au": "metal", "ag": "metal",
     # 有色金属
     "cu": "nonfer", "al": "nonfer", "zn": "nonfer", "pb": "nonfer",
-    "ni": "nonfer", "sn": "nonfer", "bc": "nonfer", "ss": "nonfer",
+    "ni": "nonfer", "sn": "nonfer", "bc": "nonfer",
     # 股指
-    "IF": "equity", "IC": "equity", "IH": "equity", "IM": "equity",
+    "if": "equity", "ic": "equity", "ih": "equity", "im": "equity",
     # 国债
-    "T": "bond", "TF": "bond", "TS": "bond", "TL": "bond",
+    "t": "bond", "tf": "bond", "ts": "bond", "tl": "bond",
 }
 
 
 def infer_sector(symbol: str) -> str:
-    """从合约代码推断板块，返回 'unknown' 表示没匹配上。"""
-    s = symbol.upper().lstrip("Kk")  # 去掉可能的前缀（如 DCE 的 k 代表指数）
+    """从合约代码推断板块，返回 'unknown' 表示没匹配上。
+
+    优先 2 字符（rb/hc/fu/lh/ag/cu），再 3 字符（IF/IC/IH/TF/TS），
+    最后 1 字符兜底（T 等单字母品种）。全部 key 转小写查 fallback map，
+    避免 IF/if/iF 这种大小写差异漏匹配。
+    """
+    s = symbol.upper().lstrip("Kk")
     # 先尝试 2 字符（rb/hc/ag）
     if len(s) >= 2:
         key = s[:2].lower()
         if key in _SECTOR_FALLBACK:
             return _SECTOR_FALLBACK[key]
-    # 再尝试 3 字符（IF/IC/IH）
+    # 再尝试 3 字符（IF2 / IC2 / TF2 ... 带月份首位的）
     if len(s) >= 3:
-        key3 = s[:3].upper()
+        key3 = s[:3].lower()
         if key3 in _SECTOR_FALLBACK:
             return _SECTOR_FALLBACK[key3]
+    # 最后 1 字符兜底（T / IF 单字符品种，纯指数代码）
+    if len(s) >= 1:
+        key1 = s[:1].lower()
+        if key1 in _SECTOR_FALLBACK:
+            return _SECTOR_FALLBACK[key1]
     return "unknown"
 
 
