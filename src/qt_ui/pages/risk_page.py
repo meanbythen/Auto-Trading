@@ -61,14 +61,14 @@ class RiskPage(QWidget):
         self._build_ui()
         self.reload()
 
-    # ---------- 界面 ----------
+    # ---------- 配置 Tab ----------
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 14, 22, 14)
         root.setSpacing(10)
 
         bar = QHBoxLayout()
-        self.status = QLabel("全局风控只在这里改；策略腿自己的「风控」模块仍在交易配置里")
+        self.status = QLabel("全局三层风控：Layer 1 腿级 → Layer 2 品种级 → Layer 3 组合级")
         self.status.setObjectName("CardNote")
         bar.addWidget(self.status, 1)
         reload_btn = QPushButton("重新载入")
@@ -83,7 +83,7 @@ class RiskPage(QWidget):
 
         tabs = QTabWidget()
 
-        # ---- Tab 0：原有配置（资金/凯利/动态减仓/下单频率） ----
+        # ---- Tab 0：三层风控配置 ----
         tab0 = QWidget()
         tab0_layout = QVBoxLayout(tab0)
         tab0_layout.setContentsMargins(4, 4, 4, 4)
@@ -94,17 +94,25 @@ class RiskPage(QWidget):
         tab0_body_layout = QVBoxLayout(tab0_body)
         tab0_body_layout.setContentsMargins(0, 0, 8, 0)
         tab0_body_layout.setSpacing(10)
+
+        # Layer 1：腿级默认
+        tab0_body_layout.addWidget(self._build_layer1_card())
+        # Layer 2：品种级
+        tab0_body_layout.addWidget(self._build_layer2_card())
+        # Layer 3：组合级
+        tab0_body_layout.addWidget(self._build_layer3_card())
+        # 资金/凯利/动态减仓/下单（保留）
         tab0_body_layout.addWidget(self._build_sizing_card())
-        tab0_body_layout.addWidget(self._build_portfolio_risk_card())
         tab0_body_layout.addWidget(self._build_kelly_card())
         tab0_body_layout.addWidget(self._build_dynamic_card())
         tab0_body_layout.addWidget(self._build_orders_card())
         tab0_body_layout.addStretch(1)
+
         tab0_scroll.setWidget(tab0_body)
         tab0_layout.addWidget(tab0_scroll, 1)
-        tabs.addTab(tab0, "配置")
+        tabs.addTab(tab0, "三层风控配置")
 
-        # ---- Tab 1：高级风险分析（只读工具卡） ----
+        # ---- Tab 1：高级风险分析（只读工具） ----
         tab1 = QWidget()
         tab1_layout = QVBoxLayout(tab1)
         tab1_layout.setContentsMargins(4, 4, 4, 4)
@@ -113,7 +121,190 @@ class RiskPage(QWidget):
         tab1_layout.addStretch(1)
         tabs.addTab(tab1, "高级风险分析")
 
+        # ---- Tab 2：实时状态（三层 snapshot，只读） ----
+        tab2 = QWidget()
+        tab2_layout = QVBoxLayout(tab2)
+        tab2_layout.setContentsMargins(4, 4, 4, 4)
+        self._layer_status = QLabel("未接入 GlobalRiskManager 运行态")
+        self._layer_status.setObjectName("CardNote")
+        self._layer_status.setWordWrap(True)
+        tab2_layout.addWidget(self._layer_status)
+        refresh_status_btn = QPushButton("刷新实时状态")
+        refresh_status_btn.setObjectName("Ghost")
+        refresh_status_btn.clicked.connect(self._refresh_layer_status)
+        tab2_layout.addWidget(refresh_status_btn)
+        tab2_layout.addStretch(1)
+        tabs.addTab(tab2, "实时风控状态")
+
         root.addWidget(tabs, 1)
+
+    # ───────── Layer 1：腿级风控（默认值，策略腿可覆盖）─────────
+    def _build_layer1_card(self) -> Card:
+        card = Card(
+            "Layer 1 · 腿级风控",
+            "腿与腿完全隔离；默认值在每个策略腿单独配置时可覆盖。"
+            "止损方向安全、冷却期、下单节奏都是腿自己的。",
+        )
+        form = FormGrid()
+
+        self.l1_max_loss = QDoubleSpinBox()
+        self.l1_max_loss.setRange(0, 1e7)
+        self.l1_max_loss.setDecimals(2)
+        self.l1_max_loss.setGroupSeparatorShown(True)
+        self.l1_max_loss.setSuffix(" 元")
+        self.l1_max_loss.valueChanged.connect(self.mark_dirty)
+        form.add("单日最大亏损", self.l1_max_loss, "当日该腿亏损达此值停止开新仓；0=不限")
+
+        self.l1_max_dd = QDoubleSpinBox()
+        self.l1_max_dd.setRange(0, 100)
+        self.l1_max_dd.setDecimals(2)
+        self.l1_max_dd.setSingleStep(0.5)
+        self.l1_max_dd.setSuffix(" %")
+        self.l1_max_dd.valueChanged.connect(self.mark_dirty)
+        form.add("回撤熔断", self.l1_max_dd, "该腿权益从峰值回撤超此%停止开仓；0=不限")
+
+        self.l1_min_interval = QSpinBox()
+        self.l1_min_interval.setRange(0, 86400)
+        self.l1_min_interval.setSuffix(" 秒")
+        self.l1_min_interval.valueChanged.connect(self.mark_dirty)
+        form.add("下单最小间隔", self.l1_min_interval, "该腿两次开仓之间的最小间隔；平仓不影响")
+
+        self.l1_max_orders = QSpinBox()
+        self.l1_max_orders.setRange(0, 10000)
+        self.l1_max_orders.setSuffix(" 单")
+        self.l1_max_orders.valueChanged.connect(self.mark_dirty)
+        form.add("每日最多开仓", self.l1_max_orders, "该腿当日开仓次数上限；0=不限")
+
+        self.l1_cool_after = QSpinBox()
+        self.l1_cool_after.setRange(0, 100)
+        self.l1_cool_after.setSuffix(" 笔")
+        self.l1_cool_after.valueChanged.connect(self.mark_dirty)
+        form.add("连亏几笔冷却", self.l1_cool_after, "连续亏损达此值触发冷却；0=关闭冷却")
+
+        self.l1_cool_duration = QSpinBox()
+        self.l1_cool_duration.setRange(0, 86400)
+        self.l1_cool_duration.setSuffix(" 秒")
+        self.l1_cool_duration.valueChanged.connect(self.mark_dirty)
+        form.add("冷却时长", self.l1_cool_duration, "触发冷却后多久恢复开仓；平仓不解锁")
+
+        card.body().addWidget(form)
+        return card
+
+    # ───────── Layer 2：品种级风控（跨腿聚合）─────────────────
+    def _build_layer2_card(self) -> Card:
+        card = Card(
+            "Layer 2 · 品种级风控",
+            "跨腿聚合：同一品种的多条腿净/毛敞口、板块集中度。"
+            "策略腿配置里没有这个层的选项，统一在这里改。",
+        )
+        form = FormGrid()
+
+        self.l2_max_net = QDoubleSpinBox()
+        self.l2_max_net.setRange(0, 10000)
+        self.l2_max_net.setDecimals(1)
+        self.l2_max_net.setSingleStep(0.5)
+        self.l2_max_net.setSuffix(" 手")
+        self.l2_max_net.valueChanged.connect(self.mark_dirty)
+        form.add("单品种净敞口上限", self.l2_max_net, "多头手数减空头手数的绝对值；0=不限")
+
+        self.l2_max_gross = QDoubleSpinBox()
+        self.l2_max_gross.setRange(0, 10000)
+        self.l2_max_gross.setDecimals(1)
+        self.l2_max_gross.setSingleStep(0.5)
+        self.l2_max_gross.setSuffix(" 手")
+        self.l2_max_gross.valueChanged.connect(self.mark_dirty)
+        form.add("单品种毛敞口上限", self.l2_max_gross, "多头+空头合计手数；0=不限")
+
+        self.l2_max_sector = QDoubleSpinBox()
+        self.l2_max_sector.setRange(0, 100)
+        self.l2_max_sector.setDecimals(1)
+        self.l2_max_sector.setSingleStep(1.0)
+        self.l2_max_sector.setSuffix(" %")
+        self.l2_max_sector.valueChanged.connect(self.mark_dirty)
+        form.add("板块集中度", self.l2_max_sector, "同一板块毛敞口价值 / 权益 × 100；0=不限")
+
+        card.body().addWidget(form)
+        return card
+
+    # ───────── Layer 3：组合级风控（跨品种跨腿）──────────────
+    def _build_layer3_card(self) -> Card:
+        card = Card(
+            "Layer 3 · 组合级风控",
+            "全组合净/毛敞口、VaR(95%)/CVaR(95%)、多空对冲比。"
+            "跑实盘前需先把合约乘数填全（合约乘数映射）。",
+        )
+        form = FormGrid()
+
+        self.l3_max_net_pct = QDoubleSpinBox()
+        self.l3_max_net_pct.setRange(0, 500)
+        self.l3_max_net_pct.setDecimals(1)
+        self.l3_max_net_pct.setSingleStep(5.0)
+        self.l3_max_net_pct.setSuffix(" %")
+        self.l3_max_net_pct.setValue(50.0)
+        self.l3_max_net_pct.valueChanged.connect(self.mark_dirty)
+        form.add("组合净敞口上限", self.l3_max_net_pct, "全组合净敞口价值 / 权益 × 100；0=不限")
+
+        self.l3_max_gross_pct = QDoubleSpinBox()
+        self.l3_max_gross_pct.setRange(0, 2000)
+        self.l3_max_gross_pct.setDecimals(1)
+        self.l3_max_gross_pct.setSingleStep(10.0)
+        self.l3_max_gross_pct.setSuffix(" %")
+        self.l3_max_gross_pct.setValue(150.0)
+        self.l3_max_gross_pct.valueChanged.connect(self.mark_dirty)
+        form.add("组合毛敞口上限", self.l3_max_gross_pct, "全组合毛敞口价值 / 权益 × 100；0=不限")
+
+        self.l3_max_var = QDoubleSpinBox()
+        self.l3_max_var.setRange(0, 100)
+        self.l3_max_var.setDecimals(2)
+        self.l3_max_var.setSingleStep(0.1)
+        self.l3_max_var.setSuffix(" %")
+        self.l3_max_var.setValue(2.0)
+        self.l3_max_var.valueChanged.connect(self.mark_dirty)
+        form.add("VaR(95%) 上限", self.l3_max_var, "历史模拟法 95% VaR / 权益 × 100；0=不限")
+
+        self.l3_max_cvar = QDoubleSpinBox()
+        self.l3_max_cvar.setRange(0, 100)
+        self.l3_max_cvar.setDecimals(2)
+        self.l3_max_cvar.setSingleStep(0.1)
+        self.l3_max_cvar.setSuffix(" %")
+        self.l3_max_cvar.setValue(4.0)
+        self.l3_max_cvar.valueChanged.connect(self.mark_dirty)
+        form.add("CVaR(95%) 上限", self.l3_max_cvar, "条件 VaR / 权益 × 100；0=不限")
+
+        self.l3_var_lookback = QSpinBox()
+        self.l3_var_lookback.setRange(30, 500)
+        self.l3_var_lookback.setSuffix(" 天")
+        self.l3_var_lookback.setValue(60)
+        self.l3_var_lookback.valueChanged.connect(self.mark_dirty)
+        form.add("VaR 历史样本", self.l3_var_lookback, "每日收盘后 record_daily_pnl 累计的样本天数")
+
+        self.l3_hedge_min = QDoubleSpinBox()
+        self.l3_hedge_min.setRange(0, 100)
+        self.l3_hedge_min.setDecimals(2)
+        self.l3_hedge_min.setSingleStep(0.1)
+        self.l3_hedge_min.setValue(0.5)
+        self.l3_hedge_min.valueChanged.connect(self.mark_dirty)
+        form.add("多空比下限", self.l3_hedge_min, "多头手数 / 空头手数；低于此值或高于上限被拦")
+
+        self.l3_hedge_max = QDoubleSpinBox()
+        self.l3_hedge_max.setRange(0, 100)
+        self.l3_hedge_max.setDecimals(2)
+        self.l3_hedge_max.setSingleStep(0.1)
+        self.l3_hedge_max.setValue(2.0)
+        self.l3_hedge_max.valueChanged.connect(self.mark_dirty)
+        form.add("多空比上限", self.l3_hedge_max, "多头手数 / 空头手数")
+
+        self.l3_hedge_min_gross = QDoubleSpinBox()
+        self.l3_hedge_min_gross.setRange(0, 100)
+        self.l3_hedge_min_gross.setDecimals(1)
+        self.l3_hedge_min_gross.setSingleStep(0.5)
+        self.l3_hedge_min_gross.setSuffix(" %")
+        self.l3_hedge_min_gross.setValue(20.0)
+        self.l3_hedge_min_gross.valueChanged.connect(self.mark_dirty)
+        form.add("对冲比跳过阈值", self.l3_hedge_min_gross, "毛敞口 / 权益 < 此值时对冲比不检查（单边敞口太小无意义）")
+
+        card.body().addWidget(form)
+        return card
 
     def _build_sizing_card(self) -> Card:
         card = Card("资金与仓位", "对所有未单独设置风控的策略腿生效")
@@ -154,56 +345,6 @@ class RiskPage(QWidget):
         self.margin_pct.setSuffix(" %")
         self.margin_pct.valueChanged.connect(self.mark_dirty)
         form.add("保证金占用", self.margin_pct, "新仓最多占用资金配额的比例；0=按全部权益")
-        card.body().addWidget(form)
-        return card
-
-    def _build_portfolio_risk_card(self) -> Card:
-        card = Card(
-            "组合风控",
-            "跨品种、跨腿的组合级风险；单腿风控仍在「资金与仓位」和策略腿页。"
-            "组合回测（共享保证金池）和实盘多腿 Runner 都读这里。",
-        )
-        form = FormGrid()
-
-        self.max_heat_pct = QDoubleSpinBox()
-        self.max_heat_pct.setRange(0.0, 100.0)
-        self.max_heat_pct.setDecimals(1)
-        self.max_heat_pct.setSuffix(" %")
-        self.max_heat_pct.setValue(30.0)
-        self.max_heat_pct.valueChanged.connect(self.mark_dirty)
-        form.add(
-            "风险热度上限",
-            self.max_heat_pct,
-            "组合级：已持仓风险 + 本笔风险占资金%；超了拒开。"
-            "0=不限。mode=shared 组合回测撮合和实盘 Runner 都用。",
-        )
-
-        self.corr_threshold = QDoubleSpinBox()
-        self.corr_threshold.setRange(0.0, 1.0)
-        self.corr_threshold.setDecimals(2)
-        self.corr_threshold.setSingleStep(0.05)
-        self.corr_threshold.setValue(0.70)
-        self.corr_threshold.valueChanged.connect(self.mark_dirty)
-        form.add(
-            "相关性阈值",
-            self.corr_threshold,
-            "日收益 Pearson |corr| ≥ 该值视为高相关；"
-            "mode=shared 撮合时排后或拒开。0.70=期货常用，0.85=严格。",
-        )
-
-        self.allowed_slip_ticks = QDoubleSpinBox()
-        self.allowed_slip_ticks.setRange(0.0, 50.0)
-        self.allowed_slip_ticks.setDecimals(1)
-        self.allowed_slip_ticks.setSuffix(" tick")
-        self.allowed_slip_ticks.setValue(2.0)
-        self.allowed_slip_ticks.valueChanged.connect(self.mark_dirty)
-        form.add(
-            "滑点余量（回测）",
-            self.allowed_slip_ticks,
-            "mode=shared 组合回测撮合排序用：预计滑点 ÷ 允许滑点，"
-            "余量大的先成交。实盘 CTP 自己处理滑点。",
-        )
-
         card.body().addWidget(form)
         return card
 
@@ -287,33 +428,13 @@ class RiskPage(QWidget):
         return card
 
     def _build_orders_card(self) -> Card:
-        card = Card("下单频率与保护", "频率和单笔手数上限，所有策略腿共用")
+        card = Card("下单手数上限", "单笔发单的手数上限；风控和仓位计算一起决定实际下单量")
         form = FormGrid()
-        self.min_interval = QSpinBox()
-        self.min_interval.setRange(0, 86400)
-        self.min_interval.setSuffix(" 秒")
-        self.min_interval.valueChanged.connect(self.mark_dirty)
-        form.add(
-            "下单最小间隔",
-            self.min_interval,
-            "平仓后再开新仓也要等够；止损和收盘清仓不耽误",
-        )
-
-        self.max_orders = QSpinBox()
-        self.max_orders.setRange(0, 10000)
-        self.max_orders.setSuffix(" 单")
-        self.max_orders.valueChanged.connect(self.mark_dirty)
-        form.add("每日最多下单", self.max_orders, "每日开仓次数上限；0=不限")
-
         self.max_volume = QSpinBox()
         self.max_volume.setRange(1, 1000)
         self.max_volume.setSuffix(" 手")
         self.max_volume.valueChanged.connect(self.mark_dirty)
-        form.add(
-            "单笔最大手数",
-            self.max_volume,
-            "仓位计算时的单笔上限，和风控一起决定手数；不是发单前的额外拦截，默认 20",
-        )
+        form.add("单笔最大手数", self.max_volume, "仓位计算时的单笔上限，默认 20；不是发单前的额外拦截")
         card.body().addWidget(form)
         return card
 
@@ -528,12 +649,8 @@ class RiskPage(QWidget):
                 float(risk.get("margin_usage_pct", DEFAULT_MARGIN_USAGE_PCT))
             )
 
-            # ── 组合风控字段（60.22.10）──────────────────────────────
-            portfolio_risk = risk.get("portfolio") if isinstance(risk.get("portfolio"), dict) else {}
-            self.max_heat_pct.setValue(float(portfolio_risk.get("max_heat_pct") or 30.0))
-            self.corr_threshold.setValue(float(portfolio_risk.get("corr_threshold") or 0.70))
-            backtest = cfg.get("backtest") if isinstance(cfg.get("backtest"), dict) else {}
-            self.allowed_slip_ticks.setValue(float(backtest.get("allowed_slip_ticks") or 2.0))
+            # ── 三层风控（61.4 新体系）───────────────────────────────
+            self._load_layers(risk)
 
             self.kelly_enabled.setChecked(bool(kelly.get("enabled")))
             self.kelly_fraction.setCurrentText(
@@ -552,16 +669,43 @@ class RiskPage(QWidget):
             self.dyn_dd_pause.setValue(float(dyn.dd_pause_pct))
             self.dyn_atr_half.setValue(float(dyn.atr_half_mult))
 
-            self.min_interval.setValue(int(risk.get("min_order_interval_sec", 60)))
-            self.max_orders.setValue(int(risk.get("max_orders_per_day", 20)))
             self.max_volume.setValue(self._effective_max_volume(cfg))
         finally:
             self._loading = False
         self._sync_kelly_enabled()
         self._refresh_kelly_status()
         self._dirty = False
-        self.status.setText("已载入当前全局风控；修改后点保存，切页也会自动保存")
+        self.status.setText("已载入三层风控配置；旧 max_heat_pct / corr_threshold 已归档")
         self.status.setStyleSheet("color: #8A94A6;")
+
+    def _load_layers(self, risk: dict) -> None:
+        """从 config.yaml 读取三层风控配置。"""
+        # Layer 1
+        leg_cfg = risk.get("leg") if isinstance(risk.get("leg"), dict) else {}
+        default = leg_cfg.get("default") if isinstance(leg_cfg.get("default"), dict) else {}
+        self.l1_max_loss.setValue(float(default.get("max_daily_loss") or 0))
+        self.l1_max_dd.setValue(float(default.get("max_drawdown_pct") or 0))
+        self.l1_min_interval.setValue(int(default.get("min_order_interval_sec") or 0))
+        self.l1_max_orders.setValue(int(default.get("max_orders_per_day") or 0))
+        self.l1_cool_after.setValue(int(default.get("cool_down_after_consecutive_losses") or 0))
+        self.l1_cool_duration.setValue(int(default.get("cool_down_duration_sec") or 0))
+
+        # Layer 2
+        sym_cfg = risk.get("symbol") if isinstance(risk.get("symbol"), dict) else {}
+        self.l2_max_net.setValue(float(sym_cfg.get("max_net_exposure_per_symbol") or 0))
+        self.l2_max_gross.setValue(float(sym_cfg.get("max_gross_exposure_per_symbol") or 0))
+        self.l2_max_sector.setValue(float(sym_cfg.get("max_sector_concentration_pct") or 0))
+
+        # Layer 3
+        port_cfg = risk.get("portfolio") if isinstance(risk.get("portfolio"), dict) else {}
+        self.l3_max_net_pct.setValue(float(port_cfg.get("max_net_exposure_pct") or 0))
+        self.l3_max_gross_pct.setValue(float(port_cfg.get("max_gross_exposure_pct") or 0))
+        self.l3_max_var.setValue(float(port_cfg.get("max_var_95_pct") or 0))
+        self.l3_max_cvar.setValue(float(port_cfg.get("max_cvar_95_pct") or 0))
+        self.l3_var_lookback.setValue(int(port_cfg.get("var_lookback_days") or 60))
+        self.l3_hedge_min.setValue(float(port_cfg.get("hedge_ratio_min") or 0))
+        self.l3_hedge_max.setValue(float(port_cfg.get("hedge_ratio_max") or 0))
+        self.l3_hedge_min_gross.setValue(float(port_cfg.get("hedge_ratio_min_gross_pct") or 0))
 
     def _effective_max_volume(self, cfg: dict[str, Any]) -> int:
         ctp = (cfg.get("trade") or {}).get("ctp") or {}
@@ -616,16 +760,43 @@ class RiskPage(QWidget):
         risk["max_daily_loss"] = float(self.max_loss.value())
         risk["risk_per_trade_pct"] = float(self.risk_pct.value())
         risk["margin_usage_pct"] = float(self.margin_pct.value())
-        risk["min_order_interval_sec"] = int(self.min_interval.value())
-        risk["max_orders_per_day"] = int(self.max_orders.value())
         risk["kelly"] = self._kelly_cfg_from_form()
         risk.pop("max_position", None)
 
-        # ── 组合风控字段（60.22.10）──────────────────────────────
-        portfolio_risk = risk.setdefault("portfolio", {})
-        portfolio_risk["max_heat_pct"] = float(self.max_heat_pct.value())
-        portfolio_risk["corr_threshold"] = float(self.corr_threshold.value())
-        cfg.setdefault("backtest", {})["allowed_slip_ticks"] = float(self.allowed_slip_ticks.value())
+        # ── 三层风控（61.4 新体系）───────────────────────────────
+        leg_cfg = risk.setdefault("leg", {})
+        default = leg_cfg.setdefault("default", {})
+        default["max_daily_loss"] = float(self.l1_max_loss.value())
+        default["max_drawdown_pct"] = float(self.l1_max_dd.value())
+        default["min_order_interval_sec"] = int(self.l1_min_interval.value())
+        default["max_orders_per_day"] = int(self.l1_max_orders.value())
+        default["cool_down_after_consecutive_losses"] = int(self.l1_cool_after.value())
+        default["cool_down_duration_sec"] = int(self.l1_cool_duration.value())
+
+        sym_cfg = risk.setdefault("symbol", {})
+        sym_cfg["max_net_exposure_per_symbol"] = float(self.l2_max_net.value())
+        sym_cfg["max_gross_exposure_per_symbol"] = float(self.l2_max_gross.value())
+        sym_cfg["max_sector_concentration_pct"] = float(self.l2_max_sector.value())
+
+        port_cfg = risk.setdefault("portfolio", {})
+        port_cfg["max_net_exposure_pct"] = float(self.l3_max_net_pct.value())
+        port_cfg["max_gross_exposure_pct"] = float(self.l3_max_gross_pct.value())
+        port_cfg["max_var_95_pct"] = float(self.l3_max_var.value())
+        port_cfg["max_cvar_95_pct"] = float(self.l3_max_cvar.value())
+        port_cfg["var_lookback_days"] = int(self.l3_var_lookback.value())
+        port_cfg["hedge_ratio_min"] = float(self.l3_hedge_min.value())
+        port_cfg["hedge_ratio_max"] = float(self.l3_hedge_max.value())
+        port_cfg["hedge_ratio_min_gross_pct"] = float(self.l3_hedge_min_gross.value())
+        # 清掉旧 portfolio 字段（max_heat_pct / corr_threshold 已是旧体系，不再生效）
+        for _legacy in ("max_heat_pct", "corr_threshold"):
+            port_cfg.pop(_legacy, None)
+
+        # 旧单品种全局下单频率/次数（已并入 Layer 1 default_leg_policy）
+        for _legacy in ("min_order_interval_sec", "max_orders_per_day"):
+            risk.pop(_legacy, None)
+
+        # 旧 global 段（如果还留着，迁移到 portfolio_policy 后清掉）
+        risk.pop("global", None)
 
         old_dyn = risk.get("dynamic") if isinstance(risk.get("dynamic"), dict) else {}
         dyn = dict(old_dyn) if isinstance(old_dyn, dict) else {}
@@ -802,6 +973,70 @@ class RiskPage(QWidget):
             f" ｜ 当前 {shown}：最近 {count} 笔{note}，"
             f"胜率 {rate:.0%}、盈亏比 {payoff:.2f}（{tail}）。"
         )
+
+    # ---------- 实时状态（Tab 2，读 GlobalRiskManager 运行态）----------
+    def _refresh_layer_status(self) -> None:
+        """尝试从运行中的 GlobalRiskManager 拉三层 snapshot 展示。"""
+        try:
+            worker = getattr(self.context, "worker", None)
+            runner = getattr(worker, "runner", None) if worker else None
+            mgr = getattr(runner, "global_risk", None) if runner else None
+            if mgr is None:
+                self._layer_status.setText(
+                    "⚠️ 未接入三层风控运行态。请先启动常驻（CTP 运行 → 策略自动真实账户）。"
+                )
+                return
+            snap = mgr.snapshot()
+            lines = ["=== Layer 1 · 腿级状态 ==="]
+            legs = snap.get("legs") or {}
+            if not legs:
+                lines.append("  （暂无注册腿）")
+            for leg_name, state in legs.items():
+                daily = state.get("daily_pnl", 0)
+                halted = state.get("halted", False)
+                halt_kind = state.get("halt_kind", "")
+                consec = state.get("consecutive_losses", 0)
+                interval_left = state.get("interval_left", 0)
+                lines.append(
+                    f"  {leg_name}: 日亏 {daily:+.0f}  |  连亏 {consec} 笔"
+                    f"  |  {'🔴 ' + halt_kind if halted else '🟢 正常'}"
+                    f"{'  | 距下次开仓 ≥' + str(interval_left) + 's' if interval_left else ''}"
+                )
+            lines.append("\n=== Layer 2 · 品种级状态 ===")
+            syms = snap.get("symbols") or {}
+            if not syms:
+                lines.append("  （暂无品种持仓）")
+            else:
+                for sym, pos in syms.items():
+                    long_ = pos.get("long_lots", 0)
+                    short_ = pos.get("short_lots", 0)
+                    lines.append(f"  {sym}: 多 {long_} 手  |  空 {short_} 手  |  净 {long_ - short_:+}")
+                sector_gross = syms.get("_sector_gross") or snap.get("_sector_gross") or {}
+                if sector_gross:
+                    lines.append(f"  板块毛敞口: {sector_gross}")
+            lines.append("\n=== Layer 3 · 组合级状态 ===")
+            portfolio = snap.get("portfolio") or {}
+            eq = portfolio.get("equity", 0)
+            net = portfolio.get("net_lots", 0)
+            gross = portfolio.get("gross_lots", 0)
+            net_v = portfolio.get("net_value_proxy", 0)
+            gross_v = portfolio.get("gross_value_proxy", 0)
+            net_pct = (net_v / eq * 100) if eq else 0
+            gross_pct = (gross_v / eq * 100) if eq else 0
+            lines.append(
+                f"  权益 {eq:,.0f}  |  净手数 {net:+}  |  毛手数 {gross}"
+                f"\n  净敞口 {net_v:,.0f} ({net_pct:.1f}%)  |  毛敞口 {gross_v:,.0f} ({gross_pct:.1f}%)"
+            )
+            var95 = portfolio.get("var_95_pct")
+            cvar95 = portfolio.get("cvar_95_pct")
+            if var95 is not None:
+                lines.append(f"  VaR(95%) {var95:.2f}%  |  CVaR(95%) {cvar95:.2f}%" if cvar95 is not None else f"  VaR(95%) {var95:.2f}%")
+            hist = portfolio.get("daily_pnl_history")
+            if hist:
+                lines.append(f"  历史日盈亏样本: {len(hist)} 天")
+            self._layer_status.setText("\n".join(lines))
+        except Exception as e:  # noqa: BLE001
+            self._layer_status.setText(f"⚠️ 读取失败: {e}")
 
 
 __all__ = ["RiskPage"]
