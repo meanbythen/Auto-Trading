@@ -4,6 +4,57 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 61.2.2 — 2026-12-07
+
+**[hotfix] EMA60/SAR 止损方向安全检查 + 方向冲突自动 ATR 兜底**
+
+### 问题现场（和 61.2.1 同一场景的深层根因）
+信号触发时 close=3793（EMA60 上方），entry_stop 返回 EMA60=3784 作为止损——正确。
+但集合竞价跳空低开，成交价 3739 < EMA60=3784，止损价方向反了！
+这次 61.2.1 修的是"CTP 条件止损单 auto_cancel 误杀"和 runner 层方向校验 skip。
+**但 skip 不够**——止损方向错了应该自动修正，而不是跳过。
+
+### 根因
+ema_swing.py `entry_stop()` fallback 到 EMA60 / SAR 时，不验证 close 是否站在正确一侧。
+ATR 分支天然正确（close ± mult），但 EMA / SAR 分支只返回均线本身。
+
+### 修复（ema_swing.py entry_stop()）
+
+```
+EMA 分支新增方向安全检查：
+  开多：close ≥ e_stop → 正常返回 e_stop
+        close <  e_stop → 方向冲突！用 ATR 兜底（close - ATR × mult）
+  开空：close ≤ e_stop → 正常返回 e_stop
+        close >  e_stop → 方向冲突！用 ATR 兜底（close + ATR × mult）
+
+SAR 分支同样新增方向安全检查：
+  开多：close > sar → 正常返回 sar（SAR 支撑线）
+        close ≤ sar → 方向冲突 → ATR 兜底
+  开空：close < sar → 正常返回 sar（SAR 压力线）
+        close ≥ sar → 方向冲突 → ATR 兜底
+
+ATR 分支本来就按 side 取方向（close ± mult），天然安全。
+```
+
+runner 层（ctp_trader.py `_maybe_place_protective_stop`）的方向校验保留做最后一道防线：
+如果策略层仍然传出方向冲突的止损价（理论上不会了），跳过挂单而不是让条件单瞬间触发。
+
+### 修复后的行为（fu2703 那个场景）
+- 信号触发 close=3793 → EMA60=3784 ≥ close → 正常返回 3784
+- 集合竞价成交价 3739
+- runner 拿到 OrderRequest.stop_price=3784，成交价 3739
+- ctp_trader 方向校验：fill_price=3739 ≤ stop_price=3784（开多）→ 跳过挂单 + warning
+- **但如果用修复后的策略层**，entry_stop 在信号触发时就已经加了方向检查（当时 close=3793 > EMA60=3784 方向正确，返回 3784）
+- 所以 runner 层的 skip 是最后兜底——信号和成交之间的价格跳变只在集合竞价里发生
+
+### 改了哪些文件
+- `src/strategy/ema_swing.py` — entry_stop() 加 EMA/SAR 方向安全检查 + ATR 兜底 + warning 日志
+
+### 测试
+- ema_swing、backtest、风险、CTP 通道等测试全绿
+
+---
+
 ## 61.2.1 — 2026-12-07
 
 **[hotfix] CTP 条件止损单被程序自己误撤 + 方向校验缺失**

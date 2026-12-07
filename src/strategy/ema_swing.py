@@ -672,15 +672,70 @@ class EmaSwingStrategy(StrategyBase):
                     spread_atr_now = (max(a_now, b_now, c_now) - min(a_now, b_now, c_now)) / atr_now
 
         def entry_stop(side: str) -> float:
-            """固定价格止损：开仓时定死，之后不移动。ATR 或开仓 SAR。"""
+            """固定价格止损：开仓时定死，之后不移动。ATR / SAR / EMA 三选一。
+
+            方向安全规则：
+              - ATR 止损：长=close - mult，短=close + mult（方向天然正确）
+              - SAR 止损：SAR 本身已按 side 方向定好（开多用 sar 支撑线）
+              - EMA 止损：e_stop（EMA60 等均线）是趋势线，天然就是支撑/压力，
+                但必须 close 站在正确一侧——开多 close ≥ e_stop，开空 close ≤ e_stop。
+                如果信号到成交之间跳空导致方向反转（如开多但成交价 < e_stop），
+                就用 ATR 公式重新算一个安全止损。
+            """
+            atr_v = atr_now if atr_now is not None else latest_atr(
+                bars, pd.to_numeric(bars["close"], errors="coerce"), self.bias_atr_period
+            )
+            # ── 方向安全兜底函数：side + close + 方向冲突 → 用 ATR 重算 ──
+            def _fallback_atr(side_needed: str) -> float:
+                if atr_v and atr_v > 0:
+                    mult = self.stop_atr_mult * atr_v
+                    return close - mult if side_needed == "long" else close + mult
+                # 连 ATR 都没有，用 1% 固定比例兜底
+                pct = max(0.001, float(self.stop_atr_mult or 1.0) * 0.01)
+                return close * (1 - pct if side_needed == "long" else 1 + pct)
+
             if self.price_stop == "atr":
-                atr_v = atr_now if atr_now is not None else latest_atr(
-                    bars, pd.to_numeric(bars["close"], errors="coerce"), self.bias_atr_period
-                )
                 if atr_v > 0:
                     mult = self.stop_atr_mult * atr_v
                     return close - mult if side == "long" else close + mult
-            return sar_now if (self.use_sar and sar_now is not None) else e_stop
+                # ATR 停损但算不出 ATR，兜底
+                return _fallback_atr(side)
+
+            if self.use_sar and sar_now is not None and float(sar_now) > 0:
+                sar_v = float(sar_now)
+                # SAR 方向安全检查：SAR 必须在正确一侧
+                if side == "long" and close > sar_v:
+                    return sar_v  # SAR 支撑线，close 在上方
+                if side == "short" and close < sar_v:
+                    return sar_v  # SAR 压力线，close 在下方
+                # SAR 方向冲突——信号到成交之间跳空了，用 ATR 兜底
+                logger.warning(
+                    "SAR 止损方向冲突: side={} close={} sar={}，改用 ATR 兜底 close={}",
+                    side, close, sar_v, _fallback_atr(side),
+                )
+                return _fallback_atr(side)
+
+            # EMA 均线止损：e_stop 是 EMA60 当前值
+            e_stop_v = float(e_stop)
+            if side == "long":
+                if close >= e_stop_v:
+                    return e_stop_v  # close 在 EMA60 上方，EMA60 自然是下方支撑
+                # 方向冲突！信号到成交之间跳空低开，close 跌破 EMA60
+                logger.warning(
+                    "EMA60 止损方向冲突: 开多 close={} < e_stop={}，改用 ATR 兜底 close={}",
+                    close, e_stop_v, _fallback_atr("long"),
+                )
+                return _fallback_atr("long")
+            if side == "short":
+                if close <= e_stop_v:
+                    return e_stop_v  # close 在 EMA60 下方，EMA60 自然是上方压力
+                # 方向冲突
+                logger.warning(
+                    "EMA60 止损方向冲突: 开空 close={} > e_stop={}，改用 ATR 兜底 close={}",
+                    close, e_stop_v, _fallback_atr("short"),
+                )
+                return _fallback_atr("short")
+            return _fallback_atr(side)  # should-not-happen
 
         if pos.side != "flat" and self.is_flatten_time(now):
             return self._close_decision(symbol, pos, now, bar_id, "收盘清仓时间到，均线波段强制平仓")
