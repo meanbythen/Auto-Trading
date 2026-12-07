@@ -538,16 +538,9 @@ class FillReconcileMixin:
         if price <= 0:
             logger.error("CTP 成交回报缺少价格，不记账")
             return False
-        is_foreign = bool(report.get("foreign"))
-        if is_foreign and action == StrategyAction.CLOSE:
-            symbol = str(report.get("symbol") or "")
-            pos = self._position_for(symbol)
-            if pos is None or str(getattr(pos, "side", "flat") or "flat") == "flat":
-                logger.info(
-                    "外部终端平仓成交，程序已无对应持仓，跳过入账 | {} vol={} price={}",
-                    symbol, volume, price,
-                )
-                return True
+        # 外部终端成交（手机/交易台/其他程序终端）不再跳过：不管内存是否有持仓都必须进账本。
+        # 注释保留原动机："程序已无对应持仓"其实正是需要入账的信号——说明柜台仓位变了但程序还不知道。
+        # 账本自己的 outbox + fill_key 去重会兜底，重复入账不会发生。
         raw_meta = report.get("meta")
         meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
         meta["bar_id"] = str(report.get("bar_id") or meta.get("bar_id") or "")

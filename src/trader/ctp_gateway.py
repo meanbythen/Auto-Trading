@@ -1035,7 +1035,7 @@ class CtpGateway:
                 self._trade_ids.discard(str(old.get("trade_id") or "") or "")
 
     def query_trade_history(self) -> tuple[bool, list[dict[str, Any]]]:
-        """向柜台查今天的成交。"""
+        """向柜台查今天的成交；拉回来的每条都走 on_trade 记账链路（让程序内存账本跟上柜台）。"""
         if not self.session.ready or self.client is None:
             return False, []
         if not hasattr(self.client, "query_trades"):
@@ -1048,6 +1048,20 @@ class CtpGateway:
             return False, []
         if not self._trade_event.wait(self.settings.login_timeout_sec):
             return False, list(self.trades)
+        # 把查询回来的每条也走完整记账链路（和 OnRtnTrade 完全同路径）。
+        # 已记过的成交靠 outbox + fill_key 二次去重兜底，不会重复写账本。
+        with self._lock:
+            rows_to_account = list(self.trades)
+        for trade in rows_to_account:
+            try:
+                self.on_trade(
+                    str(trade.get("order_ref") or ""),
+                    float(trade.get("price") or 0),
+                    int(trade.get("volume") or 0),
+                    trade,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("查询成交后置记账失败 {}: {}", trade.get("order_ref"), exc)
         with self._lock:
             return True, list(self.trades)
 

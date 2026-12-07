@@ -1477,7 +1477,24 @@ class TradingBot(
             logger.info("柜台还没登录，启动对账推迟到登录完成后再做")
             return
         self._apply_reconcile(self._call_reconcile(), phase="startup")
+        # 补拉今天所有成交（OnRtnTrade 只推本 session 之后的，登录前外部终端的单不会自动推）
+        # query_trade_history 内部会对每条调 on_trade → 完整记账链路
+        self._pull_trade_history()
         self._startup_reconcile_pending = False
+
+    def _pull_trade_history(self) -> None:
+        """启动对账后拉一遍今天所有成交，确保外部终端的单也进账本。"""
+        gateway = getattr(getattr(self, "trader", None), "gateway", None)
+        if gateway is None or not hasattr(gateway, "query_trade_history"):
+            return
+        try:
+            ok, rows = gateway.query_trade_history()
+            if ok:
+                logger.info("启动时拉到 {} 条今日成交（已通过 on_trade 入账）", len(rows))
+            else:
+                logger.warning("启动时拉成交历史失败")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("拉成交历史异常: {}", exc)
 
     def _perf_snapshot(self) -> dict[str, Any]:
         """长稳采样用的轻量内存指标；取不到时留空，不影响运行态落盘。"""

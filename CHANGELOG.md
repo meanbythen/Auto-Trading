@@ -4,6 +4,52 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 60.52.0 — 2026-12-07
+
+**[feat] 让所有柜台成交（包括外部终端）都进账本**
+
+### 背景
+CTP 柜台对同一账号会把所有终端（程序 / 手机同花顺 / 交易台）的成交都推到 `OnRtnTrade` 回调里。
+但之前的代码有两个断链点，导致外部终端的成交不进账本：
+
+| # | 位置 | 问题 | 影响 |
+|---|------|------|------|
+| A | `fill_reconcile._on_ctp_fill_locked` 行 541-550 | foreign + CLOSE + 程序内存 pos=None → 跳过入账 | 外部终端平仓在程序没持仓时被丢弃 |
+| B | CTP OnRtnTrade 只推本 session 之后的成交 | 程序重启前手机下的单，重启后 OnRtnTrade 不会重推 | 登录前的成交完全丢失 |
+
+这两个问题叠加导致：
+- 12-03 fu2701 两笔平亏（-430 元）完全不进账本
+- 12-07 lh2703 手工平仓虽然 OnRtnTrade 推了，但之前还有 race 导致的 outbox 去重跳过
+
+### 改动
+
+**① fill_reconcile.py — 放宽 foreign 过滤（修断链 A）**
+删掉 `is_foreign + CLOSE + pos=None → 跳过` 的逻辑。外部终端成交不管程序内存有没有持仓都必须进账本——
+因为"柜台有成交"本身就是事实，程序账本必须跟进。账本自己的 outbox + fill_key 去重会兜底，不会重复写。
+
+**② ctp_gateway.query_trade_history — 拉历史成交后立即记账（修断链 B）**
+之前 `query_trade_history()` 只把成交缓存到 `self.trades`，不记账。现在拉回来的每条都走 `on_trade()` →
+`TrackedOrder(foreign=True) → _finish_locked → _account_fill → fill_handler → _on_ctp_fill_locked`，
+和 OnRtnTrade 走**完全相同的记账链路**。
+
+**③ runner._reconcile_broker_at_startup — 启动对账后立即拉成交**
+新增 `_pull_trade_history()` 方法，在启动对账成功后调一次 `gateway.query_trade_history()`。
+这样程序启动时就能拿到"登录之前手机/交易台下的单"，补进账本。
+
+### 去重三重保障
+即使 OnRtnTrade 和 query_trade_history 对同一笔成交各走一次链路，也不会重复写账本：
+1. `_account_fill` 里的 `accounted_volume` 增量记账
+2. `_on_ctp_fill_locked` 的 `fill_key` outbox 去重（行 566-568）
+3. `_apply_fill_accounting` 的账本 fill_key 二次去重（行 57-73）
+
+### 验证
+- import 正常
+- test_fill_reconcile_unit / test_exec_card / test_ctp_channel 全通过（83 passed, 1 skipped）
+
+### 注意
+这改的是**未来**的交易记录。12-03 fu2701 那两笔平亏已经是历史——如果需要补，可以在
+华泰 App 成交明细里找到那两笔的 order_ref 和 trade_id，直接手动写入 signal_book.json。
+
 ## 60.51.3 — 2026-12-07
 
 **[ops] 修复账本 17 笔历史脏开仓行 + 12-03/04 价格修正**
