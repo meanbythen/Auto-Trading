@@ -4,6 +4,68 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 61.0.0 — 2026-12-07
+
+**[feat] 全局组合风控 Phase 1 骨架搭建（Layer 1 腿级风控 + 全局管理器）**
+
+### 背景
+旧的 RiskGuardian 只有三个硬规则（日亏熔断、下单间隔、日开仓次数），全部是**账户级**的，没有腿级隔离、没有品种/组合级风控、没有腿间联动——完全是单品种时代的遗留体系。
+参考 vn.py 多品种组合策略的风控架构，开始全面重构。
+
+### 新增文件（不动老文件，新框架并行）
+
+**① src/risk/leg_risk.py — Layer 1 腿级风控**
+
+每条策略实例一条腿（leg_name），独立风控参数和状态，和其他腿完全隔离：
+
+| 规则 | 说明 |
+|------|------|
+| 腿级日亏损限额 | 每条腿单独算今日盈亏，不共享账户阈值 |
+| 腿级最大回撤 | Rolling peak → current，触发自动熔断 |
+| 腿级下单间隔 | 每条腿自己的节奏 |
+| 腿级日开仓次数 | 每条腿自己的配额 |
+| 腿级冷却期 | 连续亏 N 笔后冷却 M 分钟，冷却到期自动解除 |
+| 腿级熔断 | 单腿爆亏只停自己，其他腿不受影响 |
+
+四件套：`LegRiskPolicy`（配置）/ `LegRiskState`（状态）/ `evaluate_open/close`（纯函数评估）/ `record_fill`（状态更新）。
+
+**② src/risk/global_manager.py — 全局管理器**
+
+聚合三层风控的统一入口（Phase 1 只接了 Layer 1，Layer 2/3 留 stub）：
+
+```python
+manager = GlobalRiskManager.from_config(cfg)
+manager.register_leg("sar_trend_lh2703", policy=LegRiskPolicy(...))
+manager.register_leg("ema_swing_fu2701", policy=LegRiskPolicy(...))
+
+# 下单前
+ok, reason = manager.can_open(leg_name="sar_trend_lh2703", now=time.time())
+# 成交后
+manager.on_fill(leg_name="sar_trend_lh2703", pnl=-320, equity_after_fill=99690)
+```
+
+还提供 `LegacyRiskAdapter` 作为旧 RiskGuardian 的 drop-in replacement——旧代码不用改就能用新管理器（通过 symbol 推断 leg_name="_legacy_<symbol>"）。
+
+### 版本从 60.x 跳到 61.0.0
+风控是核心架构级变更，按语义化版本升级大版本号。
+
+### Phase 2 规划（还没做）
+- Layer 2 品种风控：单品种净/毛敞口、板块集中度、交割月风控
+- Layer 3 组合风控：组合净敞口、VaR/CVaR、多空对冲比、风险预算分配
+- 腿间联动：一条腿爆亏自动重新分配其他腿风险预算
+
+### Phase 3-5 规划（还没做）
+- 风险预算分配器（Kelly / 波动率加权 → 各腿风险预算）
+- 腿间联动机制（一条腿爆亏 → 自动调整其他腿）
+- UI 仪表盘
+- 回测框架接入新风控
+
+### 验证
+- 新文件 import 正常
+- Phase 1 手动测试 7 条全过
+- 现有 test_guardian / test_risk / test_portfolio 全过（66 passed）
+- **没有改动任何老文件**，新旧两套风控完全并行
+
 ## 60.52.2 — 2026-12-07
 
 **[ops] 账本所有 price 脏数据修完（对照 7 张华泰 App 成交明细）**
