@@ -1011,6 +1011,7 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             force=bool((decision.meta or {}).get("force")),
             health_blocked=bool(getattr(self, "_health_blocked", False)),
             health_block_reason=str(getattr(self, "_health_block_reason", "") or ""),
+            leg_name=str(getattr(decision, "leg_name", "") or decision.symbol),
         )
 
     def _reject_gate(self, decision: StrategyDecision, code: str, reason: str, bar_key: str) -> None:

@@ -1626,6 +1626,20 @@ class TradingBot(
             daily_pnl_before=old_pnl,
             positions=carried,
         )
+        # ── 三层风控（61.4）日切 ────────────────────────────────
+        mgr = getattr(self, "global_risk", None)
+        if mgr is not None:
+            try:
+                # Layer 1: 清零所有腿的日计数
+                mgr.reset_daily()
+                # Layer 3: 把昨日净盈亏加进 VaR 历史样本
+                mgr.record_daily_pnl(str(old)[:10], old_pnl)
+                logger.info(
+                    "[GlobalRiskManager] 日切完成，昨日盈亏 {:+.2f} 已计入 VaR 样本",
+                    old_pnl,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[GlobalRiskManager] 日切失败（不阻断）: {}", exc)
         # 新交易日先复查上次点击后是否留下未完成委托，有就继续熔断。
         self._check_pending_intent()
         self._persist_state()
@@ -2455,6 +2469,33 @@ class TradingBot(
             if sent:
                 self._dyn_cut_key = pending_cut
             self._dyn_cut_pending = ""
+
+        # ── Layer 2/3 持仓同步（61.4）──────────────────────
+        mgr = getattr(self, "global_risk", None)
+        if mgr is not None:
+            try:
+                from src.risk.symbol_risk import PositionSnapshot
+                from src.risk.state_store import snapshot_positions
+
+                snap = snapshot_positions(self.strategy)
+                per_symbol: dict[str, PositionSnapshot] = {}
+                for sym, pos in (snap or {}).items():
+                    side = str(getattr(pos, "side", "flat") or "flat")
+                    vol = int(getattr(pos, "volume", 0) or 0)
+                    long_lots = vol if side == "long" else 0
+                    short_lots = vol if side == "short" else 0
+                    per_symbol[str(sym).lower()] = PositionSnapshot(
+                        symbol=str(sym).lower(),
+                        long_lots=long_lots,
+                        short_lots=short_lots,
+                    )
+                # leg_name 用 strategy 的 primary_symbol 或当前 symbol
+                leg_name = str(symbol).strip()
+                if leg_name not in mgr._legs:
+                    mgr.register_leg(leg_name)
+                mgr.update_leg_positions(leg_name, per_symbol)
+            except Exception as exc:  # noqa: BLE001 - 新风控不阻断主链路
+                logger.debug("[GlobalRiskManager] update_leg_positions 失败（忽略）: {}", exc)
 
     def _halt_on_unknown_dispatch(self, exc: Exception) -> None:
         """发单阶段异常且委托结果未知：停开新仓 + 持久化 + 告警，等人工确认。

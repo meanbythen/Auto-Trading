@@ -413,6 +413,13 @@ class RiskOrchestratorMixin:
             for sizer in self._all_sizers():
                 sizer.capital = amount
             self.cfg.setdefault("risk", {})["capital"] = amount
+        # ── 三层风控（61.4）权益同步 ────────────────────────────
+        mgr = getattr(self, "global_risk", None)
+        if mgr is not None:
+            try:
+                mgr.update_equity(amount)
+            except Exception:  # noqa: BLE001
+                pass
 
     def apply_runtime_config(self, cfg: dict[str, Any]) -> None:
         """

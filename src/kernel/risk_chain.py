@@ -43,6 +43,8 @@ class TradeIntent:
     # 策略连续多日偏离回测。只在配置打开停开闸时由调度器置真，只拦开新仓。
     health_blocked: bool = False
     health_block_reason: str = ""
+    # 三层风控（61.4）：腿名。runner 构建 TradeIntent 时填入。
+    leg_name: str = ""
 
 
 @dataclass(frozen=True)
