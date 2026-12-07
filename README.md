@@ -1111,7 +1111,12 @@ $env:CTP_PROBE_LIVE = "1"
 - `src/export`：统一 Excel、多因子衰减表、因子滚动盈亏图
 - `src/data`：拉生猪/燃料油等关注品种的分钟K线。下载成功后写入本地数据库，失败则用库里已经存下的K线
 - `src/trader`：`sim` / `gui` / `ctp`
-- `src/risk`：手数、日亏、频率熔断  
+- `src/risk`：三层全局组合风控（Phase 1-3 已落地）
+  - Layer 1 腿级（leg_risk.py）：腿级日亏熔断、回撤熔断、冷却期、下单节奏，腿间完全隔离
+  - Layer 2 品种级（symbol_risk.py）：单品种净/毛敞口、板块集中度（跨腿聚合）
+  - Layer 3 组合级（portfolio_risk.py）：组合净/毛敞口、VaR(95%)/CVaR(95%)、多空对冲比、Kelly 风险预算分配
+  - global_manager.py 统一入口：`can_open()` 三层串联 + `snapshot()` 三层仪表盘快照
+  - LegacyRiskAdapter 兼容旧 RiskGuardian 接口，旧代码零改动
 
 ---
 

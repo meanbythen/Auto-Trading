@@ -1,12 +1,7 @@
-"""GlobalRiskManager — 全局组合风控管理器.
+"""GlobalRiskManager — 全局组合风控管理器（三层全实现）.
 
-聚合 Layer 1（腿级）+ Layer 2（品种级）+ Layer 3（组合级，Phase 2 实现）。
-
-Phase 1: Layer 1 腿级风控 ✅
-Phase 2: Layer 2 品种风控 ✅（单品种净/毛敞口、板块集中度、交割月）
-         Layer 3 组合风控 — 留 stub
-
-三层串联顺序：Layer 1 通过 → Layer 2 通过 → Layer 3 通过 → 放行
+Layer 1 腿级 ✅    Layer 2 品种级 ✅    Layer 3 组合级 ✅
+三层串联顺序：Layer 1 → Layer 2 → Layer 3 → 放行
 任意一层拒绝 = 拦截。
 """
 
@@ -22,18 +17,23 @@ from src.risk.leg_risk import (
     LegRiskPolicy,
     LegRiskState,
     clear_cool_down,
-    evaluate_close,
     evaluate_open,
     record_fill,
     record_open,
     reset_daily,
     trigger_cool_down,
 )
+from src.risk.portfolio_risk import (
+    PortfolioRiskPolicy,
+    PortfolioRiskState,
+    evaluate_open as portfolio_evaluate_open,
+    record_daily_pnl,
+    refresh_portfolio_state,
+)
 from src.risk.symbol_risk import (
     PositionSnapshot,
     SymbolRiskPolicy,
     SymbolRiskState,
-    evaluate_close as symbol_evaluate_close,
     evaluate_open as symbol_evaluate_open,
     refresh_positions,
 )
@@ -46,15 +46,17 @@ class GlobalRiskConfig:
     # --- Layer 2 品种风控 ---
     symbol_policy: SymbolRiskPolicy = field(default_factory=SymbolRiskPolicy)
 
-    # --- Layer 3 组合风控（Phase 2 留占位） ---
-    enable_portfolio_risk: bool = False
-    max_portfolio_net_exposure_pct: float = 0.0  # 0 = 不限
+    # --- Layer 3 组合风控 ---
+    portfolio_policy: PortfolioRiskPolicy = field(default_factory=PortfolioRiskPolicy)
 
     # 腿的默认策略（未在 legs_by_name 里单独配的腿用这个）
     default_leg_policy: LegRiskPolicy = field(default_factory=LegRiskPolicy)
 
-    # 合约乘数映射（symbol -> multiplier），板块集中度计算需要
+    # 合约乘数映射（symbol -> multiplier），敞口/VaR 计算需要
     multiplier: dict[str, float] = field(default_factory=dict)
+    # 每手价值 proxy（symbol -> multiplier × price_proxy），敞口计算的分子
+    # 评估阶段没有实时价格，用这个 proxy 代替真实合约价值
+    value_proxy_per_lot: dict[str, float] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, cfg: dict[str, Any] | None) -> "GlobalRiskConfig":
@@ -62,24 +64,47 @@ class GlobalRiskConfig:
         global_cfg = r.get("global") or {}
         leg_cfg = r.get("leg") or {}
         sym_cfg = r.get("symbol") or {}
+        port_cfg = r.get("portfolio") or {}
         default = LegRiskPolicy.from_dict((leg_cfg or {}).get("default") or {})
         symbol_policy = SymbolRiskPolicy.from_dict(sym_cfg if isinstance(sym_cfg, dict) else {})
+        portfolio_policy = PortfolioRiskPolicy.from_dict(port_cfg if isinstance(port_cfg, dict) else {})
         # 从 config.yaml 的 contracts[*].multiplier 提取
         contracts = ((cfg or {}).get("risk") or {}).get("contracts") or {}
         if not contracts:
             contracts = (cfg or {}).get("contracts") or {}
         multiplier: dict[str, float] = {}
+        value_proxy_per_lot: dict[str, float] = {}
         for sym, v in contracts.items():
             if isinstance(v, dict):
                 mult = v.get("multiplier")
+                price_proxy = v.get("price_proxy")
                 if mult is not None:
                     multiplier[str(sym).lower()] = float(mult)
+                # value_proxy = multiplier × price_proxy（每手价值 proxy，用于敞口百分比计算）
+                if mult is not None and price_proxy is not None:
+                    value_proxy_per_lot[str(sym).lower()] = float(mult) * float(price_proxy)
+                elif mult is not None:
+                    # 没配 price_proxy 就用 multiplier 本身做弱化 proxy（保守低估，会少拦）
+                    value_proxy_per_lot[str(sym).lower()] = float(mult)
+        # 向后兼容：把旧的 global.max_portfolio_net_exposure_pct 迁移到 portfolio_policy
+        legacy_net = float(global_cfg.get("max_portfolio_net_exposure_pct") or 0)
+        if legacy_net > 0 and portfolio_policy.max_net_exposure_pct == 0:
+            portfolio_policy = PortfolioRiskPolicy(
+                max_net_exposure_pct=legacy_net,
+                max_gross_exposure_pct=portfolio_policy.max_gross_exposure_pct,
+                max_var_95_pct=portfolio_policy.max_var_95_pct,
+                max_cvar_95_pct=portfolio_policy.max_cvar_95_pct,
+                var_lookback_days=portfolio_policy.var_lookback_days,
+                hedge_ratio_min=portfolio_policy.hedge_ratio_min,
+                hedge_ratio_max=portfolio_policy.hedge_ratio_max,
+                hedge_ratio_min_gross_pct=portfolio_policy.hedge_ratio_min_gross_pct,
+            )
         return cls(
             symbol_policy=symbol_policy,
-            enable_portfolio_risk=bool(global_cfg.get("enabled") or False),
-            max_portfolio_net_exposure_pct=float(global_cfg.get("max_portfolio_net_exposure_pct") or 0),
+            portfolio_policy=portfolio_policy,
             default_leg_policy=default,
             multiplier=multiplier,
+            value_proxy_per_lot=value_proxy_per_lot,
         )
 
 
@@ -98,6 +123,8 @@ class GlobalRiskManager:
         self._legs: dict[str, tuple[LegRiskPolicy, LegRiskState]] = {}
         # Layer 2: 品种风控状态（跨腿聚合）
         self._symbol_state = SymbolRiskState()
+        # Layer 3: 组合风控状态
+        self._portfolio_state = PortfolioRiskState()
         # Layer 2: 每条腿的持仓（leg_name -> {symbol -> PositionSnapshot}），每次评估前合并
         self._leg_positions: dict[str, dict[str, PositionSnapshot]] = {}
 
@@ -174,10 +201,33 @@ class GlobalRiskManager:
             if not ok2:
                 return False, f"[Layer2] {reason2}"
 
-        # --- Layer 3: 组合风控（Phase 2 留占位） ---
-        # if self.config.enable_portfolio_risk: ...
+        # --- Layer 3: 组合级风控 ---
+        if self._has_portfolio_risk_enabled() and symbol and side and not force \
+                and "close" not in side.lower() and "平" not in side:
+            self._refresh_portfolio_state()
+            ok3, reason3 = portfolio_evaluate_open(
+                self.config.portfolio_policy,
+                self._portfolio_state,
+                symbol=symbol,
+                side=side,
+                volume=volume,
+            )
+            if not ok3:
+                return False, f"[Layer3] {reason3}"
 
         return True, "通过"
+
+    def _has_portfolio_risk_enabled(self) -> bool:
+        """Layer 3 只要有任何一条规则非 0 就启用。"""
+        p = self.config.portfolio_policy
+        return any([
+            p.max_net_exposure_pct > 0,
+            p.max_gross_exposure_pct > 0,
+            p.max_var_95_pct > 0,
+            p.max_cvar_95_pct > 0,
+            p.hedge_ratio_min > 0,
+            p.hedge_ratio_max > 0,
+        ])
 
     def can_close(
         self,
@@ -229,21 +279,36 @@ class GlobalRiskManager:
         leg_name: str,
         positions: dict[str, PositionSnapshot],
     ) -> None:
-        """同步某条腿的当前持仓到 Layer 2。runner 每轮 scan 后调。
+        """同步某条腿的当前持仓到 Layer 2/3。runner 每轮 scan 后调。
 
         positions: symbol -> PositionSnapshot（long_lots / short_lots）
         """
         self._leg_positions[leg_name] = dict(positions)
-        # 触发一次刷新
+        # 触发刷新 Layer 2 + Layer 3
         self._refresh_symbol_state()
+        self._refresh_portfolio_state()
 
     def update_equity(self, equity: float) -> None:
-        """更新账户总权益（板块集中度分母）。每次对账后调。"""
+        """更新账户总权益（Layer 2 板块集中度 + Layer 3 VaR 分母）。每次对账后调。"""
         self._symbol_state = SymbolRiskState(
             positions=self._symbol_state.positions,
             equity=float(equity),
             sector_gross=self._symbol_state.sector_gross,
         )
+        self._portfolio_state = PortfolioRiskState(
+            equity=float(equity),
+            daily_pnl_history=self._portfolio_state.daily_pnl_history,
+            net_lots=self._portfolio_state.net_lots,
+            gross_lots=self._portfolio_state.gross_lots,
+            long_total_lots=self._portfolio_state.long_total_lots,
+            short_total_lots=self._portfolio_state.short_total_lots,
+            net_value_proxy=self._portfolio_state.net_value_proxy,
+            gross_value_proxy=self._portfolio_state.gross_value_proxy,
+        )
+
+    def record_daily_pnl(self, date_str: str, daily_pnl: float) -> None:
+        """每天收盘后调一次，把今日净盈亏加进 Layer 3 的历史序列（VaR/CVaR 用）。"""
+        self._portfolio_state = record_daily_pnl(self._portfolio_state, date_str, daily_pnl)
 
     def _refresh_symbol_state(self) -> None:
         """把所有腿的持仓合并成 Layer 2 的 symbol_positions."""
@@ -262,6 +327,20 @@ class GlobalRiskManager:
             equity=self._symbol_state.equity,
             multiplier=self.config.multiplier,
             policy=self.config.symbol_policy,
+        )
+
+    def _refresh_portfolio_state(self) -> None:
+        """从 Layer 2 的 symbol_state 汇总出 Layer 3 的组合级敞口.
+
+        用 value_proxy_per_lot（multiplier × price_proxy）作为每手价值 proxy，
+        而不是单纯的合约乘数——因为敞口百分比需要合约价值做分子。
+        """
+        proxy_map = self.config.value_proxy_per_lot or self.config.multiplier
+        self._portfolio_state = refresh_portfolio_state(
+            self._portfolio_state,
+            self._symbol_state,
+            multiplier=proxy_map,
+            var_lookback_days=self.config.portfolio_policy.var_lookback_days,
         )
 
     def reset_daily(self) -> None:
@@ -300,10 +379,11 @@ class GlobalRiskManager:
     # ─── 汇总快照（供 UI 仪表盘） ────────────────────────────────────────
 
     def snapshot(self) -> dict[str, Any]:
-        """返回各腿的当前状态字典。"""
-        out: dict[str, Any] = {}
+        """返回三层风控的当前状态字典。"""
+        # Layer 1 腿级
+        legs: dict[str, Any] = {}
         for name, (policy, state) in self._legs.items():
-            out[name] = {
+            legs[name] = {
                 "halted": state.halted,
                 "halt_reason": state.halt_reason,
                 "daily_pnl": round(state.daily_pnl, 2),
@@ -316,7 +396,39 @@ class GlobalRiskManager:
                     "cool_down_after_consecutive_losses": policy.cool_down_after_consecutive_losses,
                 },
             }
-        return out
+        # Layer 2 品种级
+        symbols: dict[str, Any] = {}
+        for sym, snap in self._symbol_state.positions.items():
+            symbols[sym] = {
+                "long_lots": snap.long_lots,
+                "short_lots": snap.short_lots,
+                "net": snap.net,
+                "gross": snap.gross,
+                "sector": self.config.symbol_policy.sector_of(sym),
+            }
+        # Layer 3 组合级
+        port = self._portfolio_state
+        portfolio: dict[str, Any] = {
+            "equity": round(port.equity, 2),
+            "net_lots": port.net_lots,
+            "gross_lots": port.gross_lots,
+            "long_total_lots": port.long_total_lots,
+            "short_total_lots": port.short_total_lots,
+            "gross_value_proxy": round(port.gross_value_proxy, 2),
+            "history_days": len(port.daily_pnl_history),
+            "policy": {
+                "max_net_exposure_pct": self.config.portfolio_policy.max_net_exposure_pct,
+                "max_gross_exposure_pct": self.config.portfolio_policy.max_gross_exposure_pct,
+                "max_var_95_pct": self.config.portfolio_policy.max_var_95_pct,
+                "hedge_ratio_min": self.config.portfolio_policy.hedge_ratio_min,
+                "hedge_ratio_max": self.config.portfolio_policy.hedge_ratio_max,
+            },
+        }
+        return {
+            "legs": legs,
+            "symbols": symbols,
+            "portfolio": portfolio,
+        }
 
     # ─── 内部 ─────────────────────────────────────────────────────────────
 

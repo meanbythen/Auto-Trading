@@ -4,6 +4,56 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 61.2.0 — 2026-12-07
+
+**[feat] 全局组合风控 Phase 3 Layer 3 组合风控（三层全部落地）**
+
+### 新增文件
+`src/risk/portfolio_risk.py` — Layer 3 组合风控四件套：
+- `PortfolioRiskPolicy`（配置）：组合净/毛敞口限额、VaR(95%)/CVaR(95%)、多空对冲比、VaR lookback 天数
+- `PortfolioRiskState`（状态）：组合级总敞口 + 历史日盈亏序列 + net_value_proxy / gross_value_proxy
+- `evaluate_open`（纯函数）：叠加本次下单 volume 后评估，和 Layer 1/2 同风格
+- `historical_var_cvar` / `allocate_risk_budget`：历史模拟法 VaR/CVaR + vn.py 风格 Kelly 风险预算分配
+
+### 规则一览
+| 规则 | 说明 | 默认 |
+|------|------|------|
+| 组合净敞口限额 | `net_value_proxy / equity × 100%` | 0（不限） |
+| 组合毛敞口限额 | `gross_value_proxy / equity × 100%` | 0（不限） |
+| VaR(95%) | 历史模拟法 95% VaR / equity × 100% | 0（不限） |
+| CVaR(95%) | 历史模拟法 95% CVaR / equity × 100% | 0（不限） |
+| 多空对冲比 | `long / short` ∈ [min, max]，毛敞口低于阈值时跳过 | 0.5~2.0 |
+| 毛敞口跳过阈值 | 毛敞口/权益 < % 时对冲比不检查 | 5.0% |
+
+### 每手价值 proxy（关键设计）
+评估阶段没有实时价格，用 `multiplier × price_proxy` 近似合约价值。
+在 `config.yaml` 的 `risk.contracts[*]` 里配：
+```yaml
+risk:
+  contracts:
+    lh2703: {multiplier: 16.0, price_proxy: 9000.0}
+    fu2701: {multiplier: 10.0, price_proxy: 3800.0}
+```
+`value_proxy_per_lot = multiplier × price_proxy`，用于敞口百分比计算。
+没配 `price_proxy` 时 fallback 到 `multiplier`（保守低估，会少拦）。
+
+### GlobalRiskManager 三层串联（全部接通）
+```
+Layer 1 腿级 → Layer 2 品种级 → Layer 3 组合级
+任意一层 evaluate_open 返回 (False, reason) 就拦截，reason 带 [LayerN] 前缀
+close 类型下单始终放行
+```
+
+新增接口：
+- `record_daily_pnl(date_str, daily_pnl)` — 每天收盘后调一次，给 VaR 历史序列喂新数据
+- `snapshot()` 扩展为三层：`{"legs": {...}, "symbols": {...}, "portfolio": {...}}`
+
+### 已修复
+- net_value_proxy / gross_value_proxy 之前用 `net_lots × 10.0` proxy，现在正确用 multiplier × price_proxy 加权
+- evaluate_open 叠加 volume delta 时用 state 推的平均 multiplier proxy，保证评估一致性
+
+---
+
 ## 61.1.0 — 2026-12-07
 
 **[feat] 全局组合风控 Phase 2 Layer 2 品种风控**
