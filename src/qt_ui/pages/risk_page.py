@@ -307,7 +307,7 @@ class RiskPage(QWidget):
         return card
 
     def _build_sizing_card(self) -> Card:
-        card = Card("资金与仓位", "对所有未单独设置风控的策略腿生效")
+        card = Card("资金与仓位", "仓位计算参数；日亏/回撤熔断已归 Layer 1")
         form = FormGrid()
         self.capital = QDoubleSpinBox()
         self.capital.setRange(0, 1e12)
@@ -320,14 +320,6 @@ class RiskPage(QWidget):
             self.capital,
             "估算手数用。实盘对账后会按柜台余额自动改写这里，手填的值会被覆盖",
         )
-
-        self.max_loss = QDoubleSpinBox()
-        self.max_loss.setRange(0, 1e12)
-        self.max_loss.setDecimals(2)
-        self.max_loss.setGroupSeparatorShown(True)
-        self.max_loss.setSuffix(" 元")
-        self.max_loss.valueChanged.connect(self.mark_dirty)
-        form.add("单日最大亏损", self.max_loss, "当日亏损达到该数就停止开新仓；0=不限")
 
         self.risk_pct = QDoubleSpinBox()
         self.risk_pct.setRange(0, 100)
@@ -643,7 +635,6 @@ class RiskPage(QWidget):
         self._loading = True
         try:
             self.capital.setValue(float(risk.get("capital") or 0))
-            self.max_loss.setValue(float(risk.get("max_daily_loss") or 0))
             self.risk_pct.setValue(float(risk.get("risk_per_trade_pct", 0.5)))
             self.margin_pct.setValue(
                 float(risk.get("margin_usage_pct", DEFAULT_MARGIN_USAGE_PCT))
@@ -757,11 +748,10 @@ class RiskPage(QWidget):
         cfg = copy.deepcopy(self.context.cfg)
         risk = cfg.setdefault("risk", {})
         risk["capital"] = float(self.capital.value())
-        risk["max_daily_loss"] = float(self.max_loss.value())
         risk["risk_per_trade_pct"] = float(self.risk_pct.value())
         risk["margin_usage_pct"] = float(self.margin_pct.value())
         risk["kelly"] = self._kelly_cfg_from_form()
-        risk.pop("max_position", None)
+        risk.pop("max_daily_loss", None)  # 已并入 Layer 1
 
         # ── 三层风控（61.4 新体系）───────────────────────────────
         leg_cfg = risk.setdefault("leg", {})
