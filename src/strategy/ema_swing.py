@@ -856,35 +856,6 @@ class EmaSwingStrategy(StrategyBase):
                     factor_snapshot=snap,
                 )
 
-        # ── 跨 session 信号作废 ────────────────────────────────
-        # bar_time（最新已收盘 K 线时间）必须和 now 属于同一个交易 session。
-        # 否则日盘 15:00 收线的信号等到夜盘 21:00 开盘还能补开，这是不允许的。
-        # catch_up 回溯补开仓时，bar_time 本身应该在 catch_up 循环里已经过滤过 age_min，
-        # 这里再兜一层——bar_time 和 now 不在同一个 session 就直接 HOLD。
-        bar_time = bar.name if hasattr(bar, "name") else None
-        if bar_time is not None:
-            try:
-                from src.utils.session_clock import sessions_for_symbol, in_session_windows, parse_hhmm
-
-                cfg = getattr(self, "_cfg", None) or {}
-                symbol_str = str(symbol or "")
-                sessions_cfg = sessions_for_symbol(cfg, symbol_str)
-                all_windows: list[tuple] = []
-                for pair in sessions_cfg:
-                    if len(pair) >= 2:
-                        all_windows.append((parse_hhmm(pair[0]), parse_hhmm(pair[1])))
-                if all_windows:
-                    bar_in_session = in_session_windows(all_windows, bar_time)
-                    now_in_session = in_session_windows(all_windows, now)
-                    if now_in_session and not bar_in_session:
-                        return StrategyDecision(
-                            StrategyAction.HOLD,
-                            symbol,
-                            f"信号 K 线时间 {bar_time.strftime('%H:%M')} 不在当前 session，跨 session 信号作废",
-                        )
-            except Exception:
-                pass  # session 解析失败不影响主流程，让后面的 in_entry_session 兜底
-
         if self.is_flatten_time(now):
             return StrategyDecision(StrategyAction.HOLD, symbol, "收盘清仓时段，不再开新仓")
         if not self.in_entry_session(now, symbol):

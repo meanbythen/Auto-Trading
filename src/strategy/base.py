@@ -279,13 +279,88 @@ class StrategyBase:
 
         代替 Runner 里手工的 `_evaluate_accepts("forming", ...)` + try/except TypeError。
         所有调用方（Runner / catch_up / replay）都走这个，不再各自做签名探测。
+
+        L0 跨 session 信号作废：bar_time 和 now 必须属于同一个交易 session。
+        否则日盘 15:00 收线的信号等到夜盘 21:00 开盘还能补开，这是不允许的。
         """
         if not callable(getattr(self, "evaluate", None)):
             raise NotImplementedError(
                 f"{type(self).__name__} 没有 evaluate 方法，无法决策"
             )
         kwargs = self._evaluate_kwargs(**all_possible)
+
+        # ── L0：跨 session 信号作废检查 ──────────────────────────
+        # 放在这里而不是每个策略的 evaluate 里，所有 31 个策略自动继承。
+        try:
+            now = kwargs.get("now") or datetime.now()
+            bar_time = self._extract_bar_time(bars)
+            if bar_time is not None:
+                if self._bars_belong_to_different_session(symbol, bar_time, now):
+                    from .types import StrategyAction, StrategyDecision
+
+                    return StrategyDecision(
+                        StrategyAction.HOLD,
+                        symbol,
+                        f"信号 K 线时间 {bar_time.strftime('%H:%M')} 不在当前 session，跨 session 信号作废",
+                    )
+        except Exception:
+            pass  # session 解析失败不影响主流程，让子类 evaluate 自己决定
+
         return self.evaluate(symbol, bars, **kwargs)
+
+    def _extract_bar_time(self, bars: Any) -> datetime | None:
+        """从 bars 里取最后一根已收盘 K 线的时间戳。子类覆盖可改口径。"""
+        try:
+            if bars is None:
+                return None
+            if hasattr(bars, "iloc"):
+                last = bars.iloc[-1]
+                name = getattr(last, "name", None)
+                if name is None and hasattr(last, "index"):
+                    name = last.index[-1] if len(last.index) > 0 else None
+                if name is not None:
+                    if isinstance(name, datetime):
+                        return name
+                    import pandas as pd
+
+                    ts = pd.Timestamp(name)
+                    return ts.to_pydatetime()
+            # 尝试 dict 形式
+            if isinstance(bars, dict):
+                close = bars.get("close")
+                if close is not None and len(close) > 0:
+                    idx = bars.get("index") or list(range(len(close)))
+                    return idx[-1]
+        except Exception:
+            pass
+        return None
+
+    def _bars_belong_to_different_session(
+        self, symbol: str, bar_time: datetime, now: datetime
+    ) -> bool:
+        """bar_time 和 now 是否属于不同的交易 session。"""
+        try:
+            from src.utils.session_clock import (
+                in_session_windows,
+                parse_hhmm,
+                sessions_for_symbol,
+            )
+
+            cfg = getattr(self, "_cfg", None) or {}
+            sessions_cfg = sessions_for_symbol(cfg, str(symbol or ""))
+            all_windows: list[tuple] = []
+            for pair in sessions_cfg:
+                if len(pair) >= 2:
+                    all_windows.append((parse_hhmm(pair[0]), parse_hhmm(pair[1])))
+            if not all_windows:
+                return False  # 没 session 配置就不拦
+            bar_in = in_session_windows(all_windows, bar_time)
+            now_in = in_session_windows(all_windows, now)
+            # 只有当 now 在 session 里且 bar_time 不在才拦（now 不在任何 session → 后面
+            # 的 in_entry_session 会自动拦，不用这里重复）
+            return now_in and not bar_in
+        except Exception:
+            return False
 
     # ── Phase 4：参数反射工具 ──────────────────────────────────
 
