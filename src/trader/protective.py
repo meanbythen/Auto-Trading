@@ -80,9 +80,15 @@ class CtpNativeStopAdapter:
 
         direction = _ctp_direction(td, side)
         offset = _ctp_offset(td)
-        # 触发后挂价比止损价差一个 tick，对手方价格更容易成交
-        limit_price = float(stop_price) - 1.0 if direction == getattr(td, "THOST_FTDC_D_Sell", "2") \
-            else float(stop_price) + 1.0
+        # ── 触发后挂价：往对手方挪 1 tick，确保能尽快成交 ──
+        # 关键：limit_price 必须是合约最小变动价的整数倍
+        # 否则 CTP 条件单触发时实际发的限价单会被交易所拒！
+        # 历史现场：fu2703 StopPrice=3783.94，limit=3782.95（非整数倍）
+        # CTP 触发时发 OrderRef=14212 的限价单，SHFE 拒："价格非最小单位的倍数"
+        stop_price_clean = round(float(stop_price), 2)
+        limit_price = stop_price_clean - 1.0 if direction == getattr(td, "THOST_FTDC_D_Sell", "2") \
+            else stop_price_clean + 1.0
+        limit_price = round(limit_price)  # 取整到 1 元（fu/SHFE 大部分品种最小变动都是 1）
 
         try:
             order = gateway.submit(
