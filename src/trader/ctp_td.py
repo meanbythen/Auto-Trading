@@ -217,7 +217,7 @@ class OpenctpClient:
         self.api.ReqSettlementInfoConfirm(field, self._next_id())
 
     def insert(self, settings: Any, order: dict[str, Any]) -> None:
-        """限价报单。方向、开平、手数、价格都由上层算好。"""
+        """限价报单（带可选 CTP 原生条件止损）。"""
         td = self.tdapi
         field = td.CThostFtdcInputOrderField()
         field.BrokerID = settings.broker_id
@@ -226,8 +226,10 @@ class OpenctpClient:
         # 上期所、大商所要小写。这里若写成 BU2612，柜台会回「找不到合约」。
         _fill_contract(field, str(order["symbol"]), str(order.get("exchange_id") or ""))
         field.OrderRef = str(order["order_ref"])
-        field.Direction = str(order["direction"])
-        field.CombOffsetFlag = str(order["offset"])
+        direction = str(order["direction"])
+        offset = str(order["offset"])
+        field.Direction = direction
+        field.CombOffsetFlag = offset
         field.CombHedgeFlag = getattr(td, "THOST_FTDC_HF_Speculation", "1")
         field.OrderPriceType = getattr(td, "THOST_FTDC_OPT_LimitPrice", "2")
         field.LimitPrice = float(order["price"])
@@ -235,10 +237,37 @@ class OpenctpClient:
         field.TimeCondition = getattr(td, "THOST_FTDC_TC_GFD", "3")
         field.VolumeCondition = getattr(td, "THOST_FTDC_VC_AV", "1")
         field.MinVolume = 1
-        field.ContingentCondition = getattr(td, "THOST_FTDC_CC_Immediately", "1")
         field.ForceCloseReason = getattr(td, "THOST_FTDC_FCC_NotForceClose", "0")
         field.IsAutoSuspend = 0
         field.UserForceClose = 0
+        # ── CTP 原生条件止损（仅平仓方向有效） ──
+        # 开仓单 offset="0" 必须立即生效，绝不能带 ContingentCondition。
+        # stop_price 只给平仓方向用——独立的条件止损平仓单。
+        stop_price_val = order.get("stop_price")
+        is_open = offset == "0"
+        if not is_open and stop_price_val is not None and float(stop_price_val) > 0:
+            field.StopPrice = float(stop_price_val)
+            # 止损方向：Sell Close（多单止损）→ 现价 ≤ stop_price 触发 (8)
+            # 买平（空单止损）→ 现价 ≥ stop_price 触发 (6)
+            is_sell = direction == getattr(td, "THOST_FTDC_D_Sell", "2") or direction == "2"
+            field.ContingentCondition = (
+                getattr(td, "THOST_FTDC_CC_LastPriceLesserEqualStopPrice", "8")
+                if is_sell
+                else getattr(td, "THOST_FTDC_CC_LastPriceGreaterEqualStopPrice", "6")
+            )
+            logger.info(
+                "📌 CTP 原生条件止损平仓: {} {} 手 StopPrice={} LimitPrice={} ref={}",
+                field.InstrumentID,
+                field.VolumeTotalOriginal,
+                field.StopPrice,
+                field.LimitPrice,
+                field.OrderRef,
+            )
+        else:
+            # 开仓单立即生效（offset="0"），或平仓但没设止损价
+            field.ContingentCondition = getattr(td, "THOST_FTDC_CC_Immediately", "1")
+            if hasattr(field, "StopPrice"):
+                field.StopPrice = 0.0
         req = self._next_id()
         ret = int(self.api.ReqOrderInsert(field, req) or 0)
         if ret != 0:

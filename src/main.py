@@ -75,7 +75,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def _run_gui(view_only: bool = False) -> None:
-    """默认 Qt 界面；--legacy-ui 或 AUTO_TRADING_UI=tk 回退旧 Tk 界面。"""
+    """默认 Qt 界面；--legacy-ui 或 AUTO_TRADING_UI=tk 曾回退旧 Tk 界面（已废弃）。"""
     import os
 
     legacy = (
@@ -84,22 +84,17 @@ def _run_gui(view_only: bool = False) -> None:
         or str(os.environ.get("AUTO_TRADING_UI", "")).strip().lower() == "tk"
     )
     if legacy:
+        print("旧版 CustomTkinter 界面已废弃，自动回退到新版 Qt 界面。", file=sys.stderr)
         if view_only:
             from src.utils.view_only import enable
 
             enable()
-        from src.ui import run_app
-
-        run_app()
-        return
     try:
         from src.qt_ui import run_app as qt_run_app
 
         qt_run_app()
     except ImportError:
-        from src.ui import run_app
-
-        run_app()
+        raise SystemExit("PySide6 界面不可用，且旧版 Tk 界面已废弃。")
 
 
 def main() -> None:

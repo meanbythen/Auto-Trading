@@ -209,6 +209,13 @@ class CrossTestPage(QWidget):
         self.flatten.setChecked(bool(strategy.get("flatten_at_close")))
         form.add("收盘清仓", self.flatten)
 
+        self.rollover = QCheckBox("按主力合约换月连续回测")
+        self.rollover.setToolTip(
+            "勾选则强制主力换月跑（跨多个主力合约分段）；"
+            "不勾选则按合约符号自动判断——如 lh0/au0/主力连续 会自动换月，具体合约 lh2703 固定跑"
+        )
+        form.add("主力换月", self.rollover)
+
         from src.data.quote_check import SOURCE_LABELS, normalize_source
 
         self.source = QComboBox()
@@ -493,6 +500,8 @@ class CrossTestPage(QWidget):
         self.context.emit_log(f"[交叉] settings={settings}")
         cfg = self.context.clone_cfg()
         cfg.setdefault("data", {})["source"] = normalize_source(self.source.currentText())
+        if self.rollover.isChecked():
+            cfg.setdefault("backtest", {})["rollover_main"] = True
         self.context.emit_log("[交叉] cfg source set, about to enter _work...")
 
         self._running = True

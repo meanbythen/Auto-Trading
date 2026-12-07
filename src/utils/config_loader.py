@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import shutil
 from pathlib import Path
@@ -620,3 +621,77 @@ def save_config(cfg: dict[str, Any], config_path: str | Path | None = None) -> P
         raise
     logger.info("配置已保存: {}", path)
     return path
+
+
+def _deep_merge(global_box: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """递归深合并 override → global_box，override 里的叶子值覆盖全局值。"""
+    for key, ov in override.items():
+        if key in global_box and isinstance(global_box[key], dict) and isinstance(ov, dict):
+            _deep_merge(global_box[key], ov)
+        else:
+            global_box[key] = copy.deepcopy(ov)
+    return global_box
+
+
+def merge_symbol_override(cfg: dict[str, Any], symbol: str | None) -> dict[str, Any]:
+    """
+    按品种合并 per_symbol 参数覆盖层，返回深拷贝后的 cfg。
+
+    config.yaml 结构：
+        strategy:
+          engine: ema_swing         # 全局默认
+          ema_swing:                # 全局默认参数
+            use_slope_filter: False
+          per_symbol:               # ← 新增
+            fu0:
+              ema_swing:
+                use_slope_filter: True   # 覆盖 fu0 的 ema_swing
+            lh0:
+              ...                    # 不写则自动用全局
+
+    返回值：深拷贝 cfg + 按 symbol 合并 per_symbol[symbol] 覆盖层。
+    如果 symbol 为空、per_symbol 不存在、或 symbol 不在 per_symbol 里，
+    直接返回深拷贝（不做任何改动）。
+    """
+    merged = copy.deepcopy(cfg)
+    if not symbol:
+        return merged
+
+    st = merged.get("strategy") or {}
+    if not isinstance(st, dict):
+        return merged
+
+    per_symbol = st.get("per_symbol") or {}
+    if not isinstance(per_symbol, dict):
+        return merged
+
+    # symbol 可能是具体合约（fu2703）也可能是主力代号（fu0）
+    # per_symbol 键允许两种：具体合约 or 主力代号。优先精确匹配，其次品种前缀匹配。
+    sym_key = str(symbol).strip()
+
+    override: dict[str, Any] | None = None
+    if sym_key in per_symbol and isinstance(per_symbol[sym_key], dict):
+        override = per_symbol[sym_key]
+    else:
+        # 品种前缀匹配：per_symbol 里写 fu0，symbol 传 fu2703 也能匹配
+        letters_only = "".join(ch for ch in sym_key if ch.isalpha())
+        if letters_only:
+            for k, v in per_symbol.items():
+                k_str = str(k).strip()
+                k_letters = "".join(ch for ch in k_str if ch.isalpha())
+                if letters_only.lower() == k_letters.lower() and isinstance(v, dict):
+                    override = v
+                    break
+
+    if not override:
+        return merged
+
+    # 深合并：override 里的每个顶层键（ema_swing / timeframes / ...）
+    # 都覆盖 strategy 下同名键
+    for key, ov in override.items():
+        if key in st and isinstance(st[key], dict) and isinstance(ov, dict):
+            _deep_merge(st[key], ov)
+        else:
+            st[key] = copy.deepcopy(ov)
+
+    return merged

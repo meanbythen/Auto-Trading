@@ -1,4 +1,4 @@
-"""下拉框数据源：策略引擎与周期。配置页、回测页共用。"""
+﻿"""下拉框数据源：策略引擎与周期。配置页、回测页共用。"""
 
 from __future__ import annotations
 
@@ -149,7 +149,7 @@ def engine_choices() -> list[tuple[str, str]]:
     注册表：`register_rule_engines()` 负责把 `config/rules/*.yaml` 和插件策略
     追加进 `ENGINE_CHOICES` / `ENGINE_LABELS`，所有界面只从这里取，不再各写一份。
     """
-    from src.ui.app_common import ENGINE_CHOICES, ENGINE_LABELS, register_rule_engines
+    from src.qt_ui.widgets.app_common import ENGINE_CHOICES, ENGINE_LABELS, register_rule_engines
 
     try:
         register_rule_engines()
@@ -180,6 +180,52 @@ def universe_symbols(cfg: dict | None = None) -> list[str]:
         return [str(item) for item in symbols if str(item).strip()]
     except Exception:  # noqa: BLE001 - 表格缺失或损坏时退回配置里的合约
         return []
+
+
+def universe_products(cfg: dict | None = None) -> list[str]:
+    """品种主力代号列表：从「品种与合约.xlsx」所有行（不管启用与否）去重品种代码，
+    转成字母+0 的主力连续格式（LH0, FU0, TA0, HC0, AU0...）。
+
+    仅保留含月份数字的期货合约行（排除期权行，排除单字母品种如 c0/a0）。
+    用于 ML 因子 Walk-forward Tab 等需要长历史 K 线的场景。
+    表格读不到时退回 5 个常用品种。
+    """
+    try:
+        import re
+        from src.risk.universe_table import (
+            product_key,
+            read_universe_table,
+            resolve_universe_path,
+        )
+
+        cfg = cfg or {}
+        root = cfg.get("_project_root")
+        if not root:
+            return ["TA0", "HC0", "AU0", "FU0", "LH0"]
+        path = resolve_universe_path(cfg, root)
+        rows = read_universe_table(path)
+        products: set[str] = set()
+        for row in rows:
+            sym = str(row.get("合约代码") or row.get("symbol") or "").strip()
+            if not sym:
+                continue
+            # 必须含月份数字（是期货合约），跳过品种字母行和期权行
+            if not any(ch.isdigit() for ch in sym):
+                continue
+            instype = str(row.get("instrument_type") or row.get("合约类型") or "").strip()
+            if "期权" in instype:
+                continue
+            # 期权合约代码识别：行权价紧跟 C/P（如 rb2603C3500）
+            if re.search(r'[CP]\d{4,}$', sym.upper()):
+                continue
+            key = product_key(sym)
+            if key and key.isalpha() and len(key) >= 2:  # 排除单字母（如 c0, a0）
+                products.add(key.lower())
+        if not products:
+            return ["TA0", "HC0", "AU0", "FU0", "LH0"]
+        return sorted(f"{p}0" for p in products)
+    except Exception:  # noqa: BLE001
+        return ["TA0", "HC0", "AU0", "FU0", "LH0"]
 
 
 def symbol_combo(

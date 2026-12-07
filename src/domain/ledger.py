@@ -96,10 +96,25 @@ def load_active_book(root: str | Path) -> dict[str, Any] | None:
 
 
 def ensure_changes(book: dict[str, Any]) -> None:
-    """旧账没有逐笔变动时，按当时的本金、出入金、结算和已平仓盈亏补一张表。"""
-    if isinstance(book.get("changes"), list):
-        return
-    book["changes"] = legacy_changes(book)
+    """旧账没有逐笔变动时，按当时的本金、出入金、结算和已平仓盈亏补一张表。
+
+    不仅 changes 缺失时才重建；changes 存在但只有 initial 一条、或者内容稀疏
+    （没有任何 pnl/deposit/withdraw 记录）时也需要从 trades + cashflows 重建。
+    否则 equity_points 只能算出一个 initial 散点，收益走势和日收益率都会断档。
+    """
+    existing = book.get("changes")
+    need_rebuild = False
+    if not isinstance(existing, list) or not existing:
+        need_rebuild = True
+    else:
+        # 检查 changes 是否只有 initial 或内容太少
+        real_rows = [r for r in existing if isinstance(r, dict) and str(r.get("kind")) != "initial"]
+        trades = book.get("trades") or []
+        if trades and len(real_rows) < max(3, len(trades) // 4):
+            # 有 trades 但 changes 里 pnl 条目稀疏 → 重建
+            need_rebuild = True
+    if need_rebuild:
+        book["changes"] = legacy_changes(book)
 
 
 def legacy_changes(book: dict[str, Any]) -> list[dict[str, Any]]:

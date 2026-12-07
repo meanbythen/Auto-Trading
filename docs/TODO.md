@@ -1,4 +1,4 @@
-﻿# Auto-Trading 待办清单（TODO）
+# Auto-Trading 待办清单（TODO）
 
 对应版本 **60.22.0**（2026-12-04）。最新审查结论见 [项目全面审查报告-2026-11-21.md](项目全面审查报告-2026-11-21.md)，系统全貌见 [auto-trading-architecture.html](auto-trading-architecture/自动交易系统完整架构.html)，历史审查与演进决策见 [整体设计方案.html](project-review-2026/整体设计方案.html)。
 

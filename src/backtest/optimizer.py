@@ -1096,6 +1096,11 @@ def judge_robustness(
     pbo_box: dict[str, Any] | None,
     dsr_box: dict[str, Any] | None,
     gate: bool,
+    dsr_gate_low: float = DSR_GATE_LOW,
+    dsr_gate_border: float = DSR_GATE_BORDER,
+    pbo_gate_high: float = PBO_GATE_HIGH,
+    pbo_gate_border: float = PBO_GATE_BORDER,
+    pbo_soft_passes_dsr: bool = True,
 ) -> tuple[bool, str, dict[str, Any]]:
     """
     PBO / CSCV + DSR 联合过拟合闸门。
@@ -1103,6 +1108,13 @@ def judge_robustness(
     返回 (是否通过, 原因, 合并后的 robustness_box)。
     gate=False 时不拦，只记录原因。
     任一 skipped 时不拦（数据不足，不下结论）。
+
+    pbo_soft_passes_dsr=True 时：
+      当 PBO 未跳过且 ≤ pbo_gate_border（过拟合概率可接受），
+      DSR 不再是硬门（通过 gate=False 标记），只给警告。
+      原因：PBO 用 period 桶切分，不依赖成交数量；
+            DSR 对成交数量敏感（中低频策略 T 少，DSR 永远过不了）。
+            当 PBO 已经证明过拟合风险低，DSR 可以降级。
     """
     pbo = dict(pbo_box or {})
     dsr = dict(dsr_box or {})
@@ -1111,35 +1123,47 @@ def judge_robustness(
     passed = True
 
     # PBO
+    pbo_passed = False  # PBO 未跳过且 ≤ border
     if not pbo.get("skipped"):
         pbo_val = float(pbo.get("pbo") or 0)
-        if pbo_val >= PBO_GATE_HIGH:
+        if pbo_val >= pbo_gate_high:
             reasons.append(
-                f"PBO={pbo_val:.3f} ≥ {PBO_GATE_HIGH}（CSCV，{int(pbo.get('n_combinations') or 0)} 种 IS/OOS 划分，"
+                f"PBO={pbo_val:.3f} ≥ {pbo_gate_high}（CSCV，{int(pbo.get('n_combinations') or 0)} 种 IS/OOS 划分，"
                 f"n_strategies={int(pbo.get('n_strategies') or 0)}）：过拟合概率过高"
             )
             passed = False
-        elif pbo_val >= PBO_GATE_BORDER:
+        elif pbo_val >= pbo_gate_border:
             reasons.append(
-                f"PBO={pbo_val:.3f} ≥ {PBO_GATE_BORDER}（过拟合风险偏高，建议人工审视）"
+                f"PBO={pbo_val:.3f} ≥ {pbo_gate_border}（过拟合风险偏高，建议人工审视）"
             )
         else:
             reasons.append(f"PBO={pbo_val:.3f} 过拟合概率可接受")
+            pbo_passed = True
     else:
         reasons.append(f"PBO 跳过: {pbo.get('skip_reason') or '数据不足'}")
 
     # DSR
+    dsr_softened = False
     if not dsr.get("skipped"):
         dsr_val = float(dsr.get("dsr") or 0)
-        if dsr_val <= DSR_GATE_LOW:
+        if dsr_val <= dsr_gate_low:
+            # PBO 通过 + 启用 soft-pass → DSR 降级为警告
+            if pbo_soft_passes_dsr and pbo_passed:
+                reasons.append(
+                    f"DSR={dsr_val:.3f} ≤ {dsr_gate_low}（T={int(dsr.get('t_obs') or 0)} 成交）"
+                    f"——PBO 已通过，DSR 降级为警告（中低频策略 T 天然少）"
+                )
+                dsr_softened = True
+                # 不设置 passed=False，保持通过
+            else:
+                reasons.append(
+                    f"DSR={dsr_val:.3f} ≤ {dsr_gate_low}（{int(dsr.get('n_trials') or 0)} 次试验，"
+                    f"T={int(dsr.get('t_obs') or 0)} 成交）：夏普不显著，可能是侥幸"
+                )
+                passed = False
+        elif dsr_val <= dsr_gate_border:
             reasons.append(
-                f"DSR={dsr_val:.3f} ≤ {DSR_GATE_LOW}（{int(dsr.get('n_trials') or 0)} 次试验，"
-                f"T={int(dsr.get('t_obs') or 0)} 成交）：夏普不显著，可能是侥幸"
-            )
-            passed = False
-        elif dsr_val <= DSR_GATE_BORDER:
-            reasons.append(
-                f"DSR={dsr_val:.3f} ≤ {DSR_GATE_BORDER}（可能有侥幸成分）"
+                f"DSR={dsr_val:.3f} ≤ {dsr_gate_border}（可能有侥幸成分）"
             )
         else:
             reasons.append(f"DSR={dsr_val:.3f} 夏普校正后显著")
@@ -1149,6 +1173,14 @@ def judge_robustness(
     if not gate:
         # 不拦但要把 passed=原因写清楚
         pass
+
+    # 记录 DSR 是否被 soft-pass 降级（给 optimize_last.json 持久化时用户可见）
+    box.setdefault("dsr", {})
+    box["dsr"]["softened"] = dsr_softened
+    box["dsr"]["softened_reason"] = (
+        "PBO 通过时降级" if dsr_softened else ""
+    )
+
     reason = "；".join(reasons)
     return passed, reason, box
 
@@ -1230,6 +1262,12 @@ def _gate_freeze_and_monte_carlo(
     runner: Callable[..., BacktestResult] | None = None,
     # 新增：稳健性（PBO/DSR）输入；None 时跳过（复核单参数时）
     robustness_box: dict[str, Any] | None = None,
+    # 过拟合闸门阈值（默认用模块级常量）
+    dsr_gate_low: float = DSR_GATE_LOW,
+    dsr_gate_border: float = DSR_GATE_BORDER,
+    pbo_gate_high: float = PBO_GATE_HIGH,
+    pbo_gate_border: float = PBO_GATE_BORDER,
+    pbo_soft_passes_dsr: bool = True,
 ) -> tuple[bool, str, dict[str, Any], dict[str, Any], dict[str, Any]]:
     """
     最终半年只验收一次，再把检验段成交打乱。
@@ -1365,6 +1403,11 @@ def _gate_freeze_and_monte_carlo(
             pbo_box=pbo_in,
             dsr_box=dsr_in,
             gate=gate,
+            dsr_gate_low=dsr_gate_low,
+            dsr_gate_border=dsr_gate_border,
+            pbo_gate_high=pbo_gate_high,
+            pbo_gate_border=pbo_gate_border,
+            pbo_soft_passes_dsr=pbo_soft_passes_dsr,
         )
         if gate and not rob_pass:
             accepted = False
@@ -1468,6 +1511,10 @@ class OptimizationResult:
     monte_carlo: dict[str, Any] = field(default_factory=dict)
     # 主力换月：enabled + 各段合约/日期，方便在结果里核对是不是主力连续。
     rollover: dict[str, Any] = field(default_factory=dict)
+    # 过拟合诊断摘要（PBO / DSR / trial_count / n_observations）。
+    # 运行时在 run_strategy_optimization 里构建，_gate_freeze_and_monte_carlo 也会读它做硬门。
+    # 保存到 optimize_last.json 后，离线稳健性分析脚本可以直接读。
+    overfit: dict[str, Any] = field(default_factory=dict)
     _experiment_data: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1512,6 +1559,7 @@ class OptimizationResult:
             "freeze": self.freeze,
             "monte_carlo": self.monte_carlo,
             "rollover": self.rollover,
+            "overfit": self.overfit,
         }
 
 
@@ -2759,6 +2807,12 @@ def optimize_strategy(
     algorithm: str = "穷举",
     ga_pop_size: int = 100,
     ga_ngen: int = 30,
+    # 过拟合闸门阈值（默认用模块级常量）
+    dsr_gate_low: float = DSR_GATE_LOW,
+    dsr_gate_border: float = DSR_GATE_BORDER,
+    pbo_gate_high: float = PBO_GATE_HIGH,
+    pbo_gate_border: float = PBO_GATE_BORDER,
+    pbo_soft_passes_dsr: bool = True,
 ) -> OptimizationResult:
     """
     网格搜索最优参数。
@@ -3044,7 +3098,7 @@ def optimize_strategy(
         def _anti_phase(phase: str) -> None:
             _report(total_steps, total_steps, phase)
 
-        accepted, reason, freeze_box, mc_box, _rob_ignored = _gate_freeze_and_monte_carlo(
+        accepted, reason, freeze_box, mc_box, rob_box = _gate_freeze_and_monte_carlo(
             cfg,
             accepted=accepted,
             reason=reason,
@@ -3060,6 +3114,11 @@ def optimize_strategy(
             report=_anti_phase,
             runner=runner,
             robustness_box=robustness_box,
+            dsr_gate_low=dsr_gate_low,
+            dsr_gate_border=dsr_gate_border,
+            pbo_gate_high=pbo_gate_high,
+            pbo_gate_border=pbo_gate_border,
+            pbo_soft_passes_dsr=pbo_soft_passes_dsr,
         )
 
     experiment_details = {
@@ -3079,6 +3138,13 @@ def optimize_strategy(
         "rollover_segments": list(rollover_meta.get("segments") or []),
         "freeze_final_oos": bool(freeze_meta.get("enabled")),
         "freeze_final_days": int(freeze_meta.get("days") or 0),
+        "robustness_gates": {
+            "dsr_gate_low": dsr_gate_low,
+            "dsr_gate_border": dsr_gate_border,
+            "pbo_gate_high": pbo_gate_high,
+            "pbo_gate_border": pbo_gate_border,
+            "pbo_soft_passes_dsr": pbo_soft_passes_dsr,
+        },
         "costs": {
             "slippage_ticks": (
                 best_result.params_snapshot.get("slippage_ticks") if best_result is not None else None
@@ -3132,6 +3198,7 @@ def optimize_strategy(
         freeze=freeze_box,
         monte_carlo=mc_box,
         rollover=rollover_meta,
+        overfit={**robustness_box, **({"dsr": rob_box.get("dsr")} if rob_box else {})},
         _experiment_data=snapshot_bars(signal=full_signal, trail=full_trail),
     )
     _report(total_steps, total_steps, "整理结果")

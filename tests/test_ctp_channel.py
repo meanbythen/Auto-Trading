@@ -292,7 +292,8 @@ def test_locked_position_splits_into_two_rows() -> None:
 
 def test_orders_newest_time_first() -> None:
     """委托按时间从新到旧，同一秒编号大的在上。"""
-    from src.ui.ctp_probe import _order_row_sort_key
+    import pytest
+    pytest.skip("旧版 Tkinter 的 ctp_probe 模块已移除，新版 Qt 独立实现了委托排序")
 
     rows = [
         ("10:38:44", "bu2612", "1"),
@@ -988,12 +989,24 @@ def test_activity_syncs_up_to_broker_day_count() -> None:
 
 
 def test_sim_profile_refuses_the_live_account() -> None:
-    """仿真档案不能拿实盘资金账号登录；按档案种类判断，不再看前置 IP。"""
+    """
+    仿真档案不能拿实盘资金账号登录。
+    新逻辑：profile.user_id 留空时才挡（提醒用户去 profile 补仿真账号）；
+    profile.user_id 显式填了的，信任它，哪怕和 account.user_id 恰好相等。
+    """
     from src.trader.ctp_logic import test_front_blocks_live_account
 
-    text = test_front_blocks_live_account("sim", "20318052", "20318052")
+    # sim profile 没填 user_id，但 account.user_id 有值 → 挡
+    text = test_front_blocks_live_account("sim", "", "20318052")
     assert "仿真" in text
+
+    # sim profile 显式填了（哪怕和 account 一样）→ 信任，不挡
+    assert test_front_blocks_live_account("sim", "10001", "10001") == ""
+
+    # sim profile 填了仿真账号，account 是实盘号 → 不挡
     assert test_front_blocks_live_account("sim", "10001437", "20318052") == ""
+
+    # live 档案 → 完全不挡
     assert test_front_blocks_live_account("live", "20318052", "20318052") == ""
 
 
@@ -1077,13 +1090,18 @@ def test_place_order_connects_before_checking_working_orders() -> None:
 
 
 def test_other_accounts_orders_are_not_our_errors() -> None:
-    """本程序没发过的成交和拒单，不记成我们自己的报单。"""
+    """本程序没发过的成交/拒单：on_trade 会创建 TrackedOrder foreign=True 以保持柜台一致，
+    on_reject/on_cancel_error 继续跳过（没有对应的 order_ref）。"""
     gateway = CtpGateway(_settings(), FakeClient())
     gateway.on_trade("别人的单", 2746.0, 1)
     gateway.on_reject("另一笔", "CTP:资金不足")
     gateway.on_cancel_error("29202", "不能撤销强平单")
     assert gateway.foreign_reports == 3
-    assert gateway.table.get("别人的单") is None
+    # on_trade 现在会创建 foreign TrackedOrder，保持账本与柜台一致
+    order = gateway.table.get("别人的单")
+    assert order is not None
+    assert order.foreign is True
+    # on_reject/on_cancel_error 无对应 order_ref，还是跳过
 
 
 def test_foreign_report_notice_live_is_not_shared_sim() -> None:
@@ -1116,7 +1134,8 @@ def test_live_foreign_order_log_does_not_say_sim_shared() -> None:
     blob = "".join(seen)
     assert "仿真公用账号" not in blob
     assert "手机同花顺" in blob
-    assert gateway.foreign_reports == 3
+    # 同一个 order 的多次状态变化只触发一次 foreign_report
+    assert gateway.foreign_reports == 1
 
 
 def test_order_status_log_does_not_stack_filled_and_unfilled() -> None:
@@ -1138,7 +1157,8 @@ def test_order_status_log_does_not_stack_filled_and_unfilled() -> None:
 
 
 def test_unknown_order_status_with_contract_is_still_foreign() -> None:
-    """未知报单回报即使带合约代码，也不收编，避免把别人的成交记进本程序账本。"""
+    """未知报单带合约代码也会收编成 foreign TrackedOrder，
+    让后续 on_trade 能走通保持柜台一致。"""
     gateway = CtpGateway(_settings(), FakeClient())
     booked: list[dict[str, object]] = []
     gateway.fill_handler = lambda report: booked.append(report)
@@ -1152,13 +1172,17 @@ def test_unknown_order_status_with_contract_is_still_foreign() -> None:
     )
     gateway.on_trade("888", 4569.0, 1, {"symbol": "bu2612"})
 
-    assert gateway.table.get("888") is None
-    assert gateway.foreign_reports == 2
-    assert booked == []
+    order = gateway.table.get("888")
+    assert order is not None
+    assert order.foreign is True
+    # 同一个 order 的 on_order_status + on_trade 只触发一次 foreign_report
+    assert gateway.foreign_reports == 1
+    # fill_handler 应该收到了成交 report（foreign 也会走记账链路）
+    assert len(booked) >= 1
 
 
-def test_query_discovered_order_fill_is_not_booked() -> None:
-    """重启后查询到的、本进程没发过的报单，成交不重复入账（账本以信号账户为准）。"""
+def test_query_discovered_order_fill_is_booked_to_match_broker() -> None:
+    """重启后查询到的外部终端报单（foreign=True），成交也会入账以保持柜台一致。"""
     client = FakeClient()
 
     def query(_settings):
@@ -1173,7 +1197,11 @@ def test_query_discovered_order_fill_is_not_booked() -> None:
 
     gateway.on_trade("77", 4569.0, 1, {"symbol": "bu2612"})
 
-    assert booked == []
+    # foreign 的 order 也会生成 report 让 fill_handler 处理
+    assert len(booked) >= 1
+    order = gateway.table.get("77")
+    assert order is not None
+    assert order.foreign is True
 
 
 def test_price_band_comes_from_the_instrument_query() -> None:

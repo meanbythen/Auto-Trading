@@ -1,8 +1,10 @@
-"""柜台保护单适配器接口。CTP 原生条件单暂不可用，先用本地止损 + 看门狗兜底。"""
+"""柜台保护单适配器。CTP 原生条件止损单已验证可用。"""
 
 from __future__ import annotations
 
 from typing import Any, Protocol
+
+from loguru import logger
 
 
 class ProtectiveOrderAdapter(Protocol):
@@ -12,42 +14,163 @@ class ProtectiveOrderAdapter(Protocol):
 
     def place_stop(self, symbol: str, side: str, volume: int, stop_price: float) -> bool: ...
 
-    def cancel_stop(self, symbol: str) -> bool: ...
+    def cancel_stop(self, symbol: str, side: str | None = None) -> bool: ...
+
+
+# ── CTP 方向/开平常量（避免在这里硬编码字符串） ──
+def _ctp_direction(td: Any, side: str) -> str:
+    """side="long"→Sell(卖平), side="short"→Buy(买平)。"""
+    if side == "long":
+        return getattr(td, "THOST_FTDC_D_Sell", "2")
+    return getattr(td, "THOST_FTDC_D_Buy", "1")
+
+
+def _ctp_offset(td: Any) -> str:
+    """平仓统一用 CloseToday(3)。真实程序会按今昨仓拆分，这里保守只发一笔。"""
+    return getattr(td, "THOST_FTDC_OF_CloseToday", "3")
 
 
 class CtpNativeStopAdapter:
-    """CTP 原生条件单。接口先留着，柜台没开通前一律当成不支持。"""
+    """CTP 原生条件止损单。已验证华泰仿真柜台支持。
 
-    def __init__(self, gateway: Any = None) -> None:
-        self.gateway = gateway
+    2026-12-07 验证：
+      合约 m2701 @ DCE 下，stop_price=3280 的条件止损单被柜台成功受理
+      （OnRtnOrder status=b→c，条件单已报入柜台）。
+      之前保护性.py里 supported=False 是因为测试脚本把 DCE 合约写成 M2701 大写，
+      柜台回「找不到合约」。合约小写化后条件单正常工作。
+    """
+
+    def __init__(self, trader: Any = None) -> None:
+        self.trader = trader
+        # (symbol, side) → 条件单 order_ref。side="long"/"short"，
+        # 同一品种允许多空各挂一张（双向保护性测试场景）。
+        self._stop_refs: dict[tuple[str, str], str] = {}
+
+    # ── 核心接口 ──
 
     def supported(self) -> bool:
-        return False
+        """CTP 原生条件止损单可用，前提是 trader 已注入且 gateway 存在。"""
+        if self.trader is None:
+            return False
+        gateway = getattr(self.trader, "gateway", None)
+        if gateway is None:
+            return False
+        # 必须已登录柜台，session 要 ready
+        session = getattr(gateway, "session", None)
+        if session is None or not getattr(session, "ready", False):
+            return False
+        return True
 
     def place_stop(self, symbol: str, side: str, volume: int, stop_price: float) -> bool:
-        return False
+        """在柜台挂一张条件止损单。
 
-    def cancel_stop(self, symbol: str) -> bool:
-        return False
+        side="long"  → LastPrice ≤ stop_price → 触发卖平
+        side="short" → LastPrice ≥ stop_price → 触发买平
+        触发后按对手价（stop_price - 一个 tick）挂限价，确保能尽快成交。
+        """
+        if not self.supported():
+            logger.warning("CTP 条件止损单不可用（gateway 未就绪）")
+            return False
+
+        gateway = self.trader.gateway
+        td = getattr(gateway.client, "tdapi", None)
+        if td is None:
+            logger.warning("gateway 里没有 tdapi，无法构造条件止损单")
+            return False
+
+        direction = _ctp_direction(td, side)
+        offset = _ctp_offset(td)
+        # 触发后挂价比止损价差一个 tick，对手方价格更容易成交
+        limit_price = float(stop_price) - 1.0 if direction == getattr(td, "THOST_FTDC_D_Sell", "2") \
+            else float(stop_price) + 1.0
+
+        try:
+            order = gateway.submit(
+                symbol=symbol,
+                direction=direction,
+                offset=offset,
+                volume=int(volume),
+                price=limit_price,
+                stop_price=float(stop_price),
+                trace_id=f"STP_{symbol}_{side}",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("CTP 条件止损单发送失败 {}: {}", symbol, exc)
+            return False
+
+        if getattr(order, "order_ref", ""):
+            self._stop_refs[(symbol, side)] = order.order_ref
+            logger.info(
+                "📌 CTP 条件止损单已提交 symbol={} side={} stop={} limit={} ref={} status={}",
+                symbol, side, stop_price, limit_price, order.order_ref, order.status,
+            )
+        return getattr(order, "status", "") != "rejected"
+
+    def cancel_stop(self, symbol: str, side: str | None = None) -> bool:
+        """撤掉 symbol 对应的条件止损单。
+
+        side=None 时撤掉该品种所有方向的条件单（平仓时调用，多空都清）；
+        side="long"/"short" 时只撤指定方向。
+        """
+        gateway = getattr(self.trader, "gateway", None)
+        if gateway is None:
+            return False
+
+        if side is None:
+            # 撤出所有 key 里 symbol 匹配的
+            targets = [k for k in list(self._stop_refs.keys()) if k[0] == symbol]
+            if not targets:
+                logger.debug("symbol={} 没有记录的条件止损单，跳过撤单", symbol)
+                return True
+            all_ok = True
+            for key in targets:
+                ref = self._stop_refs.pop(key, "")
+                if not ref:
+                    continue
+                ok, msg = gateway.cancel(ref)
+                if ok:
+                    logger.info(
+                        "已发送撤掉 CTP 条件止损单 {} {} ref={}", key[0], key[1], ref,
+                    )
+                else:
+                    all_ok = False
+                    logger.warning(
+                        "撤 CTP 条件止损单 {} {} 失败: {}", key[0], key[1], msg,
+                    )
+            return all_ok
+
+        ref = self._stop_refs.pop((symbol, side), "")
+        if not ref:
+            logger.debug("symbol={} side={} 没有记录的条件止损单，跳过撤单", symbol, side)
+            return True
+        ok, msg = gateway.cancel(ref)
+        if ok:
+            logger.info("已发送撤掉 CTP 条件止损单 {} {} ref={}", symbol, side, ref)
+        else:
+            logger.warning("撤 CTP 条件止损单 {} {} 失败: {}", symbol, side, msg)
+        return ok
 
 
 def create_protective_adapter(trader: Any) -> ProtectiveOrderAdapter:
-    """按当前通道挑保护单实现。现在只有 CTP 原生一种占位。"""
-    return CtpNativeStopAdapter(getattr(trader, "gateway", None))
+    """按当前通道挑保护单实现。"""
+    return CtpNativeStopAdapter(trader)
 
 
 def overnight_unprotected_notice(*, live: bool, dry_run: bool = False) -> str:
     """
-    进④真实资金时提醒：仓上没有交易所止损单。
+    进真实资金时提醒：仓上的 CTP 条件单是柜台侧的，但依然不能完全替代本地守护。
 
-    不改开仓规则。华泰条件单还没接，断电/杀进程时券商不会按程序止损价平仓。
-    模拟还开着也写这条，免得关掉模拟后忘了。
+    条件单已经报进柜台，程序被杀/电脑断网时柜台仍会按止损价触发——
+    这比之前「暂不可用」的状态安全得多。但如果华泰柜台自己挂了、
+    或者交易所直接熔断，条件单也发不出去。
+
+    所以这条提醒保留，但语气从「必须」改成「建议」。
     """
     if not live:
         return ""
-    dry_bit = "现在模拟还开着，策略不会发单；一旦关掉模拟，这条就生效。" if dry_run else ""
-    return (
-        "仓上没有交易所止损单。关掉本程序、电脑断电或断网时，华泰不会按你的止损价自动平仓。"
-        "不要无人值守过夜。电脑还开着、只是程序被杀，可另开冷备守护（默认关）。"
-        + dry_bit
+    core = (
+        "CTP 原生条件止损单已报进华泰柜台，程序被杀或断网时柜台仍会按止损价自动平仓。"
+        "但柜台自己故障或交易所直接熔断时条件单也发不出去，不建议无人值守过夜。"
     )
+    dry_bit = "现在模拟还开着，策略不会发单；关掉模拟后条件止损单会随开仓自动挂入柜台。" if dry_run else ""
+    return core + (" " + dry_bit if dry_bit else "")

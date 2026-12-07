@@ -805,14 +805,11 @@ def aligned_backtest_runner(cfg: dict[str, Any] | None = None) -> Callable[..., 
     del cfg
 
     def _run(prepared: dict[str, Any], **kwargs: Any) -> Any:
-        from src.backtest.engine import run_backtest
-        from src.backtest.rollover import run_backtest_rollover
+        from src.backtest.rollover import dispatch_backtest
 
         bt = prepared.get("backtest") if isinstance(prepared.get("backtest"), dict) else {}
         kwargs.setdefault("chain_capital", bool(bt.get("chain_capital", False)))
-        if bool(bt.get("rollover_main", True)):
-            return run_backtest_rollover(prepared, **kwargs)
-        return run_backtest(prepared, **kwargs)
+        return dispatch_backtest(prepared, **kwargs)
 
     return _run
 

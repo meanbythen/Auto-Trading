@@ -1,4 +1,4 @@
-"""交易配置页：各策略共用的开仓、时段、仓位、开仓设置与止损设置。
+﻿"""交易配置页：各策略共用的开仓、时段、仓位、开仓设置与止损设置。
 
 策略腿自己的合约/策略/周期/参数、独立风控与止损器在「策略腿」页。
 """
@@ -243,11 +243,6 @@ class ConfigPage(QWidget):
             scope.addItem(label, code)
         form.add("交易时段", scope, "具体时段仍由「品种与合约.xlsx」的「交易时段」列决定")
 
-        self._combo_widgets["sizing_mode"] = sizing = QComboBox()
-        sizing.addItem("按风险比例", "risk_pct")
-        sizing.addItem("固定手数", "fixed")
-        form.add("仓位模式", sizing, "策略腿里的「独立风控」可以单独覆盖这一条腿")
-
         self._combo_widgets["capital"] = capital = QDoubleSpinBox()
         capital.setRange(0, 1e12)
         capital.setDecimals(2)
@@ -258,6 +253,11 @@ class ConfigPage(QWidget):
         form.add("账户权益(元)", capital, "当前账户余额；要改去「账户分析」或「风控管理」")
 
         form.add_full(self._build_universe_row())
+
+        self._combo_widgets["sizing_mode"] = sizing = QComboBox()
+        sizing.addItem("按风险比例", "risk_pct")
+        sizing.addItem("固定手数", "fixed")
+        form.add("仓位模式", sizing, "策略腿里的「独立风控」可以单独覆盖这一条腿")
 
         self._combo_widgets["trade_volume"] = volume = _int(1, 1, low=1, high=9999)
         form.add("固定手数(后备)", volume, "仓位模式=fixed 时用；或缺止损价时")
@@ -990,7 +990,7 @@ class ConfigPage(QWidget):
     # ---------- 配置存档 ----------
     def _refresh_presets(self, select_id: str | None = None) -> None:
         """刷新存档下拉；select_id 有值时停在那一份。"""
-        from src.ui.config_presets import load_presets
+        from src.qt_ui.models.config_presets import load_presets
 
         if self._preset_renaming:
             self._set_rename_mode(False)
@@ -1049,7 +1049,7 @@ class ConfigPage(QWidget):
             self._renaming_id = ""
 
     def _save_renamed_preset(self) -> None:
-        from src.ui.config_presets import rename_preset
+        from src.qt_ui.models.config_presets import rename_preset
 
         name = self.preset_combo.currentText().strip()
         if not name:
@@ -1074,7 +1074,7 @@ class ConfigPage(QWidget):
     @wrap_slot
     def apply_preset(self) -> None:
         """把选中的整页存档写回配置页和 config.yaml；常驻正在跑时不应用。"""
-        from src.ui.config_presets import apply_preset_to_config, get_preset, switch_summary
+        from src.qt_ui.models.config_presets import apply_preset_to_config, get_preset, switch_summary
 
         vid = self._preset_ids.get(self.preset_combo.currentText())
         if not vid:
@@ -1123,7 +1123,7 @@ class ConfigPage(QWidget):
     @wrap_slot
     def delete_preset(self) -> None:
         """删掉下拉里选中的那一份整页存档；不改当前正在用的配置。"""
-        from src.ui.config_presets import delete_preset as remove_preset
+        from src.qt_ui.models.config_presets import delete_preset as remove_preset
 
         vid = self._preset_ids.get(self.preset_combo.currentText())
         if not vid:
@@ -1305,7 +1305,7 @@ class ConfigPage(QWidget):
             self.status.setText(f"已保存到 config/config.yaml{suffix}")
             # 与旧版一致：手动保存时顺带留一份整页存档，之后可在上面下拉里一键换回。
             try:
-                from src.ui.config_presets import add_preset
+                from src.qt_ui.models.config_presets import add_preset
 
                 entry = add_preset(self.context.root_dir, cfg)
                 self.context.emit_log(f"配置存档已留下: {entry.get('name')}", CHANNEL_SYSTEM)

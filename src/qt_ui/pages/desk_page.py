@@ -1,4 +1,4 @@
-"""交易台：状态显示、操作账连接登录、行情订阅、5 行盘口与手工开平撤。
+﻿"""交易台：状态显示、操作账连接登录、行情订阅、5 行盘口与手工开平撤。
 
 持仓、委托、成交、资金与合约的明细仍在「账户分析」。
 若常驻已登录 CTP（仿真/真实），本页直接接管同一条连接，不再重复登录。
@@ -219,6 +219,11 @@ class DeskPage(QWidget):
         self.volume_spin.setRange(1, 1000)
         self.volume_spin.setValue(1)
         form.addWidget(self.volume_spin)
+        form.addWidget(QLabel("止损价"))
+        self.stop_price_edit = QLineEdit()
+        self.stop_price_edit.setMinimumWidth(90)
+        self.stop_price_edit.setPlaceholderText("留空=不挂条件止损单")
+        form.addWidget(self.stop_price_edit)
         form.addWidget(QLabel("价格方式"))
         self.price_mode = QComboBox()
         self.price_mode.addItems(["手动", "对手价", "最新价"])
@@ -620,7 +625,7 @@ class DeskPage(QWidget):
 
     def _ensure_counter(self) -> None:
         """自测登录前确认柜台在跑；没有就启动独立进程。"""
-        from src.ui.sim_counter import counter_for
+        from src.qt_ui.widgets.sim_counter import counter_for
 
         counter_for(self.context).start()
 
@@ -1171,6 +1176,12 @@ class DeskPage(QWidget):
         mode = self.price_mode.currentText()
         price_text = self.price_edit.text()
         volume = int(self.volume_spin.value())
+        # 止损价：留空或 ≤0 不挂条件止损单；只对开仓生效
+        stop_price_text = self.stop_price_edit.text().strip()
+        try:
+            stop_price = float(stop_price_text) if stop_price_text else 0.0
+        except ValueError:
+            stop_price = 0.0
         labels = {"buy_open": "买开", "sell_open": "卖开", "close": "平仓"}
 
         def work() -> None:
@@ -1189,12 +1200,15 @@ class DeskPage(QWidget):
                 except (TypeError, ValueError, KeyError):
                     self._say("价格和手数要填数字。点买一或卖一可以把价格填进来。")
                     return
+                # 止损价只对开仓（买开/卖开）传递，平仓忽略
+                open_side = side in {"buy_open", "sell_open"}
                 request = ctp_order(
                     symbol,
                     side,  # type: ignore[arg-type]
                     lots,
                     price,
                     position_side=position_side,
+                    stop_price=float(stop_price) if (open_side and stop_price > 0) else None,
                     remark="交易台手工",
                 )
                 result = trader.place_order(request, max_volume=self._current_order_limit(trader))

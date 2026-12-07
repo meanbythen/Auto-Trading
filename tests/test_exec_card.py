@@ -1,6 +1,6 @@
-"""状态栏执行通道卡片：CTP 要写出连没连上。"""
+﻿"""状态栏执行通道卡片：CTP 要写出连没连上。"""
 
-from src.ui.app_common import format_exec_card
+from src.qt_ui.widgets.app_common import format_exec_card
 
 
 def test_gui_channel_keeps_old_line() -> None:

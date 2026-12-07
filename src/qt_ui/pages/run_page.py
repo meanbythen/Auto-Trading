@@ -1,4 +1,4 @@
-"""运行页：启停常驻、暂停发单与运行状态卡。
+﻿"""运行页：启停常驻、暂停发单与运行状态卡。
 
 单次扫描（旧版「试跑一轮」）已移到左侧「测试工具 → 试跑一轮信号」。
 """
@@ -28,7 +28,7 @@ from src.qt_ui.theme import tokens
 from src.qt_ui.widgets.card import Card
 from src.qt_ui.widgets.dialogs import confirm, error, warn, wrap_slot
 from src.strategy.factory import ENGINE_LABELS, engine_label
-from src.ui.app_common import format_exec_card
+from src.qt_ui.widgets.app_common import format_exec_card
 
 LOG_MAX_BLOCKS = 4000
 LOG_HINT_HEIGHT = 180
@@ -180,6 +180,17 @@ class RunPage(QWidget):
         self.pause_btn.setEnabled(False)
         self.pause_btn.clicked.connect(self._on_pause_orders)
         row.addWidget(self.pause_btn)
+
+        # 人工核对持仓 / 解除熔断：需要人工恢复的熔断出现时自动显示。
+        self.review_btn = QPushButton("核对持仓")
+        self.review_btn.setObjectName("Ghost")
+        self.review_btn.setToolTip(
+            "运行中出现发单未知/遗留委托/风控同步失败等熔断时可用；"
+            "请先到交易终端核对柜台持仓与程序台账一致再点"
+        )
+        self.review_btn.setVisible(False)
+        self.review_btn.clicked.connect(self._on_review_positions_clicked)
+        row.addWidget(self.review_btn)
         row.addStretch(1)
         card.body().addLayout(row)
 
@@ -720,10 +731,16 @@ class RunPage(QWidget):
             return f"{value / 1e4:.1f} 万"
         return f"{value:,.2f} 元"
 
+    # 需要人工核对持仓后才能解除的熔断种类，和后端 order_state._MANUAL_RECOVER_HALT_KINDS 同步。
+    _MANUAL_RECOVER_HALT_KINDS = frozenset(
+        {"pending_intent", "order_dispatch_unknown", "risk_sync_failed", "risk_state_migration_conflict"}
+    )
+
     def _refresh_notices(self, status: dict[str, Any], running: bool) -> None:
         """把运行中的异常收在一张卡里；没有内容就整卡隐藏。"""
         if not running:
             self.notice_card.hide()
+            self.review_btn.setVisible(False)
             return
         from html import escape
 
@@ -739,9 +756,16 @@ class RunPage(QWidget):
                 "上次退出时仍有持仓/挂单：本轮先对账评估止损，恢复前不报单",
                 tokens.DANGER,
             )
-        if status.get("halted"):
-            reason = str(status.get("halt_reason") or "").strip() or "达到风控上限"
-            add(f"已熔断：{reason}", tokens.DANGER)
+
+        halted = bool(status.get("halted"))
+        halt_kind = str(status.get("halt_kind") or "").strip()
+        halt_reason = str(status.get("halt_reason") or "").strip() or "达到风控上限"
+        if halted:
+            add(f"已熔断：{halt_reason}", tokens.DANGER)
+            # 只有人工核对才能解除的熔断种类才显示按钮；daily_loss 等自动解除的不显示。
+            self.review_btn.setVisible(halt_kind in self._MANUAL_RECOVER_HALT_KINDS)
+        else:
+            self.review_btn.setVisible(False)
 
         health = status.get("health") if isinstance(status.get("health"), dict) else {}
         if health.get("entry_blocked"):
@@ -1084,6 +1108,27 @@ class RunPage(QWidget):
             "已暂停开新仓，止损和清仓仍会发。" if paused else "已恢复报单。"
         )
         self.refresh()
+
+    @wrap_slot
+    def _on_review_positions_clicked(self) -> None:
+        """人工核对持仓后解除遗留委托/发单未知/风控同步失败等熔断。"""
+        if not self.context.running:
+            warn(self, "机器人未启动", "没有需要解除的熔断。")
+            return
+        ok = confirm(
+            self,
+            "确认解除熔断",
+            "请先到交易终端核对持仓和委托，确认柜台与程序台账一致后再继续。\n\n"
+            "是否确认解除熔断？",
+        )
+        if not ok:
+            return
+        success, detail = self.context.worker.confirm_positions_reviewed()
+        if success:
+            self._append_log(f"人工核对后解除熔断：{detail}")
+            self.refresh()
+        else:
+            warn(self, "无法解除熔断", detail or "未知原因")
 
     @staticmethod
     def _has_legs(cfg: dict[str, Any]) -> bool:

@@ -159,7 +159,7 @@ class RiskOrchestratorMixin:
             self._watchdog = None
 
     def _protective_status(self) -> str:
-        """当前有没有柜台原生保护单。CTP 条件单还没接，固定是 none。"""
+        """当前有没有柜台原生保护单。CTP 条件单已支持华泰柜台。"""
         try:
             from src.trader.protective import create_protective_adapter
 

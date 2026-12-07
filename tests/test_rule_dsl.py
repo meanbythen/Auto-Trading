@@ -1,4 +1,4 @@
-"""rule_dsl：编译校验、条件树求值、RuleStrategy 接入与等价性。"""
+﻿"""rule_dsl：编译校验、条件树求值、RuleStrategy 接入与等价性。"""
 
 from __future__ import annotations
 
@@ -688,7 +688,7 @@ def test_save_rule_text_writes_only_valid(tmp_path) -> None:
 
 def test_register_rule_engines_adds_codes(tmp_path) -> None:
     """保存后的规则立刻出现在策略下拉框名单里，重复注册不会加两遍。"""
-    from src.ui.app_common import ENGINE_CHOICES, ENGINE_LABELS, register_rule_engines
+    from src.qt_ui.widgets.app_common import ENGINE_CHOICES, ENGINE_LABELS, register_rule_engines
 
     (tmp_path / "demo_rule.yaml").write_text(
         'schema: 1\nname: "演示规则"\n'
@@ -887,7 +887,7 @@ def test_validate_expr_formula_uses_defined_names() -> None:
 
 def test_register_rule_engines_prunes_deleted(tmp_path) -> None:
     """删除 yaml 后再注册，对应引擎会从下拉列表里消失。"""
-    from src.ui.app_common import ENGINE_CHOICES, ENGINE_LABELS, register_rule_engines
+    from src.qt_ui.widgets.app_common import ENGINE_CHOICES, ENGINE_LABELS, register_rule_engines
 
     (tmp_path / "demo_rule.yaml").write_text(
         'schema: 1\nname: "演示规则"\n'

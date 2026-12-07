@@ -137,13 +137,17 @@ class CtpMdClient:
 
     单合约就是列表里只有一个元素；多合约用 subscribe_many()。
     两种走同一条订阅与分发路径，不再维护两套逻辑。
+
+    新增 tick_callback：柜台每来一笔 tick（OnRtnDepthMarketData）
+    都会调这个回调，适合上游（如 Runner）做实时止损/事件发布。
+    回调接收 (symbol, row)，row 是 apply_tick merge 后的标准格式。
     """
 
     def _md_name(self) -> str:
         """给窗口和日志用的名称：真实行情 / 仿真行情。"""
         return f"{quote_channel_word(self.settings)}行情"
 
-    def __init__(self, settings: Any) -> None:
+    def __init__(self, settings: Any, tick_callback: Any = None) -> None:
         from src.trader.ctp_fronts import collect_fronts
 
         self.settings = settings
@@ -165,6 +169,7 @@ class CtpMdClient:
         self._login_event = threading.Event()
         self._error = ""
         self._request_id = 0
+        self.tick_callback = tick_callback  # 每笔 tick 进来后回调
 
     def start(self) -> tuple[bool, str]:
         """连接行情前置并登录。已经登录过就直接返回。"""
@@ -344,7 +349,14 @@ class CtpMdClient:
         self._login_event.set()
 
     def on_tick(self, row: dict[str, Any]) -> None:
-        self.apply_tick(row)
+        applied = self.apply_tick(row)
+        if applied and self.tick_callback is not None:
+            # 调用方：(symbol, merged_row) —— merge_quote 后的标准格式
+            try:
+                symbol = str(row.get("symbol") or "").strip()
+                self.tick_callback(symbol, self.latest_by_symbol.get(symbol.upper()) or row)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("tick_callback 异常（忽略，不影响行情接收）: {}", exc)
 
     def close(self) -> None:
         """释放行情接口。窗口关掉时调用。"""

@@ -480,9 +480,15 @@ class EmaSwingStrategy(StrategyBase):
         pos = self.positions.setdefault(symbol, PositionState(symbol=symbol))
         pending = self._pending.pop(symbol, None) or {}
         if action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
-            pos.side = "long" if action == StrategyAction.BUY_OPEN else "short"
-            pos.volume = volume
-            pos.entry_price = price
+            new_side = "long" if action == StrategyAction.BUY_OPEN else "short"
+            if pos.side == new_side and pos.volume > 0:
+                old_cost = pos.entry_price * pos.volume
+                pos.volume += volume
+                pos.entry_price = (old_cost + price * volume) / pos.volume
+            else:
+                pos.side = new_side
+                pos.volume = volume
+                pos.entry_price = price
             stop = float(initial_stop if initial_stop is not None else pending.get("stop") or price)
             pos.initial_stop = stop
             pos.trail_stop = stop

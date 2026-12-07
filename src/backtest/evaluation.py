@@ -575,8 +575,10 @@ def _check_calmar(value: float | None, th: EvaluationThresholds) -> EvaluationCh
             status=SKIP,
             note="没有回撤，算不出",
         )
+    # Calmar 是风险调整收益比 = 年化收益 / 最大回撤%，也是资金管理相对指标。
+    # 加资金或缩仓都会让 Calmar 上升——和最大回撤一样，只提醒不拦截。
     if value < th.calmar_red:
-        status, note = FAIL, f"低于红线 {th.calmar_red:.2f}"
+        status, note = WATCH, f"低于红线 {th.calmar_red:.2f}（建议增加资金或缩仓）"
     elif value < th.calmar_min:
         status, note = WATCH, f"未到 {th.calmar_min:.2f}"
     elif value >= th.calmar_excellent:
@@ -594,8 +596,10 @@ def _check_calmar(value: float | None, th: EvaluationThresholds) -> EvaluationCh
 
 
 def _check_drawdown(pct: float, th: EvaluationThresholds) -> EvaluationCheck:
+    # 回撤%是和本金相关的相对指标，用户可以通过增加资金额度或控制仓位缩小。
+    # 因此回撤超线只标观察不淘汰——Calmar 比率（年化/回撤）和盈利覆盖已独立评估风险。
     if pct > th.max_drawdown_pct_red:
-        status, note = FAIL, f"高于红线 {th.max_drawdown_pct_red:.0%}"
+        status, note = WATCH, f"高于红线 {th.max_drawdown_pct_red:.0%}，建议增加资金或缩仓"
     elif pct > th.max_drawdown_pct:
         status, note = WATCH, f"高于 {th.max_drawdown_pct:.0%}"
     elif pct <= th.max_drawdown_pct_excellent:

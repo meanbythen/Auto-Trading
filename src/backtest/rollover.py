@@ -323,6 +323,8 @@ def _fallback(
     chain_capital: bool = False,
     source: str = "backtest",
     run_id: str | None = None,
+    bars_signal: pd.DataFrame | None = None,
+    bars_trail: pd.DataFrame | None = None,
 ) -> BacktestResult:
     """表里没有可用时段时，仍按原来的单合约方式回测，只补一句说明。"""
     result = run_backtest(
@@ -339,10 +341,76 @@ def _fallback(
         chain_capital=bool(chain_capital),
         source=source,
         run_id=run_id,
+        bars_signal=bars_signal,
+        bars_trail=bars_trail,
     )
     snap = dict(result.params_snapshot or {})
-    snap["rollover"] = False
+    roll_info = {
+        "enabled": False,
+        "mode": "fallback",
+        "segments": [],
+        "note": note,
+    }
+    snap["rollover"] = roll_info
+    # 旧字段保留向后兼容
     snap["rollover_note"] = note
+    result.params_snapshot = snap
+    return result
+
+
+def dispatch_backtest(
+    cfg: dict[str, Any],
+    *,
+    symbol: str | None = None,
+    **kwargs: Any,
+) -> BacktestResult:
+    """自动判断换月后分发到 run_backtest 或 run_backtest_rollover。
+
+    判断逻辑：
+      cfg['backtest']['rollover_main'] == True  → 强制换月
+      cfg['backtest']['rollover_main'] == False → 强制不换月
+      cfg['backtest']['rollover_main'] is None  → 自动判断 symbol：
+        含「连续」或以「字母+0」结尾（lh0/fu0/au0）→ 换月；否则固定跑
+
+    所有上层调用者（portfolio runner / picker runner / GUI 单腿回测 /
+    ML因子 Walk-forward）都应统一走这个入口，避免各处重复内联判断逻辑。
+    """
+    st = (cfg.get("strategy") or {}) if isinstance(cfg, dict) else {}
+    symbol = symbol or (st.get("symbols") or [""])[0]
+    bt = (cfg.get("backtest") or {}) if isinstance(cfg, dict) else {}
+    cfg_rollover = bt.get("rollover_main", None)
+    s = str(symbol or "").strip()
+    # 判断是否是主力代号：含「连续」或以「字母+0」结尾
+    is_main_symbol = ("连续" in s) or (
+        len(s) >= 3 and s[-1] == "0" and s[-2].isalpha()
+    )
+    if cfg_rollover is None:
+        use_roll = is_main_symbol
+    else:
+        use_roll = bool(cfg_rollover)
+
+    # ENH-1/ENH-2: 主力代号 symbol 在非 rollover 路径下，天勤可能找不到合约
+    if not use_roll and is_main_symbol:
+        tip = (
+            f"symbol '{s}' 是主力代号（字母+0/连续），但当前走"
+            f"{'强制不换月' if cfg_rollover is False else '自动判断为不换月'}路径。"
+            f"天勤可能找不到该合约，DatafeedRouter 会自动回退 akshare。"
+            f"建议：具体到期合约（lh2703/fu2703）固定跑；主力代号（lh0/fu0）开启换月。"
+        )
+        logger.warning(tip)
+
+    if use_roll:
+        return run_backtest_rollover(cfg, symbol=symbol, **kwargs)
+    result = run_backtest(cfg, symbol=symbol, **kwargs)
+    # 非 rollover 路径也补一个统一 dict，避免调用方判空
+    snap = dict(result.params_snapshot or {})
+    if "rollover" not in snap:
+        snap["rollover"] = {
+            "enabled": False,
+            "mode": "force_off" if cfg_rollover is False else "auto",
+            "segments": [],
+            "note": "未启用主力换月，固定单合约回测",
+        }
     result.params_snapshot = snap
     return result
 
@@ -363,6 +431,8 @@ def run_backtest_rollover(
     chain_capital: bool = False,
     source: str = "backtest",
     run_id: str | None = None,
+    bars_signal: pd.DataFrame | None = None,
+    bars_trail: pd.DataFrame | None = None,
 ) -> BacktestResult:
     """
     按主力合约时段分段回测，换月时自动切换合约。
@@ -375,6 +445,10 @@ def run_backtest_rollover(
     chain_capital=True（真实账户口径开）：上一段剩余权益接到下一段，段内手数也跟着
     剩余权益走；前面亏多了后面可能开不了仓。
     换月只换合约：旧仓段末平掉，新主力空仓等策略信号，不把上一手的多空搬过去。
+
+    bars_signal / bars_trail：可选，预先提供完整时段的 K 线（可含自定义因子列）。
+    提供时，内部各段按 start_date/end_date 从这份预存 K 线里切分，不再从 period.symbol
+    拉新 K 线。用于 expr_rule 引擎（因子列需预先注入）和 ML 因子组合场景。
     """
     st = (cfg.get("strategy") or {}) if isinstance(cfg, dict) else {}
     trade = (cfg.get("trade") or {}) if isinstance(cfg, dict) else {}
@@ -394,6 +468,8 @@ def run_backtest_rollover(
         chain_capital=bool(chain_capital),
         source=source,
         run_id=run_id,
+        bars_signal=bars_signal,
+        bars_trail=bars_trail,
     )
 
     table = resolve_main_table(cfg, table_path)
@@ -474,6 +550,10 @@ def run_backtest_rollover(
     for period, seg_start, seg_end in segments:
         try:
             # 新主力从空仓开始。不把上一手方向搬过去：远近月价差会让止损立刻被扫。
+            # bars_signal 预存 K 线时，run_backtest 内部会按 seg_start/seg_end 自动
+            # 过滤出该时段的切片（含 warmup 预热），expr_rule 引擎的因子列能正确读到。
+            seg_signal = bars_signal
+            seg_trail = bars_trail
             result = run_backtest(
                 cfg,
                 symbol=period.symbol,
@@ -488,6 +568,8 @@ def run_backtest_rollover(
                 chain_capital=bool(chain_capital),
                 source=source,
                 kelly_seed=kelly_seed,
+                bars_signal=seg_signal,
+                bars_trail=seg_trail,
             )
         except Exception as e:  # noqa: BLE001
             reason = str(e).strip() or type(e).__name__
@@ -566,10 +648,26 @@ def run_backtest_rollover(
     if manual_count:
         manual_note = f"其中 {manual_count} 段来自「手动修正」页。"
     run.note = skipped_note
+    # 判断是自动还是强制：从 cfg['backtest']['rollover_main'] 读
+    _bt = (cfg.get("backtest") or {}) if isinstance(cfg, dict) else {}
+    _cr = _bt.get("rollover_main")
+    _mode = "force_on" if _cr is True else "auto"
+    roll_info = {
+        "enabled": True,
+        "mode": _mode,
+        "segments": list(run.segments),
+        "skipped": run.skipped,
+        "manual_count": manual_count,
+        "chain_capital": bool(chain_capital),
+        "table": str(table),
+        "note": (tail_note + manual_note + skipped_note).strip(),
+        "main_contract": f"{product}主力连续",
+    }
     snap.update(
         {
             "symbol": f"{product}主力连续",
-            "rollover": True,
+            "rollover": roll_info,
+            # 旧字段保留向后兼容
             "rollover_chain": bool(chain_capital),
             "chain_capital": bool(chain_capital),
             "rollover_table": str(table),

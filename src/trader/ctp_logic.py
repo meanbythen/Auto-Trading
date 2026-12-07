@@ -275,13 +275,26 @@ def explain_ctp_reject(message: str, *, account_kind: str = "", user_id: str = "
 
 
 def test_front_blocks_live_account(kind: Any, user_id: str, live_user_id: str) -> str:
-    """仿真档案不能用实盘资金账号登录。按档案种类判断，不再看前置 IP。"""
+    """
+    仿真档案不能用实盘资金账号登录。
+
+    旧逻辑：profile.user_id == account.user_id 就挡。
+    问题：用户可能把 account.user_id 也改成仿真账号，两边恰好相等 → 假阳性。
+
+    新逻辑：只在 sim profile.user_id **留空没填**（说明用户忘了）但 account.user_id
+    里有值时才挡，提示去 profile 里补仿真账号。profile.user_id 非空说明用户显式
+    填了，信任它。
+    """
     if normalize_ctp_kind(kind) != CTP_KIND_SIM:
         return ""
-    account = str(user_id or "").strip()
-    live = str(live_user_id or "").strip()
-    if account and live and account == live:
-        return "当前是仿真档案，不能用实盘资金账号登录。请把券商档案的 user_id 改成仿真账号"
+    profile_uid = str(user_id or "").strip()
+    account_uid = str(live_user_id or "").strip()
+    if not profile_uid and account_uid:
+        # sim profile 里 user_id 没填，主账号里填了值 → 让用户去 profile 补
+        return (
+            "当前是仿真档案，但券商档案的 user_id 为空。请在仿真 profile 里填自己的仿真账号，"
+            "不要让它和主账号的实盘资金账号混用。"
+        )
     return ""
 
 

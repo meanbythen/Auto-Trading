@@ -538,6 +538,16 @@ class FillReconcileMixin:
         if price <= 0:
             logger.error("CTP 成交回报缺少价格，不记账")
             return False
+        is_foreign = bool(report.get("foreign"))
+        if is_foreign and action == StrategyAction.CLOSE:
+            symbol = str(report.get("symbol") or "")
+            pos = self._position_for(symbol)
+            if pos is None or str(getattr(pos, "side", "flat") or "flat") == "flat":
+                logger.info(
+                    "外部终端平仓成交，程序已无对应持仓，跳过入账 | {} vol={} price={}",
+                    symbol, volume, price,
+                )
+                return True
         raw_meta = report.get("meta")
         meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
         meta["bar_id"] = str(report.get("bar_id") or meta.get("bar_id") or "")
@@ -618,7 +628,7 @@ class FillReconcileMixin:
             filled_row = int(row.get("filled") or 0)
             delta = filled_row - int(row.get("accounted_volume") or 0)
             price = float(row.get("avg_price") or 0) or fill_price
-            if bool(row.get("foreign")) or delta <= 0:
+            if delta <= 0:
                 continue
             if price <= 0 or not ref:
                 logger.error(

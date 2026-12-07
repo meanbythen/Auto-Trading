@@ -247,7 +247,15 @@ DEFAULT_SYMBOL_MAP = {
 class KlineProvider(BaseDatafeed):
     """统一的 K 线提供者（BaseDatafeed 的完整实现）。"""
 
-    def __init__(self, cfg: dict[str, Any]) -> None:
+    def __init__(self, cfg: dict[str, Any] | None = None) -> None:
+        if cfg is None:
+            # 无参调用：自动从项目根加载 config.yaml。手册示例代码用 KlineProvider() 即可。
+            try:
+                from src.utils.config_loader import load_config
+
+                cfg = load_config()
+            except Exception:  # noqa: BLE001
+                cfg = {"_project_root": str(Path.cwd())}
         root = Path(cfg.get("_project_root", "."))
         self.root_dir = root
         data_cfg = cfg.get("data", {})

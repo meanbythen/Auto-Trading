@@ -1,10 +1,10 @@
-"""关窗停后台：要等主循环真正退出并把状态落盘，不能直接强杀 daemon 线程。"""
+﻿"""关窗停后台：要等主循环真正退出并把状态落盘，不能直接强杀 daemon 线程。"""
 
 import threading
 import time
 
 from src.scheduler.runner import TradingBot
-from src.ui.bot_worker import BotWorker
+from src.qt_ui.widgets.bot_worker import BotWorker
 from src.utils.state_store import default_state_path, load_state
 
 

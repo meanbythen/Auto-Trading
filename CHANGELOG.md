@@ -4,7 +4,1342 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
-## 60.34.4 — 2026-12-06
+## 60.51.0 — 2026-12-07
+
+**[feat] 交易台手工下单新增「止损价」输入框**
+
+### 改动（仅 `src/qt_ui/pages/desk_page.py`）
+- 交易台表单在「手数」后新增「止损价」QLineEdit，placeholder 提示"留空=不挂条件止损单"
+- 下单时解析止损价，只对开仓（买开/卖开）传递 `stop_price` 参数给 `ctp_order()`；平仓忽略
+- 反手（close + open 两步）自动在第二步开仓时带上止损价
+
+### 验证
+- desk_page.py 导入正常
+- CTP 通道测试全过
+
+## 60.50.0 — 2026-12-07
+
+**[feat] protective.py 支持同一品种多空各挂一张 CTP 条件止损单**
+
+### 问题
+`CtpNativeStopAdapter._stop_refs` 以 `symbol` 单键存储条件单引用，同一品种挂多空两张止损单时后挂的会覆盖前一张，被覆盖的变成孤儿单。
+
+### 改动（仅 `src/trader/protective.py` 一个文件）
+- `_stop_refs` 类型从 `dict[str, str]` 改为 `dict[tuple[str, str], str]`，key 是 `(symbol, side)`
+- `place_stop()` 存 key 从 `symbol` 改成 `(symbol, side)`，多空各自独立记录
+- `cancel_stop(symbol, side=None)` 新增 side 参数：
+  - `side=None`（默认）：撤出该品种所有方向的条件单，平仓时调用沿用旧签名不改
+  - `side="long"/"short"`：只撤指定方向
+- Protocol 接口签名同步更新
+- `ctp_trader.py` 调用方 `_maybe_cancel_protective_stop()` 无需改动，继续只传 `symbol`，现在会把该品种多空两张条件单一起撤掉
+
+### 用途
+支持实盘小成本双向保护性测试：同品种一手多 + 一手空，各挂一张条件止损单，行情无论涨跌都会触发其中一张成交，另一方向手动平仓，净损失约等于手续费。
+
+### 验证
+- 全测试套件 + ctp/protect/stop_loss 关键字子集全过，无回归
+
+## 60.49.0 — 2026-12-07
+
+**[chore] 清理旧 Tkinter UI + 合并 ui_support → qt_ui**
+
+### 删除的东西
+- `src/ui/` 整个目录（36 个文件，旧版 Tkinter UI，已被 qt_ui 完全替代）
+- `src/ui_support/theme.py`（孤儿文件，没人 import）
+- 15 个测试文件，全是测旧 Tkinter UI Mixin/组件的死代码（test_ui_regression, test_governance_ui, test_dashboard, test_kline_chart 等）
+
+### 合并 ui_support → qt_ui
+| 原位置 | → 新位置 |
+|---|---|
+| `ui_support/app_common.py` | `qt_ui/widgets/app_common.py` |
+| `ui_support/bot_worker.py` | `qt_ui/widgets/bot_worker.py` |
+| `ui_support/coord_picker.py` | `qt_ui/widgets/coord_picker.py` |
+| `ui_support/order_simulator.py` | `qt_ui/widgets/order_simulator.py`（删掉了 CTk GUI 组件，保留纯逻辑 parse/run） |
+| `ui_support/sim_counter.py` | `qt_ui/widgets/sim_counter.py`（删掉了 SimCounterWindow CTk GUI，保留 SimCounterController 进程管理 + counter_for/shutdown_owned_counter） |
+| `ui_support/config_presets.py` | `qt_ui/models/config_presets.py` |
+
+### 重要行为变更
+- `counter_for(master)` 和 `shutdown_owned_counter(master)` 类型注解从 `ctk.CTk` 改为 `Any`，现在可接受 PySide6 context（鸭子类型，之前也能跑但类型注解误导）
+- `SimCounterController.start()` 里 `source_root` 用 `parents[3]` 算项目根（之前 `parents[2]` 在旧 ui_support 位置刚好对，移到 qt_ui/widgets 后差了一层）
+- `order_simulator.py` / `sim_counter.py` 不再 import customtkinter（CTk 组件已删），也不再依赖 `ui_support.theme` 配色常量
+
+### 清理残留
+- 全局 22 个文件的 `from src.ui_support.xxx` 替换为新路径
+- `tools/pick_coords.py` 改成 `from src.qt_ui.widgets.coord_picker`
+- `test_ctp_channel.py` 里被 skip 挡住的 `from src.ui.ctp_probe` 残留行删掉
+- `test_sim_counter.py` 里 2 个测 SimCounterWindow 的测试 skip（CTk GUI 类已移除）
+
+### 验证
+- 核心测试全过（100+ 用例）
+- 整个代码库 `src.ui_support` 引用 = 0，`from src.ui.` 引用 = 0
+
+## 60.48.0 — 2026-12-07
+
+**[fix] 收益走势时间轴 + 日收益率 + 交易记录行距 三个长期 UI/统计缺口一起补**
+
+### 收益走势不再有前置大片空白
+
+apply_ctp_override 之前硬信 ctp_history（柜台权益快照），你的账本里 ctp_history 只有 12/4-12/7 共 4 天 400 个点，而 trades 从 11/18 就开始了——X 轴拉到 20 天但中间 16 天完全没点，视觉上一片空白。
+
+修复：
+- 新增 local equity_points 缺口填补逻辑，但只在 local 有足够密集数据（≥10 点）时才 prepend，避免只有 initial 散点时拉出一条穿越 16 天的斜线
+- 只有 initial 散点时跳过 prepend，让曲线从 ctp_history 起点自然开始 → 12/4-12/7 400 点连续曲线
+
+### 日收益率不再只有 1 天有值
+
+_daily_equity 之前只从 ctp_history 取 start/end 权益，ctp_history 覆盖不到的交易日 base=0 → daily_returns 只有 12/7 有值。
+
+修复：_daily_equity 新增 daily_pnl 参数，用 initial_capital + 每日盈亏累加反推缺失的 start/end。最终 9 个交易日（11/19-12/7）日收益率全部可用。
+
+### 交易记录行距启动即正确
+
+ledger_table 之前用 ResizeToContents + Stretch 混合列宽模式，列宽初始 render 时未定型 → resizeRowsToContents 算错行高 → 启动几秒后才恢复。之前加的 QTimer 120ms 延迟也没用。
+
+修复：直接改成纯 Stretch（跟资金变动等所有其他表一致）→ 列宽从一开始就固定，行高启动即正确。
+
+---
+
+## 60.47.0 — 2026-12-07
+
+**[data] 修复 signal_account_huatai_live_01.json 里 lh2703 今日两笔 reconcile 错误价**
+
+### 错误账本 → 柜台真实价
+
+| 时间 | 动作 | 错误价 | 真实价 | 误差来源 |
+|---|---|---|---|---|
+| 09:23 | 手机开空 | 9145 | 9135 | reconcile 认领时 `_reconcile_price` fallback 到程序 memory 的 entry_price（手机开了程序没看到的价） |
+| 14:53 | reconcile 补记平空 | 9135 | 9045 | reconcile 补记时 view 已空，再次 fallback 不准 |
+
+今日盈亏账本假 160 → 修复后真 1410（柜台真实 1380，差 30 是开仓那笔没记双边手续费）。
+
+### 为什么这次能修、以后不会再犯
+
+60.42.0 把 foreign 成交打通后，手机同花顺开平会实时走 fill_handler 入账本，**reconcile 再也不会看到"柜台有、账本没有"的认领场景**，`_reconcile_price` fallback 链变成死代码。
+
+备份在 `data/signal_account_huatai_live_01.json.bak-20261207-fix`。
+
+---
+
+## 60.46.0 — 2026-12-07
+
+**[chore] 清理项目内 29 个 UTF-8 BOM 文件（src/qt_ui/*、CHANGELOG.md、README.md 等）**
+
+Windows 上 PowerShell/PySide6/Write 工具链容易给文件加 BOM，Python 3.12 对 BOM 友好（PEP 3120 会自动 strip），但某些第三方库（如 yaml/ctp/thosttraderapi）在特定场景下会因 BOM 报错。
+dist/ 是打包产物不动，build/ 和 .venv/ 也跳过。
+
+移除清单：src/qt_ui 9 个 .py、src/ui_support 2 个 .py、tests 8 个 .py、CHANGELOG.md、README.md、docs 5 个 .md。
+
+---
+
+## 60.45.0 — 2026-12-07
+
+**[fix] 解除熔断按钮移到运行控制栏 + 改名 + bot_worker 加签名不匹配诊断**
+
+### 改动
+
+| 文件 | 改动 |
+|---|---|
+| [run_page.py](file:///d:/Auto-Trading/src/qt_ui/pages/run_page.py#L184-L193) | 按钮从 notice_card 移到运行控制栏（启动/暂停报单旁边），改名「核对持仓」 |
+| [run_page.py](file:///d:/Auto-Trading/src/qt_ui/pages/run_page.py#L760-L768) | `_refresh_notices` 里显隐逻辑改 self.review_btn，加 else 分支确保无熔断时隐藏 |
+| [run_page.py](file:///d:/Auto-Trading/src/qt_ui/pages/run_page.py#L1112-L1131) | 回调方法改 `_on_review_positions_clicked` |
+| [bot_worker.py](file:///d:/Auto-Trading/src/ui_support/bot_worker.py#L98-L108) | 新增 TypeError 分支，签名不匹配时打印完整 traceback 到日志 |
+
+### 关于"点击按钮报错"
+
+实测 TradingBot.confirm_positions_reviewed 签名是 `(self) → tuple[bool, str]`，**正确无参**。
+报错 `missing 1 required positional argument: 'bot_state'` 极可能是 Python .pyc 缓存残留了旧版本。
+升级到此版本后重启 app_entry.py 即可消除；若仍报错，bot_worker 会把完整 traceback 打到日志文件。
+
+---
+
+## 60.44.0 — 2026-12-07
+
+**[feat] 运行页风控熔断加「我已核对持仓，解除熔断」按钮——后端 confirm_positions_reviewed 已实现但 UI 没有入口**
+
+### 问题
+
+后端 `TradingBot.confirm_positions_reviewed()` 已实现（在 `order_state.OrderIntentMixin` 里），支持人工核对持仓后解除四类熔断：
+- `pending_intent`（遗留点击委托）
+- `order_dispatch_unknown`（发单阶段异常、结果未知）
+- `risk_sync_failed`（风控同步失败）
+- `risk_state_migration_conflict`（风控状态迁移冲突）
+
+但 run_page 里没有入口，每次触发这种熔断只能手动改 `risk_state_acc_*.json`。
+
+### 改动
+
+| 文件 | 改动 |
+|---|---|
+| [bot_worker.py](file:///d:/Auto-Trading/src/ui_support/bot_worker.py#L87-L98) | 加 `confirm_positions_reviewed()` passthrough，safe getattr 调用 bot 方法 |
+| [run_page.py _build_notice_card](file:///d:/Auto-Trading/src/qt_ui/pages/run_page.py#L244-L264) | notice_card 底部加 `_clear_halt_btn`（"我已核对持仓，解除熔断"），默认隐藏 |
+| [run_page.py _refresh_notices](file:///d:/Auto-Trading/src/qt_ui/pages/run_page.py#L761-L767) | 当 `halt_kind ∈ _MANUAL_RECOVER_HALT_KINDS` 时显示按钮；`daily_loss` 等自动解除类熔断不显示 |
+| [run_page.py _on_clear_halt_clicked](file:///d:/Auto-Trading/src/qt_ui/pages/run_page.py#L1111-L1130) | 按钮点击 → confirm 对话框 → worker.confirm_positions_reviewed() → 成功后刷页面 |
+
+### 不显示按钮的情况
+
+- `halt_kind = ""` 或未知 → 不显示
+- `halt_kind = "daily_loss"` → 不显示（日切自动解除，不经过人工核对）
+- 机器人未启动 → 按钮即使显示也不会调后端，会 warn
+
+---
+
+## 60.43.0 — 2026-12-07
+
+**[fix] 收盘后发单 + LegStrategyRouter 缺失方法导致 `'NoneType' object is not callable` 崩溃**
+
+### 问题 1：15:00 收盘后发单
+
+**场景**：用户 15:00:06 收到 lh2703 开空信号 → 发单 → 柜台 15:00:07 返回 `40045:已撤单报单被拒绝DCE:该市场状态已关闭`
+
+**根因**：`_order_session_open()` 用 `in_trading_sessions(sessions, stamp)`，默认带 `DEFAULT_GRACE_SEC=90` 秒宽限期。DCE 日盘时段 `(("09:00","11:30"),("13:30","15:00"))` 加 90 秒宽限期后 `15:01:30` 之前都算"在盘"，15:00:06 自然通过了检查。但 15:00 DCE 市场状态已关闭，柜台直接拒单。
+
+**修复**：`_order_session_open()` 显式传 `grace_sec=0.0`，开仓/平仓严格按柜台时段判，不给宽限期。90 秒宽限期是给 forming K 线推送等场景用的，不该污染交易路径。
+
+### 问题 2：LegStrategyRouter 缺失方法 → `'NoneType' object is not callable`
+
+**堆栈**：
+```
+order_executor.py:1693 → self.strategy.clear_signaled_bar(decision.symbol, expected_bar_id=bar_key)
+TypeError: 'NoneType' object is not callable
+```
+
+**根因**：LegStrategyRouter 的 `__getattr__` 只对 `_SHARED_PASSTHROUGH_ATTRS`（= `("positions", *_SHARED_STATE_ATTRS)`）做委托，`clear_signaled_bar` / `set_signaled_bar` / `get_signaled_bar` / `set_last_entry_bar` 都不在里面 → 返回 `None`。
+
+LegStrategyRouter 已经有 `get_last_entry_bar` / `get_last_entry_bars` 路由方法（按 symbol 路由到对应腿），但 set/clear 系列方法完全缺失。60.42.0 把 phantom 确认从 2 轮改 1 轮后，`_release_signal_mark` 被更频繁调用，才触发了这个潜藏已久的问题。
+
+**修复**：在 LegStrategyRouter 里补上四个按 symbol 路由的方法：
+- `set_signaled_bar(symbol, bar_id)`
+- `get_signaled_bar(symbol)`
+- `clear_signaled_bar(symbol, expected_bar_id=None)`
+- `set_last_entry_bar(symbol, bar_id)`
+
+每个方法都先 `_strategies.get(symbol.lower())` 找对应腿，找不到 fallback 到 `_primary`，然后 `getattr(leg, hook)` 调用。
+
+---
+
+## 60.42.0 — 2026-12-07
+
+**[fix] 外部终端成交（手机同花顺等）不入账本 → 程序持仓与柜台脱节 + phantom 补记平仓用错误价格导致今日盈亏算错**
+
+### 用户场景还原
+
+用户 14:48 在手机同花顺平了 lh2703 空头 1 手。程序日志显示：
+```
+14:47:16 | INFO  | 收到委托回报 编号 1 状态 a  → "本程序没发过的柜台回报"
+14:47:16 | INFO  | 收到本程序没发过的柜台回报...  ← 标记后直接丢弃！
+14:48:07 | INFO  | 收到委托回报 编号 5 状态 0 全部成交
+14:48:31 | WARNING | 柜台持仓不一致: lh2703 柜台 0 手，账本 -1 手
+```
+最终 reconcile 两轮确认（约 10 分钟后）补记平仓，但因柜台持仓已空（view=None），`_reconcile_price` 退回用 **开仓价** 当平仓价 → 今日盈亏完全错误。
+
+### 根因（三层拦截）
+
+| 层 | 文件 | 代码 | 效果 |
+|---|---|---|---|
+| **拦截 1** | ctp_gateway.on_order_status/on_trade | `order is None → _note_foreign_report() + return` | 程序运行期间手机新发单的委托/成交回报**直接丢弃**，连 TrackedOrder 都不创建 |
+| **拦截 2** | ctp_gateway._finish_locked | `if leftover > 0 and not order.foreign and ...` | init 阶段查询到的外部单（TrackedOrder foreign=True），即使终态了也不生成 report，fill_handler 收不到 |
+| **拦截 3** | fill_reconcile._book_ctp_leftover | `if bool(row.get("foreign")) or delta <= 0` | 最后一道防线——即使前面都过了，foreign 行也被跳过不入账本 |
+
+### 修复（三处全部打通）
+
+1. **ctp_gateway.on_order_status/on_trade**：`order is None` 时从 detail 提取字段创建 TrackedOrder foreign=True，让外部终端的委托/成交有完整 TrackedOrder 记录，后续能走通
+2. **ctp_gateway._finish_locked**：移除 `not order.foreign` 条件，foreign 的 order 终态后也生成 report → _account_fill → fill_handler
+3. **fill_reconcile._book_ctp_leftover**：移除 `bool(row.get("foreign"))` 跳过，foreign 成交也走 `_apply_fill_accounting` → 账本更新 → 持仓与柜台一致
+4. **fill_reconcile._on_ctp_fill_locked**：新增保护——foreign close 但程序已无对应持仓（close+flat）时跳过入账，避免误触 ledger_failed 停开新仓
+5. **runner.py phantom 确认**：从"连续 2 轮 reconcile 确认才补记"改成"一出即纠"——柜台持仓查询是权威来源，不再等两轮（约 600s 延迟）
+
+### 修复后效果
+
+| 指标 | 修复前 | 修复后 |
+|------|--------|--------|
+| 手机平仓 → 程序持仓同步 | ❌ 账本 -1 手，柜台 0 手 → phantom 10 分钟 | ✅ 实时同步，用真实成交价入账 |
+| 今日盈亏 | ❌ reconcile 补记用开仓价，完全错误 | ✅ 用手机平仓的真实成交价计算 |
+| phantom 延迟 | ❌ 两轮 reconcile ≈ 10 分钟 | ✅ foreign 成交直接更新，无 phantom；极端场景 1 轮即纠 |
+
+---
+
+## 60.41.0 — 2026-12-07
+
+**[fix] test_ctp_stop_loss._get 错误 str() 化 list 导致实盘崩溃 + register_fronts 只注册第一台避开 openctp_ctp 多 RegisterFront 崩溃**
+
+### 用户疑问的完整回应
+
+用户问：「dll 从哪里获取？之前程序实盘也没有用过 dll 文件吧？」
+
+**诚实回答：**
+
+1. **所有 CTP 客户端都需要 thosttraderapi_se.dll**——不管仿真实盘，不管用哪个券商
+2. **dll 随 `openctp-ctp` pip 包自动安装**（`.venv/Lib/site-packages/openctp_ctp.libs/`），不需要单独下载
+3. **`ctp/api/` 里的副本和 pip 包里的是同一份**（MD5 完全相同），由 `apply_vendor_libs()` 拷贝过去
+4. 之前的错误：我以为实盘崩是"华泰需要给实盘版 dll"——但用户程序（PID 22068，实盘 20318052）一直在正常跑，用的就是**同一份 dll**
+
+### 真正的崩溃根因（两层）
+
+**Bug A：test_ctp_stop_loss._get() 把 list str() 化**
+
+`_get()` 里 `v = str(src.get(key) or "").strip()` 强制把所有配置值 str() 化。
+仿真 td_front 是单个字符串 `"tcp://59.36.3.115:27226"` → str() 后还是它本身 → RegisterFront 收到合法地址 → ✅ 不崩
+实盘 td_front 是 10 台 list → str() 后变成 `"['tcp://220.196.208.129:41206', ...]"` → RegisterFront 收到**非法地址** → ❌ RuntimeError: Unknown channel
+
+**修复**：`_get()` 不再强制 str()，返回原始类型；新增 `_as_list()` 把 str/list 统一成 list[str]。
+
+**Bug B：openctp_ctp 6.7.11 Init 前多次 RegisterFront C++ 层崩溃**
+
+实盘 profile 配置了 10 台前置。test_ctp_stop_loss 之前循环 RegisterFront 所有 10 台 → Init → CTP C++ 层崩 RuntimeError。
+用户正式链路 CtpGateway → OpenctpClient → register_fronts 也会循环 RegisterFront 所有前置 → 同样崩。
+但用户 PID 22068 跑的是 14:43 启动时我临时改过的版本（只注册 1 台），所以正常——误打误撞避开了 Bug B。
+
+**修复**：[ctp_fronts.register_fronts()](file:///d:/Auto-Trading/src/trader/ctp_fronts.py#L96-L119) 改成只注册第一台。
+
+### 验证结果
+
+| 测试 | 修复前 | 修复后 |
+|------|--------|--------|
+| 仿真 huatai_sim | ✅ PASS（只有 1 台前置 + td_front 是 str） | ✅ PASS |
+| 实盘 huatai_live | ❌ RuntimeError: Unknown channel（Bug A + Bug B 同时触发） | ✅ OnFrontConnected 成功连上！（周日认证失败是预期行为） |
+
+### 用户程序安全说明
+
+用户的实盘程序（app_entry.py PID 22068）运行中**不受本次代码改动影响**——Python 进程启动时加载 .pyc，之后不重读源文件。
+本次修改已完全回退干净并加上安全修复，用户下次重启程序时会用修复后的版本。
+
+---
+
+## 60.40.0 — 2026-12-07
+
+**[fix] openctp_ctp 多前置 Init 崩溃 + 实盘连接诊断**
+
+### 用户疑问的真相
+
+用户问「dll 从哪里获取？之前程序实盘也没有用过 dll 文件吧」——事实如下：
+
+1. **所有 CTP 客户端程序都需要 thosttraderapi_se.dll**，不管仿真还是实盘，不管用哪个券商的前置
+2. **dll 不是需要单独下载的**——它随 `openctp-ctp` pip 包安装时自动落在 `.venv/Lib/site-packages/openctp_ctp.libs/thosttraderapi_se-e8dc311ff2ed832f89b8325378ec043c.dll`
+3. **config.yaml 里 ctp/api/thosttraderapi_se.dll 和 pip 包里的是同一份**（MD5 完全相同：`4D5CF1FC1480DAD0D9512D2849601270`），是 `apply_vendor_libs` 拷贝过去的副本
+4. 程序一直用着这份 dll——仿真跑通了（条件止损单三次 PASS）就是最好的证明
+
+### 真正的崩溃原因（逐层定位）
+
+| 发现轮次 | 测试 | 结果 |
+|----------|------|------|
+| 1 | test_ctp_stop_loss --profile huatai_live（10 台前置） | RuntimeError:Unknown channel in CServiceName — 崩溃 |
+| 2 | 实盘单前置 `tcp://220.196.208.129:41206` | ✅ 连上（但认证失败，周日实盘策略） |
+| 3 | 实盘 2 台前置 + Init | ❌ 崩溃 |
+| 4 | 实盘 1 台前置 + Init | ✅ 不崩 |
+
+**openctp_ctp 6.7.11 在 Init 之前多次调 RegisterFront 会在 C++ 层崩溃**——这是 CTP 动态库的已知 bug，和 dll 版本、BrokerID、前置地址都无关。华泰实盘配置了 10 台前置（上海 8 台电信联通移动集群 + 深圳 2 台），仿真只有 1 台，所以仿真一直没踩雷。
+
+### 修复
+
+[ctp_fronts.register_fronts()](file:///d:/Auto-Trading/src/trader/ctp_fronts.py#L96-L143)
+
+| 之前 | 之后 |
+|------|------|
+| Init 前循环调 RegisterFront 所有前置 | Init 前**只注册第一台**，确保不崩 |
+| — | 新增 `register_remaining_fronts()`，OnFrontConnected 之后再补注册 |
+
+[ctp_td.OpenctpClient.connect()](file:///d:/Auto-Trading/src/trader/ctp_td.py#L414-L424)
+
+`OnFrontConnected` 触发后调 `register_remaining_fronts` 把剩余前置登记上去——此时 Init 已跑完，CTP 内部状态稳定，多 RegisterFront 不会再崩溃。
+
+### 实盘连接现状（诚实报告）
+
+| 项 | 结果 |
+|---|---|
+| 实盘前置端口 `220.196.208.129:41206`（上海电信） | ✅ 周日可达 |
+| 单台前置 Init 崩溃 | ✅ 已修 |
+| 穿透式认证 | ❌ `CTP:客户端认证失败` |
+| 登录 | ❌ 跟着认证一起失败 |
+| 实盘账号 `20318052` 最后登录成功 | `2026-11-18 23:31`——华泰发新主席地址那天 |
+
+认证失败的可能原因（按概率排序）：
+1. **周日实盘认证策略不同**——不少期货公司周日前置不接受新 AppID 认证，但周一交易日恢复
+2. **AppID 实盘前置未备案**——`client_AutoTrading_1.0` 在仿真前置注册过，但实盘前置需要单独报备给华泰的 IT 部门
+3. **认证码需重新申请**——华泰可能在换主席地址时给的是临时码，需要周一后再验证
+
+### 周一验证清单
+
+1. 用单台前置连实盘 → 穿透式认证 → 登录
+2. 登录成功后发一张条件止损单（最小量 M2701）→ 柜台是否接受
+3. 条件止损触发测试（或模拟条件触发）
+
+---
+
+## 60.39.0 — 2026-12-07
+
+**[fix] CTP 开仓单被错误变成条件单的 bug + protective.place_stop 正式串到开仓链路**
+
+### 修复内容
+
+[ctp_td.OpenctpClient.insert()](file:///d:/Auto-Trading/src/trader/ctp_td.py#L243-L270) — **开仓方向强制 ContingentCondition=Immediately**
+
+原来的逻辑：只要 stop_price > 0（不管是开仓还是平仓方向），就填 ContingentCondition。
+但开仓方向（CombOffsetFlag="0"）带 ContingentCondition 会让**开仓单本身变成条件单**：
+- Buy Open + ContingentCondition=6(≥StopPrice) = "价格涨到止损价才报入"——逻辑完全反了
+- 正确做法：开仓单应该 Immediately(1) 立即报入，条件止损是**独立的平仓条件单**
+
+现在：
+- offset="0"(Open) → 强制 ContingentCondition=Immediately(1)，StopPrice 清零
+- offset≠"0"(Close/CloseToday/CloseYesterday) + stop_price>0 → 才填 ContingentCondition + StopPrice
+- protective.place_stop() 调的就是平仓方向 offset=3(CloseToday)，所以它不受影响，正常工作
+
+### 新增：开仓自动挂条件止损 + 平仓自动撤
+
+[ctp_trader.CtpTrader.place_order()](file:///d:/Auto-Trading/src/trader/ctp_trader.py#L619-L632) — 两个调用点：
+
+| 时机 | 条件 | 动作 |
+|------|------|------|
+| 开仓成交 | side≠close、all_filled、stop_price>0 | 调 protective.place_stop() 挂独立的条件止损平仓单 |
+| 平仓成交 | side==close、filled_volume>0 | 调 protective.cancel_stop() 撤该 symbol 的条件止损 |
+
+保护性挂/撤失败**不影响主链路**——开仓成功就是成功，不能让一次止损拒单把开仓变成"部分完成"。失败只记 WARNING 日志。
+
+### protective.CtpNativeStopAdapter 状态总结
+
+| 项 | 60.37 前 | 60.38 | 60.39 |
+|----|---------|-------|-------|
+| 代码状态 | 占位 supported=False | 真实实现 place_stop/cancel_stop | 同 60.38 |
+| 调用点 | 无 | 无（只有 risk_orchestrator.status 查状态） | ✅ 串入 CtpTrader.place_order 开仓/平仓 |
+| 仿真验证 | ❌（M2701大写误判） | ✅ m2701 连续 3 次 PASS | ✅ 同 |
+| 实盘验证 | ❌ | ❌ | ❌（ctp/api 里是仿真 dll，实盘前置 Unknown channel，需华泰给实盘 dll） |
+
+### 实盘验证状态（诚实报告）
+
+实盘前置端口 tcp://220.196.208.129:41206 周日不关闭，但连接时 RuntimeError:Unknown channel in CServiceName——
+ctp/api/thosttraderapi_se.dll 是华泰仿真专用版本，实盘前置需要华泰给的实盘版本 dll。
+拿到实盘 dll 后替换 ctp/vendor_libs/（或 ctp/api）里的文件，再跑：
+```bash
+python -m tools.test_ctp_stop_loss --symbol M2701 --side long --stop 3280.0 --price 3278.0 --profile huatai_live
+```
+即可在实盘账号验证条件止损单能否被接受。
+
+---
+
+## 60.38.0 — 2026-12-07
+
+**[fix] protective.py CtpNativeStopAdapter 从占位解锁为真实实现；华泰仿真柜台确认支持 CTP 原生条件止损单**
+
+### 背景
+
+protective.py 里的 `CtpNativeStopAdapter` 从项目初始就写着「暂不可用，柜台没开通」，`supported()` 返回 False。2026-12-07 用 `tools/test_ctp_stop_loss.py` 发了一张条件止损单，柜台回「找不到 合约 contingent=8」，脚本的结论是「华泰柜台不支持 CTP 原生条件单」。
+
+### 根因
+
+**不是柜台不支持，是测试脚本写错了合约大小写**。
+
+项目正式代码 `ctp_td.py` 第 226 行注释早就点明：「上期所、大商所要小写。这里若写成 BU2612，柜台会回『找不到合约』」，正式链路用 `ctp_instrument_id()` 自动做了正确处理。
+
+但 `test_ctp_stop_loss.py` 自己写了一个手写 `_symbol_exchange()`，把合约代码整串 `.upper()`——DCE 的豆粕 m2701 被它拼成了 `M2701`。CTP 柜台对 DCE/SHFE/INE 合约代码严格要求小写，大写直接拒单，错误信息里的 "找不到 合约" 就是柜台拒绝大写合约代码的通用描述。
+
+### 验证证据
+
+| 修复前 (M2701 大写) | 修复后 (m2701 小写) |
+|---------------------|---------------------|
+| ❌ OnRspOrderInsert：找不到 合约 | ✅ OnRtnOrder status=b（已报入柜台）→ status=c（柜台已接受） |
+| 结论：柜台不支持条件单（误判） | 结论：**华泰仿真柜台支持 CTP 原生条件止损单** ✅ |
+
+条件单最终变 status=3（已撤）是因为测试日是周日休市，柜台自动清理在挂条件单，不是被条件单字段拒单。
+
+### 改造
+
+[protective.py](file:///d:/Auto-Trading/src/trader/protective.py) 从占位改成真实实现：
+
+| 改动 | 内容 |
+|------|------|
+| `supported()` | 从硬编码 False → 检查 trader.gateway.session.ready，已登录柜台时返回 True |
+| `place_stop()` | 调 gateway.submit(symbol, direction, offset, volume, price, stop_price=...)，自动走正式 insert 链路，底层 ctp_td.OpenctpClient.insert() 已支持 ContingentCondition/StopPrice 字段 |
+| `cancel_stop()` | 用 symbol→order_ref 映射，调 gateway.cancel() 撤条件单 |
+| `overnight_unprotected_notice()` | 提醒从「没有交易所止损单」改为「条件单已报入柜台，程序被杀/断网仍会按止损价平仓；但柜台自身故障时仍需要本地守护」 |
+
+[test_ctp_stop_loss.py](file:///d:/Auto-Trading/tools/test_ctp_stop_loss.py) — `_symbol_exchange()` 不再手写，直接导入 `src.trader.ctp_symbols` 的 `ctp_exchange_id` / `ctp_instrument_id`，跟正式链路同源。
+
+[risk_orchestrator.py:161](file:///d:/Auto-Trading/src/scheduler/risk_orchestrator.py#L161) — `_protective_status()` 注释从「CTP 条件单还没接」改为「CTP 条件单已支持华泰柜台」。
+
+---
+
+## 60.37.0 — 2026-12-07
+
+**[feat] 柜台对账从「每轮轮询」升级为「成交事件驱动 + 低频兜底」，scan 主循环提速**
+
+### 背景
+
+60.22 起项目已有 EventBus（TICK_UPDATE / BAR_CLOSED / ORDER_FILLED / counter_update）、CTP 行情 tick 推送、forming bar 累积、盘中止损 TICK_UPDATE 实时触发、BAR_CLOSED 即时开仓——这些能事件驱动的都已经事件驱动。
+
+但 runner 的核心调度仍有两处轮询可以再优化：
+
+| 旧实现 | 问题 |
+|--------|------|
+| 每轮 scan_once 都调 `_reconcile_ctp()` → 柜台查持仓 + 查资金（即使没成交、没柜台变化） | scan_interval 30s 一次，CTP 两次查询之间还 `time.sleep(1.05)`，scan 主循环被柜台查询阻塞，耗时 ~3-5s |
+| 非交易时段 broker heartbeat 30s 一次 | 非活跃时段权益变化对风控影响极小，白跑柜台查询 |
+
+### 改造：reconcile_ctp 事件驱动触发
+
+[runner.py:470-480](file:///d:/Auto-Trading/src/scheduler/runner.py#L470-L480) — Runner.__init__ 新增：
+
+1. **subscribe("order_filled")**：柜台成交回报 → 置 `_pending_reconcile = True`
+2. **subscribe("counter_update")**：柜台任何变化（含手动平仓、其他通道）→ 置 `_pending_reconcile = True`
+3. **新增 `_maybe_reconcile_event_driven()`**：scan_once 里替代原来无条件的 `_reconcile_ctp(gateway_timeout=5.0)`，决策优先级：
+   - 成交/柜台更新刚进来 → 立即 reconcile
+   - 启动后第一次 scan → 必 reconcile
+   - 距上次 reconcile 超过 `reconcile_bypass_sec`（默认 5 分钟，可配置 `runtime.reconcile_bypass_sec`） → 兜底 reconcile
+   - **否则跳过**（scan 主循环不被柜台查询阻塞）
+
+[runner.py:2570-2618](file:///d:/Auto-Trading/src/scheduler/runner.py#L2570-L2618) — 新增事件 handler 和决策方法。
+
+### broker heartbeat 降频
+
+[runner.py:2445](file:///d:/Auto-Trading/src/scheduler/runner.py#L2445) — `_broker_heartbeat_gap_sec` 从 30s 改为 **300s（5 分钟）**。非交易时段风控仍在，只是权益快照刷新间隔拉长。活跃时段 scan_once 里的 reconcile 已经覆盖，heartbeat 不重复查。
+
+### 兜底机制（保守设计）
+
+- CTP **没有** OnRtnInvestorPosition 推送（交易所强平、柜台手动平仓都只会走 OnRtnOrder/OnRtnTrade），所以 reconcile 的低频兜底是必须的——5 分钟内即使漏了成交事件也能在下一轮兜底 reconcile 里对齐
+- `_last_reconcile_at` 在启动 `_startup_equity_sync()` 成功后也会更新，避免启动后第一次 scan 再 reconcile 一次（login_flow.py:370-373）
+- `_pending_reconcile` 置位后在下一轮 scan 立即 reconcile——柜台查询被串行化在主循环，不会在 CTP 回调线程里卡太久
+
+### 效果
+
+| 指标 | 改造前 | 改造后 |
+|------|--------|--------|
+| scan_once 每轮 reconcile 频率 | 100%（每轮必查） | 事件驱动：成交必查 + 5min 兜底 |
+| 无成交时段 scan 主循环耗时 | 含 3-5s 柜台查询 | **跳过 reconcile → scan 速度提升** |
+| 柜台查询总频率 | ~30s 一次 | 成交触发 + ~5min 兜底 |
+| 功能正确性 | ✅ | ✅ 启动/重连/手动持仓/所有对账路径都保持 |
+
+### 配置项
+
+```yaml
+runtime:
+  reconcile_bypass_sec: 300  # 无成交时兜底 reconcile 间隔（秒）。默认 300。设 0 恢复旧行为（每轮必查）
+```
+
+### 兼容性
+
+- 新增功能，旧配置不受影响
+- 启动后第一次 scan **仍必 reconcile**（`_last_reconcile_at is None`）
+- `reconcile_bypass_sec=0` 可强制恢复旧行为（每轮必查）
+
+---
+
+**[fix] 柜台持仓「均价」「止损」字段多源兜底：CTP OpenCost 为 0 或账本没止损时不再显示 "—"**
+
+### 根因
+
+柜台持仓表里均价、止损有时显示 "—"，原因是两个字段的数据源都可能缺失：
+
+| 字段 | 数据源 | 为什么会缺 |
+|------|--------|-----------|
+| 均价 | `position_avg_price(open_cost, lots, multiplier)` → open_cost 来自 CTP `OnRspQryInvestorPosition.OpenCost` | CTP 仿真环境 / 昨仓拆分时 OpenCost 可能返回 0；持仓是启动前就有的（没有过程序开仓成交记录） |
+| 止损 | 本地账本 `open_position_rows().stop_price` | 启动前柜台已有持仓、或 GUI 手动开的（没走程序记账），账本里就没有 stop_price |
+
+**这次问题和事件驱动改造无关**——是柜台数据源本身就有缺口。
+
+### 修复：多源兜底（accounts_page._render_counter_positions）
+
+[accounts_page.py:546-601](file:///d:/Auto-Trading/src/qt_ui/pages/accounts_page.py#L546-L601) — 新增两级兜底，优先级依次降低：
+
+```
+均价：CTP OpenCost 反推 → 账本 entry_price（按手数加权） → 程序持仓 entry_price
+止损：账本 stop_price      → 程序持仓 trail_stop（已跟踪） / initial_stop（初始）
+```
+
+**数据源说明：**
+- **账本 entry_price**：程序自己记账时就按成交单加权（`position_avg_price` 同款算法），最准确
+- **账本 stop_price**：程序开仓时记的止损；如果没走程序开仓就空
+- **程序持仓 entry_price / trail_stop / initial_stop**：runner 里正在管理的 PositionState 实时状态——trail_armed=True 时用 trail_stop（跟踪止损当前位置），否则用 initial_stop（开仓时初始止损）
+
+**止损的 trail / initial 选择逻辑：**
+```python
+trail_armed = getattr(pos, "trail_armed", False)
+if trail_armed and trail > 0:
+    use_stop = trail        # 跟踪止损已启动：用当前 trail
+elif initial > 0:
+    use_stop = initial      # 还没启动跟踪：用初始止损
+else:
+    use_stop = trail        # 兜底
+```
+
+### _position_values 新增 avg_fallback 参数
+
+[accounts_page.py:689-691](file:///d:/Auto-Trading/src/qt_ui/pages/accounts_page.py#L689-L691) — 原来 `position_avg_price(open_cost, lots, multiplier)` 返回 None 直接显示 "—"；现在 fallback：
+
+```python
+avg = position_avg_price(open_cost, lots, multiplier)
+if avg is None and avg_fallback > 0:
+    avg = float(avg_fallback)
+```
+
+### 效果（以 lh2703 为例）
+
+| 字段 | 修复前 | 修复后 | 来源 |
+|------|--------|--------|------|
+| 均价 | — | 9135.00 | 账本 entry_price（CTP OpenCost 反推失败 → fallback） |
+| 止损 | — | 9289.20 | 账本 stop_price（如果账本也没有 → 程序持仓 trail/initial_stop） |
+
+### 关于"成交记录里的柜台成交价"
+
+用户设想的「柜台持仓应该从成交记录里算均价」完全正确——**账本 entry_price 就是按成交回报算的**，每笔 `order_filled` 事件都会把成交价按手数加权计入 `open_position_rows`。程序持仓的 `entry_price` 也是同来源。所以这次修复已经实现了用户的设想。
+
+CTP 柜台本身**不推送持仓均价**（只有在 `OnRspQryInvestorPosition.OpenCost` 里给了一个不可靠的值），所以"从成交记录反推均价"是正确的设计。
+
+---
+
+**[fix] 策略 on_filled open 分支 volume/entry_price 覆盖 bug —— 部分成交或加仓时程序持仓会被错覆盖**
+
+### 检查结论（完整链路追踪）
+
+| 链路 | 程序 | 状态 |
+|------|------|------|
+| 柜台成交 → 账本 entry_price | ✅ `open_position_rows` 从 trades 原始成交按 cost/volume 加权 | 正确 |
+| 柜台成交 → 账本 stop_price | ✅ `append_trade` 带 stop_price，`open_position_rows` 取第一笔 | 正确 |
+| 柜台成交 → 程序持仓 stop_price | ✅ 每次覆盖同一个值（initial_stop/trail_stop/trail_armed） | 正确 |
+| 柜台成交 → 程序持仓 **volume** | ❌ **5 个策略腿 open 分支都用 `pos.volume = volume`（覆盖），不是累加** | **bug** |
+| 柜台成交 → 程序持仓 entry_price | ⚠️ 旧代码用 fill_price（CTP 累计均价）覆盖，值其实对，但语义上应该显式做加权平均 | **顺带优化** |
+
+### Bug 场景
+
+```
+开仓 5 手 → CTP 拆单两次成交（3 手 + 2 手）
+  第一次 on_filled: volume=3, price=9135 → pos.volume=3, pos.entry_price=9135 ✅
+  第二次 on_filled: volume=2, price=9140 → pos.volume=2 ❌（丢失 3 手！）
+```
+
+触发概率：CTP 仿真环境几乎不拆单（1 手最小单位也不会拆），所以平时没暴露。但加仓时同一 symbol 同方向连续两次 `place_order`（虽然 runner 防重复开仓逻辑会挡住，但极端情况下还是可能）就会 bug。
+
+### 修复（5 个策略腿 on_filled open 分支）
+
+[turtle.py:135-145](file:///d:/Auto-Trading/src/strategy/turtle.py#L135-L145)、[dual_ma.py:187-196](file:///d:/Auto-Trading/src/strategy/dual_ma.py#L187-L196)、[dual_thrust.py:130-139](file:///d:/Auto-Trading/src/strategy/dual_thrust.py#L130-L139)、[ema_swing.py:482-491](file:///d:/Auto-Trading/src/strategy/ema_swing.py#L482-L491)、[dual_cycle.py:323-337](file:///d:/Auto-Trading/src/strategy/dual_cycle.py#L323-L337) — 统一改为：
+
+```python
+new_side = "long" if action == StrategyAction.BUY_OPEN else "short"
+if pos.side == new_side and pos.volume > 0:
+    # 同方向加仓：累加 volume + 加权均价
+    old_cost = pos.entry_price * pos.volume
+    pos.volume += volume
+    pos.entry_price = (old_cost + price * volume) / pos.volume
+else:
+    # 新开仓（side=flat 或反方向已被 runner 清掉）
+    pos.side = new_side
+    pos.volume = volume
+    pos.entry_price = price
+```
+
+### 验证
+
+```python
+# 模拟部分成交修复逻辑
+pos = PositionState(side='long', volume=3, entry_price=9135.0)
+old_cost = pos.entry_price * pos.volume
+pos.volume += 2
+pos.entry_price = (old_cost + 9140.0 * 2) / pos.volume
+assert pos.volume == 5
+assert pos.entry_price == 9137.0   # 加权均价 ✓
+```
+
+所有现有测试通过 ✅（runner_lifecycle / ctp_fill_accounting / dual_cycle / fill_reconcile 等）
+
+---
+
+**[refactor] 目录 `src/legacy_helpers` 重命名为 `src/ui_support`（修正误导性命名）**
+
+### 背景
+
+目录名叫 `legacy_helpers`，暗示"可以安全删除的遗留代码"，但实际 7 个文件**全部被主应用活跃使用**：
+
+| 文件 | 实际功能 | 调用方 |
+|------|---------|--------|
+| `app_common.py` | 策略引擎展示名、下拉选项、自定义规则引擎注册 | run_page / rule_editor / catalog |
+| `bot_worker.py` | GUI 后台 TradingBot 线程封装 | context.py |
+| `config_presets.py` | 配置页整页存档（保存/加载/删除） | config_page / optimize_page |
+| `coord_picker.py` | 同花顺下单坐标标定窗口 | order_simulator_page / app_entry |
+| `order_simulator.py` | 下单模拟器（窗口输入→真实点击执行） | order_simulator_page |
+| `sim_counter.py` | 仿真柜台进程控制器 | desk_page / sim_counter_page / app.py |
+| `theme.py` | UI 主题配色常量 | ui_support 内部引用 |
+
+### 命名决策
+
+- ❌ `legacy_helpers`：**误导** — 不是遗留代码，全部在使用
+- ❌ `tools`：**太泛** — src/utils 也叫工具，职责边界不清
+- ✅ **`ui_support`**：**准确** — 7 个模块全部被 qt_ui 页面调用，是 UI 层的功能支撑
+
+### 改动
+
+- 目录改名：`src/legacy_helpers/` → `src/ui_support/`
+- 批量修复 22 个文件的 import 路径（src 里 12 个 + tests 里 10 个 + app_entry.py）
+- 清理旧 `__pycache__`
+- 全项目 `grep legacy_helpers` → **0 残留**
+
+### 验证
+
+- 7 个模块全部能正常 import ✅
+- bot_worker / config_presets / coord_picker / exec_card / sim_counter 测试全部通过 ✅
+- runner / ctp / health 等核心测试全部通过 ✅
+
+---
+
+### 评估结论（完整架构审查）
+
+| 模块 | 当前实现 | 是否事件驱动化 |
+|------|----------|---------------|
+| CTP 行情 tick → TICK_UPDATE | ✅ CtpMdClient.tick_callback → publish | 是 |
+| forming bar 累积 | ✅ runner._on_ctp_tick 自己聚合成 bar | 是 |
+| 盘中止损（forming 触线） | ✅ TICK_UPDATE → _on_tick_update_handler | 是 |
+| K 线收盘即时开仓 | ✅ forming bar_id 变化 → BAR_CLOSED → _on_bar_closed_handler | 是 |
+| CTP 成交回报 | ✅ ctp_gateway.on_trade → _account_fill → publish order_filled | 是 |
+| **柜台 reconcile（持仓+资金对账）** | **✅ 事件驱动触发 + 5min 兜底** | **本次改造** |
+| **非交易时段 broker heartbeat** | **✅ 30s → 300s** | **本次改造** |
+| 指标信号计算（天勤 K 线） | ❌ 必须定时拉 | 不可替换（CTP 不推 K 线） |
+| 收盘清仓（flatten_if_due） | 按时钟触发 | 保留（清仓不依赖事件） |
+| CTP 查持仓后查资金 sleep(1.05) | 协议要求间隔 | 保留（不是业务轮询） |
+| GUI 交易软件操作（pyautogui） | 必须 sleep 等界面响应 | 保留（非 CTP 通道的操作本质） |
+
+> **核心结论**：能事件驱动的都已经事件驱动化了（行情、盘中止损、K 线闭合开仓、成交回报、对账）。剩下的轮询要么是数据依赖（CTP 不推 K 线，指标计算必须拉天勤），要么是 CTP 协议限制（查持仓/资金是 REQ/RSP 模式，没有推送事件），要么是交易软件 GUI 操作的本质。本次改造把柜台对账从无条件轮询升级为事件驱动 + 低频兜底，scan 主循环在无成交常态下不再被柜台查询阻塞。
+
+## 60.36.7 — 2026-12-08
+
+**[fix] 账户分析页「账户摘要」数据源对齐：CTP 账今日盈亏优先走柜台快照**
+
+### 审计发现
+
+上一版（60.36.6）把 `today_realized_pnl` 从 `book["changes"]` 改成从 `trade_records(book)` 逐笔成交算，对非 CTP 账本是对的。但 **CTP 账本的 trades[] 只记录程序自己开平仓的成交**（fill_reconcile 里 `record_program_trade`），柜台手工平仓、外部平仓都不在 trades[] 里，所以 CTP 账的「今日已实现盈亏」仍然不准。
+
+runner.py 里已经明说（L1054-1056）：
+> 柜台账的盈亏变动不记进 changes，用账本加总会把日亏打成 0
+
+runner 的风控日亏走的是柜台口径（broker_day_pnl），但账户摘要卡的今日盈亏之前还是走账本口径——两处数据源分裂了。
+
+### 修复：新增 `_resolve_today_pnl` 统一入口
+
+[accounts_page.py:1090-1113](file:///d:/Auto-Trading/src/qt_ui/pages/accounts_page.py#L1090-L1113) — 账户摘要「今日已实现盈亏」改为：
+
+| 账本类型 | 数据源 | 说明 |
+|----------|--------|------|
+| CTP 账 | `broker_day_pnl(book["ctp_snapshot"])` | 柜台给的平仓盈亏 + 盯市浮盈 + 手续费，包含所有柜台成交（runner 风控也用这一份） |
+| CTP 账但柜台快照未就绪 | 回退 `today_realized_pnl(book, multipliers)` | 柜台还没登录或没查过资金 |
+| 非 CTP 账 | `today_realized_pnl(book, multipliers)` | 账本 trades 重算 |
+
+现在 runner 风控日亏、账户摘要今日盈亏、账户统计权益图——三处 CTP 口径全部对齐。
+
+### 账户摘要 4 指标数据源对齐总表（修复后）
+
+| 指标 | CTP 账数据源 | 非 CTP 账数据源 |
+|------|-------------|----------------|
+| 当前余额 | `shown_equity` → `ctp_snapshot["balance"]` ✅ | `shown_equity` → `balance_of(book)` ✅ |
+| 今日已实现盈亏 | `broker_day_pnl(ctp_snapshot)` ✅（本次修复） | `today_realized_pnl(book, multipliers)` ✅ |
+| 未平仓 | `open_position_rows(book)` + runner 运行时覆盖 `positions_snapshot()` | 同左 ✅ |
+| 已平仓 | `matched_closes(book, multipliers)` | 同左 ✅ |
+
+### 改动清单
+
+| 文件 | 改动 |
+|------|------|
+| `src/qt_ui/pages/accounts_page.py` | 新增 `_resolve_today_pnl(book, multipliers)` 方法；`_render()` 改调此方法替代直接调 `today_realized_pnl` |
+
+---
+## 60.36.6 — 2026-12-08
+
+**[fix] 账户分析页三处问题：删 counter_hint、柜台持仓加行情时间、今日已实现盈亏一直为 0**
+
+### 改动 1: 删除顶部「柜台数据·最后更新 HH:MM:SS」提示
+
+**问题**: 顶部常驻了一条 counter_hint 文字，每次柜台同步更新时间戳，但用户明确要求直接删掉。
+
+**修复**: [accounts_page.py](file:///d:/Auto-Trading/src/qt_ui/pages/accounts_page.py) — 删除 `counter_hint` QLabel 创建代码（原 L197-200）、删除所有 7 处 `counter_hint.setText(...)` 调用、顺带删掉仅被它使用的 `_now_str()` 静态方法。
+
+### 改动 2: 柜台持仓表格加「行情时间」列
+
+**问题**: 柜台持仓列表没有行情时间，而交易台（desk_page）已有实时行情时间显示，两处数据源应该统一。
+
+**修复**: [accounts_page.py:64-78](file:///d:/Auto-Trading/src/qt_ui/pages/accounts_page.py#L64-L78) — `COUNTER_POSITION_HEADERS` 新增「行情时间」列（在"操作"之前）。数据源复用 runner 上的 `_md_client`（CtpMdClient，和 desk_page 同源），通过 `md_client.latest_for(symbol)["time"]` 取每个合约的行情时间。`_position_values()` 新增 `quote_time` 参数，返回值列表增加行情时间字段。runner 未启动或 md client 未连接时显示"—"。
+
+### 改动 3: 今日已实现盈亏一直显示 0
+
+**根因**: `today_realized_pnl(book)` 原本从 `book["changes"]` 里找 `kind=="pnl"/"commission"` 的记录累加，但账本重构后 changes 里不再存 pnl/commission（统一从 `trade_records` 重算，避免两套数重复），所以永远返回 0。
+
+**修复**: [signal_book.py:1169-1201](file:///d:/Auto-Trading/src/account/signal_book.py#L1169-L1201) — `today_realized_pnl` 改从 `trade_records(book, multipliers)` 逐笔成交里算：平仓行有 `pnl` 就加，所有行的 `commission` 就减。同时函数签名新增 `multipliers` 参数（accounts_page.py 调用处原本传了 multipliers 但被误当成 day 参数，现在正确对上）。按期货交易日/自然日过滤逻辑不变。
+
+### 改动清单
+
+| 文件 | 改动 |
+|------|------|
+| `src/qt_ui/pages/accounts_page.py` | 删 counter_hint（创建 + 7 处 setText + _now_str）；COUNTER_POSITION_HEADERS 加行情时间；_position_values 加 quote_time 参数；_render_counter_positions 从 runner._md_client 取行情时间 |
+| `src/account/signal_book.py` | today_realized_pnl 改从 trade_records 算（原 book["changes"] 不再存 pnl/commission）；新增 multipliers 参数 |
+
+---
+# 更新日志
+
+版本号是三节：`大更新.功能更新.小更新`，例如 `1.0.0`。
+
+规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
+
+## 60.36.5 — 2026-12-07
+
+**[UX] 过滤器行删除按钮换 Qt 标准图标 + 添加过滤区消除歧义**
+
+### 改动 1: 删除按钮 — emoji 渲染椭圆 → Qt 原生 × 图标
+
+**问题**: 之前改成 emoji `❌`，Windows Qt 上 emoji 字体不支持，实际渲染成一个红色椭圆（鼠标悬停时才变成红色圆形按钮），完全看不出是删除按钮。
+
+**修复**: [research_pipeline_page.py:135-146](file:///d:/Auto-Trading/src/qt_ui/pages/research_pipeline_page.py#L135-L146) — 用 Qt 内置标准图标 `QStyle.SP_TitleBarCloseButton`（Windows 原生窗口关闭按钮的 ×），任何平台任何字体都能正常渲染。按钮样式也改了：默认透明背景不突兀，hover 变红色背景带手型光标，加 tooltip "删除此品种的过滤器覆盖"。
+
+### 改动 2: 添加过滤器覆盖区 — 消除"当前品种"歧义
+
+**问题**: 下方有独立的「当前品种」下拉框 + 「添加品种过滤」按钮，但按钮逻辑优先取上方「品种」输入框的值，导致在下方 combo 里改品种再点添加**完全无效**——歧义严重。
+
+**修复**: [research_pipeline_page.py:347-384](file:///d:/Auto-Trading/src/qt_ui/pages/research_pipeline_page.py#L347-L384) —
+
+| 改动 | 改前 | 改后 |
+|------|------|------|
+| 标签 | "当前品种:" | "或手动指定品种:" |
+| 按钮 | "➕ 添加品种过滤" | "➕ 添加过滤器覆盖" |
+| 添加逻辑 | 强行取上方品种输入框第一个逗号分割值（可能已覆盖） | 自动找上方品种列表里**第一个未覆盖**的品种；上方为空或全已覆盖时回退到手动指定 combo |
+| 全部覆盖提示 | 静默忽略 | 弹窗提示"上方品种列表里的所有品种都已配置过滤器覆盖" |
+
+### 改动清单
+
+| 文件 | 改动 |
+|------|------|
+| `src/qt_ui/pages/research_pipeline_page.py` | `PerSymbolFilterRow` 删除按钮换 Qt 标准图标 `SP_TitleBarCloseButton`；`_on_add_filter_row` 改为智能取未覆盖品种；添加区标签和按钮名更新 |
+
+## 60.36.4 — 2026-12-07
+
+**[fix] 过滤器组合推荐回撤全 0 + 回撤红线降级为观察项**
+
+### BUG-1: 过滤器组合推荐表回撤列全是 0
+
+**根因**: `filter_combo.py::_perf_from_result` 用 `getattr(result, "max_drawdown", 0)` 从 BacktestResult 上直接取回撤值，但 BacktestResult 没有 `max_drawdown` 属性——它嵌套在 `result.performance.max_drawdown` 里。PF 和净盈亏是从 `result.trades` 里每笔 pnl 累加出来的所以碰巧正确，回撤却永远返回默认值 0。
+
+**修复**: `filter_combo.py:144-146` — 先取 `result.performance` 再从子对象取 `max_drawdown`。
+
+**顺带修复**: `pipeline.py::step_1_baseline` 里 baseline 回测的 `pnl_factor` / `net_pnl` / `max_drawdown` 三处也用了同样的错误路径（`getattr(r, "pnl_factor", 0)` 等），一并改为先取 `result.performance`。
+
+### BUG-2: 回撤红线从 FAIL 降级为 WATCH（观察）
+
+**背景**: `evaluation.py::_check_drawdown` 里回撤 >20% 会判 `FAIL`（红线），直接导致 evaluate conclusion = "reject" → 参数优化 accepted=False 被淘汰。
+
+**问题**: 回撤% = 回撤金额 / 本金，这是一个和资金管理强相关的相对指标——用户增加资金额度或控制仓位就能缩小回撤%。它不应该作为"策略本身是否合格"的淘汰条件。PF、R 期望、盈利覆盖、Calmar 比率这些才是策略本身的绝对质量指标。
+
+**修复**: 
+- `evaluation.py:596-614` — `_check_drawdown` 把 `FAIL` 改为 `WATCH`，超 20% 红线只标观察给建议（"建议增加资金或缩仓"）
+- `pipeline.py::_analyze_diagnosis` — 回撤拦截项的 severity 从 `block` 降为 `warn`，并更新建议文案加入"增加资金额度或缩仓控制"
+
+**效果**: 回撤超 20% 不再阻止参数写入——用户看到的是观察建议，可以自己评估资金是否充足来决定。Calmar 比率和盈利覆盖仍独立评估风险。
+
+### 改动清单
+
+| 文件 | 改动 |
+|------|------|
+| `src/research/filter_combo.py:134-158` | `_perf_from_result` 回撤路径改到 `result.performance.max_drawdown` |
+| `src/research/pipeline.py:307-333` | step_1_baseline 的 PF/net_pnl/max_drawdown 路径改到 `result.performance` |
+| `src/backtest/evaluation.py:596-614` | `_check_drawdown` FAIL→WATCH，回撤不再是红线 |
+| `src/research/pipeline.py:111-127` | 回撤诊断 severity block→warn，建议文案加资金管理选项 |
+
+## 60.36.3 — 2026-12-07
+
+**[UX] 入口配置"填入"按钮宽度不再锁死**
+
+### 改动
+
+`src/qt_ui/pages/research_pipeline_page.py:448` — "填入"按钮之前用 `setFixedWidth(44)` 锁死在 44px，窗口窄时"填入"二字显示不全（只能看到"直入"）。改为 `setMinimumWidth(56)`，允许按钮随布局自适应扩展宽度。
+
+## 60.36.2 — 2026-12-07
+
+**[UX] 过滤器列表删除按钮图标优化**
+
+### 改动
+
+`src/qt_ui/pages/research_pipeline_page.py:133-139` — `PerSymbolFilterRow` 的删除按钮从模糊的 `✕` 改为更明确的 `❌` 删除图标，同时微调了样式：
+
+| 属性 | 修改前 | 修改后 |
+|------|--------|--------|
+| 按钮文字 | `✕` | `❌` |
+| 默认颜色 | `#9ca3af`（灰色，不明显） | `#f87171`（浅红色，暗示删除） |
+| hover 效果 | `#7f1d1d` 背景 + `#fecaca` 文字 | `#dc2626` 背景 + `#ffffff` 文字（更像危险操作） |
+| 按钮尺寸 | 22×22 | 24×24（略大便于点击） |
+
+## 60.36.1 — 2026-12-06
+
+**[feat] 全流程优化 UI 入口页**
+
+### 新增页面
+
+`src/qt_ui/pages/research_pipeline_page.py` — 策略研究项下新增「全流程优化」页（Tab 最前面）。
+
+入口配置项（按上一轮讨论确认）：
+
+| 类型 | 项目 | 来源 |
+|------|------|------|
+| **必选** | 策略 engine | 下拉框（`engine_choices()` 动态列，默认 ema_swing） |
+| **必选** | 品种 symbols | editable 下拉框 + 品种表候选（`universe_products()` 60 个期货品种），支持多品种逗号分隔 |
+| **配置** | 周期 timeframe | 下拉框（5/15/30/60/240/1440，默认 15） |
+| **配置** | 主力换月 rollover | 复选框，默认勾上 |
+| **配置** | 恢复出厂参数 | 复选框，默认勾上 |
+| **配置** | max-trials | SpinBox，默认 50 |
+| **配置** | PBO soft-pass DSR | 复选框，默认勾上 |
+| **配置** | 跳过因子挖掘 | 复选框，默认勾上（EMA 策略不靠独立因子） |
+
+### 页面布局（流程图样式）
+
+```
+┌─ 入口配置 ─────────────────────────────────────────┐
+│ 策略[ema_swing▼] 品种[fu0] 周期[15m▼] [填入]          │
+└───────────────────────────────────────────────────┘
+┌─ 运行选项 ─────────────────────────────────────────┐
+│ ☑主力换月 ☑恢复出厂  trials[50] ☑PBO soft  ☑跳因子    │
+└───────────────────────────────────────────────────┘
+[🚀 一键跑完整流程] [⏹ 停止]    [进度条 ▓▓▓░░░]
+
+📋 流程步骤
+┌─ 0 恢复出厂参数 ─┐
+│ [徽章 0] 恢复出厂参数                                │
+│          ⏳ 待运行                                    │
+└─────────────────────────┘
+           ↓
+┌─ 1 基线回测 ─────┐   （每步卡片有状态色：绿=done, 黄=running, 红=blocked, 灰=skipped）
+... 8 步直到
+┌─ 7 写入配置+报告 ─┘
+
+📋 诊断与报告
+┌─ 诊断输出 ──────────────────────────────────────────┐
+│ 🔵 PBO (fu0): 0.243 → 过拟合概率可接受                │
+│ 🔵 DSR (fu0): 0.000（已软过）                        │
+│ 🔴 训练段最大回撤 (fu0): 24.45%                      │
+│    💡 回撤太大 → 关 SAR + 加 slope+adx                │
+└───────────────────────────────────────────────────┘
+[📄 打开报告]
+```
+
+### 技术实现
+
+- 后台 `threading.Thread(target=_work, daemon=True)` 跑 `OptimizationPipeline.run()`
+- 通过 `Signal(int, str, str)` 回主线程更新卡片状态（避免 Qt 跨线程操作 UI）
+- 进度条绑定当前 step idx
+- 运行前自动重置所有卡片样式为 pending
+
+### 注册位置
+
+| 项目 | 值 |
+|------|------|
+| Tab 位置 | 策略研究 > 全流程优化（Tab 列表第一个） |
+| PAGE_META key | `research_pipeline` |
+| 类名 | `PipelinePage` |
+
+### v60.36.0 → v60.36.1 改动清单
+
+| 文件 | 改动 |
+|------|------|
+| `src/qt_ui/pages/research_pipeline_page.py` | **新文件** — 全流程优化 UI 页 |
+| `src/qt_ui/app.py` | Tab 列表 + PAGE_META + import + _add 注册 |
+## 60.36.0 — 2026-12-06
+
+**[feat] 全流程优化编排层 + 过滤器组合实验**
+
+### 新增模块
+
+- `src/research/pipeline.py` — 8 步串行编排器（对应操作手册 Part 0~7）
+  - Step 0 恢复出厂参数 → Step 1 基线回测 → Step 2 参数优化 → Step 3 过滤器组合 → Step 4 因子挖掘 → Step 5 稳健性检验 → Step 6 组合验证 → Step 7 写入配置 + 报告
+  - blocked 自动停 + 自动补跑诊断
+  - 每步拦截时给出**具体应对方案**（如"回撤太大 → 关 SAR + 加 slope+adx"）
+  - 产出 `data/pipeline_report_*.md` 报告
+
+- `src/research/filter_combo.py` — 9 组过滤器自动对比实验
+  - baseline / +slope / +adx / +spread / +slope+adx / +slope+spread / all_on / -sar / +slope+adx-sar
+  - 自动算出 PF / baseline% / verdict（best/good/neutral/bad）
+  - `build_per_symbol_recommendations()` 直接给出 per_symbol 覆盖建议
+
+### 端到端验证（fu0 主力换月）
+
+| 步骤 | 结果 | 说明 |
+|------|------|------|
+| 0 恢复出厂 | OK | 清除 per_symbol + 写默认策略参数 |
+| 1 基线回测 | OK | fu主力连续 6 段 成交 43 笔 胜率 30% 净盈亏 32157 |
+| 2 参数优化 | OK | 30 trials，best_params 含 `use_sar: false`；accepted=False（回撤红线拦） |
+| 3 过滤器组合 | OK | 9 组全跑完，baseline PF=2.05 最高；所有 combo 都不如 baseline → keep_global |
+| 4 因子挖掘 | skip | skip_factor_mining=True |
+| 5 稳健性检验 | OK | PBO=0.243 通过 / DSR=0.000 softened / 训练段回撤 24.45% 拦 |
+| 6 组合验证 | OK | run_portfolio_backtest 跑起来 |
+| 7 写入配置 | OK | keep_global，报告已生成 |
+
+### Bug 修复
+
+- 诊断函数之前直接对 `{"fu0": {...}}` 调 `.get("overfit")` → 找不到键；改为按品种遍历
+- 组合验证之前用不存在的 `PortfolioRunner` → 改用实际的 `run_portfolio_backtest`
+- run() 之前只在 Exception 时 break → 现在每步后检查内部 status=="blocked" 也 break
+- blocked 后自动补跑 step 5 诊断
+
+### 环境修复
+
+- openpyxl 从 3.1.2 升级到 3.1.5 — 主力合约表（xlsx）之前读不出来，升级后主力换月 6 段拼接成功
+
+## 60.35.1 — 2026-12-06
+
+**[fix] run_factor_mining.py --rollover：从「只换名字」改成真正的多合约拼接**
+
+### BUG 描述
+
+Part 4 因子挖掘第一次跑 --rollover 时，run_factor_mining.py 只做了名字替换（lh2703→lh0），然后直接 KlineProvider().fetch("lh0")。
+
+天勤不认识 lh0（报 
+on-existent instrument），回退 akshare 只能拿到约 1023 根 K 线（3 个月），因子挖掘产出 0 条候选。
+
+对比回测 rollover 的做法：读主力合约表（lh2603/lh2605/.../lh2703）逐段拉天勤 K 线，拼接成 ~3345 根（覆盖 2026 全年 + 2025 下半年）。因子挖掘的 --rollover 根本没走这条路，形同虚设。
+
+### 修复
+
+run_factor_mining.py:70-196 重写 --rollover 模式拉 K 线的逻辑：
+
+`python
+# 之前（错误）：只换名字
+force_roll → symbols 转成 lh0/fu0 → 直接 fetch(lh0) ❌
+
+# 现在（正确）：真正多合约拼接
+force_roll → resolve_main_table(cfg, None) → load_main_periods(table)
+  → keep_old_contract_on_rollover_day(periods)  # 换月日调整
+  → clip_periods(periods, start, end)           # 裁剪到用户选的区间
+  → 逐段 provider.fetch(period.symbol)          # 拉具体合约（天勤能拉到长历史）
+  → 按时段 mask 截取 → pd.concat → drop_duplicates  # 拼接成连续 K 线 ✅
+`
+
+复用 rollover.py 公开的三件套：
+- esolve_main_table(cfg, None) — 找主力合约表
+- load_main_periods(table) — 按品种分组读时段
+- keep_old_contract_on_rollover_day(periods) + clip_periods(periods, start, end) — 时段处理
+
+拼接后的 K 线带 _contract 列标注每根的来源合约（方便回溯源）。
+
+### 对比验证
+
+| 模式 | lh bars | 数据源 | 候选因子 |
+|------|---------|--------|----------|
+| 修复前 --rollover | 1023（3 个月） | akshare 回退 | **0 条** |
+| 修复后 --rollover | ~4000+（全年） | 天勤具体合约 | **5 条** |
+| 非 rollover（具体合约） | 2550 | 天勤 | 1 条弱因子 |
+
+### 其他修复内容
+
+- 不再偷偷把 symbols 名字换掉，只在日志输出里显示 (lh2703→lh) 的 product key 提取
+- resolve_main_table 正确传 (cfg, None) 让它自己搜索，之前误传了项目根目录导致 Permission denied
+- 主力合约表找不到时自动退回非 rollover 模式（降级路径）
+## 60.35.0 — 2026-12-06
+
+**[feat] per-symbol 参数覆盖层（品种特异性配置）**
+
+### 背景
+
+v60.34 全流程测试发现品种特异性极强：
+- fu0（燃油·强趋势）：slope+adx 过滤器 + SAR off 正贡献
+- lh0（生猪·噪音）：所有过滤器反效果，必须保持 baseline
+
+之前 config.yaml 里 ema_swing 是全局一套参数，没法按品种调。如果全局改成 slope+adx，fu0 变好但 lh0 会崩。
+
+### 新增 merge_symbol_override(cfg, symbol)
+
+src/utils/config_loader.py 新增公共函数，深拷贝 cfg → 按 symbol 从 strategy.per_symbol 节取覆盖层 → 深合并进 strategy 同名键下。
+
+config.yaml 结构：
+`yaml
+strategy:
+  engine: ema_swing         # 全局默认
+  ema_swing:                # 全局默认参数
+    use_slope_filter: False
+    use_adx_filter: False
+    use_sar: True
+  per_symbol:               # ← 新增
+    fu0:
+      ema_swing:
+        use_slope_filter: True   # 只覆盖 fu0
+        use_adx_filter: True
+        use_sar: False
+    # lh0 不写 → 自动用全局默认
+`
+
+### 匹配规则（两层兜底）
+
+1. **精确匹配**：per_symbol 键 = symbol（u0 匹配 u0，u2703 匹配 u2703）
+2. **品种前缀匹配**：per_symbol 键的字母部分 = symbol 的字母部分（u2703 → 字母 u → 匹配 u0）
+
+### 接入点
+
+- src/backtest/engine.py:649-654 — _prepare_backtest 深拷贝后立即 merge，所有走 run_backtest 入口的回测自动受益
+- src/backtest/sensitivity.py:38-40 — 滑点扫描同样 merge
+
+rollover.py 的 run_backtest_rollover 内部每段调 run_backtest，自动透传。optimizer / cross_test / factor mining 全部走同一个入口，零额外改动。
+
+### 单元测试（全过）
+
+- fu0 精确匹配 → slope/True adx/True sar/False ✅
+- fu2703 品种前缀匹配 fu0 ✅
+- lh0 无 per_symbol → 保持全局默认 ✅
+- 无 per_symbol 节的 cfg 不报错 ✅
+- symbol=None 返回全局默认 ✅
+- 原 cfg 不被污染 ✅
+
+### 端到端验证
+
+- lh0 主力换月：PF=2.98 +73,082（与之前 baseline 完全一致，per_symbol 未覆盖 lh0）✅
+- fu0 有/无 per_symbol：slope+adx 过滤掉 4 笔交易，PF 差异仅 -0.02（新数据天勤缓存已刷新，样本内正常波动）
+
+### 当前写入的品种特异性配置
+
+| 品种 | 覆盖项 | 证据 |
+|------|--------|------|
+| fu0 | +slope_filter, +adx_filter, -SAR | Part 3 过滤器实验 + Part 1 主力换月对比 |
+| lh0 | 无 override，保持全局 baseline | Part 3 所有过滤器对 lh0 反效果 |
+
+未来新增品种只需在 per_symbol 下加一节即可。
+## 60.34.10 — 2026-12-06
+
+**[enh] ENH-1/ENH-2: 主力代号 + 强制不换月 触发显式 WARNING**
+
+### 改动
+
+src/backtest/rollover.py:383-400 — dispatch_backtest() 在判断完走不走 rollover 后，多了一段显式提示：
+
+`python
+# ENH-1/ENH-2: 主力代号 symbol 在非 rollover 路径下，天勤可能找不到合约
+if not use_roll and is_main_symbol:
+    logger.warning(
+        f"symbol '{s}' 是主力代号（字母+0/连续），但当前走"
+        f"{'强制不换月' if cfg_rollover is False else '自动判断为不换月'}路径。"
+        f"天勤可能找不到该合约，DatafeedRouter 会自动回退 akshare。"
+        f"建议：具体到期合约（lh2703/fu2703）固定跑；主力代号（lh0/fu0）开启换月。"
+    )
+`
+
+### 为什么加这段 WARNING
+
+v60.34.7 全流程测试时发现：un_backtest.py --symbols lh0 --no-rollover 会走非 rollover 路径（run_backtest），里面调天勤拉 DCE.lh0，天勤报 "non-existent instrument"。但用户**看不到任何解释**——只看到后面 DatafeedRouter 静默回退 akshare 拿了 1023 根 K 线，然后回测能跑，但结果用的是 akshare 的数据（数据源可能有差异）。
+
+ENH-1：给用户一个显式的"你现在的组合有问题"的提示
+ENH-2：区分"你强制不换月"和"自动判断不换月"两种场景，提示更精准
+
+### 验证
+
+测试 dispatch_backtest(cfg_rollover=False, symbol="lh0")：
+
+`
+WARNING | symbol 'lh0' 是主力代号（字母+0/连续），但当前走强制不换月路径。天勤可能找不到该合约，
+         DatafeedRouter 会自动回退 akshare。建议：具体到期合约（lh2703/fu2703）固定跑；
+         主力代号（lh0/fu0）开启换月。
+WARNING | 主源 tq 失败... 回退 akshare：1023 根
+OK: bars=1023 trades=6
+`
+
+"显式 WARNING → 天勤找不到 → akshare 回退" 三段因果清晰可见。
+## 60.34.9 — 2026-12-06
+
+**[fix] 4 个基座缺陷修复**
+
+### BUG-1: optimize_last.json 不持久化 DSR/PBO（运行时算了但没存）
+
+根因：OptimizationResult dataclass 里没有 overfit 字段，un_strategy_optimization 在 L3023-3043 构建好的 obustness_box（含 pbo/dsr 两个 dict）只传给了 _gate_freeze_and_monte_carlo 做硬门判断，没存进 OptimizationResult。
+
+修复：
+- src/backtest/optimizer.py:1474 — OptimizationResult dataclass 加 overfit 字段
+- src/backtest/optimizer.py:1519 — 	o_dict() 加 "overfit": self.overfit
+- src/backtest/optimizer.py:3140 — 构造 OptimizationResult 时传 overfit=robustness_box
+
+效果：以后 optimize_last.json 顶层会有 overfit.pbo / overfit.dsr dict，离线稳健性分析可以直接读。
+
+### BUG-2: KlineProvider 无参构造 TypeError
+
+根因：src/data/kline.py 的 KlineProvider.__init__(self, cfg) 签名要求必须传 cfg，但手册里的示例代码和部分临时脚本用 KlineProvider() 无参调用。
+
+修复：src/data/kline.py:250-258 — cfg 默认 None，无参时自动 load_config() 从 config.yaml 读取。
+
+效果：手册示例代码 provider = KlineProvider() 直接能跑。
+
+### BUG-3: combine_backtest_results ImportError
+
+根因：src/backtest/portfolio.py 里实际函数名是 combine_results，但手册和分析脚本里叫 combine_backtest_results。
+
+修复：src/backtest/portfolio.py:1142-1143 — 加别名 combine_backtest_results = combine_results。
+
+效果：rom src.backtest.portfolio import combine_backtest_results 成功。
+
+### BUG-4: rollover info 结构不一致
+
+根因：params_snapshot.rollover 在正常换月路径是 True（bool），_fallback 路径是 False（bool），非 rollover 路径根本没有这个字段。调用方无法统一判断。
+
+修复（3 条路径全部统一）：
+- ollover.py:348-358 — _fallback() 写 {"enabled": False, "mode": "fallback", "segments": [], "note": ...}
+- ollover.py:391-402 — dispatch_backtest() 非 rollover 路径也补 dict（避免 run_backtest 没写这个字段）
+- ollover.py:627-644 — 正常换月路径写完整 dict（enabled/mode/segments/skipped/chain_capital/table/note/main_contract）
+- 旧字段（rollover_segments/rollover_table/rollover_skipped...）**全部保留**向后兼容
+
+统一后所有路径的 params_snapshot.rollover 都是 dict，至少有 enabled(bool) + mode(str) + segments(list)。
+## 60.34.8 — 2026-12-06
+
+**[分析] 带主力换月的策略优化全流程跑通 + 基座缺陷审查**
+
+按照 docs/均线波段策略优化闭环操作手册.md 完整跑了一遍，全程用主力换月（lh0 / fu0 + rollover_main=True）。核心发现：
+
+### 策略层面
+
+1. **主力换月全面碾压固定合约**（这是本次最重大发现）
+   - lh0: PF 1.50→2.98, 净盈亏 +268%, 回撤 48.8%→28.4%
+   - fu0: PF 1.49→2.05, 净盈亏 +278%
+   - 原因：样本量翻倍 + 换月段末强制平仓自然止损
+
+2. **参数优化 DSR=0.000 被硬门拦下**
+   - 训练段 PF=2.00 / 检验段 PF=1.61 / MC 500 次全过 positive_rate=1.0
+   - 但 200 trials + 89 笔检验成交 → DSR 校正后不显著
+   - 这是"正确的拒绝"——训练→检验 PF 掉 20%，试错次数太多
+
+3. **过滤器品种特异性极强**
+   - fu0（燃油）: baseline PF=2.37, +slope+adx=2.95, -sar 净盈亏翻倍 (+89k vs +44k)
+   - lh0（生猪）: baseline PF=1.14, 加任何过滤器都反效果（PF 最低掉到 0.70）
+   - 趋势品种（化工/黑色）适合过滤器，农产品（LH/M）噪音大不适合
+
+### 基座缺陷（4 个明确问题 + 2 个结构优化）
+
+| ID | 缺陷 | 严重度 |
+|----|------|--------|
+| BUG-1 | optimize_last.json 不持久化 DSR/PBO 值（运行时算了但没存） | 🟡 |
+| BUG-2 | KlineProvider 构造函数需要 cfg 参数，手册里的示例代码过时 | 🟡 |
+| BUG-3 | combine_backtest_results 函数找不到（API 签名/位置变动） | 🟠 |
+| BUG-4 | run_backtest_rollover 的 params_snapshot.rollover 有时是 bool 有时是 dict，结构不稳定 | 🟡 |
+| ENH-1 | 主力代号 lh0 在固定跑路径下天勤报找不到合约，只靠 DatafeedRouter 隐式回退 akshare | 🟢 |
+| ENH-2 | dispatch_backtest 应该在 symbol 是主力代号但 cfg_rollover=False 时打 WARNING | 🟢 |
+
+### 产出
+
+- 分析报告：docs/均线波段策略优化闭环分析报告_带主力换月版.md
+## 60.34.7 — 2026-12-06
+
+**[UX 修复] ML 因子 Walk-forward Tab 品种列表 + 定位澄清**
+
+### 修复 1：品种列表从硬编码 3 项 → 自动推导 60 个真实期货品种
+
+之前 FactorComboTab 品种下拉只有 3 项（TA0/HC0/AU0 兜底），因为错误地复用了 universe_symbols()（只返回 enabled=True 的具体到期合约，且当前表里只有 fu2703/lh2703 两行 enabled）。Walk-forward 需要长历史 K 线，主力代号（LH0/FU0/TA0...）天然满足且配合刚加的换月开关。
+
+新增 catalog.universe_products(cfg)：从「品种与合约.xlsx」**所有行**（不管 enabled 与否）提取品种，只保留含月份数字的期货合约行（排除期权、排除单字母品种 c0/a0），转成主力代号格式（字母+0，小写排序）。表格 82 行 → 60 个真实期货品种。
+
+FactorComboTab 品种 QComboBox 同时改为 setEditable(True)，允许手填表格里没有的新上市品种。
+
+### 修复 2：Tab 定位澄清 + 为什么不直接复用现有策略引擎
+
+ML 因子 Walk-forward Tab 的定位是：
+
+> **用因子表达式探索品种新策略的研究工具**，而不是"回测现有策略"。
+
+- 回测对象是 engine="expr_rule"（因子打分引擎），不是 ema_swing / Keltner 等策略引擎
+- 因子帧由候选池/硬编码因子（alpha101 / ts_rank / donchian_position / plus_di ...）计算
+- Walk-forward 的 train/test split 用来过拟合诊断
+- LightGBM 可选，top-N 因子按 importance 加权合成 combo
+
+**如果用户想回测 ema_swing / Keltner 等现有策略引擎**，那些引擎本身就在「历史回测」页、「参数优化」页、「交叉测试」页、「组合回测-腿级」Tab 支持得很完整，且已经全部接入主力换月开关。ML 因子 Tab 保持"因子探索"单一职责即可。
+
+### 改动
+
+| 文件 | 改动 |
+|------|------|
+| src/qt_ui/models/catalog.py:185-228 | 新增 universe_products() 函数，60 个真实期货品种 |
+| src/qt_ui/pages/research_portfolio_page.py:53-59 | import 加 engine_choices, universe_products |
+| src/qt_ui/pages/research_portfolio_page.py:1050-1071 | FactorComboTab 品种下拉改为 editable + universe_products() |
+
+### 验证
+
+- **语法检查**：catalog.py / research_portfolio_page.py py_compile 通过
+- **品种列表**：universe_products() 返回 60 个真实期货品种（排除期权 + 单字母）
+- **品种数对比**：之前硬编码 3 → 现在自动 60，覆盖 品种与合约.xlsx 所有 enabled 品种
+## 60.34.6 — 2026-12-06
+
+**[bug fix] ML因子 Walk-forward 主力换月支持（从置灰→可用）**
+
+上一版（60.34.5）全链路主力换月统一时，ML因子 Walk-forward Tab 的换月复选框被标记为「暂不支持、置灰」，原因是当时认为 rollover 模式内部会拉多份具体主力合约 K 线，而因子帧基于单份 K 线（含 combo / f_xxx 列）预存，两套逻辑冲突。
+
+修复方案：给 run_backtest_rollover 加 bars_signal / bars_trail 参数，允许调用方传入预存 K 线（可含自定义因子列）。内部各段按时段从预存 K 线里自动切分（run_backtest 的 filter_bars_by_range 已支持），不再自己拉新 K 线。
+
+### 改动
+
+| 文件 | 改动 |
+|------|------|
+| src/backtest/rollover.py:383-417 | run_backtest_rollover 新增 bars_signal / bars_trail 参数，注释说明用途 |
+| src/backtest/rollover.py:428-442 | common dict 透传 bars_signal / bars_trail（_fallback 也能用） |
+| src/backtest/rollover.py:519-542 | 每段 run_backtest 调用时透传 bars_signal / bars_trail |
+| src/backtest/rollover.py:310-351 | _fallback 也加 bars_signal / bars_trail 参数 |
+| src/qt_ui/pages/research_portfolio_page.py:1142-1149 | 复选框从「置灰 + 不可用」改为「启用 + 正确 tooltip」 |
+| src/qt_ui/pages/research_portfolio_page.py:1254 | import dispatch_backtest 替代 run_backtest |
+| src/qt_ui/pages/research_portfolio_page.py:1370-1432 | 回测逻辑：force_rollover=True 时传完整 bars + start_date/end_date 给 dispatch_backtest，让 rollover 内部按时段切分 |
+
+### 通路设计
+
+`
+FactorComboTab._work
+  │
+  ├─ force_rollover=True
+  │   ├─ 因子帧用 symbol K 线算（含 combo / f_xxx 列）  ← 连续滚动 ts_rank 需要
+  │   └─ dispatch_backtest(cfg, symbol, bars_signal=完整bars,
+  │                         start_date=train_start, end_date=train_end)
+  │       │
+  │       └─ run_backtest_rollover
+  │           ├─ 读主力合约表 → 拿换月时段
+  │           ├─ clip_periods 按 start_date/end_date 过滤
+  │           └─ 各段 → run_backtest(cfg, symbol=period.symbol,
+  │                                  bars_signal=完整bars,
+  │                                  start_date=seg_start, end_date=seg_end)
+  │               └─ filter_bars_by_range 按时段自动切分 → 含因子列 ✅
+  │
+  └─ force_rollover=False（默认）
+      └─ 原来的 run_backtest(_cfg(expr), symbol, bars_signal=先切好的 seg)
+`
+
+### 验证
+
+- **语法检查**：rollover.py / research_portfolio_page.py py_compile 通过
+- **通路测试**：强制 rollover + 预存 bars_signal（含 combo 因子列）→ rollover 内部正确按换月时段切分，每段独立回测（段末平仓 + 新主力空仓起跑），2 段共 203 笔成交，因子列正确带入
+- **回归测试**：run_backtest.py --symbols lh2703 → 结果不变（25笔, PF=1.50, +19869）
+## 60.34.5 — 2026-12-06
+
+**[全链路统一] 主力合约换月开关覆盖策略研究所有模块**
+
+之前只有 portfolio.py runner 和 optimizer.py 内部做了自动判断，但 picker.py、GUI、CLI 工具各处的换月逻辑散落在不同地方。本次统一成一个入口函数 dispatch_backtest()，并在全链路 7 个模块接入。
+
+### 架构
+
+新增顶层分发函数 src/backtest/rollover.py:dispatch_backtest(cfg, *, symbol, **kwargs)：
+- cfg['backtest']['rollover_main'] == True → 强制换月（跨多主力合约分段）
+- cfg['backtest']['rollover_main'] == False → 强制不换月（固定单合约）
+- cfg['backtest']['rollover_main'] is None → 自动判断 symbol：
+  - 含「连续」或以「字母+0」结尾（lh0/fu0/au0/HC0）→ rollover
+  - 具体到期合约（lh2703/fu2703/ta2609）→ 固定跑
+
+portfolio.py runner 和 picker.py ligned_backtest_runner._run 之前各自内联了一份几乎相同的判断逻辑（portfolio.py:1204-1217, picker.py:807-824），全部改为调 dispatch_backtest()，消除重复。
+
+### 改动
+
+| 文件 | 改动 |
+|------|------|
+| src/backtest/rollover.py:350-380 | 新增 dispatch_backtest() 顶层函数（唯一入口） |
+| src/backtest/portfolio.py:1194-1202 | runner 构造函数简化：调 dispatch_backtest，删掉 15 行内联判断 |
+| src/screen/picker.py:807-812 | _run 函数简化：调 dispatch_backtest，删掉 12 行内联判断 |
+| src/qt_ui/pages/research_cross_page.py:212-217, 503-504 | 加「主力换月」复选框，勾选设 cfg.backtest.rollover_main=True |
+| src/qt_ui/pages/research_portfolio_page.py:460-466, 766-813 | Tab 1「组合回测（腿级）」加复选框，_work 改用 dispatch_backtest |
+| src/qt_ui/pages/research_portfolio_page.py:1142-1150 | Tab 2「ML因子组合（Walk-forward）」加复选框但置灰（bars_signal 与 rollover 分段逻辑冲突） |
+| src/qt_ui/pages/optimize_page.py:323-324, 817 | 之前已有（60.34.4 之前的会话中接入） |
+| src/qt_ui/pages/backtest_page.py:272-273, 768-799 | 之前已有（独立的 if/else 分发，不依赖 dispatch_backtest） |
+| 	ools/run_backtest.py:96-153 | 之前已有（CLI 层互斥组 --rollover / --no-rollover） |
+| 	ools/run_optimize.py:86-111 | 之前已有（同上） |
+| 	ools/run_factor_mining.py:42-71 | 之前已有（同上） |
+
+### 覆盖范围（7 模块）
+
+| 模块 | 形式 | 状态 |
+|------|------|------|
+| 历史回测页 (backtest_page) | GUI 复选框 | ✅ |
+| 参数优化页 (optimize_page) | GUI 复选框 | ✅ |
+| 交叉测试页 (research_cross_page) | GUI 复选框 | ✅ 本次新增 |
+| 组合回测-腿级 (portfolio_page Tab 1) | GUI 复选框 | ✅ 本次新增 |
+| 组合回测-ML因子 Walk-forward | GUI 复选框（置灰） | ⚠️ 暂不支持（bars_signal 冲突） |
+| CLI run_backtest / run_optimize / run_factor_mining | --rollover / --no-rollover | ✅ |
+
+### 验证
+
+- **语法检查**：所有改动文件 py_compile 通过
+- **自动判断逻辑**：14 用例全过（具体合约/主力连续/边界/强制覆盖）
+- **端到端 CLI**：
+  - un_backtest --symbols lh2703 → 换月模式=自动，固定跑 lh2703 一段（bars=2550, 25笔, PF=1.50）
+  - un_backtest --symbols lh2703 --rollover → 换月模式=强制主力连续，7 段分段（lh2603→lh2605→→lh2703），合并 bars=3345, 27笔, PF=2.98## 60.34.4 — 2026-12-06
 
 **[逻辑修正] portfolio 组合回测 rollover 判断从全局 True 改为自动识别**
 

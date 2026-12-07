@@ -39,6 +39,19 @@ def main() -> int:
     parser.add_argument("--end", default="", help="结束日期 YYYY-MM-DD（可选）")
     parser.add_argument("--max-bars", type=int, default=10_000, help="单品种最大 K 线数")
     parser.add_argument("--min-symbols-cross", type=int, default=2, help="跨品种门槛：至少 N 个品种同时过关（1=关闭跨品种）")
+    rollover_group = parser.add_mutually_exclusive_group()
+    rollover_group.add_argument(
+        "--rollover",
+        action="store_true",
+        default=None,
+        help="把具体合约转成主力连续（lh2703→lh0）再拉 K 线扫因子",
+    )
+    rollover_group.add_argument(
+        "--no-rollover",
+        action="store_true",
+        default=None,
+        help="强制用具体合约，不转主力连续",
+    )
     args = parser.parse_args()
 
     cfg = load_config()
@@ -53,6 +66,20 @@ def main() -> int:
     if not symbols:
         print("✗ 没有合约可扫。--symbols 传了空，universe_symbols 也返回空。")
         return 1
+
+    # —— 主力连续转换 ——
+    force_roll = args.rollover
+    # rollover 模式下 symbols 直接用主力代号/具体合约都可以，
+    # 真正的多合约拼接在下面 _fetch_rollover_bars 里做。
+    # 这里只做日志输出，不再偷偷把名字换成 lh0 导致天勤找不到。
+    if force_roll:
+        # 提取 product key（lh0→lh, lh2703→lh）
+        import re as _re
+        shown = []
+        for s in symbols:
+            letters = _re.match(r"^[A-Za-z]+", s.strip())
+            shown.append((s, letters.group().lower() if letters else s))
+        print(f"主力换月模式: {shown}（从主力合约表逐段拉具体合约 K 线）")
 
     period = args.period
     start = args.start or None
@@ -73,27 +100,97 @@ def main() -> int:
     counts: dict[str, int] = {}
     skipped: list[str] = []
 
+    if force_roll:
+        # —— 主力换月路径：从主力合约表逐段拉具体合约 → 拼接成连续 K 线 ——
+        from src.backtest.rollover import (
+            load_main_periods, keep_old_contract_on_rollover_day, clip_periods,
+            resolve_main_table,
+        )
+        import re as _re
+
+        table_path = resolve_main_table(cfg, None)
+        if table_path is None:
+            print("⚠️ 没找到主力合约表（*主力合约表*.xlsx），退回到直接拉 symbol K 线")
+            force_roll = False
+        else:
+            try:
+                all_periods = load_main_periods(table_path)
+                print(f"主力合约表已载入: {table_path}（{len(all_periods)} 个品种）")
+            except Exception as exc:  # noqa: BLE001
+                print(f"⚠️ 主力合约表读不出来（{exc}），退回直接拉 symbol K 线")
+                force_roll = False
+
     for sym in symbols:
         t0 = time.time()
         print(f"[{sym}] 拉 {period}m 数据...", end=" ", flush=True)
         try:
-            frame = provider.fetch(sym, period=period, max_bars=args.max_bars)
-            if frame is None or len(frame) == 0:
-                skipped.append(f"{sym}：没有 K 线")
-                print("✗ 空")
-                continue
-            frame = drop_forming_bar(frame)
-            if start:
-                frame = frame[frame.index >= pd.Timestamp(start)]
-            if end:
-                frame = frame[frame.index < pd.Timestamp(end) + pd.Timedelta(days=1)]
-            if frame is None or len(frame) < 100:
-                skipped.append(f"{sym}：日期过滤后只剩 {0 if frame is None else len(frame)} 根")
-                print("✗ 过滤后太少")
-                continue
-            bars_by_symbol[sym] = frame
-            counts[sym] = len(frame)
-            print(f"✓ {len(frame)} bars [{time.time()-t0:.1f}s]  {frame.index[0]} ~ {frame.index[-1]}")
+            if force_roll:
+                # —— rollover 模式：逐段拉具体合约 → 拼接 ——
+                letters = _re.match(r"^[A-Za-z]+", sym.strip())
+                product = (letters.group().lower() if letters else sym).strip()
+                periods = all_periods.get(product, [])
+                if not periods:
+                    print(f"✗ 主力合约表里没有 {product} 的时段，跳过")
+                    skipped.append(f"{sym}：主力合约表无时段")
+                    continue
+                periods = keep_old_contract_on_rollover_day(periods)
+                segments = clip_periods(periods, start, end)
+                if not segments:
+                    print(f"✗ 所选区间与 {product} 主力时段不重叠")
+                    skipped.append(f"{sym}：区间不重叠")
+                    continue
+
+                merged = []
+                for period, seg_start, seg_end in segments:
+                    seg_bars = provider.fetch(
+                        period.symbol, period=period, max_bars=args.max_bars
+                    )
+                    if seg_bars is None or len(seg_bars) == 0:
+                        continue
+                    # 按时段截取
+                    mask = (seg_bars.index >= pd.Timestamp(seg_start)) & (
+                        seg_bars.index < pd.Timestamp(seg_end) + pd.Timedelta(days=1)
+                    )
+                    seg_bars = seg_bars.loc[mask]
+                    seg_bars["_contract"] = period.symbol
+                    if len(seg_bars) > 0:
+                        merged.append(seg_bars)
+
+                if not merged:
+                    print(f"✗ 所有时段都没拉到 K 线")
+                    skipped.append(f"{sym}：多段拉取全空")
+                    continue
+
+                frame = pd.concat(merged).sort_index()
+                frame = frame[~frame.index.duplicated(keep="first")]
+                frame = drop_forming_bar(frame)
+                # 存时用原 symbol（用户给的或主力代号），保留 _contract 列标注来源
+                bars_by_symbol[sym] = frame
+                counts[sym] = len(frame)
+                contracts_in_frame = sorted(frame["_contract"].unique())
+                print(
+                    f"✓ {len(frame)} bars ({len(contracts_in_frame)} 段 {contracts_in_frame}) "
+                    f"[{time.time()-t0:.1f}s]  {frame.index[0]} ~ {frame.index[-1]}"
+                )
+            else:
+                # —— 非 rollover 模式：直接拉 symbol ——
+                frame = provider.fetch(sym, period=period, max_bars=args.max_bars)
+                if frame is None or len(frame) == 0:
+                    skipped.append(f"{sym}：没有 K 线")
+                    print("✗ 空")
+                    continue
+                frame = drop_forming_bar(frame)
+                if start:
+                    frame = frame[frame.index >= pd.Timestamp(start)]
+                if end:
+                    frame = frame[frame.index < pd.Timestamp(end) + pd.Timedelta(days=1)]
+                if frame is None or len(frame) < 100:
+                    skipped.append(f"{sym}：日期过滤后只剩 {0 if frame is None else len(frame)} 根")
+                    print("✗ 过滤后太少")
+                    continue
+                bars_by_symbol[sym] = frame
+                counts[sym] = len(frame)
+                print(f"✓ {len(frame)} bars [{time.time()-t0:.1f}s]  {frame.index[0]} ~ {frame.index[-1]}")
         except Exception as exc:  # noqa: BLE001
             skipped.append(f"{sym}：拉取失败 {exc}")
             print(f"✗ {exc}")

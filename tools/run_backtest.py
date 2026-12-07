@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT))
 
 from src.backtest.engine import run_backtest, save_backtest_report
 from src.backtest.portfolio import run_portfolio_backtest
+from src.backtest.rollover import run_backtest_rollover
 from src.utils.config_loader import load_config
 
 
@@ -92,6 +93,19 @@ def main() -> int:
         default="",
         help="可选，回测结束日期 YYYY-MM-DD",
     )
+    rollover_group = parser.add_mutually_exclusive_group()
+    rollover_group.add_argument(
+        "--rollover",
+        action="store_true",
+        default=None,
+        help="强制按主力合约换月连续回测（覆盖自动判断）",
+    )
+    rollover_group.add_argument(
+        "--no-rollover",
+        action="store_true",
+        default=None,
+        help="强制固定单合约，不换月（覆盖自动判断）",
+    )
     args = parser.parse_args()
 
     cfg = load_config()
@@ -102,9 +116,26 @@ def main() -> int:
         print("没有找到任何合约。请用 --symbol / --symbols 指定，或在 config.yaml 的 strategy.symbols 里配置。")
         return 1
 
+    # —— 决定是否强制 rollover（None=自动，True=强制，False=强制关） ——
+    force_rollover: bool | None = None
+    if args.rollover:
+        force_rollover = True
+    elif args.no_rollover:
+        force_rollover = False
+    # 传给 cfg，让 portfolio 内部也感知
+    bt_cfg = cfg.setdefault("backtest", {})
+    if force_rollover is not None:
+        bt_cfg["rollover_main"] = force_rollover
+
     print("=" * 52)
     print("历史回测开始…（用与实盘相同的策略逻辑）")
     print(f"共 {len(selected)} 个品种: {', '.join(selected)}")
+    if force_rollover is True:
+        print("换月模式: 强制主力连续")
+    elif force_rollover is False:
+        print("换月模式: 强制固定合约")
+    else:
+        print("换月模式: 自动（具体合约固定 / 主力符号换月）")
     print("=" * 52)
 
     # —— 单品种回测 ——
@@ -113,12 +144,25 @@ def main() -> int:
         print(f"\n{'─' * 40}")
         print(f"▶ 回测: {sym}")
         try:
-            r = run_backtest(
-                cfg,
-                symbol=sym,
-                start_date=args.start_date or None,
-                end_date=args.end_date or None,
-            )
+            # 自动判断或强制覆盖
+            use_rollover = force_rollover
+            if use_rollover is None:
+                s = sym.strip()
+                use_rollover = ("连续" in s) or (len(s) >= 3 and s[-1] == "0" and s[-2].isalpha())
+            if use_rollover:
+                r = run_backtest_rollover(
+                    cfg,
+                    symbol=sym,
+                    start_date=args.start_date or None,
+                    end_date=args.end_date or None,
+                )
+            else:
+                r = run_backtest(
+                    cfg,
+                    symbol=sym,
+                    start_date=args.start_date or None,
+                    end_date=args.end_date or None,
+                )
         except Exception as exc:  # noqa: BLE001
             print(f"  ✗ 失败: {exc}")
             continue

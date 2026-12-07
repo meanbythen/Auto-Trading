@@ -1083,7 +1083,9 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
         # 落在这一段时柜台会以「当前状态禁止此项操作」拒单，不能当成在盘。
         if has_commodity_tea_break(symbol) and clock_time(10, 15) <= stamp.time() < clock_time(10, 30):
             return False
-        return bool(in_trading_sessions(sessions, stamp))
+        # 开仓/平仓严格按柜台时段判，不给宽限期——DEFAULT_GRACE_SEC=90 是给 forming K 线
+        # 推送用的，收盘后 90 秒柜台已关，发单会被拒并触发 order_dispatch_unknown。
+        return bool(in_trading_sessions(sessions, stamp, grace_sec=0.0))
 
     def _execute_locked(self, decision: StrategyDecision) -> bool:
         """_execute 的实体；调用方已经持有交易锁。"""

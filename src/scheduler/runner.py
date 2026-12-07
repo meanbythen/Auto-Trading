@@ -414,6 +414,14 @@ class TradingBot(
         self._ctp_retry_at: datetime | None = None
         # 最近一次 CTP 连接/登录失败原因，供状态卡在未就绪时显示。
         self._ctp_last_error = ""
+        # CTP 行情订阅客户端（实盘/仿真柜台 tick 推送）。None 表示未启用。
+        # 初始化时先占位，run_forever 里根据 trader 是否有 md_front 再创建。
+        self._md_client: Any | None = None
+        # CTP tick 累积成 forming bar：每个 symbol 维护 {bar_id, open, high, low, close}
+        # bar_id = YYYY-MM-DD HH:MM 按策略 timeframe 取整。K 线时间变了就重置。
+        self._md_bar_cache: dict[str, dict[str, Any]] = {}
+        # CTP tick 触发的「最新行情时间」，供诊断用。
+        self._md_tick_at: dict[str, float] = {}
         self._running = False  # GUI / 外部可调用 stop() 结束循环
         self._stopped = threading.Event()
         self._stop_requested_at: float | None = None
@@ -421,6 +429,10 @@ class TradingBot(
         # 事件只做旁路通知，账本落库仍在同步链路里完成，顺序不变。
         self.commands = CommandBus()
         self.events = EventBus()
+        # 让 CTP gateway 在柜台主动推送委托/成交变化时 publish event_bus 事件
+        # accounts_page 订阅 counter_update → 收到后立即刷新柜台数据
+        if hasattr(self.trader, "gateway") and getattr(self.trader.gateway, "event_bus", None) is None:
+            self.trader.gateway.event_bus = self.events
         # ── 组合层风控占位（vn.py PortfolioManager 最小切片） ────
         # 60.22.5 引入：Runner.__init__ 里解析 risk.portfolio 配置，
         # 开仓前做「多腿合计单一品种敞口上限」检查。未来可扩展到：
@@ -455,6 +467,17 @@ class TradingBot(
         self.events.subscribe(TICK_UPDATE, self._on_tick_update_handler)
         # BAR_CLOSED：K 线收盘立即触发策略（Phase 3 预留，handler 空实现）
         self.events.subscribe(BAR_CLOSED, self._on_bar_closed_handler)
+        # ORDER_FILLED：成交回报驱动柜台对账（事件驱动，成交后主动 reconcile）
+        self.events.subscribe("order_filled", self._on_order_filled_for_reconcile)
+        # 成交/委托变化（counter_update）也会触发 reconcile——覆盖柜台手动平仓、其他通道等场景
+        self.events.subscribe("counter_update", self._on_order_filled_for_reconcile)
+        # ── 事件驱动对账状态 ─────────────────────────────────
+        # 成交/柜台更新 → 置 True → 下一轮 scan 里立即 reconcile
+        self._pending_reconcile: bool = False
+        # 兜底：即使没成交，每隔多久也强制 reconcile 一次（秒）。避免长时间不查柜台。
+        self._reconcile_bypass_sec: float = float((cfg.get("runtime") or {}).get("reconcile_bypass_sec", 300) or 300)
+        # 最近一次 reconcile 的 monotonic 时间；None 表示还没 reconcile 过（启动后必查一次）
+        self._last_reconcile_at: float | None = None
         # 暂停报单：扫描还在跑，开平仓、止损、清仓都不发出去。和交易台「暂停报单」同一标志。
         self._orders_paused = False
         # 窗口点击真下单前，必须先把价格改成对手价。没改成就不允许点买卖。
@@ -1351,19 +1374,16 @@ class TradingBot(
             except Exception as exc:  # noqa: BLE001
                 logger.debug("对账恢复记录写入失败: {}", exc)
 
-        # 幽灵仓：runtime 连续两轮确认才补记，避免刚成交、柜台还没更新时误平。
+        # 幽灵仓：柜台查询是权威来源，一出即纠，不再等两轮（避免 10+ 分钟延迟）。
+        # 启动阶段(phase=startup)查询未完成时不进入这里。
         phantom_now = {str(name).strip().lower() for name in real_phantom}
         for name in list(self._phantom_rounds):
             if name not in phantom_now:
                 self._phantom_rounds.pop(name, None)
-        confirmed: set[str] = set()
-        for name in phantom_now:
-            if phase == "runtime":
-                self._phantom_rounds[name] = int(self._phantom_rounds.get(name, 0)) + 1
-                if self._phantom_rounds[name] >= 2:
-                    confirmed.add(name)
-            else:
-                confirmed.add(name)
+        # 所有 real_phantom 都是 confirmed：柜台 0 手、账本有 = 真实 phantom，立即补记平仓。
+        confirmed = set(phantom_now)
+        if confirmed:
+            self._phantom_rounds.update({name: 2 for name in confirmed})
 
         if not self._reconcile_repair_enabled():
             self._persist_state()
@@ -2415,9 +2435,11 @@ class TradingBot(
             pass
         logger.error(message)
 
-    # 非交易时段仍要定时刷新柜台权益：风控「当日盈亏」、算手数资金都靠它，
-    # 不能等下一个活跃时段才更新。节流：和 gateway.refresh() 共享 query_interval_sec。
-    _broker_heartbeat_gap_sec = 30.0
+    # 非交易时段轻量刷新柜台权益（只查资金快照，不做持仓对账）。
+    # 节流：scan_interval 主循环里的 reconcile_ctp 在活跃时段已经全覆盖，
+    # 非活跃时段可以拉大到 5 分钟，避免柜台 query_interval_sec 节流后白跑一遭。
+    # 交易时段外的权益变化（浮盈亏、保证金）对风控影响不大，5 分钟足够。
+    _broker_heartbeat_gap_sec = 300.0
 
     def scan_once(self, force: bool = False) -> None:
         """
@@ -2481,7 +2503,14 @@ class TradingBot(
         self.heartbeat_at = now_s
         self._dynamic_note = ""
 
-        self._reconcile_ctp(gateway_timeout=5.0)
+        # ── 事件驱动对账：成交/柜台变化后立即 reconcile；否则低频兜底 ──
+        # 优化前：每轮 scan 都 reconcile_ctp（30s 一次），scan 主循环被柜台查询阻塞。
+        # 优化后：
+        #   - 成交/柜台更新事件 → 立即 reconcile（下一轮 scan 必查）
+        #   - 无成交时每隔 reconcile_bypass_sec（默认 5 分钟）兜底 reconcile 一次
+        #   - 启动后第一次 scan 必 reconcile（_last_reconcile_at is None）
+        # 好处：大多数 scan 轮次（无成交的常态）不再被柜台查询阻塞，scan 速度提升。
+        self._maybe_reconcile_event_driven(gateway_timeout=5.0)
         for symbol in self.scan_symbols:
             try:
                 self.scan_symbol(symbol, force=force)
@@ -2534,6 +2563,232 @@ class TradingBot(
         self._protective_state = self._protective_status()
         self._maybe_check_health()
         self._persist_state()
+
+    # ── 事件驱动对账：成交/柜台变化后主动 reconcile，无成交时低频兜底 ──
+
+    def _on_order_filled_for_reconcile(self, event) -> None:
+        """成交/柜台更新事件 handler。标记下一轮 scan 必 reconcile。
+
+        publish_safe 同步调用 → handler 在 publish 栈里立即执行 → 零额外延迟。
+        这里只置标志，不直接调 reconcile_ctp：reconcile 会查询柜台（可能阻塞几秒），
+        应该在主循环 scan_once 里串行执行，避免在柜台回调线程里卡太久。
+
+        event.name 可能是 "order_filled"（成交）或 "counter_update"（柜台任何变化）。
+        """
+        self._pending_reconcile = True
+
+    def _maybe_reconcile_event_driven(self, *, gateway_timeout: float | None = None) -> None:
+        """事件驱动 reconcile：pending 或兜底过期或首次 scan 都必查。
+
+        决策优先级：
+          1. _pending_reconcile=True → 成交/柜台更新刚进来，必 reconcile
+          2. _last_reconcile_at is None → 启动后第一次 scan，必 reconcile
+          3. 距上次 reconcile >= _reconcile_bypass_sec → 兜底超时，必 reconcile
+          4. 否则跳过（scan 主循环不被柜台查询阻塞）
+        """
+        import time as _time
+
+        now = _time.monotonic()
+        # 条件 1：成交/柜台更新刚进来
+        if self._pending_reconcile:
+            self._pending_reconcile = False
+            logger.info("事件驱动：成交/柜台更新触发 reconcile_ctp")
+            self._reconcile_ctp(gateway_timeout=gateway_timeout)
+            self._last_reconcile_at = now
+            return
+        # 条件 2：还没 reconcile 过（启动后第一次）
+        if self._last_reconcile_at is None:
+            self._reconcile_ctp(gateway_timeout=gateway_timeout)
+            self._last_reconcile_at = now
+            return
+        # 条件 3：兜底超时——超过 reconcile_bypass_sec 没 reconcile 过了
+        gap = now - self._last_reconcile_at
+        if gap >= self._reconcile_bypass_sec:
+            logger.info(
+                "事件驱动兜底：距上次 reconcile {:.0f}s 已超过 {}s，主动 reconcile",
+                gap, self._reconcile_bypass_sec,
+            )
+            self._reconcile_ctp(gateway_timeout=gateway_timeout)
+            self._last_reconcile_at = now
+            return
+        # 条件 4：跳过——无成交且没到兜底时间
+        # logger.debug("事件驱动跳过 reconcile_ctp（距上次 {:.0f}s）", gap)
+
+    # ── CTP 行情订阅（柜台 tick 推送，盘中止损真实时） ──────────────
+
+    def _try_start_ctp_md(self) -> None:
+        """尝试连接 CTP 行情前置并订阅所有交易品种的 tick。
+
+        失败不拦截启动——CTP 连不上时，盘中止损和 K 线闭合检测仍靠 scan_interval 轮询。
+        """
+        if self._md_client is not None:
+            return  # 已启动或启动过
+
+        # 从 trader.settings 拿行情配置（trader 是 CtpTrader 才有 settings）
+        settings = getattr(self.trader, "settings", None)
+        if settings is None:
+            logger.info("trader 没有 settings，跳过 CTP 行情订阅")
+            self._md_client = None
+            return
+        md_front = str(getattr(settings, "md_front", "") or "").strip()
+        if not md_front:
+            logger.info("券商档案没填 md_front（行情前置），跳过 CTP 行情订阅。"
+                        "想启用实时候选：在券商档案里补上行情前置地址。")
+            self._md_client = None
+            return
+
+        try:
+            from src.trader.ctp_md import CtpMdClient
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("openctp_ctp 没装好，跳过 CTP 行情订阅: {}", exc)
+            self._md_client = None
+            return
+
+        # tick_callback 在柜台线程里被调用，publish_safe 同步 → handler 在同一个线程里跑，
+        # 不会卡主循环。handler 里有 _tick_throttle 做节流。
+        self._md_client = CtpMdClient(settings, tick_callback=self._on_ctp_tick)
+        ok, msg = self._md_client.start()
+        if not ok:
+            logger.warning("CTP 行情登录失败（继续用 scan_interval 轮询）: {}", msg)
+            self._md_client = None
+            return
+
+        # 订阅所有 scan_symbols
+        wanted = list(getattr(self, "scan_symbols", []) or [])
+        if not wanted:
+            logger.info("没有要订阅的合约，CTP 行情 client 启动成功但未订阅任何 tick")
+            return
+        sub_ok, sub_msg = self._md_client.subscribe_many(wanted, replace=True)
+        if sub_ok:
+            logger.info("CTP 行情已订阅 {} 个合约: {} | 盘中止损真实时", len(wanted), sub_msg)
+        else:
+            logger.warning("CTP 行情订阅部分失败: {}。已订阅的仍会推送 tick", sub_msg)
+
+    def _on_ctp_tick(self, symbol: str, row: dict[str, Any]) -> None:
+        """柜台每推一笔 tick 就过来。累积成 forming bar → publish TICK_UPDATE → 盘中止损即时触发。
+
+        柜台 tick 里只有最新价，没有当根 K 线的 high/low。这一层自己按策略 timeframe
+        把 tick 聚成 forming bar——K 线时间变了就开新 bar，同 bar 内维护 high/low/close。
+        这样 handler 里就能拿到完整 bar 数据做盘中止损。
+
+        新 bar 开始瞬间 publish BAR_CLOSED（旧 bar 闭合）→ handler 自己拉历史 K 线
+        → evaluate → 开仓决策，绕过 scan_interval，实现真实时开仓。
+        """
+        try:
+            key = str(symbol).strip().lower()
+            self._md_tick_at[key] = time.monotonic()
+            last_price = float(row.get("last") or 0)
+            if last_price <= 0:
+                return
+
+            # 算 bar_id：把 tick 时间按策略 timeframe 取整到 bar 起点
+            bar_id = self._tick_to_bar_id(symbol, str(row.get("time") or ""))
+            if not bar_id:
+                return
+
+            # 查缓存
+            cache = self._md_bar_cache.get(key)
+            new_bar = cache is None or cache.get("bar_id") != bar_id
+            if new_bar:
+                # 新 bar 或第一次来
+                prev_bar_id = cache.get("bar_id") if cache else ""
+                self._md_bar_cache[key] = {
+                    "bar_id": bar_id,
+                    "open": last_price,
+                    "high": last_price,
+                    "low": last_price,
+                    "close": last_price,
+                    "_last_log_at": 0.0,
+                }
+                logger.info(
+                    "CTP 行情 | {} 新 bar 起点={} 开盘={:.2f} 时间={}",
+                    symbol, bar_id, last_price, row.get("time", ""),
+                )
+                # 新 bar 开始 → 说明上一根 bar 闭合 → publish BAR_CLOSED
+                if prev_bar_id:
+                    self.events.publish_safe(
+                        BAR_CLOSED,
+                        {
+                            "symbol": symbol,
+                            "bar_label": prev_bar_id,
+                            "bar_start": prev_bar_id,
+                            "source": "ctp_md",
+                            # closed 缺失：handler 会自己 kline.fetch() 拉历史
+                        },
+                        suppress_log=True,
+                    )
+            else:
+                cache["high"] = max(cache["high"], last_price)
+                cache["low"] = min(cache["low"], last_price)
+                cache["close"] = last_price
+                # open 保持第一次 tick 的价格不动
+                # 诊断日志节流：每秒 1 条
+                now = time.monotonic()
+                if now - cache.get("_last_log_at", 0) >= 1.0:
+                    cache["_last_log_at"] = now
+                    logger.debug(
+                        "CTP tick | {} 价={:.2f} forming[O={:.2f} H={:.2f} L={:.2f} C={:.2f}]",
+                        symbol, last_price,
+                        cache["open"], cache["high"], cache["low"], cache["close"],
+                    )
+
+            bar = self._md_bar_cache[key]
+            # publish_safe 会 catch handler 异常，旁路订阅失败不影响本线程
+            self.events.publish_safe(
+                TICK_UPDATE,
+                {
+                    "symbol": symbol,
+                    "bar_id": bar_id,
+                    "open": bar["open"],
+                    "high": bar["high"],
+                    "low": bar["low"],
+                    "close_price": bar["close"],
+                    "volume": float(row.get("ask_volume") or row.get("bid_volume") or 0),
+                    "source": "ctp_md",
+                    "stale_seconds": self._md_client.stale_seconds_for(symbol) if self._md_client else 999.0,
+                },
+                suppress_log=True,
+            )
+        except Exception as exc:  # noqa: BLE001 — tick 回调里任何异常都不能崩 CTP
+            logger.debug("CTP tick 回调异常（忽略）: {} sym={}", exc, symbol)
+
+    def _tick_to_bar_id(self, symbol: str, tick_time: str) -> str:
+        """把 tick 的时间字符串按策略 timeframe 取整到 bar 起点（YYYY-MM-DD HH:MM）。"""
+        leg = self._strategy_for(symbol)
+        tf = str(getattr(leg, "timeframe", "15") or "15")
+        try:
+            # tick_time 形如 "2024-01-15 09:30:45.123" 或 " 09:30:45"（交易时段不带日期）
+            clock = str(tick_time or "").strip()
+            if not clock:
+                return ""
+            # 取 HH:MM 部分
+            if len(clock) >= 16 and ":" in clock:
+                # 有日期前缀
+                datetime.strptime(clock[:16], "%Y-%m-%d %H:%M")
+                # 按 timeframe 取整分钟
+                import math
+                base_minute = int(clock[11:13]) * 60 + int(clock[14:16])
+                bar_minute = math.floor(base_minute / max(1, int(tf))) * max(1, int(tf))
+                bar_hour = bar_minute // 60
+                bar_minute_s = bar_minute % 60
+                return f"{clock[:10]} {bar_hour:02d}:{bar_minute_s:02d}"
+            # 只有时间
+            return ""
+        except Exception:
+            # 任何解析失败返回空——handler 会因为 bar_id 空而跳过
+            return ""
+
+    def _stop_ctp_md(self) -> None:
+        """释放 CTP 行情 client。stop() 和主循环退出时都调一下，别留下后台线程。"""
+        client = self._md_client
+        self._md_client = None
+        if client is None:
+            return
+        try:
+            client.close()
+            logger.info("CTP 行情 client 已释放")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("释放 CTP 行情 client 出错（忽略）: {}", exc)
 
     def stop(self) -> None:
         """请求停止主循环（供图形界面使用）。"""
@@ -2642,18 +2897,31 @@ class TradingBot(
         from src.login.prepare import startup_should_login
 
         # 准备按钮刚刚登录过，这里再登录会把交易菜单再点开一次。
+        md_attempted = False
         if caps.orders_via_broker:
             # 柜台通道自己登录 CTP，不再点交易软件。连不上时 logged_in 保持 False，下一轮重试。
             self._gui_price_ready = True
             self._arm_ctp()
+            md_attempted = True
         elif startup_should_login(self.cfg):
             self.do_login()
             self._arm_ctp()
+            md_attempted = True
         else:
             logger.info("启动前刚刚登录过，常驻不再登录第二次。只核对对手价。")
             self.logged_in = True
             self._arm_order_price()
             self._arm_ctp()
+
+        # CTP 行情订阅：trader 是 CTP 通道且有 md_front 时启用，tick 一来就 publish TICK_UPDATE。
+        # 模拟盘（dry_run=True）或 md_front 没填时跳过——scan_interval 继续跑形成轮询。
+        if not caps.orders_via_broker:
+            self._md_client = None
+        elif self.cfg.get("dry_run", True):
+            self._md_client = None
+            logger.info("模拟开关开着，CTP 行情不订阅；盘中止损仍靠 scan_interval 轮询")
+        else:
+            self._try_start_ctp_md()
 
         # 清仓改成定时触发：先算好下一次钟点，平时每秒只比一次时间，不重复跑策略。
         # 启动时已经在清仓窗口里，就把定时器设成现在，先平一次再说。
@@ -2715,6 +2983,7 @@ class TradingBot(
             logger.info("收到键盘退出信号")
         finally:
             self._running = False
+            self._stop_ctp_md()
             try:
                 keepalive.stop()
             except Exception:

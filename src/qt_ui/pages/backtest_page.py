@@ -437,6 +437,10 @@ class BacktestPanel(QWidget):
             else:
                 self._load_from_cfg()
             self._loaded = True
+        # 结束日期跟随当前交易日——page state 里存的旧日期不可信
+        from src.utils.trading_day import futures_trading_day
+        today = futures_trading_day()
+        self.end.setDate(QDate(today.year, today.month, today.day))
 
     def _refresh_symbols(self) -> None:
         symbols = symbols_from_cfg(self.context.cfg)

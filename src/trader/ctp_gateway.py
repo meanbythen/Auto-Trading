@@ -523,16 +523,19 @@ class CtpGateway:
             ),
         )
         try:
+            insert_payload: dict[str, Any] = {
+                "symbol": symbol,
+                "order_ref": ref,
+                "direction": direction,
+                "offset": offset,
+                "volume": int(volume),
+                "price": float(price),
+            }
+            if stop_price is not None and float(stop_price) > 0:
+                insert_payload["stop_price"] = float(stop_price)
             self.client.insert(
                 self.settings,
-                {
-                    "symbol": symbol,
-                    "order_ref": ref,
-                    "direction": direction,
-                    "offset": offset,
-                    "volume": int(volume),
-                    "price": float(price),
-                },
+                insert_payload,
             )
         except Exception as exc:  # noqa: BLE001
             order.status = "rejected"
@@ -835,10 +838,25 @@ class CtpGateway:
             order = self.table.get(order_ref)
             extra = detail or {}
             if order is None:
-                # 不是这次登录由本程序发出的报单。手机、其他终端、仿真公用账号上别人的单
-                # 通常也带合约代码，不能因为字段齐全就收编，否则成交会写进本程序账本。
+                # 不是这次登录由本程序发出的报单（手机同花顺、其他终端）。
+                # 但同一个柜台账号的成交是真实持仓变化，必须入账才能保持账本与柜台一致。
                 self._note_foreign_report()
-                return
+                try:
+                    from src.trader.ctp_logic import TrackedOrder
+
+                    order = TrackedOrder(
+                        order_ref=str(order_ref or ""),
+                        symbol=str(extra.get("symbol") or ""),
+                        direction=str(extra.get("direction") or ""),
+                        offset=str(extra.get("offset") or ""),
+                        volume=max(int(extra.get("volume") or filled or 0), 1),
+                        price=float(extra.get("price") or 0),
+                        foreign=True,
+                    )
+                    self.table.add(order)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("创建外部终端报单记录失败：{}", exc)
+                    return
             if extra.get("symbol") and not order.symbol:
                 order.symbol = str(extra.get("symbol") or "")
             if extra.get("direction") and not order.direction:
@@ -880,6 +898,8 @@ class CtpGateway:
         if event is not None:
             self._emit_order_event("broker_report", event)
         self._account_fill(report)
+        # 柜台主动推送委托状态变化 → UI 刷新
+        self._publish_counter_update("order_status")
 
     def on_cancel_error(self, order_ref: str, message: str) -> None:
         """撤单被柜台拒绝。不是我们发出的那笔，不当成这次登录的错误。"""
@@ -912,8 +932,25 @@ class CtpGateway:
             self._remember_fill(order_ref, price, volume, extra)
             order = self.table.get(order_ref)
             if order is None:
+                # 不是这次登录由本程序发出的成交（手机同花顺、其他终端）。
+                # 但同一个柜台账号的成交是真实持仓变化，必须入账才能保持账本与柜台一致。
                 self._note_foreign_report()
-                return
+                try:
+                    from src.trader.ctp_logic import TrackedOrder
+
+                    order = TrackedOrder(
+                        order_ref=str(order_ref or ""),
+                        symbol=str(extra.get("symbol") or ""),
+                        direction=str(extra.get("direction") or ""),
+                        offset=str(extra.get("offset") or ""),
+                        volume=max(int(volume or 0), 1),
+                        price=float(price or 0),
+                        foreign=True,
+                    )
+                    self.table.add(order)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("创建外部终端成交记录失败：{}", exc)
+                    return
             order.last_trade_received_at = received_at
             apply_trade(order, price, volume)
             logger.info(
@@ -952,6 +989,8 @@ class CtpGateway:
         if event is not None:
             self._emit_order_event("trade", event)
         self._account_fill(report)
+        # 柜台主动推送成交 → 账户/持仓已变 → 通知 UI 刷新
+        self._publish_counter_update("trade")
 
     def on_query_trade(self, row: dict[str, Any] | None, is_last: bool) -> None:
         with self._lock:
@@ -1344,9 +1383,20 @@ class CtpGateway:
         # 否则内部持仓会一直比柜台少一截，对账永远不通过。
         # 只记「还没记过的那部分」：回调可能在部分成交时就记过一次。
         report: dict[str, Any] | None = None
-        if leftover > 0 and not order.foreign and (self.fill_handler is not None or self.event_bus is not None):
+        if leftover > 0 and (self.fill_handler is not None or self.event_bus is not None):
             report = order.to_dict()
         return report, waiter
+
+    def _publish_counter_update(self, source: str = "broker") -> None:
+        """柜台主动推送了委托/成交/持仓变化 → 通知 UI 刷新账户分析页。
+
+        只通过 EventBus publish_safe（handler 级异常隔离），旁路故障不影响 CTP 回调。
+        EventBus 没有订阅者时 publish_safe 是空操作，零成本。
+        """
+        bus = getattr(self, "event_bus", None)
+        if bus is None:
+            return
+        bus.publish_safe("counter_update", {"source": source, "at": now_iso()}, suppress_log=True)
 
     def _account_fill(self, report: dict[str, Any] | None) -> None:
         """在锁外记账。出错只记日志，下一轮回调或对账还会再补。

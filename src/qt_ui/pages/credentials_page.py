@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
-from PySide6.QtCore import QProcess
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -329,18 +327,45 @@ class NewAccountDialog(QDialog):
 
 
 class ConnectionDialog(QDialog):
-    """编辑一条连接档案；共用连接的账号会一起受影响。"""
+    """编辑一条连接档案 + 账号的资金号和密码。"""
 
-    def __init__(self, parent: QWidget | None, profile: BrokerProfileTemplate, shared: int) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None,
+        profile: BrokerProfileTemplate,
+        shared: int,
+        investor_id: str = "",
+        *,
+        connection_only: bool = False,
+        account: TradingAccount | None = None,
+    ) -> None:
         super().__init__(parent)
         self.profile = profile
-        self.setWindowTitle("编辑连接")
+        self._connection_only = connection_only
+        self._account = account
+        self._password_ref = (account.password_ref if account is not None else "") or ""
+        self.setWindowTitle("编辑连接" if connection_only else "编辑连接与账号")
         self.setMinimumWidth(560)
         form = QFormLayout(self)
         if shared > 1:
             note = QLabel(f"这条连接被 {shared} 个账号共用，改前置会影响全部账号。改完重新登录后生效。")
             note.setWordWrap(True)
             form.addRow(note)
+        if not connection_only:
+            note = QLabel("资金号和密码属于账号（不是连接），一条连接下不同账号可以有不同的资金号。")
+            note.setObjectName("CardNote")
+            note.setWordWrap(True)
+            form.addRow(note)
+        self.investor_edit = QLineEdit(investor_id)
+        self.investor_edit.setPlaceholderText("不填 = 用 config.yaml 的默认账号")
+        self.investor_edit.setEnabled(not connection_only)
+        form.addRow("资金号", self.investor_edit)
+        if not connection_only:
+            self.password_edit = QLineEdit()
+            self.password_edit.setEchoMode(QLineEdit.Password)
+            existing = "已保存" if self._password_ref else "未保存"
+            self.password_edit.setPlaceholderText(f"留空=不改；当前{existing}")
+            form.addRow("密码", self.password_edit)
         self.label_edit = QLineEdit(profile.label)
         form.addRow("显示名", self.label_edit)
         self.broker_edit = QLineEdit(profile.broker)
@@ -368,6 +393,18 @@ class ConnectionDialog(QDialog):
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)
 
+    @property
+    def investor_id(self) -> str:
+        return self.investor_edit.text().strip()
+
+    @property
+    def password(self) -> str:
+        return self.password_edit.text() if hasattr(self, "password_edit") else ""
+
+    @property
+    def password_ref(self) -> str:
+        return self._password_ref
+
     def accept(self) -> None:  # noqa: D102 - Qt 命
         td_fronts = split_fronts(self.td_edit.text())
         if not td_fronts:
@@ -382,6 +419,30 @@ class ConnectionDialog(QDialog):
         self.profile.password_env = self.password_env_edit.text().strip()
         self.profile.auth_code_env = self.auth_env_edit.text().strip()
         self.profile.max_order_volume = int(self.limit_spin.value())
+        # 密码非空就存到本机密钥库；留空 = 不改
+        if hasattr(self, "password_edit") and self.password_edit.text():
+            account = self._account
+            if account is not None:
+                env = ta.normalize_environment(account.environment)
+                channel = account.channel
+                ref = account.password_ref
+                if not ref:
+                    if channel == ta.CHANNEL_GUI:
+                        ref = f"secret://gui/{account.account_id}/password"
+                    else:
+                        ref = f"secret://ctp/{env}/{account.account_id}/password"
+                    account.password_ref = ref
+                try:
+                    from src.utils.secret_store import default_store
+
+                    default_store().set(ref, self.password_edit.text())
+                    self._password_ref = ref
+                except Exception as exc:  # noqa: BLE001
+                    error(
+                        self,
+                        "密码没保存",
+                        f"资金号和其他连接参数已保存，但密码没写进本机密钥库：\n{exc}",
+                    )
         super().accept()
 
 
@@ -437,11 +498,6 @@ class CredentialsPage(QWidget):
         refresh.setObjectName("Ghost")
         refresh.clicked.connect(self.reload)
         row.addWidget(refresh)
-        legacy = QPushButton("打开旧版界面")
-        legacy.setObjectName("Ghost")
-        legacy.setToolTip("阅览模式启动旧版 Tkinter 界面；只读，允许和新版并存")
-        legacy.clicked.connect(self._open_legacy)
-        row.addWidget(legacy)
         row.addStretch(1)
         bar.body().addLayout(row)
         layout.addWidget(bar)
@@ -577,9 +633,21 @@ class CredentialsPage(QWidget):
             warn(self, "连接不存在", f"找不到连接档案 {account.profile_id}。")
             return
         shared = len(registry.accounts_for_connection(profile.profile_id))
-        dialog = ConnectionDialog(self, profile, shared)
+        dialog = ConnectionDialog(
+            self, profile, shared, investor_id=account.investor_id or "", account=account
+        )
         if dialog.exec() != QDialog.Accepted:
             return
+        # 资金号改了就同步到账号（CTP 连接用的 user_id 来自 account.investor_id）
+        new_investor = dialog.investor_id
+        changes: dict[str, Any] = {}
+        if new_investor != account.investor_id:
+            changes["investor_id"] = new_investor
+        if dialog.password_ref and dialog.password_ref != account.password_ref:
+            changes["password_ref"] = dialog.password_ref
+        if changes:
+            registry.update_account(account.account_id, **changes)
+            logger.info("账号 {} 已更新: {}", account.account_id, ", ".join(changes.keys()))
         self._save_registry(registry, "connection_update", account.account_id, profile.profile_id)
 
     def _save_registry(
@@ -677,8 +745,4 @@ class CredentialsPage(QWidget):
         text = str(channel or "").strip().lower()
         return {"ctp": "CTP", "gui": "同花顺 GUI", "sim": "模拟"}.get(text, text.upper() or "-")
 
-    @staticmethod
-    @wrap_slot
-    def _open_legacy() -> None:
-        root = Path(__file__).resolve().parents[3]
-        QProcess.startDetached(sys.executable, ["-m", "src.ui", "--view-only"], str(root))
+

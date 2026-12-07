@@ -458,7 +458,12 @@ def apply_ctp_override(
     *,
     margin_rates: dict[str, float] | None = None,
 ) -> bool:
-    """CTP 账的权益和占用以柜台历史为准；没有历史就保留本地账本结果。"""
+    """CTP 账的权益和占用以柜台历史为准；没有历史就保留本地账本结果。
+
+    如果 ctp_history 的时间范围比本地 equity_points 窄（比如程序后来才连上实盘），
+    就把 equity_points 里 ctp_history 之前的那段补上，这样收益走势不会出现
+    「前面一大块空白」的视觉缺口。
+    """
     if str(book.get("funding") or "") != "ctp":
         return False
     series: list[tuple[datetime, float]] = []
@@ -469,8 +474,30 @@ def apply_ctp_override(
         if not _in_span(futures_trading_day(moment), start, end):
             continue
         series.append((moment, float(value)))
+
+    # 用本地账本 equity_points 填补 ctp_history 覆盖不到的早期缺口
+    # 只有 local 有足够密集的数据（≥ 10 点）时才 prepend，否则跳过——
+    # 避免只有一个 initial 散点 prepend 后在中间拉出一条穿越 16 天的斜线。
+    local: list[tuple[datetime, float]] = []
+    for stamp, value in equity_points(book):
+        moment = _as_datetime(stamp)
+        if moment is None:
+            continue
+        if not _in_span(futures_trading_day(moment), start, end):
+            continue
+        local.append((moment, float(value)))
+
+    if series and len(local) >= 10:
+        ctp_first = series[0][0]
+        prefix = [p for p in local if p[0] < ctp_first]
+        if prefix:
+            series = prefix + series
+    elif not series and local:
+        series = local
+
     if not series:
         return False
+
     report.equity = series
     peak = series[0][1]
     drawdown = 0.0
@@ -500,13 +527,36 @@ def _static_market_equity(
     """
     权益图的两条线。
 
-    华泰账：权益是柜台动态权益减去持仓浮盈（静态），市值权益是动态权益。
+    华泰账：市值权益是柜台动态权益，静态权益是柜台权益扣掉持仓浮盈。
     同花顺账没有盘中浮盈，两条线相同。
+
+    如果 ctp_history 只覆盖后半段时间（比如程序后来才连上实盘），
+    就用 equity 里 ctp_history 之前的那段（来自本地账本 changes）当
+    静态权益的前缀。market 权益还是只显示 ctp_history 有值的那段。
     """
     if str(book.get("funding") or "") != "ctp":
         return list(equity), list(equity)
-    static: list[tuple[datetime, float]] = []
+
     market: list[tuple[datetime, float]] = []
+    for row in book.get("ctp_history") or []:
+        if not isinstance(row, dict):
+            continue
+        moment = _as_datetime(row.get("time"))
+        if moment is None or not _in_span(futures_trading_day(moment), start, end):
+            continue
+        try:
+            balance = float(row.get("balance") or 0)
+        except (TypeError, ValueError):
+            continue
+        if balance <= 0:
+            continue
+        market.append((moment, balance))
+
+    if not market:
+        return list(equity), list(equity)
+
+    # static = market - position_profit（从 ctp_history 算）
+    static_from_ctp: list[tuple[datetime, float]] = []
     for row in book.get("ctp_history") or []:
         if not isinstance(row, dict):
             continue
@@ -520,10 +570,17 @@ def _static_market_equity(
             continue
         if balance <= 0:
             continue
-        market.append((moment, balance))
-        static.append((moment, round(balance - floating, 2)))
-    if not market:
-        return list(equity), list(equity)
+        static_from_ctp.append((moment, round(balance - floating, 2)))
+
+    # equity 的前缀（ctp_history 之前那段）→ static 前缀
+    ctp_first = market[0][0]
+    prefix = [(m, v) for m, v in equity if m < ctp_first]
+    static = prefix + static_from_ctp
+
+    # market 的前缀：没有持仓时 market = static（没有浮盈）
+    # 用 prefix（来自 equity_points = 累计资金变动）当 market 前缀
+    market = prefix + market
+
     return static, market
 
 
@@ -645,8 +702,13 @@ def _return_curves(
 
 def _daily_equity(
     book: dict[str, Any],
+    daily_pnl: dict[date, float] | None = None,
 ) -> tuple[dict[date, float], dict[date, float]]:
-    """每个交易日开始和结束时的权益，给日历的日收益率当分母。"""
+    """每个交易日开始和结束时的权益，给日历的日收益率当分母。
+
+    ctp_history 只覆盖最近那段时间时，用 daily_pnl 反推其他交易日的
+    start/end 权益，避免日收益率因为分母缺失而大片空白。
+    """
     raw = (
         ctp_history_equity(book)
         if str(book.get("funding") or "") == "ctp"
@@ -667,6 +729,23 @@ def _daily_equity(
         starts.setdefault(day, last)
         ends[day] = value
         last = value
+
+    # 用 daily_pnl 反推 ctp_history 没覆盖到的那些天
+    if daily_pnl:
+        initial = float(book.get("initial_capital") or 0)
+        # 遍历所有有 daily_pnl 的交易日
+        all_days = sorted(set(daily_pnl.keys()) | set(starts.keys()) | set(ends.keys()))
+        running = initial
+        for day in all_days:
+            if day in starts:
+                running = starts[day]
+            elif running > 0:
+                starts[day] = running
+            if day not in ends and day in daily_pnl:
+                ends[day] = running + daily_pnl[day]
+            if day in ends:
+                running = ends[day]
+
     return starts, ends
 
 
@@ -674,7 +753,7 @@ def _daily_returns(
     book: dict[str, Any], daily_pnl: dict[date, float]
 ) -> dict[date, float]:
     """每个交易日的盈亏除以当天开始时的权益。"""
-    starts, ends = _daily_equity(book)
+    starts, ends = _daily_equity(book, daily_pnl)
     known = sorted(ends)
     out: dict[date, float] = {}
     for day, pnl in daily_pnl.items():

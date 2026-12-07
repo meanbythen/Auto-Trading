@@ -1,4 +1,4 @@
-"""测试工具 · 仿真柜台：启停本机柜台、报单场景、行情与柜台明细。
+﻿"""测试工具 · 仿真柜台：启停本机柜台、报单场景、行情与柜台明细。
 
 柜台是独立本机进程；本页只做进程管理、查看原始状态和推送行情，不参与报单状态迁移。
 离开页面只停界面刷新和跟随天勤；柜台进程保留，退出主程序时只回收本程序启动的进程。
@@ -32,7 +32,7 @@ from src.qt_ui.widgets.card import Card
 from src.qt_ui.widgets.dialogs import wrap_slot
 from src.trader.ctp_logic import direction_cn, offset_cn
 from src.trader.sim_counter import SCENARIO_LABELS, request_once
-from src.ui.sim_counter import counter_for
+from src.qt_ui.widgets.sim_counter import counter_for
 
 # 柜台自己不登录天勤（同账号会顶掉挂机/实盘的行情连接），
 # 由打开本页的程序进程拉 TQ 实时盘口再推给柜台。

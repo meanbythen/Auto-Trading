@@ -1,4 +1,4 @@
-"""策略编辑器页：编辑 config/rules 下的规则 YAML，保存前先校验。
+﻿"""策略编辑器页：编辑 config/rules 下的规则 YAML，保存前先校验。
 
 三栏布局对齐旧版：左列规则文件（内置/我的分组），中列文件名与 YAML 编辑、
 保存/校验/回测/重命名/删除，右列指标库可视化配置与语法速查。
@@ -415,7 +415,7 @@ class RuleEditorPage(QWidget):
             self.status.setText(f"保存失败：{exc}")
             return False
 
-        from src.ui.app_common import register_rule_engines
+        from src.qt_ui.widgets.app_common import register_rule_engines
 
         register_rule_engines()
         self._refresh_engine_dropdowns()
@@ -465,7 +465,7 @@ class RuleEditorPage(QWidget):
             self.status.setText(f"没有改名：{exc}")
             return
 
-        from src.ui.app_common import register_rule_engines
+        from src.qt_ui.widgets.app_common import register_rule_engines
 
         register_rule_engines()
         self._refresh_engine_dropdowns()
@@ -506,7 +506,7 @@ class RuleEditorPage(QWidget):
             self.status.setText(f"没有删除：{exc}")
             return
 
-        from src.ui.app_common import register_rule_engines
+        from src.qt_ui.widgets.app_common import register_rule_engines
 
         register_rule_engines()
         self._refresh_engine_dropdowns()

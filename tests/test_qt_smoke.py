@@ -1,4 +1,4 @@
-"""Qt 外壳冒烟：offscreen 下建窗口、切页、配置页腿与模块。"""
+﻿"""Qt 外壳冒烟：offscreen 下建窗口、切页、配置页腿与模块。"""
 
 from __future__ import annotations
 
@@ -1761,7 +1761,7 @@ def test_config_page_preset_apply_and_delete(qapp, tmp_path, monkeypatch) -> Non
 
     from src.qt_ui.context import AppContext
     from src.qt_ui.pages.config_page import ConfigPage
-    from src.ui.config_presets import add_preset, load_presets
+    from src.qt_ui.models.config_presets import add_preset, load_presets
 
     ctx = AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG))
     saved_cfg = copy.deepcopy(MIN_CFG)
@@ -1809,7 +1809,7 @@ def test_config_page_apply_keeps_selected_preset(qapp, tmp_path, monkeypatch) ->
 
     from src.qt_ui.context import AppContext
     from src.qt_ui.pages.config_page import ConfigPage
-    from src.ui.config_presets import add_preset
+    from src.qt_ui.models.config_presets import add_preset
 
     add_preset(
         tmp_path,
@@ -2172,7 +2172,7 @@ def test_rule_editor_page_keeps_old_features(qapp, tmp_path, monkeypatch) -> Non
     rules = tmp_path / "rules"
     rules.mkdir()
     monkeypatch.setattr(rule_dsl, "rules_dir", lambda: rules)
-    monkeypatch.setattr("src.ui.app_common.register_rule_engines", lambda *a, **k: [])
+    monkeypatch.setattr("src.qt_ui.widgets.app_common.register_rule_engines", lambda *a, **k: [])
 
     ctx = AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG))
     page = RuleEditorPage(ctx, None)
@@ -2216,7 +2216,7 @@ def test_rule_editor_backtest_uses_engine_override(qapp, tmp_path, monkeypatch) 
     rules = tmp_path / "rules"
     rules.mkdir()
     monkeypatch.setattr(rule_dsl, "rules_dir", lambda: rules)
-    monkeypatch.setattr("src.ui.app_common.register_rule_engines", lambda *a, **k: [])
+    monkeypatch.setattr("src.qt_ui.widgets.app_common.register_rule_engines", lambda *a, **k: [])
     ctx = AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG))
     backtest_page = ResearchBacktestPage(ctx)
     backtest_page.on_show()

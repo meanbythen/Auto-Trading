@@ -50,7 +50,13 @@ from PySide6.QtWidgets import (
 )
 
 from src.qt_ui.context import AppContext
-from src.qt_ui.models.catalog import period_combo, read_period, universe_symbols
+from src.qt_ui.models.catalog import (
+    engine_choices,
+    period_combo,
+    read_period,
+    universe_products,
+    universe_symbols,
+)
 from src.qt_ui.widgets.dialogs import wrap_slot
 
 __all__ = ["PortfolioBacktestPage"]
@@ -457,6 +463,14 @@ class PortfolioTab(QWidget):
         self.live_sim.toggled.connect(self._on_live_sim_toggled)
         pl.addWidget(self.live_sim, 2, 0, 1, 4)
 
+        # 第四行 — 主力换月开关
+        self.rollover = QCheckBox("🔄 按主力合约换月连续回测")
+        self.rollover.setToolTip(
+            "勾选则强制主力换月跑（跨多个主力合约分段）；"
+            "不勾选则按合约符号自动判断——如 lh0/au0/主力连续 会自动换月，具体合约 lh2703 固定跑"
+        )
+        pl.addWidget(self.rollover, 3, 0, 1, 4)
+
         pl.setColumnStretch(1, 1)
         pl.setColumnStretch(3, 1)
         layout.addWidget(param_box)
@@ -755,20 +769,25 @@ class PortfolioTab(QWidget):
             loguru.logger.disable("src.strategy")
             loguru.logger.disable("src.scheduler")
 
-            from src.backtest.engine import run_backtest
+            from src.backtest.rollover import dispatch_backtest
             from src.backtest.portfolio import (
                 PortfolioLeg,
                 allocate_weights,
                 combine_results,
             )
 
+            force_rollover = self.rollover.isChecked()
             self._emit(f"[参数] capital={capital:,.0f}  mode={mode}  "
-                       f"margin_cap={margin_cap}%  daily_loss={daily_loss:,.0f}")
+                       f"margin_cap={margin_cap}%  daily_loss={daily_loss:,.0f}  "
+                       f"rollover={'强制' if force_rollover else '自动'}")
 
             # 单腿 cfg 模板：每条腿自己选自己的周期
             def _single_cfg(symbol: str, engine: str, timeframe: str) -> dict:
                 product = symbol.rstrip("0123456789").lower()
                 mult = {"ta": 5, "hc": 10, "au": 1000}.get(product, 10)
+                bt_cfg: dict = {"chain_capital": False, "warmup": 100}
+                if force_rollover:
+                    bt_cfg["rollover_main"] = True
                 cfg = {
                     "risk": {
                         "capital": 100_000,  # 每腿独立跑，合并时按权重缩放
@@ -776,7 +795,7 @@ class PortfolioTab(QWidget):
                         "position_ratio": 0.3, "max_positions": 1, "warmup_bars": 60,
                     },
                     "trade": {"commission_rate": 0.0003, "slippage_points": 1},
-                    "backtest": {"chain_capital": False, "warmup": 100},
+                    "backtest": bt_cfg,
                     "strategy": {
                         "engine": engine,
                         "timeframe": timeframe, "trail_timeframe": timeframe, "symbols": [],
@@ -797,7 +816,7 @@ class PortfolioTab(QWidget):
                 t0 = time.time()
                 cfg = _single_cfg(symbol, engine, timeframe)
                 try:
-                    result = run_backtest(cfg, symbol=symbol)
+                    result = dispatch_backtest(cfg, symbol=symbol)
                 except Exception as exc:
                     self._emit(f"  ✗ {symbol} 回测失败: {exc}")
                     continue
@@ -1033,16 +1052,20 @@ class FactorComboTab(QWidget):
         sl = QHBoxLayout(sym_box)
         sl.addWidget(QLabel("品种"))
         self.symbol = QComboBox()
-        # 复用全局 KlineProvider / 品种与合约.xlsx，支持你在任何地方配的合约
+        self.symbol.setEditable(True)  # 允许手填（如新上市品种）
+        self.symbol.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        # 从「品种与合约.xlsx」提取所有品种（不局限 enabled），转成主力代号格式
         _sym_cfg = {"_project_root": str(ROOT)}
-        universe = universe_symbols(_sym_cfg)
-        if not universe:
-            universe = ["TA0", "HC0", "AU0"]  # 表格读不到时兜底
-        self.symbol.addItems(universe)
-        # 优先保留当前值（比如从历史回测页切过来时）
+        products = universe_products(_sym_cfg)
+        self.symbol.addItems(products)
+        # 优先保留当前值
         current = self.symbol.currentText()
-        if current not in universe and "HC0" in universe:
-            self.symbol.setCurrentText("HC0")
+        if current not in products and products:
+            self.symbol.setCurrentText(products[0])
+        self.symbol.setToolTip(
+            "主力代号（字母+0 格式）。下拉来自「品种与合约.xlsx」所有品种，"
+            "可手填自定义品种（如新上市的主力代号）。"
+        )
         sl.addWidget(self.symbol)
         sl.addStretch(1)
         layout.addWidget(sym_box)
@@ -1125,6 +1148,15 @@ class FactorComboTab(QWidget):
         self.thr_win.setRange(20, 200)
         self.thr_win.setValue(100)
         pl.addWidget(self.thr_win, 2, 3)
+
+        # 第四行 — 主力换月开关
+        self.rollover = QCheckBox("🔄 按主力合约换月连续回测")
+        self.rollover.setToolTip(
+            "勾选则强制主力换月跑（跨多个主力合约分段，段末平仓+新主力空仓起跑）；"
+            "因子帧仍基于当前 symbol 的 K 线计算（确保连续因子值），"
+            "各时段切片从预存 K 线中按换月日自动切分，因子列正确带入每段回测。"
+        )
+        pl.addWidget(self.rollover, 3, 0, 1, 4)
 
         pl.setColumnStretch(1, 1)
         pl.setColumnStretch(3, 1)
@@ -1229,7 +1261,7 @@ class FactorComboTab(QWidget):
             loguru.logger.disable("src.strategy")
             loguru.logger.disable("src.scheduler")
 
-            from src.backtest.engine import run_backtest
+            from src.backtest.rollover import dispatch_backtest
             from src.data.kline import KlineProvider
             from src.factor.expression import eval_factor_expr
             from src.factor.datasets.alpha_101 import compute_alphas
@@ -1346,18 +1378,23 @@ class FactorComboTab(QWidget):
             )
 
             # ── 回测 ──
-            self._emit("\n[5/6] Walk-forward 回测（训练集 + 测试集）...")
+            force_rollover = self.rollover.isChecked()
+            self._emit(f"\n[5/6] Walk-forward 回测（训练集 + 测试集）"
+                       f"{'  |  主力换月=强制' if force_rollover else ''}...")
             product = symbol.rstrip("0123456789").lower()
             mult = {"ta": 5, "hc": 10, "au": 1000}.get(product, 10)
 
             _tf = read_period(self.period_combo)
 
             def _cfg(expr: str) -> dict:
+                bt_cfg: dict = {"chain_capital": False, "warmup": 100}
+                if force_rollover:
+                    bt_cfg["rollover_main"] = True
                 return {
                     "risk": {"capital": 1_000_000, "contracts": {product: {"multiplier": mult, "margin_rate_pct": 10.0}},
                              "position_ratio": 0.3, "max_positions": 1, "warmup_bars": 60},
                     "trade": {"commission_rate": 0.0003, "slippage_points": 1},
-                    "backtest": {"chain_capital": False, "warmup": 100},
+                    "backtest": bt_cfg,
                     "strategy": {"engine": "expr_rule", "timeframe": _tf, "trail_timeframe": _tf, "symbols": [],
                                  "expr_rule": {"expr": expr, "threshold_window": thr_win,
                                                "q_long": q_long, "q_short": q_short,
@@ -1365,19 +1402,40 @@ class FactorComboTab(QWidget):
                     "_project_root": str(ROOT),
                 }
 
+            # 完整 bars（含因子列）：rollover 模式下 dispatch_backtest 会按时段自动切分
+            # 非 rollover 模式下按 train/test 先切好再传
             results = []
             for subset in ("train", "test"):
                 if subset == "train":
                     seg = bars.iloc[:train_end_idx].copy()
+                    seg_start = bars.index[0]
+                    seg_end = bars.index[train_end_idx]
                 else:
                     seg = bars.iloc[train_end_idx:].copy()
+                    seg_start = bars.index[train_end_idx + 1] if train_end_idx + 1 < len(bars) else bars.index[-1]
+                    seg_end = bars.index[-1]
+
+                # 日期字符串（rollover 内部用 start_date/end_date 过滤时段）
+                seg_start_str = str(seg_start.date())
+                seg_end_str = str(seg_end.date())
 
                 for label, expr in [
                     ("combo", "combo"),
                     *((f"single_{nm}", f"f_{nm}") for nm in names),
                 ]:
                     try:
-                        res = run_backtest(_cfg(expr), symbol=symbol, bars_signal=seg)
+                        if force_rollover:
+                            # rollover 模式：传完整 bars（含因子列），内部按时段过滤 + 切分
+                            res = dispatch_backtest(
+                                _cfg(expr), symbol=symbol,
+                                start_date=seg_start_str, end_date=seg_end_str,
+                                bars_signal=bars,
+                            )
+                        else:
+                            res = dispatch_backtest(
+                                _cfg(expr), symbol=symbol,
+                                bars_signal=seg,
+                            )
                     except Exception as exc:
                         self._emit(f"  ✗ {label}_{subset}: {exc}")
                         continue

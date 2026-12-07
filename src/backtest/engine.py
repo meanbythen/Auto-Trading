@@ -647,6 +647,12 @@ def _prepare_backtest(
 ) -> _BacktestSetup:
     """深拷贝配置、定品种/周期/手数口径，拉齐信号/止损/大周期K线并截取时间段。"""
     cfg = _deepcopy_cfg(cfg)
+    # PER-SYMBOL 参数覆盖层：strategy.per_symbol.{symbol} 里的键深合并到 strategy 同名键下。
+    # 这样同一个 config.yaml 里可以按品种写不同的策略参数（趋势品种开 slope+adx、
+    # 噪音品种保持 baseline），不需要多个 yaml。
+    from src.utils.config_loader import merge_symbol_override
+    cfg = merge_symbol_override(cfg, symbol)
+
     st = cfg.setdefault("strategy", {})
     trade = cfg.setdefault("trade", {})
     risk = cfg.setdefault("risk", {})

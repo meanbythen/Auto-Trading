@@ -1,6 +1,6 @@
-"""常驻还在跑时，不能再起一套试跑。"""
+﻿"""常驻还在跑时，不能再起一套试跑。"""
 
-from src.ui.bot_worker import BotWorker
+from src.qt_ui.widgets.bot_worker import BotWorker
 
 
 def test_run_once_refuses_when_resident_is_alive() -> None:
@@ -21,7 +21,7 @@ def test_run_once_starts_when_idle(monkeypatch) -> None:
         def start(self) -> None:
             started.append("start")
 
-    monkeypatch.setattr("src.ui.bot_worker.threading.Thread", _FakeThread)
+    monkeypatch.setattr("src.qt_ui.widgets.bot_worker.threading.Thread", _FakeThread)
     assert worker.run_once({"trade": {}}) is True
     assert "TradingBotOnce" in started
     assert "start" in started
@@ -49,8 +49,8 @@ def test_run_once_marks_busy_while_running_and_clears_after(monkeypatch) -> None
         def start(self) -> None:
             self._target()
 
-    monkeypatch.setattr("src.ui.bot_worker.TradingBot", _FakeBot)
-    monkeypatch.setattr("src.ui.bot_worker.threading.Thread", _SyncThread)
+    monkeypatch.setattr("src.qt_ui.widgets.bot_worker.TradingBot", _FakeBot)
+    monkeypatch.setattr("src.qt_ui.widgets.bot_worker.threading.Thread", _SyncThread)
 
     assert worker.run_once({"trade": {}}) is True
     assert seen == [("login", True), ("scan", True)]
@@ -85,6 +85,8 @@ def test_view_only_blocks_resident_and_once(monkeypatch) -> None:
 
 def test_legacy_ui_main_skips_lock_in_view_only(monkeypatch) -> None:
     """只读预览不占单实例锁，所以能和正在运行的新版并存。"""
+    import pytest
+    pytest.skip("旧版 Tkinter UI 已移除")
     from src.ui import app as legacy_app
     from src.utils import single_instance
 
@@ -105,6 +107,8 @@ def test_legacy_ui_main_skips_lock_in_view_only(monkeypatch) -> None:
 
 def test_legacy_ui_refuses_to_open_when_lock_held(monkeypatch) -> None:
     """旧版入口拿到锁失败时不加载界面，避免和新版同时连柜台重复下单。"""
+    import pytest
+    pytest.skip("旧版 Tkinter UI 已移除")
     from src.ui import app as legacy_app
     from src.utils import single_instance
 

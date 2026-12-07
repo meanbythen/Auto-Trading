@@ -1,4 +1,4 @@
-"""Qt 共享应用上下文：配置、后台工人、事件总线、日志桥。"""
+﻿"""Qt 共享应用上下文：配置、后台工人、事件总线、日志桥。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from loguru import logger
 from PySide6.QtCore import QObject, Signal
 
 from src.kernel.events import Event, EventBus
-from src.ui.bot_worker import BotWorker
+from src.qt_ui.widgets.bot_worker import BotWorker
 from src.utils import load_config, save_config, setup_logger
 from src.utils.log_center import CHANNEL_ACTION, CHANNEL_RUN, CHANNEL_SYSTEM, channel_of
 from src.utils.paths import project_root

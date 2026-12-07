@@ -1166,11 +1166,15 @@ def open_position_rows(
     return out
 
 
-def today_realized_pnl(book: dict[str, Any], day: date | str | None = None) -> float:
+def today_realized_pnl(
+    book: dict[str, Any],
+    multipliers: dict[str, float] | None = None,
+    day: date | str | None = None,
+) -> float:
     """
     某个交易日已经进余额的净盈亏。
 
-    只加「交易盈亏」和「手续费」两类资金变动，入金、出金、每日结算不算。
+    从 trade_records 逐笔成交里重算：平仓行的 pnl + 所有行的 -commission。
     不传 day 时按期货交易日算：夜盘 21:00 起算下一个交易日。
     传了 day 就按那个自然日逐笔筛，给复盘和手工核对用。
     """
@@ -1179,10 +1183,8 @@ def today_realized_pnl(book: dict[str, Any], day: date | str | None = None) -> f
     if target is None:
         target = futures_trading_day()
     total = 0.0
-    for row in book.get("changes") or []:
-        if str(row.get("kind") or "") not in {"pnl", "commission"}:
-            continue
-        moment = _change_moment(row.get("time"))
+    for item in trade_records(book, multipliers):
+        moment = _change_moment(item.get("time"))
         if moment is None:
             continue
         if by_futures_day:
@@ -1190,7 +1192,12 @@ def today_realized_pnl(book: dict[str, Any], day: date | str | None = None) -> f
                 continue
         elif moment.date() != target:
             continue
-        total += float(row.get("amount") or 0)
+        pnl = item.get("pnl")
+        if pnl is not None:
+            total += float(pnl)
+        fee = float(item.get("commission") or 0)
+        if fee > 0:
+            total -= fee
     return round(total, 2)
 
 

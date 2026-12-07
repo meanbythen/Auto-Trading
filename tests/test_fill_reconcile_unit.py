@@ -179,16 +179,17 @@ def test_book_ctp_leftover_returns_false_without_rows():
     assert bot._book_ctp_leftover(_decision(), {}, 100.0, "买") is False
 
 
-def test_book_ctp_leftover_skips_foreign_and_fully_booked_rows():
+def test_book_ctp_leftover_fully_booked_rows_are_skipped_but_foreign_is_processed():
+    """已全额记账的行跳过；foreign 行现在也会处理（保持柜台一致）。"""
     bot = _FillBot()
     raw = {
         "orders": [
-            {"order_ref": "a", "filled": 5, "accounted_volume": 5},
-            {"order_ref": "b", "filled": 5, "accounted_volume": 0, "foreign": True},
+            {"order_ref": "a", "filled": 5, "accounted_volume": 5},  # 已全额记账 → 跳过
+            {"order_ref": "b", "filled": 5, "accounted_volume": 0, "foreign": True},  # foreign → 现在也处理
         ]
     }
-    assert bot._book_ctp_leftover(_decision(), raw, 100.0, "买") is False
-    assert bot.calls == []
+    assert bot._book_ctp_leftover(_decision(), raw, 100.0, "买") is True
+    assert len(bot.calls) == 1
 
 
 def test_book_ctp_leftover_records_order_without_price():

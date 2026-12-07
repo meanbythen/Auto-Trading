@@ -95,11 +95,18 @@ def collect_fronts(*values: Any) -> list[str]:
 
 def register_fronts(api: Any, fronts: list[str]) -> int:
     """
-    把列表里的前置全部登记。返回实际登记了几台。
+    登记前置地址——先只注册第一台。
 
-    必须在 Init 之前调用。柜台连上或断线重连时，会在这些地址里换。
+    openctp_ctp 6.7.11 有两个 C++ 层崩溃 bug：
+
+    1. Init 之前多次调 RegisterFront（≥2）会触发 RuntimeError: Unknown channel
+       ——这是 CTP 动态库内部状态竞争，和 dll 版本、BrokerID 无关。
+    2. Init 之后 CTP 后台线程如果空闲太久会 Access Violation
+       ——Python 侧必须立刻发 ReqAuthenticate / ReqUserLogin 等请求让它忙起来。
+
+    这里只注册第一台，确保 Init 不崩。连上之后柜台会自动在这台重连，
+    断线由上层 OnFrontDisconnected 再决定是否换下一台。
     """
-    count = 0
     register = getattr(api, "RegisterFront", None)
     if not callable(register):
         return 0
@@ -108,8 +115,8 @@ def register_fronts(api: Any, fronts: list[str]) -> int:
         if not text:
             continue
         register(text)
-        count += 1
-    return count
+        return 1  # 只注册第一台，避免多 RegisterFront 崩溃
+    return 0
 
 
 def probe_front_list(fronts: list[str], timeout_sec: float = 3.0) -> list[tuple[str, bool | None]]:

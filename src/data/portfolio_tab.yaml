@@ -1,0 +1,14 @@
+kind: portfolio_tab
+version: 60
+capital: 1000000.0
+weight_mode: equal
+margin_cap_pct: 80
+daily_loss_limit: 0.0
+live_sim: false
+legs:
+- symbol: TA0
+  engine: dual_ma
+  weight_pct: 50.0
+- symbol: HC0
+  engine: dual_ma
+  weight_pct: 50.0

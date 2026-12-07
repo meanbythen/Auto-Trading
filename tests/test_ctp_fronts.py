@@ -29,8 +29,9 @@ def test_collect_fronts_keeps_primary_first() -> None:
     ) == ["tcp://a.com:1", "tcp://b.com:1"]
 
 
-def test_register_fronts_calls_every_address() -> None:
-    """Init 前要把每一台都 RegisterFront，柜台才能断线换台。"""
+def test_register_fronts_only_first() -> None:
+    """openctp_ctp 6.7.11 Init 前多次 RegisterFront 会 C++ 层崩溃，
+    所以只注册第一台确保 Init 不崩。"""
 
     class _Api:
         def __init__(self) -> None:
@@ -44,9 +45,11 @@ def test_register_fronts_calls_every_address() -> None:
         api,
         ["tcp://220.196.208.129:41206", "tcp://120.86.122.66:41206", ""],
     )
-    assert count == 2
+    # 只注册第一台
+    assert count == 1
+    assert len(api.seen) == 1
     assert api.seen[0].endswith("41206")
-    assert "120.86.122.66" in api.seen[1]
+    assert "220.196.208.129" in api.seen[0]
 
 
 def test_live_profile_yaml_list_becomes_settings_fronts() -> None:

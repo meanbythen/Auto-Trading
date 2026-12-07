@@ -1,4 +1,4 @@
-"""Qt 主窗口：菜单栏 + 左侧分组导航 + 右侧内容区 + 底部状态栏。"""
+﻿"""Qt 主窗口：菜单栏 + 左侧分组导航 + 右侧内容区 + 底部状态栏。"""
 
 from __future__ import annotations
 
@@ -53,6 +53,7 @@ NAV_GROUPS: NavGroups = [
     (
         "策略研究",
         [
+            ("research_pipeline", "全流程优化"),
             ("research_backtest", "历史回测"),
             ("research_portfolio", "组合回测"),
             ("research_cross", "交叉测试"),
@@ -82,6 +83,7 @@ PAGE_META: dict[str, tuple[str, str]] = {
     "strategy_legs": ("策略腿", "每条腿的合约、策略、周期，以及独立风控与策略外止损"),
     "risk_manage": ("风控管理", "全局资金配额、日亏、凯利、动态减仓与下单频率"),
     "rule_editor": ("策略编辑器", "规则 YAML 编辑、指标库、校验与规则回测"),
+    "research_pipeline": ("全流程优化", "8 步自动编排：恢复出厂→基线回测→参数优化→过滤器组合→因子挖掘→稳健性检验→组合验证→写入配置"),
     "research_backtest": ("历史回测", "单品种/换月回测，报告写 data/backtest_last.json"),
     "research_portfolio": ("组合回测", "多品种/多腿组合回测，共享保证金池 vn.py 风格；ML 因子加权组合 Walk-forward"),
     "research_cross": ("交叉测试", "策略 × 合约 × 周期组合测试与优选"),
@@ -263,6 +265,7 @@ class MainWindow(QMainWindow):
         from src.qt_ui.pages.research_factor_page import FactorMiningPage
         from src.qt_ui.pages.research_governance_page import GovernancePage
         from src.qt_ui.pages.research_page import ResearchBacktestPage, ResearchOptimizePage
+        from src.qt_ui.pages.research_pipeline_page import PipelinePage
         from src.qt_ui.pages.research_portfolio_page import PortfolioBacktestPage
         from src.qt_ui.pages.research_review_page import ReviewPage
         from src.qt_ui.pages.risk_page import RiskPage
@@ -280,6 +283,7 @@ class MainWindow(QMainWindow):
         _add("strategy_legs", lambda: StrategyLegsPage(self.context, self), "策略腿")
         _add("risk_manage", lambda: RiskPage(self.context, self), "风控管理")
         _add("rule_editor", lambda: RuleEditorPage(self.context, self), "策略编辑器")
+        _add("research_pipeline", lambda: PipelinePage(self.context, self), "全流程优化")
         _add("research_backtest", lambda: ResearchBacktestPage(self.context, self), "历史回测")
         _add("research_portfolio", lambda: PortfolioBacktestPage(self.context, self), "组合回测")
         _add("research_cross", lambda: CrossTestPage(self.context), "交叉测试")
@@ -675,7 +679,7 @@ class MainWindow(QMainWindow):
                 except Exception as exc:  # noqa: BLE001 - 单页收尾失败不能拦住关窗
                     logger.exception("关闭页面收尾失败: {}", exc)
         try:
-            from src.ui.sim_counter import shutdown_owned_counter
+            from src.qt_ui.widgets.sim_counter import shutdown_owned_counter
 
             shutdown_owned_counter(self.context)
         except Exception as exc:  # noqa: BLE001 - 柜台回收失败不能拦住关窗

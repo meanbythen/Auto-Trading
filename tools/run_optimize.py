@@ -83,10 +83,50 @@ def main() -> int:
     parser.add_argument("--holdout-pct", type=float, default=30, help="检验比例，默认 30")
     parser.add_argument("--mode", default="一次切断", help="一次切断 或 滚动前进")
     parser.add_argument("--walk-steps", type=int, default=3, help="滚动前进段数")
+    rollover_group = parser.add_mutually_exclusive_group()
+    rollover_group.add_argument(
+        "--rollover",
+        action="store_true",
+        default=None,
+        help="强制按主力合约换月连续回测（覆盖自动判断）",
+    )
+    rollover_group.add_argument(
+        "--no-rollover",
+        action="store_true",
+        default=None,
+        help="强制固定单合约，不换月（覆盖自动判断）",
+    )
+    parser.add_argument(
+        "--dsr-gate",
+        type=float,
+        default=None,
+        help="DSR 硬门阈值，默认 0.95。PBO 通过时自动降级 DSR 为警告（中低频策略 T 天然少）",
+    )
+    parser.add_argument(
+        "--pbo-soft-passes-dsr",
+        action="store_true",
+        default=None,
+        help="启用 PBO 通过时 DSR 自动降级（默认启用）",
+    )
+    parser.add_argument(
+        "--no-pbo-soft-passes-dsr",
+        action="store_true",
+        default=None,
+        help="禁用 PBO 通过时 DSR 自动降级（两个硬门独立生效）",
+    )
     args = parser.parse_args()
 
     cfg = load_config()
     cfg["_project_root"] = str(ROOT)
+
+    # —— 决定是否强制 rollover ——
+    force_rollover: bool | None = None
+    if args.rollover:
+        force_rollover = True
+    elif args.no_rollover:
+        force_rollover = False
+    if force_rollover is not None:
+        cfg.setdefault("backtest", {})["rollover_main"] = force_rollover
 
     try:
         primary, cross = _parse_symbols(args.symbol, args.symbols, cfg)
@@ -107,6 +147,15 @@ def main() -> int:
     if cross:
         print(f"多品种验收: {', '.join(cross)}")
     print("=" * 52)
+    # —— PBO 软过 DSR 逻辑 ——
+    # 默认启用：PBO 通过时 DSR 不再是硬门（适合中低频策略，成交数 T 天然少）
+    # 显式 --no-pbo-soft-passes-dsr 禁用
+    pbo_soft_passes_dsr = True
+    if args.no_pbo_soft_passes_dsr:
+        pbo_soft_passes_dsr = False
+
+    dsr_gate_low = args.dsr_gate if args.dsr_gate is not None else 0.95
+
     result = optimize_strategy(
         cfg,
         symbol=primary,
@@ -115,6 +164,8 @@ def main() -> int:
         mode=args.mode,
         walk_steps=args.walk_steps,
         cross_symbols=cross or None,
+        dsr_gate_low=dsr_gate_low,
+        pbo_soft_passes_dsr=pbo_soft_passes_dsr,
     )
     print("\n===== 挑出的参数 =====")
     print(f"品种: {result.symbol}")

@@ -1,4 +1,4 @@
-"""
+﻿"""
 打包入口（PyInstaller）
 功能：双击 exe 打开图形界面；也可带参数走命令行（--once 等）。
 """
@@ -65,7 +65,7 @@ def main() -> int:
 
     if "--pick-coords" in argv:
         # 主界面点「标定下单坐标」时会再开一个自己。这里只弹标定窗口，不再打开主界面。
-        from src.ui.coord_picker import main as pick_main
+        from src.qt_ui.widgets.coord_picker import main as pick_main
 
         pick_main()
         return 0
@@ -105,19 +105,19 @@ def main() -> int:
 
     if _want_gui(argv):
         if _want_legacy_ui(argv):
-            from src.ui import run_app
-
-            run_app()
-            return 0
+            try:
+                from src.qt_ui.widgets.coord_picker import _legacy_unavailable_hint
+                # 旧版 Tk UI 已删除，提示并回退到新版
+                print("旧版 CustomTkinter 界面已废弃，自动回退到新版 Qt 界面。", file=sys.stderr)
+            except ImportError:
+                pass
         try:
             from src.qt_ui import run_app as qt_run_app
 
             qt_run_app()
         except ImportError as exc:
-            print(f"PySide6 界面不可用（{exc}），回退旧界面。", file=sys.stderr)
-            from src.ui import run_app
-
-            run_app()
+            print(f"PySide6 界面不可用（{exc}），且旧版 Tk 界面已废弃。", file=sys.stderr)
+            return 1
         return 0
 
     from src.main import main as cli_main

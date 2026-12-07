@@ -227,12 +227,14 @@ class StrategyDispatcherMixin:
 
     def _on_tick_update_handler(self, event) -> None:
         """
-        TICK_UPDATE handler：forming K 线实时止损（不等下一轮 scan）。
+        TICK_UPDATE handler：forming K 线实时止损 + 实时盯市更新当日盈亏。
 
         publish_safe 同步调用 → handler 在 publish 栈里立即执行 → 零额外延迟。
         不跑完整 scan_once，只调 _intraday_stop_decision 判触线。
-        scan_symbol 里原有那段 _intraday_stop_decision 继续作为兜底。
         """
+        # ── 始终更新：本地 MTM 算当日盈亏（不等柜台轮询） ──
+        self._update_daily_pnl_mtm()
+
         if not self._realtime_stop_enabled:
             return
         if self._orders_paused:
@@ -305,15 +307,80 @@ class StrategyDispatcherMixin:
             suppress_log=True,
         )
 
+    # ── 实时盯市（本地 MTM） ──────────────────────────────
+
+    def _update_daily_pnl_mtm(self) -> None:
+        """
+        用 CTP tick + 本地持仓算实时当日盈亏，不等柜台 ReqQryAccount 轮询。
+
+        公式：daily_pnl = today_realized (账本) + unrealized (本地 MTM) - fees (账本)
+
+        每 30 秒节流一次（和 TICK_UPDATE 节流同步），避免无意义的小数抖动写风控。
+        """
+        now = time.monotonic()
+        last = getattr(self, "_last_mtm_pnl_update", 0.0)
+        if now - last < 5.0:  # 5 秒节流，柜台轮询最慢也要 30s
+            return
+        try:
+            positions = getattr(self.strategy, "positions", {}) or {}
+            if not positions:
+                return
+            # 1. 今日已实现盈亏 + 手续费（从本地账本）
+            from src.account.signal_book import load_book, today_realized_pnl
+
+            book = load_book(self.root) if hasattr(self, "root") else None
+            if book is None:
+                return
+            realized = today_realized_pnl(book)
+            # 2. 本地 MTM：遍历所有开仓，用最新价算浮动盈亏
+            unrealized = 0.0
+            for sym, pos in positions.items():
+                side = str(getattr(pos, "side", "flat") or "flat")
+                if side == "flat":
+                    continue
+                volume = float(getattr(pos, "volume", 0) or 0)
+                if volume <= 0:
+                    continue
+                entry = float(getattr(pos, "entry_price", 0) or 0)
+                if entry <= 0:
+                    continue
+                try:
+                    current = float(self.kline.latest_price(str(sym)) or 0)
+                except Exception:  # noqa: BLE001
+                    current = 0.0
+                if current <= 0:
+                    continue
+                try:
+                    mult = float(self.sizer.multiplier_for(str(sym)) or 1.0)
+                except Exception:  # noqa: BLE001
+                    mult = 1.0
+                # 多单: (current - entry) * vol * mult; 空单: (entry - current) * vol * mult
+                direction = 1.0 if side == "long" else -1.0
+                unrealized += round((current - entry) * volume * mult * direction, 2)
+            combined = round(realized + unrealized, 2)
+            current_pnl = float(getattr(self.risk, "daily_pnl", 0) or 0)
+            if abs(current_pnl - combined) >= 0.01:
+                self.risk.set_daily_pnl(combined, log=False)
+            self._last_mtm_pnl_update = now
+        except Exception as exc:  # noqa: BLE001 - MTM 失败不影响主流程
+            logger.debug("本地 MTM 算当日盈亏失败（继续等柜台轮询）: {}", exc)
+
     def _on_bar_closed_handler(self, event) -> None:
         """
-        BAR_CLOSED handler：K 线收盘立即触发策略 on_bar_closed() 钩子（L3 实施）。
+        BAR_CLOSED handler：K 线收盘立即触发 → evaluate → 开仓/平仓。
 
         publish_safe 同步调用 → handler 在 publish 栈里立即执行 → 零额外延迟。
-        保持 scan_once 定时轮询为主通道、事件驱动为旁路——钩子返回 None 时，
-        scan_symbol 里的 evaluate() 继续兜底；钩子返回 StrategyDecision 时，
-        立即 _execute，并把 (symbol, bar_label) 放进 _bar_closed_this_scan，
-        让 scan_symbol 里的 evaluate() 对同一根 K 线跳过开仓评估（防重复）。
+
+        两条触发源：
+          1. scan_interval 轮询：scan_symbol() 里 REST 拉 forming bar，
+             forming bar_id 变化时 publish BAR_CLOSED（带 closed DataFrame）。
+          2. CTP tick 事件：_on_ctp_tick 里 _md_bar_cache 的 bar_id 变化时
+             publish BAR_CLOSED（只带 symbol + bar_label，closed 缺失）。
+             此时 handler 自己调 kline.fetch() 拉历史 → drop_forming_bar →
+             通用 evaluate → _execute，绕过 scan_interval，实现真实时开仓。
+
+        防重：_bar_closed_this_scan 同一个 (symbol, bar_label) 处理过就跳过，
+        防止 tick 触发和 scan_interval 触发对同一根 K 线重复 evaluate + 下单。
         """
         if self._orders_paused:
             return
@@ -321,41 +388,65 @@ class StrategyDispatcherMixin:
         if not symbol:
             return
         bar_label = str(event.data.get("bar_label") or "")
-        # 防重：_bar_closed_this_scan 在 scan_once 开头清空
         bar_key = (symbol.lower(), bar_label)
+        # 防重：这根 K 线之前处理过（tick 触发后 scan_interval 又触发同一根）
         if bar_key in self._bar_closed_this_scan:
-            return  # 同一根 K 线已经处理过
+            return
+
         closed = event.data.get("closed")
+        # tick 触发 BAR_CLOSED 时 closed 缺失——自己拉
         if closed is None or len(closed) == 0:
-            return
-        try:
             leg = self._strategy_for(symbol)
-            hook = getattr(leg, "on_bar_closed", None)
-            if not callable(hook):
-                return  # 腿不支持事件驱动钩子，让 evaluate() 兜底
-            decision = hook(symbol, closed)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("BAR_CLOSED handler 调 on_bar_closed 异常: {}", exc)
-            return
+            signal_tf = str(getattr(leg, "timeframe", "15") or "15")
+            try:
+                bars = self.kline.fetch(symbol, period=signal_tf)
+                from src.data.periods import drop_forming_bar
+                closed = drop_forming_bar(bars, period=signal_tf)
+                if closed is None or len(closed) == 0:
+                    return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "BAR_CLOSED handler (tick 触发) 拉历史 K 线失败 {}: {}",
+                    symbol, exc,
+                )
+                return
+        else:
+            leg = self._strategy_for(symbol)
+
+        # 先调可选钩子 on_bar_closed（子类策略覆盖才有意义）
+        hook = getattr(leg, "on_bar_closed", None)
+        decision = None
+        if callable(hook):
+            try:
+                decision = hook(symbol, closed)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("BAR_CLOSED handler 调 on_bar_closed 异常: {}", exc)
+                decision = None
+
+        # 钩子没给信号 → 走通用 evaluate（绝大多数策略的路径）
         if decision is None:
-            return  # 钩子返回 None → 没信号，让 scan_symbol evaluate() 兜底
+            decision = self._evaluate_symbol(symbol, closed)
+
+        if decision is None:
+            self._bar_closed_this_scan.add(bar_key)
+            return
 
         # HOLD/FLATTEN 也算有效返回，标记防重但不立即执行（清仓走 scan_symbol 自己的清仓逻辑）
-        # 只有开仓类动作（LONG/SHORT/CLOSE 等）才立即 _execute + 防重
         if getattr(decision, "action", None) in (StrategyAction.HOLD, StrategyAction.FLATTEN):
-            # 标记防重但不执行：scan_symbol 里的止损/清仓逻辑仍要走
             self._bar_closed_this_scan.add(bar_key)
             return
         try:
             sent = bool(self._execute(decision))
         except Exception as exc:  # noqa: BLE001
             logger.warning("BAR_CLOSED handler _execute 失败: {}", exc)
-            return
-        if sent:
             self._bar_closed_this_scan.add(bar_key)
-            logger.debug(
-                "BAR_CLOSED handler 触发策略 on_bar_closed → {} {} @ {}",
-                decision.action.value if hasattr(decision.action, "value") else decision.action,
-                symbol,
-                bar_label,
-            )
+            return
+        self._bar_closed_this_scan.add(bar_key)
+        logger.info(
+            "BAR_CLOSED | {} [{}] → {} | 来源={} | bar={}",
+            symbol,
+            bar_label,
+            decision.action.value if hasattr(decision.action, "value") else decision.action,
+            event.data.get("source", "scan"),
+            bar_label,
+        )

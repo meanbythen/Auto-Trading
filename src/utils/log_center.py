@@ -68,8 +68,6 @@ SYSTEM_MODULES: tuple[str, ...] = (
     "src.qt_ui.context",
     "src.qt_ui.models",
     "src.qt_ui.theme",
-    "src.ui.app",
-    "src.ui.bot_worker",
 )
 
 LEVEL_RANK: dict[str, int] = {

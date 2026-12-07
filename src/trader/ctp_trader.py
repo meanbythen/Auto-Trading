@@ -616,6 +616,20 @@ class CtpTrader(TraderBase):
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("CTP 通道结果时间线写失败: {}", exc)
+        # ── 开仓成交后挂 CTP 原生条件止损平仓单 ──
+        if (
+            req.side != "close"                    # 开仓（买开/卖开）
+            and all_filled                         # 完全成交
+            and req.stop_price is not None
+            and float(req.stop_price) > 0          # 有止损价
+        ):
+            self._maybe_place_protective_stop(req, filled_volume)
+        # ── 平仓（含全部平完）后撤掉该 symbol 挂着的条件止损单 ──
+        elif (
+            req.side == "close"
+            and filled_volume > 0
+        ):
+            self._maybe_cancel_protective_stop(req)
         return OrderResult(
             ok=all_filled or working or filled_volume > 0,
             message=message or "没有收到回报",
@@ -623,6 +637,52 @@ class CtpTrader(TraderBase):
             assumed_fill=False,
             raw=raw,
         )
+
+    def _maybe_place_protective_stop(self, req: OrderRequest, filled_volume: int) -> None:
+        """开仓成交后挂独立的 CTP 原生条件止损平仓单。
+
+        失败不影响开仓结果——保护性挂单是锦上添花，不能让一次柜台拒止损
+        就把已经成功的开仓变成"部分完成"。
+        """
+        try:
+            from src.trader.protective import create_protective_adapter
+
+            if not hasattr(self, "_protective_adapter"):
+                self._protective_adapter = create_protective_adapter(self)
+            adapter = self._protective_adapter
+            if not adapter.supported():
+                logger.debug("protective adapter 未就绪（gateway 未连接或非 CTP），跳过挂条件止损")
+                return
+            # req.side 是 "buy_open" / "sell_open" → 映射为 protective 要的 "long" / "short"
+            raw_side = str(req.side or "")
+            protective_side = "long" if "buy" in raw_side.lower() else "short"
+            ok = adapter.place_stop(
+                symbol=str(req.symbol),
+                side=protective_side,
+                volume=int(filled_volume),
+                stop_price=float(req.stop_price or 0),
+            )
+            if ok:
+                logger.info(
+                    "🛡️ CTP 条件止损已挂 symbol={} side={} vol={} stop={}",
+                    req.symbol, protective_side, filled_volume, req.stop_price,
+                )
+            else:
+                logger.warning("CTP 条件止损挂单失败 symbol={}（开仓已成交，建议检查柜台委托）", req.symbol)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("挂 CTP 条件止损异常: {}（开仓不受影响）", exc)
+
+    def _maybe_cancel_protective_stop(self, req: OrderRequest) -> None:
+        """平仓（含全部平完）后撤掉该 symbol 的条件止损单。"""
+        try:
+            adapter = getattr(self, "_protective_adapter", None)
+            if adapter is None or not adapter.supported():
+                return
+            ok = adapter.cancel_stop(str(req.symbol))
+            if ok:
+                logger.info("🧹 平仓后撤掉 CTP 条件止损 symbol={}", req.symbol)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("撤 CTP 条件止损异常: {}", exc)
 
     def _close_plan(self, req: OrderRequest) -> tuple[list[Any], str, str]:
         """决定平仓方向，以及要不要拆成平今、平昨。返回 (拆分, 方向, 错误)。"""

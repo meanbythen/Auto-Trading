@@ -1,4 +1,4 @@
-"""测试工具 · 点击下单自检：用常驻同一套点击去点同花顺，验坐标和委托链路。
+﻿"""测试工具 · 点击下单自检：用常驻同一套点击去点同花顺，验坐标和委托链路。
 
 这一笔不记入账户；价格请离现价远一些，让它停在委托里，核对后手动撤掉。
 """
@@ -131,7 +131,7 @@ class OrderSimulatorPage(QWidget):
 
     def read_request(self) -> Any:
         """把表单收成一笔下单请求；填错时返回说明文字。"""
-        from src.ui.order_simulator import parse_simulator_order
+        from src.qt_ui.widgets.order_simulator import parse_simulator_order
 
         return parse_simulator_order(
             self.symbol_edit.currentText(),
@@ -153,7 +153,7 @@ class OrderSimulatorPage(QWidget):
         import subprocess
         from pathlib import Path
 
-        from src.ui.coord_picker import picker_launch_command
+        from src.qt_ui.widgets.coord_picker import picker_launch_command
 
         command = picker_launch_command()
         launcher = Path(command[0]).name.lower()
@@ -207,7 +207,7 @@ class OrderSimulatorPage(QWidget):
         def job() -> None:
             time.sleep(0.2)
             try:
-                from src.ui.order_simulator import run_simulator_order
+                from src.qt_ui.widgets.order_simulator import run_simulator_order
 
                 result = run_simulator_order(cfg, request)
                 ok = bool(result.ok)

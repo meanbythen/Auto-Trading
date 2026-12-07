@@ -84,6 +84,29 @@ class BotWorker:
         if self.bot:
             self.bot.set_orders_paused(paused)
 
+    def confirm_positions_reviewed(self) -> tuple[bool, str]:
+        """人工核对持仓后解除遗留委托/发单未知/风控同步失败等熔断。"""
+        import traceback
+        if self.bot is None:
+            return False, "机器人未启动，没有需要解除的熔断。"
+        hook = getattr(self.bot, "confirm_positions_reviewed", None)
+        if not callable(hook):
+            return False, "机器人未实现 confirm_positions_reviewed。"
+        try:
+            ok, msg = hook()
+            return bool(ok), str(msg or "")
+        except TypeError as exc:
+            # 签名不匹配（比如旧版本 bot 要求 bot_state 参数）：给完整 traceback 方便定位
+            tb = traceback.format_exc()
+            from loguru import logger
+            logger.error("confirm_positions_reviewed 签名不匹配: {}\n{}", exc, tb)
+            return False, f"签名不匹配：{exc}（详细见日志）"
+        except Exception as exc:  # noqa: BLE001
+            tb = traceback.format_exc()
+            from loguru import logger
+            logger.error("confirm_positions_reviewed 调用失败: {}\n{}", exc, tb)
+            return False, f"解除熔断失败：{exc}"
+
     def sync_risk_limits(self, max_daily_loss: float | None = None) -> None:
         """把配置页刚保存的日亏限额同步给正在跑的机器人。"""
         if self.bot:

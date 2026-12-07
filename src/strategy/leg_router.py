@@ -127,6 +127,36 @@ class LegStrategyRouter:
                     logger.exception("策略腿 {} get_last_entry_bars 失败", symbol)
         return merged
 
+    def set_signaled_bar(self, symbol: str, bar_id: Any) -> None:
+        """按 symbol 路由到对应腿设信号标记；找不到腿就写到 primary。"""
+        leg = self._strategies.get(str(symbol).strip().lower()) or self._primary
+        hook = getattr(leg, "set_signaled_bar", None)
+        if callable(hook):
+            hook(symbol, bar_id)
+
+    def get_signaled_bar(self, symbol: str) -> str:
+        """按 symbol 路由到对应腿读信号标记；找不到腿就从 primary 读。"""
+        leg = self._strategies.get(str(symbol).strip().lower()) or self._primary
+        hook = getattr(leg, "get_signaled_bar", None)
+        if callable(hook):
+            return str(hook(symbol) or "")
+        return ""
+
+    def clear_signaled_bar(self, symbol: str, expected_bar_id: Any = None) -> bool:
+        """按 symbol 路由到对应腿清信号标记；找不到腿就从 primary 清。"""
+        leg = self._strategies.get(str(symbol).strip().lower()) or self._primary
+        hook = getattr(leg, "clear_signaled_bar", None)
+        if callable(hook):
+            return bool(hook(symbol, expected_bar_id=expected_bar_id))
+        return False
+
+    def set_last_entry_bar(self, symbol: str, bar_id: Any) -> None:
+        """按 symbol 路由到对应腿记最近开仓 K 线；找不到腿就写到 primary。"""
+        leg = self._strategies.get(str(symbol).strip().lower()) or self._primary
+        hook = getattr(leg, "set_last_entry_bar", None)
+        if callable(hook):
+            hook(symbol, bar_id)
+
     def evaluate(self, symbol: str, bars: Any, **kwargs: Any) -> Any:
         return self.strategy_for(symbol).evaluate(symbol, bars, **kwargs)
 

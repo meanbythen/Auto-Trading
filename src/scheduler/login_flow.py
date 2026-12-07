@@ -367,6 +367,10 @@ class LoginFlowMixin:
                     "启动权益已按柜台改本地账，但持仓还对不上：{}", diffs or "柜台查询未完成"
                 )
             self._startup_reconcile_pending = False
+            # 启动 reconcile 成功：记录时间戳，避免启动后第一次 scan 再 reconcile 一次
+            if hasattr(self, "_last_reconcile_at"):
+                import time as _time
+                self._last_reconcile_at = _time.monotonic()
         except Exception as exc:  # noqa: BLE001
             logger.exception("启动时向柜台核对资金失败: {}", exc)
             mark = getattr(self.trader, "mark_reconcile_unknown", None)

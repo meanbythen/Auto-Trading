@@ -36,6 +36,8 @@ def run_slippage_scan(
 
     provider = KlineProvider(cfg)
     probe = copy.deepcopy(cfg)
+    from src.utils.config_loader import merge_symbol_override
+    probe = merge_symbol_override(probe, symbol)
     strategy = create_strategy(probe)
     st = probe.get("strategy") or {}
     tf = str(getattr(strategy, "timeframe", None) or st.get("timeframe", "15"))

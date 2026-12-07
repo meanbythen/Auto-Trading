@@ -1,4 +1,4 @@
-"""策略优化独立页：网格搜索、参数版本历史与参数曲面。
+﻿"""策略优化独立页：网格搜索、参数版本历史与参数曲面。
 
 后台线程只通过 AppContext.post_to_main / QtBridge.task_done 回主线程；
 这里只复用 src.backtest 等后台模块，不修改它们的算法。
@@ -319,6 +319,9 @@ class OptimizePanel(QWidget):
         self.freeze_days.setRange(30, 730)
         self.freeze_days.setValue(180)
         form.add("冻结天数", self.freeze_days, "默认180天。这段只验收一次，搜索碰不到；看过就不能再当验收")
+
+        self.rollover = QCheckBox("按主力合约换月连续回测")
+        form.add("主力换月", self.rollover, "具体合约勾上后会在每个换月点自动切新主力；默认关，跟你传的 symbol 一致")
 
         card.body().addWidget(form)
         # 持久化按钮行：保存/加载页面配置（和历史回测、交叉测试页一致）
@@ -809,6 +812,9 @@ class OptimizePanel(QWidget):
                 algorithm = self.algorithm.currentText().strip() or "穷举"
                 ga_pop_size = int(self.ga_pop.value())
                 ga_ngen = int(self.ga_ngen.value())
+
+                # —— 主力换月开关 ——
+                cfg.setdefault("backtest", {})["rollover_main"] = bool(self.rollover.isChecked())
 
                 result = optimize_strategy(
                     cfg,
@@ -1385,7 +1391,7 @@ class OptimizePanel(QWidget):
             cfg = self.context.clone_cfg()
             sym = self.symbol.currentText().strip()
             if save_page_preset:
-                from src.ui.config_presets import add_preset
+                from src.qt_ui.models.config_presets import add_preset
 
                 stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 prefix = "切实盘前" if live_switch else "优化写入前"

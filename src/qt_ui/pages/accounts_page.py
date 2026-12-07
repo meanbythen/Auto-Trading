@@ -68,10 +68,12 @@ COUNTER_POSITION_HEADERS = [
     "今仓",
     "昨仓",
     "均价",
+    "止损",
     "浮盈",
     "保证金",
     "资金占比",
     "投保",
+    "行情时间",
     "操作",
 ]
 ORDER_HEADERS = [
@@ -179,24 +181,17 @@ class AccountsPage(QWidget):
         self.book_combo.setMinimumWidth(260)
         self.book_combo.currentIndexChanged.connect(self._on_book_changed)
         row.addWidget(self.book_combo)
-        refresh = QPushButton("刷新")
-        refresh.setObjectName("Ghost")
-        refresh.clicked.connect(self.reload)
-        row.addWidget(refresh)
-        self.counter_btn = QPushButton("从柜台刷新")
-        self.counter_btn.setObjectName("Primary")
-        self.counter_btn.clicked.connect(lambda: self._pull_counter(silent=False))
-        row.addWidget(self.counter_btn)
+        self.refresh_btn = QPushButton("刷新")
+        self.refresh_btn.setObjectName("Primary")
+        self.refresh_btn.clicked.connect(self._refresh_all)
+        row.addWidget(self.refresh_btn)
         self.export_btn = QPushButton("一键导出全部")
         self.export_btn.setObjectName("Ghost")
         self.export_btn.clicked.connect(self._on_export_all)
         row.addWidget(self.export_btn)
         row.addStretch(1)
         bar.body().addLayout(row)
-        self.counter_hint = QLabel("常驻运行时可每 10 秒自动从柜台同步")
-        self.counter_hint.setObjectName("CardNote")
-        self.counter_hint.setWordWrap(True)
-        bar.body().addWidget(self.counter_hint)
+
         root.addWidget(bar)
 
         root.addWidget(self._build_metrics())
@@ -218,7 +213,10 @@ class AccountsPage(QWidget):
         self.tabs.addTab(self.closes, "已平仓")
         self.ledger_table = self._table(TRADE_RECORD_HEADERS, stretch=False)
         ledger_header = self.ledger_table.horizontalHeader()
-        ledger_header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        # 前 10 列按内容自适应最小宽度（方向/开平/手数/合约 这些短列不浪费空间）
+        # 最后 1 列备注 Stretch 吃掉所有剩余空间（长内容不换行撑高行）
+        for i in range(len(TRADE_RECORD_HEADERS) - 1):
+            ledger_header.setSectionResizeMode(i, QHeaderView.ResizeMode.ResizeToContents)
         ledger_header.setSectionResizeMode(
             len(TRADE_RECORD_HEADERS) - 1, QHeaderView.ResizeMode.Stretch
         )
@@ -351,9 +349,33 @@ class AccountsPage(QWidget):
         self.reload()
         self._auto_timer.start()
         self._pull_counter(silent=True)
+        # 订阅柜台主动推送事件 → 收到立即刷新（比 10 秒定时器快很多）
+        self._counter_handler = None
+        self._counter_bus = None
+        trader = self._trader()
+        if trader is not None and hasattr(trader, "gateway"):
+            bus = getattr(trader.gateway, "event_bus", None)
+            if bus is not None:
+                self._counter_bus = bus
+                self._counter_handler = lambda data: self.context.post_to_main(self._quick_pull)
+                bus.subscribe("counter_update", self._counter_handler)
+
+    def _quick_pull(self) -> None:
+        """事件驱动的快速刷新 — 节流：正在拉就跳过。"""
+        if getattr(self, "_pulling", False):
+            return
+        self._pull_counter(silent=True)
 
     def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
         self._auto_timer.stop()
+        # 离开页面时取消订阅，避免无谓的事件处理
+        bus = getattr(self, "_counter_bus", None)
+        handler = getattr(self, "_counter_handler", None)
+        if bus is not None and handler is not None:
+            try:
+                bus.unsubscribe("counter_update", handler)
+            except Exception:  # noqa: BLE001
+                pass
         super().hideEvent(event)
 
     def _trader(self) -> Any:
@@ -398,7 +420,6 @@ class AccountsPage(QWidget):
         """从常驻已登录的柜台刷新资金、持仓、委托与成交。"""
         trader = self._trader()
         if trader is None:
-            self.counter_hint.setText("常驻未启动：先启动常驻并登录柜台，才能同步")
             self._render_counter_empty()
             if not silent:
                 warn(self, "无法同步", "先启动常驻并登录柜台，再使用「从柜台刷新」。")
@@ -407,10 +428,6 @@ class AccountsPage(QWidget):
             return
         mismatch = bool(self._current_id) and not can_pull_from_trader(trader, self._current_id)
         self._pulling = True
-        if mismatch:
-            self.counter_hint.setText("正在从柜台同步（当前账本与柜台账号不一致，只展示柜台数据）…")
-        else:
-            self.counter_hint.setText("正在从柜台同步…")
         threading.Thread(target=self._pull_worker, args=(trader, silent, mismatch), daemon=True).start()
 
     def _pull_worker(self, trader: Any, silent: bool, mismatch: bool) -> None:
@@ -492,23 +509,14 @@ class AccountsPage(QWidget):
 
     def _after_pull(self, payload: dict[str, Any]) -> None:
         self._pulling = False
-        text = str(payload.get("text") or "")
         error_text = str(payload.get("error") or "")
         silent = bool(payload.get("silent"))
-        if error_text:
-            self.counter_hint.setText(f"同步失败：{error_text}")
-        elif payload.get("mismatch"):
-            self.counter_hint.setText(f"已从柜台同步（仅展示；当前账本与柜台账号不一致）：{text[:60]}")
-            self.context.emit_log(f"账户分析已从柜台同步：{text}")
-        else:
-            self.counter_hint.setText(f"已从柜台同步：{text[:80]}")
-            self.context.emit_log(f"账户分析已从柜台同步：{text}")
         if payload.get("ok"):
             self._render_counter(payload)
             self.reload()
             return
         if not silent:
-            warn(self, "同步失败", text or "柜台没有返回资金与持仓")
+            warn(self, "同步失败", error_text or str(payload.get("text") or "") or "柜台没有返回资金与持仓")
 
     def _render_counter(self, payload: dict[str, Any]) -> None:
         self._render_counter_positions(
@@ -533,8 +541,83 @@ class AccountsPage(QWidget):
             balance = float(account.get("balance") or 0)
         except (TypeError, ValueError):
             balance = 0.0
+
+        # ── 多源均价/止损（优先级依次降低）──────────────────
+        # 均价：CTP OpenCost → 账本 entry_price（加权均价） → 程序持仓 entry_price
+        # 止损：账本 stop_price → 程序持仓 trail_stop（有 trail 用 trail，没 trail 用 initial）
+        avg_map: dict[tuple[str, str], float] = {}
+        stop_map: dict[tuple[str, str], float] = {}
+
+        # 1. 账本（最可靠：加权均价 + 程序记的止损）
+        try:
+            active_id = getattr(self, "_current_id", None)
+            if active_id:
+                from src.account.workspace import load_named_book
+                book = load_named_book(self.context.root_dir, active_id)
+                if isinstance(book, dict):
+                    from src.account.signal_book import open_position_rows
+                    opens = open_position_rows(book, multipliers)
+                    for op in opens:
+                        sym = str(op.get("symbol") or "")
+                        side = str(op.get("side") or "")  # "long" / "short"
+                        key = (symbol_key(sym).lower(), side)
+                        entry = float(op.get("entry_price") or 0)
+                        stop = float(op.get("stop_price") or 0)
+                        if sym:
+                            if entry > 0 and key not in avg_map:
+                                avg_map[key] = entry
+                            if stop > 0 and key not in stop_map:
+                                stop_map[key] = stop
+        except Exception:  # noqa: BLE001 — 账本坏了不影响柜台持仓展示
+            pass
+
+        # 2. 程序持仓（runner.strategy.positions）兜底
+        if self.context.running:
+            bot = getattr(self.context.worker, "bot", None)
+            if bot is not None:
+                positions = getattr(bot.strategy, "positions", None)
+                if isinstance(positions, dict):
+                    for sym, pos in positions.items():
+                        side = str(getattr(pos, "side", "flat") or "flat")
+                        if side not in ("long", "short"):
+                            continue
+                        key = (symbol_key(str(sym)).lower(), side)
+                        entry = float(getattr(pos, "entry_price", 0) or 0)
+                        initial = float(getattr(pos, "initial_stop", 0) or 0)
+                        trail = float(getattr(pos, "trail_stop", 0) or 0)
+                        # 均价兜底：账本没给时用程序持仓 entry_price
+                        if entry > 0 and key not in avg_map:
+                            avg_map[key] = entry
+                        # 止损兜底：trail_stop 优先（已跟踪到的），否则 initial_stop
+                        trail_armed = bool(getattr(pos, "trail_armed", False))
+                        if trail_armed and trail > 0:
+                            use_stop = trail
+                        elif initial > 0:
+                            use_stop = initial
+                        else:
+                            use_stop = trail
+                        if use_stop > 0 and key not in stop_map:
+                            stop_map[key] = use_stop
+
+        # 从 runner 的 CTP md client 取每个合约的行情时间（和交易台同数据源）
+        quote_time_map: dict[str, str] = {}
+        if self.context.running:
+            bot = getattr(self.context.worker, "bot", None)
+            md_client = getattr(bot, "_md_client", None) if bot is not None else None
+            if md_client is not None and hasattr(md_client, "latest_for"):
+                for row in rows:
+                    sym_raw = str(row.get("symbol") or "")
+                    key = symbol_key(sym_raw).lower()
+                    latest = md_client.latest_for(sym_raw)
+                    if latest:
+                        t = str(latest.get("time") or "").strip()
+                        if t:
+                            quote_time_map[key] = t
+
         items: list[list[str]] = []
         for row in sorted(rows, key=lambda item: str(item.get("symbol") or "")):
+            sym_raw = str(row.get("symbol") or "")
+            sym_key_lc = symbol_key(sym_raw).lower()
             long_qty = int(row.get("long_today") or 0) + int(row.get("long_yesterday") or 0)
             short_qty = int(row.get("short_today") or 0) + int(row.get("short_yesterday") or 0)
             if long_qty > 0:
@@ -550,6 +633,9 @@ class AccountsPage(QWidget):
                         float(row.get("long_margin") or 0.0),
                         multipliers,
                         balance,
+                        avg_fallback=avg_map.get((sym_key_lc, "long"), 0.0),
+                        stop_price=stop_map.get((sym_key_lc, "long"), 0.0),
+                        quote_time=quote_time_map.get(sym_key_lc, ""),
                     )
                 )
             if short_qty > 0:
@@ -565,6 +651,9 @@ class AccountsPage(QWidget):
                         float(row.get("short_margin") or 0.0),
                         multipliers,
                         balance,
+                        avg_fallback=avg_map.get((sym_key_lc, "short"), 0.0),
+                        stop_price=stop_map.get((sym_key_lc, "short"), 0.0),
+                        quote_time=quote_time_map.get(sym_key_lc, ""),
                     )
                 )
         self.counter_positions.setRowCount(len(items))
@@ -591,10 +680,15 @@ class AccountsPage(QWidget):
         margin: float,
         multipliers: dict[str, float],
         balance: float,
+        stop_price: float = 0.0,
+        quote_time: str = "",
+        avg_fallback: float = 0.0,
     ) -> list[str]:
         symbol = str(row.get("symbol") or "")
         multiplier = float(multipliers.get(symbol, 0.0) or 0.0)
         avg = position_avg_price(open_cost, lots, multiplier)
+        if avg is None and avg_fallback > 0:
+            avg = float(avg_fallback)
         share = f"{margin / balance * 100:.2f}%" if balance > 0 and margin > 0 else ""
         return [
             symbol,
@@ -603,10 +697,12 @@ class AccountsPage(QWidget):
             str(today),
             str(yesterday),
             f"{avg:g}" if avg is not None else "—",
+            f"{stop_price:.2f}" if stop_price > 0 else "—",
             f"{profit:+.2f}",
             f"{margin:,.2f}" if margin else "",
             share,
             hedge_cn(str(row.get("hedge") or "")),
+            quote_time or "—",
             "",
         ]
 
@@ -666,7 +762,6 @@ class AccountsPage(QWidget):
     def _on_position_action(self, symbol: str, combo: QComboBox, previous: str) -> None:
         action = combo.currentText()
         if previous in {"接管", "不接管"} and action == previous:
-            self.counter_hint.setText(f"{symbol} 已经是「{previous}」状态，不用重复处理。")
             return
         bot = getattr(self.context.worker, "bot", None) if self.context.running else None
         if bot is None:
@@ -722,9 +817,7 @@ class AccountsPage(QWidget):
 
     def _after_position_action(self, symbol: str, action: str, ok: bool, message: str) -> None:
         self.context.emit_log(f"{action}持仓 {symbol}：{'成功' if ok else '失败'} {message}", CHANNEL_ACTION)
-        if ok:
-            self.counter_hint.setText(f"{action}持仓 {symbol}：{message[:80]}")
-        else:
+        if not ok:
             error(self, f"{action}持仓失败", message or "常驻没有返回原因")
         self.reload()
         self._pull_counter(silent=True)
@@ -992,6 +1085,14 @@ class AccountsPage(QWidget):
 
     # ---------- 账本 ----------
     @wrap_slot
+    def _refresh_all(self) -> None:
+        """刷新账本 + 强制柜台查询（有柜台就连同拉，没柜台只刷账本）。"""
+        self.reload()
+        trader = self._trader()
+        if trader is not None and can_pull_from_trader(trader, self._current_id):
+            self._pull_counter(silent=False)
+
+    @wrap_slot
     def reload(self) -> None:
         root = self.context.root_dir
         names = labels(root)
@@ -1032,6 +1133,31 @@ class AccountsPage(QWidget):
             return
         self._render(book)
 
+    def _resolve_today_pnl(
+        self, book: dict[str, Any], multipliers: dict[str, float]
+    ) -> float:
+        """
+        今日已实现盈亏的统一入口。
+
+        - CTP 账：优先用柜台快照的今日盈亏（broker_day_pnl），柜台给的平仓盈亏 + 盯市浮盈
+          包含所有柜台成交（不仅是程序开平仓），runner.py 里风控日亏也是这一份。
+        - 非 CTP 账：用账本 trades 重算的 today_realized_pnl。
+        - CTP 快照字段不全时回退到账本口径（柜台还没登录或还没查询过资金）。
+        """
+        if str(book.get("funding") or "") == "ctp":
+            snap_raw = book.get("ctp_snapshot")
+            snap = snap_raw if isinstance(snap_raw, dict) else {}
+            if snap:
+                try:
+                    from src.account.broker_pnl import broker_day_pnl
+
+                    pnl = broker_day_pnl(snap)
+                    if pnl is not None:
+                        return round(float(pnl), 2)
+                except Exception:  # noqa: BLE001
+                    pass
+        return today_realized_pnl(book, multipliers)
+
     def _render(self, book: dict[str, Any] | None) -> None:
         multipliers = multiplier_map(self.context.cfg)
         if not isinstance(book, dict):
@@ -1050,13 +1176,37 @@ class AccountsPage(QWidget):
         # 只用 balance_of 会把「资金变动」的初始本金当成余额，常驻一停就退回开户时的数。
         self._metrics["balance"].setText(f"{shown_equity(book, multipliers):,.0f}")
         try:
-            today = today_realized_pnl(book, multipliers)
+            today = self._resolve_today_pnl(book, multipliers)
         except Exception:  # noqa: BLE001
             today = 0.0
         self._metrics["today"].setText(f"{today:,.0f}")
 
         opens = open_position_rows(book, multipliers)
         closed = matched_closes(book, multipliers)
+        # runner 正在跑 → 优先用内存快照（和运行页一致，止损价有 trail_stop）
+        if self.context.running:
+            try:
+                snap = self.context.worker.positions_snapshot()
+                if snap:
+                    opens_from_snap = []
+                    for symbol, pos in snap.items():
+                        vol = int(pos.get("volume") or 0)
+                        if vol <= 0:
+                            continue
+                        opens_from_snap.append(
+                            {
+                                "symbol": str(symbol),
+                                "side": "long" if pos.get("side") in ("long", "buy", "多") else "short",
+                                "volume": vol,
+                                "entry_price": float(pos.get("entry_price") or 0),
+                                "stop_price": float(pos.get("stop_price") or 0),
+                                "opened_at": pos.get("opened_at") or "",
+                            }
+                        )
+                    if opens_from_snap:
+                        opens = opens_from_snap
+            except Exception:  # noqa: BLE001 — runner 快照取不出来就用账本
+                pass
         self._metrics["open"].setText(str(sum(int(row.get("volume") or 0) for row in opens)))
         self._metrics["closed"].setText(str(len(closed)))
 
@@ -1066,7 +1216,7 @@ class AccountsPage(QWidget):
                 str(item.get("symbol") or ""),
                 "多" if str(item.get("side") or "") == "long" else "空",
                 str(item.get("volume") or 0),
-                f"{float(item.get('cost') or 0):.2f}",
+                f"{float(item.get('entry_price') or 0):.2f}",
                 f"{float(item.get('stop_price') or 0):.2f}",
                 str(item.get("opened_at") or "")[:16],
             ]
@@ -1141,7 +1291,10 @@ class AccountsPage(QWidget):
                         )
                     )
                 self.ledger_table.setItem(index, col, cell)
-        self.ledger_table.resizeRowsToContents()
+        # 数据填充完先让 Qt 事件循环处理 ResizeToContents 列宽计算，
+        # 再算行高——否则列宽未定型会导致行高膨胀（之前几秒后恢复就是这个原因）
+        from PySide6.QtCore import QTimer  # noqa: PLC0415
+        QTimer.singleShot(0, self.ledger_table.resizeRowsToContents)
 
     def _fill_cashflows(
         self, book: dict[str, Any], multipliers: dict[str, float]
