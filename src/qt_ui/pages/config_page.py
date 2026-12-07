@@ -162,9 +162,14 @@ class ConfigPage(QWidget):
         self.delete_preset_btn.setObjectName("Ghost")
         self.delete_preset_btn.clicked.connect(self.delete_preset)
         controls.addWidget(self.delete_preset_btn)
+        self.baseline_btn = QPushButton("设为基线")
+        self.baseline_btn.setObjectName("Ghost")
+        self.baseline_btn.setToolTip("把选中的存档标记为全流程优化基线；之后调参可一键恢复，不再是恢复出厂设置")
+        self.baseline_btn.clicked.connect(self.set_baseline_preset)
+        controls.addWidget(self.baseline_btn)
         self.reset_btn = QPushButton("恢复出厂设置")
         self.reset_btn.setObjectName("Danger")
-        self.reset_btn.clicked.connect(self.factory_reset)
+        self.reset_btn.clicked.connect(self._reset_clicked)
         controls.addWidget(self.reset_btn)
         reload_btn = QPushButton("重新载入")
         reload_btn.setObjectName("Ghost")
@@ -1005,6 +1010,8 @@ class ConfigPage(QWidget):
                 continue
             if label in self._preset_ids:
                 label = f"{label} ({vid})"
+            if item.get("baseline"):
+                label = f"⭐ {label}"
             self._preset_ids[label] = vid
             labels.append(label)
             if select_id and vid == select_id:
@@ -1021,6 +1028,100 @@ class ConfigPage(QWidget):
         self.preset_combo.blockSignals(False)
         # 存档名变化后重新按内容计算宽度。
         self.preset_combo.updateGeometry()
+        self._update_reset_btn()
+
+    def _update_reset_btn(self) -> None:
+        """根据是否存在基线，切换「恢复出厂设置」/「恢复基线 ⭐」按钮文字。"""
+        from src.qt_ui.models.config_presets import get_baseline
+
+        baseline = get_baseline(self.context.root_dir)
+        if baseline:
+            self.reset_btn.setText("恢复基线 ⭐")
+            self.reset_btn.setToolTip(
+                f"一键回到基线存档「{baseline.get('name')}」，"
+                f"而不是恢复出厂设置。常驻运行中需先停止。"
+            )
+        else:
+            self.reset_btn.setText("恢复出厂设置")
+            self.reset_btn.setToolTip("用 config.example.yaml 覆盖可编辑设置，保留账户/连接等运行必需项")
+
+    def _reset_clicked(self) -> None:
+        """根据是否有基线，分流到 restore_baseline 或 factory_reset。"""
+        from src.qt_ui.models.config_presets import get_baseline
+
+        if get_baseline(self.context.root_dir):
+            self.restore_baseline()
+        else:
+            self.factory_reset()
+
+    @wrap_slot
+    def set_baseline_preset(self) -> None:
+        """把选中的存档标记为基线；已标记的再点一次变成取消。"""
+        from src.qt_ui.models.config_presets import clear_baseline, load_presets, set_baseline
+
+        vid = self._preset_ids.get(self.preset_combo.currentText())
+        if not vid:
+            warn(self, "还没有存档", "请先点「保存当前页配置」，再来设基线。")
+            return
+        items = load_presets(self.context.root_dir)
+        is_already = any(str(item.get("id") or "") == vid and item.get("baseline") for item in items)
+        label = self.preset_combo.currentText().lstrip("⭐ ").strip()
+        if is_already:
+            if confirm(
+                self,
+                "取消基线",
+                f"把「{label}」的基线标记取消？（存档本身不会删除）",
+            ):
+                clear_baseline(self.context.root_dir)
+                self.context.emit_log(f"已取消基线: {label}", CHANNEL_SYSTEM)
+        else:
+            if not confirm(
+                self,
+                "设为基线",
+                f"把「{label}」标记为全流程优化基线？\n"
+                f"之后改参数调回这个按钮会一键恢复，不再是恢复出厂设置。",
+            ):
+                return
+            entry = set_baseline(self.context.root_dir, vid)
+            self.context.emit_log(f"已标记基线存档: {entry.get('name')}", CHANNEL_SYSTEM)
+        self._refresh_presets()
+
+    def restore_baseline(self) -> None:
+        """一键恢复基线存档；有基线时才会走到这里。"""
+        from src.qt_ui.models.config_presets import apply_preset_to_config, get_baseline, switch_summary
+
+        baseline = get_baseline(self.context.root_dir)
+        if not baseline:
+            return
+        saved = baseline.get("config")
+        if not isinstance(saved, dict):
+            error(self, "基线读不出来", "基线存档的内容损坏了，请重新标记一份。")
+            return
+        if self.context.running:
+            warn(
+                self,
+                "请先停止常驻",
+                "程序正在跑，不会自己换成新开关。\n请先点「停止常驻」，再恢复基线，然后重新启动。",
+            )
+            return
+        label = str(baseline.get("name") or "基线")
+        if not confirm(
+            self,
+            "恢复基线",
+            f"将用基线存档「{label}」盖住当前配置，并写入 config.yaml：\n\n"
+            f"{switch_summary(saved)}\n\n确定恢复？",
+        ):
+            return
+        merged = apply_preset_to_config(self.context.cfg, saved)
+        try:
+            self.context.save(merged)
+        except Exception as exc:  # noqa: BLE001
+            error(self, "恢复基线失败", f"写 config.yaml 时出错：{exc}")
+            return
+        self.reload()
+        self.status.setText(f"已恢复基线: {label}")
+        self.status.setStyleSheet("color: #30D158;")
+        self.context.emit_log(f"已恢复基线存档: {label}", CHANNEL_SYSTEM)
 
     @wrap_slot
     def toggle_rename_preset(self) -> None:

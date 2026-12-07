@@ -945,6 +945,15 @@ class StrategyLegsPage(QWidget):
         else:
             suffix = "；常驻运行中，停止后重新启动才会用新策略腿" if self.context.running else ""
             self.status.setText(f"已保存到 config/config.yaml{suffix}")
+            # 手动保存时顺带留一份完整存档，和配置页行为一致
+            try:
+                from src.qt_ui.models.config_presets import add_preset
+                from src.utils.log_center import CHANNEL_SYSTEM
+
+                entry = add_preset(self.context.root_dir, cfg)
+                self.context.emit_log(f"策略腿存档已留下: {entry.get('name')}", CHANNEL_SYSTEM)
+            except Exception as exc:  # noqa: BLE001 - 存档失败不影响配置已保存
+                self.context.emit_log(f"策略腿已保存，但存档未留下: {exc}", CHANNEL_SYSTEM)
         self.status.setStyleSheet("color: #30D158;")
         if not auto:
             self.reload()

@@ -4,6 +4,160 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 61.4.8 — 2026-12-08
+
+**[feat] 配置存档基线——把选中的存档标记为全流程优化基线，之后调参一键恢复，不再是恢复出厂设置**
+
+### 背景
+用户做均线波段策略参数优化：先跑出一套不错的配置（比如 17.86% 回撤那套），存个档留底，然后改参数调优。但「恢复出厂设置」按钮恢复的是 config.example.yaml 模板（几乎全是默认值），不是用户心里那套好配置。调坏了只能翻存档下拉找之前那份手动一键应用，容易选错。
+
+### 根因
+存档系统只有「存」和「一键应用」，没有「标记基线」和「一键恢复基线」。恢复出厂设置按钮硬编码读 config.example.yaml，不考虑用户有没有自己的好配置。
+
+### 修复
+- **`src/qt_ui/models/config_presets.py`** 新增三个函数：
+  - `set_baseline(root, preset_id)` —— 标记某份存档为基线，自动取消之前的（全局最多一条）
+  - `clear_baseline(root)` —— 取消基线标记（存档本身不删）
+  - `get_baseline(root)` —— 返回基线存档或 None
+  - 存档条目结构加 `"baseline": true/false` 字段，向后兼容（旧存档没有这个字段就按 False 处理）
+- **`src/qt_ui/pages/config_page.py`** 配置页 UI 改动：
+  - 存档下拉里基线那条自动加 `⭐` 前缀，视觉上一眼能认出来
+  - 存档按钮栏加「设为基线」按钮（Ghost 样式）：选中已有存档点一次 → 标为基线；已经是基线的再点一次 → 取消基线（不会删存档）
+  - 「恢复出厂设置」按钮改成动态：有基线时文字变 **「恢复基线 ⭐」**，点击直接用基线存档覆盖 config.yaml（逻辑和一键应用完全一样，走 `apply_preset_to_config`）；没有基线时才显示原来的「恢复出厂设置」
+  - 常驻运行中恢复基线会提示先停止（和一键应用行为一致）
+
+### 验证
+- 语法检查通过。
+- 端到端测试：设基线 → 读回正确 → 切换基线（旧的自动取消） → 清基线 → 文件里 baseline 字段全清，全部通过。
+- `config_presets.json` 向后兼容：旧存档条目没有 baseline 字段，按 False 处理，不影响现有 18 条存档。
+
+## 61.4.7 — 2026-12-08
+
+**[feat] 策略腿页「保存当前页配置」现在也会留完整配置存档，和交易配置页一致**
+
+### 背景
+用户在策略腿页调完参数点保存，只写了 config.yaml，没触发 `config_presets.json` 存档。下次想换回之前那套参数时，只能切到配置页看下拉有没有——如果存档里没有策略腿页的那次保存记录，就得手动重调。交易配置页（config_page）早就有这个能力：手动保存时自动调 `add_preset()` 把完整 cfg（含 risk + strategy.legs + leg.params.ema_swing + 顶层配置）存进存档。
+
+### 根因
+策略腿页 `save()` 方法在 `self.context.save(cfg)` 之后直接结束，没调 `add_preset(self.context.root_dir, cfg)`。但它传入的 `cfg` 已经是 `copy.deepcopy(self.context.cfg)` + derive_from_legs 规范化后的完整配置，risk、顶层 ema_swing、leg.params.ema_swing 全都在，和配置页的 cfg 结构一样。
+
+### 修复
+- **`src/qt_ui/pages/strategy_legs_page.py`** `save()` 手动保存分支（`not auto`）里加 7 行：调 `add_preset` 写存档，失败不影响 config.yaml 已保存（和配置页行为一致）。`auto=True`（切页自动保存）时仍然不写存档，避免存档爆炸。
+- 存档自动起名 `{第一个leg品种}-{策略引擎}-{时间}`，由 `derive_from_legs` 先把 legs.symbol 同步到 `strategy.symbols`，`preset_name()` 就能正确提取品种和引擎名。
+
+### 验证
+- 语法检查通过。
+- 模拟 derive_from_legs 后的 cfg：`strategy.symbols=['fu2703','lh2703']`，`strategy.engine='ema_swing'`，自动起名 `fu2703-均线波段-2026-12-08 01:39:28`，risk section 存在。
+
+## 61.4.6 — 2026-12-08
+
+**[refactor] 导出表结构对齐程序：交易记录/资金变动两张 sheet 跟程序界面完全同结构**
+
+### 问题
+导出 Excel 的「交易记录」sheet 只有 8 列（时间/品种/方向/开平/价格/手数/合约乘数/原因），缺了程序界面的成交额、手续费、平仓盈亏、净盈亏 4 个财务列。导出的「资金变动」sheet 列名是「方式」，程序界面用「类型」，还缺「来源」列。
+
+### 根因
+`bundle.py` 里 `_account_frames` 直接读 `book.trades` 原始成交（只有时间/品种/方向/开平/价格/手数/合约乘数/原因），没走 `trade_records()`（带配对平仓算出的 pnl/net_pnl/amount/commission）。资金变动用了自定义的 `change_kind_name()` 转中文，而程序界面走 `cashflow_records()`。
+
+### 修复
+- **`src/export/bundle.py`** `FILL_COLUMNS` 改为和程序 `TRADE_RECORD_HEADERS` 完全一致：时间/合约/方向/开平/手数/成交价/成交额/手续费/平仓盈亏/净盈亏/备注（11 列）。数据改用 `trade_records()`，平仓盈亏和净盈亏有值，开仓行显示「—」。
+- **`src/export/bundle.py`** `CHANGE_COLUMNS` 改为和程序 `CASHFLOW_HEADERS` 对齐：时间/类型/金额/来源/备注，额外带变动后余额方便对账。数据改用 `cashflow_records()`。
+- **`tests/test_export_book.py`** 同步更新旧列名断言。
+
+### 验证
+导出全部 17 个测试通过。新导出的 Excel 交易记录表 37 行 × 11 列，平仓盈亏 +3,270.00、净盈亏 +3,258.36 等财务数字完整显示。
+
+## 61.4.5 — 2026-12-08
+
+**[fix] 账户权益曲线折线条乱跳 + 静态/市值权益交叉打架**
+
+### 现象
+账户权益曲线出现 **12-03 跌到 3.0万 → 突然跳到 11-26 的 4.2万 → 再跳到 12-04** 的穿越折线，账户权益和市值权益两条线互相交叉打架。
+
+### 根因链
+```
+用户补记 11月26日 入金 1万
+  ↓
+append 到 book.changes 末尾（虽然时间早，但数组位置在 pnl 行之后）
+  ↓
+equity_points(book) 按数组追加顺序遍历 changes
+  ↓
+输出序列时间顺序: 11-18, 11-19, ..., 12-03, 11-26 ← 乱序！
+  ↓
+apply_ctp_override 做 prefix + ctp_history 拼接 → 不 sort
+  ↓
+report.equity / static / market 三条线全部时间逆序
+  ↓
+ChartWidget 连点绘图 → 折线穿越时间轴乱跳
+```
+
+### 修复（三层防御）
+1. **`src/domain/ledger.py` `equity_points()`**：源头加 `sorted(rows, key=time)`，changes 不管怎么追加都按时间排序再遍历，保证输出永远时间单调递增。
+2. **`src/account/signal_stats.py` `apply_ctp_override()`**：prefix + series 拼接后 `series.sort()`，双保险。
+3. **`src/account/signal_stats.py` `_static_market_equity()`**：static 和 market 拼接后各自 `sort()`，同样双保险。
+
+### 验证
+修复前 report.equity：`12-03 → 11-26 ❌ 时间逆序`
+修复后 report.equity：`12-03 → 12-04 ✅ 时间单调`
+static/market 两条线全部时间单调递增 ✅
+
+## 61.4.4 — 2026-12-08
+
+**[fix] 账户分析：交易盈亏口径统一（CTP 账跟随期货公司）+ 完整对账闭环 + 交易记录行距修复**
+
+### 问题
+1. **交易盈亏数字完全不对**：账户统计顶部「交易盈亏」显示 +3,358.13，但盈亏日历显示 11月 -2,356.79、12月 +2,356.02，合计只有 +9.22。两套数据源（程序配对平仓 vs 期货公司当日盈亏）没对齐。
+2. **期末权益对账不闭合**：`end ≠ start + deposit + pnl + other`，差 3,348.91。
+3. **交易记录行距过大**：`resizeRowsToContents()` 让每行高度随备注内容自适应，与其他列表页风格不一致。
+
+### 根因链
+```
+analyze_book → refresh_derived → _summary()
+├─ summary.pnl = close_pnl - commission  ← 程序先开先平配对出来的 (4,060-702=3,358)
+├─ summary.close_pnl = trade_records 配对平仓毛盈亏 (4,060)
+├─ summary.commission = trade_records 全量手续费 (702)
+├─ summary.other = end - start - deposit - pnl ← 从权益差反推
+│
+└─ CTP 账日历 daily_pnl = broker_daily ← 期货公司权威值 (+9.22)
+   ↑ 这两套数不一样！因为配对平仓和期货公司实际盈亏本来就有出入
+```
+
+### 修复
+- **`src/account/signal_stats.py`**：在 `refresh_derived()` 里计算完 summary 后，对 CTP 账用 `broker_daily` 区间和覆盖 `summary.pnl`，**并保持 close_pnl 不变**（保留配对平仓的真实毛盈亏），然后**重算 other** 让期末权益恒等式闭合。覆盖逻辑放在 `refresh_derived` 内部，`analyze_book` 和 `apply_ctp_override` 两条路径都会正确应用。
+- **`src/qt_ui/pages/accounts_page.py`**：移除交易记录的 `resizeRowsToContents()` 调用，与其他列表页保持统一行高。
+
+### 对账结果（全部 ✅ 闭合）
+```
+期初权益        32,743.76
++ 入金          10,000.00  ← 你补记的 11月26日入金 1万
+- 出金               0.00
++ 交易盈亏 pnl      9.22  ← broker_daily 权威值（= 日历 11月 -2,356.79 + 12月 +2,366.01）
++ 其他差额       -29.71  ← 吸收了配对 vs 期货公司的小差异 + 权益边界效应
+= 期末权益      42,723.27  ✅ 与 ctp_history 柜台权益一致
+
+close_pnl  4,060.00  ← trade_records 配对平仓毛盈亏（真实）
+commission   701.87  ← trade_records 全量手续费（真实）
+trade_records 逐笔 ✅ 与 summary 完全一致
+日历 ✅ broker_daily ✅ summary.pnl 三者完全一致
+```
+
+### CTP 账两套数据源的关系
+| 字段 | 来源 | 含义 |
+|------|------|------|
+| `summary.pnl` | **broker_daily** | 期货公司净盈亏（权威，和日历一致） |
+| `summary.close_pnl` | trade_records 配对 | 程序 FIFO 配对平仓的毛盈亏 |
+| `summary.commission` | trade_records | 全量手续费 |
+| `summary.other` | 反推 | 吸收两套口径的差 + 浮盈/结算差等 |
+
+### 关于那条"补记平仓"
+备注为「对账确认柜台无持仓，补记平仓」的记录（2026-11-18 23:02:45 fu2701）不是柜台返回的正常成交，是程序对账时发现「柜台 0 手、账本 3 手」连续两轮确认后，按当前价格**自动虚构一条平仓**写入账本，保证账本和柜台一致。实际盈亏在期货公司那边已经算过了。
+
+### UI 整理：风控配置合并为"仓位计算" + "持仓管理"两个卡片
+风控 Tab 0 原来 Layer 3 之后排了 4 个独立小卡片（资金与仓位、凯利公式、动态减仓、下单手数上限），合并成 2 个分组卡片：
+- **仓位计算**：基础参数（初始本金/单笔风险/保证金占用）+ 下单上限 + 凯利公式（可选）
+- **持仓管理**：动态减仓（已持仓位的回撤/波动应对，Layer 1 不管这块）
+所有 self.xxx 字段保留，保存/加载逻辑和实盘链路完全不受影响。
+
 ## 61.3.1 — 2026-12-07
 
 **[feature] 集合竞价跳空后动态止损修正（fill 方向安全 + ATR fallback）**

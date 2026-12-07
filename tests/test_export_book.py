@@ -47,10 +47,10 @@ def test_param_sheet_and_fill_sheet_share_one_file(tmp_path) -> None:
     assert SHEET_PARAMS in book.sheet_names
     assert SHEET_INDEX in book.sheet_names
     fills = pd.read_excel(book, sheet_name=SHEET_FILLS)
-    assert list(fills["品种"]) == ["bu2612"]
+    assert list(fills["合约"]) == ["bu2612"]
     assert list(fills["开平"]) == ["开仓"]
     changes = pd.read_excel(book, sheet_name=SHEET_CHANGES)
-    assert "初始资金" in set(changes["方式"].astype(str))
+    assert "初始资金" in set(changes["类型"].astype(str))
     params = pd.read_excel(book, sheet_name=SHEET_PARAMS)
     assert "factory_default" in set(params["版本ID"].astype(str))
 
@@ -59,7 +59,7 @@ def test_param_sheet_and_fill_sheet_share_one_file(tmp_path) -> None:
     assert added == 0
     assert total == len(params)
     fills_again = pd.read_excel(path, sheet_name=SHEET_FILLS, engine="openpyxl")
-    assert list(fills_again["品种"]) == ["bu2612"]
+    assert list(fills_again["合约"]) == ["bu2612"]
 
 
 def test_export_backtest_keeps_other_sheets(tmp_path) -> None:
@@ -146,7 +146,7 @@ def test_export_backtest_keeps_other_sheets(tmp_path) -> None:
     assert signals.iloc[0]["拦截层"] == "风控手数"
     assert "止损过宽" in str(signals.iloc[0]["原因"])
     fills = pd.read_excel(path, sheet_name=SHEET_FILLS, engine="openpyxl")
-    assert list(fills["品种"]) == ["bu2612"]
+    assert list(fills["合约"]) == ["bu2612"]
 
 
 def test_export_backtest_appends_instead_of_replacing(tmp_path) -> None:

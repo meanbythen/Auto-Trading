@@ -233,6 +233,21 @@ def refresh_derived(
         end,
         trade_records(book),
     )
+    # CTP 账：summary.pnl 以期货公司当日盈亏为准，和日历 daily_pnl 保持同一口径。
+    # close_pnl 保持配对平仓的毛盈亏（从 trade_records 真实算出），不再强行改写，
+    # 两套口径的差额自动吸收到 summary.other 里（pnl 改了后 other 要跟着重算）。
+    broker_daily = _ctp_broker_daily(book)
+    if broker_daily:
+        span_pnl = round(
+            sum(value for day, value in broker_daily.items() if _in_span(day, start, end)),
+            2,
+        )
+        report.summary.pnl = span_pnl
+        # other = end - start - deposit + withdraw - pnl，pnl 变了 other 必须跟着变
+        s = report.summary
+        s.other = round(
+            s.end_equity - s.start_equity - s.deposit + s.withdraw - s.pnl, 2
+        )
 
 
 def _ctp_broker_daily(book: dict[str, Any]) -> dict[date, float]:
@@ -495,6 +510,12 @@ def apply_ctp_override(
     elif not series and local:
         series = local
 
+    # 关键：sort by datetime。changes 数组的追加顺序不一定等于时间顺序
+    # （用户后来补记的入金虽然时间早，但 append 在数组末尾），
+    # 不 sort 会导致 prefix + series 拼接后出现 12-03 → 11-26 这样的逆序。
+    if series:
+        series.sort(key=lambda x: x[0])
+
     if not series:
         return False
 
@@ -576,10 +597,11 @@ def _static_market_equity(
     ctp_first = market[0][0]
     prefix = [(m, v) for m, v in equity if m < ctp_first]
     static = prefix + static_from_ctp
-
-    # market 的前缀：没有持仓时 market = static（没有浮盈）
-    # 用 prefix（来自 equity_points = 累计资金变动）当 market 前缀
     market = prefix + market
+    # 关键：sort by datetime。equity 来自 equity_points，它依赖 changes 追加顺序
+    # 不一定等于时间顺序（用户后来补记的入金 append 在末尾），拼接后必须排序。
+    static.sort(key=lambda x: x[0])
+    market.sort(key=lambda x: x[0])
 
     return static, market
 

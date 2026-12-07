@@ -191,12 +191,19 @@ def legacy_changes(book: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def equity_points(book: dict[str, Any], multipliers: dict[str, float] | None = None) -> list[tuple[str, float]]:
-    """按资金变动的先后，算出每一笔之后的余额。回撤用这条线。"""
+    """按资金变动的先后，算出每一笔之后的余额。回撤用这条线。
+
+    注意：必须先按时间排序再遍历——changes 的追加顺序不一定等于时间顺序
+    （比如用户后来补记的入金时间早但 append 在数组末尾）。
+    """
     del multipliers
     ensure_changes(book)
+    rows = book.get("changes") or []
+    # 先按时间排序
+    rows_sorted = sorted(rows, key=lambda r: str(r.get("time") or ""))
     equity = 0.0
     points: list[tuple[str, float]] = []
-    for row in book.get("changes") or []:
+    for row in rows_sorted:
         equity = round(equity + float(row.get("amount") or 0), 2)
         points.append((str(row.get("time") or ""), equity))
     return points

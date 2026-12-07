@@ -1291,10 +1291,6 @@ class AccountsPage(QWidget):
                         )
                     )
                 self.ledger_table.setItem(index, col, cell)
-        # 数据填充完先让 Qt 事件循环处理 ResizeToContents 列宽计算，
-        # 再算行高——否则列宽未定型会导致行高膨胀（之前几秒后恢复就是这个原因）
-        from PySide6.QtCore import QTimer  # noqa: PLC0415
-        QTimer.singleShot(0, self.ledger_table.resizeRowsToContents)
 
     def _fill_cashflows(
         self, book: dict[str, Any], multipliers: dict[str, float]

@@ -101,11 +101,9 @@ class RiskPage(QWidget):
         tab0_body_layout.addWidget(self._build_layer2_card())
         # Layer 3：组合级
         tab0_body_layout.addWidget(self._build_layer3_card())
-        # 资金/凯利/动态减仓/下单（保留）
-        tab0_body_layout.addWidget(self._build_sizing_card())
-        tab0_body_layout.addWidget(self._build_kelly_card())
-        tab0_body_layout.addWidget(self._build_dynamic_card())
-        tab0_body_layout.addWidget(self._build_orders_card())
+        # 仓位计算 + 持仓管理（合并旧的资金/凯利/动态减仓/下单上限）
+        tab0_body_layout.addWidget(self._build_position_sizing_card())
+        tab0_body_layout.addWidget(self._build_position_management_card())
         tab0_body_layout.addStretch(1)
 
         tab0_scroll.setWidget(tab0_body)
@@ -306,8 +304,14 @@ class RiskPage(QWidget):
         card.body().addWidget(form)
         return card
 
-    def _build_sizing_card(self) -> Card:
-        card = Card("资金与仓位", "仓位计算参数；日亏/回撤熔断已归 Layer 1")
+    def _build_position_sizing_card(self) -> Card:
+        """仓位计算：资金配额 + 固定风险 + 凯利（可选）+ 下单手数上限。"""
+        card = Card("仓位计算", "单笔开仓手数 = min(风险手数, 保证金上限, 下单上限)")
+
+        # ---- 资金与仓位 ----
+        title = QLabel("基础参数")
+        title.setObjectName("CardSectionTitle")
+        card.body().addWidget(title)
         form = FormGrid()
         self.capital = QDoubleSpinBox()
         self.capital.setRange(0, 1e12)
@@ -320,7 +324,6 @@ class RiskPage(QWidget):
             self.capital,
             "估算手数用。实盘对账后会按柜台余额自动改写这里，手填的值会被覆盖",
         )
-
         self.risk_pct = QDoubleSpinBox()
         self.risk_pct.setRange(0, 100)
         self.risk_pct.setDecimals(2)
@@ -328,56 +331,62 @@ class RiskPage(QWidget):
         self.risk_pct.setSuffix(" %")
         self.risk_pct.valueChanged.connect(self._on_kelly_changed)
         form.add("单笔风险", self.risk_pct, "每笔最多亏资金配额的百分比；止损越远开得越少")
-
         self.margin_pct = QDoubleSpinBox()
         self.margin_pct.setRange(0, 100)
-        # 旧版保证金占用按 float 保存，这里也要能填 62.5 这类小数。
         self.margin_pct.setDecimals(2)
         self.margin_pct.setSingleStep(0.1)
         self.margin_pct.setSuffix(" %")
         self.margin_pct.valueChanged.connect(self.mark_dirty)
         form.add("保证金占用", self.margin_pct, "新仓最多占用资金配额的比例；0=按全部权益")
         card.body().addWidget(form)
-        return card
 
-    def _build_kelly_card(self) -> Card:
-        card = Card("凯利公式", "可选；打开后由凯利给目标，固定风险仍封顶")
-        form = FormGrid()
+        # ---- 下单手数上限 ----
+        title2 = QLabel("下单上限")
+        title2.setObjectName("CardSectionTitle")
+        card.body().addWidget(title2)
+        form2 = FormGrid()
+        self.max_volume = QSpinBox()
+        self.max_volume.setRange(1, 1000)
+        self.max_volume.setSuffix(" 手")
+        self.max_volume.valueChanged.connect(self.mark_dirty)
+        form2.add("单笔最大手数", self.max_volume, "仓位计算时的单笔上限，默认 20；不是发单前的额外拦截")
+        card.body().addWidget(form2)
+
+        # ---- 凯利公式 ----
+        title3 = QLabel("凯利公式（可选）")
+        title3.setObjectName("CardSectionTitle")
+        card.body().addWidget(title3)
+        form3 = FormGrid()
         self.kelly_enabled = QCheckBox("启用凯利公式")
         self.kelly_enabled.toggled.connect(self._on_kelly_changed)
-        form.add("开关", self.kelly_enabled)
-
+        form3.add("开关", self.kelly_enabled)
         self.kelly_fraction = QComboBox()
         for label in FRACTION_LABELS:
             self.kelly_fraction.addItem(label)
         self.kelly_fraction.currentIndexChanged.connect(self._on_kelly_changed)
-        form.add("凯利占用", self.kelly_fraction, "推荐四分之一；全凯利波动很大")
-
+        form3.add("凯利占用", self.kelly_fraction, "推荐四分之一；全凯利波动很大")
         self.kelly_max = QDoubleSpinBox()
         self.kelly_max.setRange(0.05, 10)
         self.kelly_max.setDecimals(2)
         self.kelly_max.setSingleStep(0.05)
         self.kelly_max.setSuffix(" %")
         self.kelly_max.valueChanged.connect(self._on_kelly_changed)
-        form.add("凯利每笔最多", self.kelly_max, "与「单笔风险」取更小值，不能突破固定风险")
-
+        form3.add("凯利每笔最多", self.kelly_max, "与「单笔风险」取更小值，不能突破固定风险")
         self.kelly_source = QComboBox()
         self.kelly_source.addItems([SOURCE_AUTO, SOURCE_MANUAL])
         self.kelly_source.currentIndexChanged.connect(self._on_kelly_changed)
-        form.add("参数来源", self.kelly_source, "自动按每条腿最近净平仓算")
-
+        form3.add("参数来源", self.kelly_source, "自动按每条腿最近净平仓算")
         self.kelly_win = QLineEdit()
         self.kelly_win.setPlaceholderText("如 46")
         self.kelly_win.setValidator(QDoubleValidator(0.0, 100.0, 2, self.kelly_win))
         self.kelly_win.textChanged.connect(self._on_kelly_changed)
-        form.add("凯利胜率 %", self.kelly_win, "只在「手填」时生效")
-
+        form3.add("凯利胜率 %", self.kelly_win, "只在「手填」时生效")
         self.kelly_payoff = QLineEdit()
         self.kelly_payoff.setPlaceholderText("如 1.2")
         self.kelly_payoff.setValidator(QDoubleValidator(0.01, 100.0, 2, self.kelly_payoff))
         self.kelly_payoff.textChanged.connect(self._on_kelly_changed)
-        form.add("凯利盈亏比", self.kelly_payoff, "平均盈利 ÷ 平均亏损，不是盈利因子")
-        card.body().addWidget(form)
+        form3.add("凯利盈亏比", self.kelly_payoff, "平均盈利 ÷ 平均亏损，不是盈利因子")
+        card.body().addWidget(form3)
 
         self.kelly_status = QLabel("")
         self.kelly_status.setObjectName("CardNote")
@@ -385,27 +394,25 @@ class RiskPage(QWidget):
         card.body().addWidget(self.kelly_status)
         return card
 
-    def _build_dynamic_card(self) -> Card:
-        card = Card("动态减仓", "账户回撤或波动放大时自动少开")
+    def _build_position_management_card(self) -> Card:
+        """持仓管理：动态减仓（已持仓位的回撤/波动应对）。"""
+        card = Card("持仓管理", "已持仓位的自动减仓；Layer 1 只管开仓闸门不管减仓")
         form = FormGrid()
         self.dyn_enabled = QCheckBox("启用动态减仓")
         self.dyn_enabled.toggled.connect(self.mark_dirty)
         form.add("开关", self.dyn_enabled)
-
         self.dyn_dd_half = QDoubleSpinBox()
         self.dyn_dd_half.setRange(0.5, 50)
         self.dyn_dd_half.setDecimals(2)
         self.dyn_dd_half.setSuffix(" %")
         self.dyn_dd_half.valueChanged.connect(self.mark_dirty)
-        form.add("回撤减半", self.dyn_dd_half, "从账户最高点回落到这里，下一笔手数减半")
-
+        form.add("回撤减半", self.dyn_dd_half, "从账户最高点回落到这里，持仓从 ≥2 手减到一半（至少 1 手）")
         self.dyn_dd_pause = QDoubleSpinBox()
         self.dyn_dd_pause.setRange(0.5, 50)
         self.dyn_dd_pause.setDecimals(2)
         self.dyn_dd_pause.setSuffix(" %")
         self.dyn_dd_pause.valueChanged.connect(self.mark_dirty)
         form.add("回撤停手", self.dyn_dd_pause, "再往下就暂停开新仓；回撤收回来会恢复")
-
         self.dyn_atr_half = QDoubleSpinBox()
         self.dyn_atr_half.setRange(1.01, 10)
         self.dyn_atr_half.setDecimals(2)
@@ -416,17 +423,6 @@ class RiskPage(QWidget):
             self.dyn_atr_half,
             "当前波动相对近 20 根中位，默认 1.8 倍；只减半，不暂停",
         )
-        card.body().addWidget(form)
-        return card
-
-    def _build_orders_card(self) -> Card:
-        card = Card("下单手数上限", "单笔发单的手数上限；风控和仓位计算一起决定实际下单量")
-        form = FormGrid()
-        self.max_volume = QSpinBox()
-        self.max_volume.setRange(1, 1000)
-        self.max_volume.setSuffix(" 手")
-        self.max_volume.valueChanged.connect(self.mark_dirty)
-        form.add("单笔最大手数", self.max_volume, "仓位计算时的单笔上限，默认 20；不是发单前的额外拦截")
         card.body().addWidget(form)
         return card
 

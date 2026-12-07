@@ -244,3 +244,45 @@ def switch_summary(cfg: dict[str, Any]) -> str:
         f"模拟模式：{'开' if cfg.get('dry_run', True) else '关'}",
     ]
     return "\n".join(rows)
+
+
+# ---------- 基线 ----------
+
+def set_baseline(root: Path | str, preset_id: str) -> dict[str, Any]:
+    """把某份存档标记为基线；自动取消之前的基线（最多一条）。"""
+    pid = str(preset_id or "").strip()
+    if not pid:
+        raise ValueError("请先选一份配置存档")
+    items = load_presets(root)
+    found: dict[str, Any] | None = None
+    for item in items:
+        is_target = str(item.get("id") or "") == pid
+        item["baseline"] = bool(is_target)
+        if is_target:
+            found = item
+    if not found:
+        raise ValueError("找不到这份配置存档")
+    save_presets(root, items)
+    logger.info("已标记基线存档: {}", found.get("name"))
+    return found
+
+
+def clear_baseline(root: Path | str) -> None:
+    """清除基线标记（不删存档）。"""
+    items = load_presets(root)
+    changed = False
+    for item in items:
+        if item.get("baseline"):
+            item["baseline"] = False
+            changed = True
+    if changed:
+        save_presets(root, items)
+        logger.info("已清除基线存档")
+
+
+def get_baseline(root: Path | str) -> dict[str, Any] | None:
+    """返回基线那份存档；没有基线就返回 None。"""
+    for item in load_presets(root):
+        if item.get("baseline"):
+            return item
+    return None

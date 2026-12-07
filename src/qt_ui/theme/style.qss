@@ -164,6 +164,14 @@ QLabel#CardNote {
     font-size: 8pt;
 }
 
+QLabel#CardSectionTitle {
+    color: {{text_muted}};
+    font-size: 9pt;
+    font-weight: 600;
+    padding-top: 6px;
+    padding-bottom: 2px;
+}
+
 QLabel#MetricValue {
     color: {{text}};
     font-family: {{font_mono}};

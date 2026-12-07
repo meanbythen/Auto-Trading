@@ -15,7 +15,7 @@ from typing import Any
 import pandas as pd
 from loguru import logger
 
-from src.account.signal_book import change_kind_name, load_book
+from src.account.signal_book import load_book
 from src.backtest.param_excel import COLUMNS as PARAM_COLUMNS
 from src.backtest.param_excel import collect_export_versions, merged_param_frame, version_to_row
 from src.backtest.param_history import strategy_display_name
@@ -36,10 +36,24 @@ from src.export.book import (
     write_sheet,
 )
 
-# 交易记录表的列。和账户分析里每一笔开平仓对得上。
-FILL_COLUMNS = ["时间", "品种", "方向", "开平", "价格", "手数", "合约乘数", "原因"]
-# 资金变动记录表的列。五种变动方式都写中文，并带上记完这一笔之后的余额。
-CHANGE_COLUMNS = ["时间", "方式", "金额", "备注", "变动后余额"]
+# 交易记录表的列。和账户分析里「交易记录」Tab 完全同一套列。
+# 数据来自 trade_records()（逐笔+平仓配对算出 pnl/net_pnl），不再直接读 book.trades 原始成交。
+FILL_COLUMNS = [
+    "时间",
+    "合约",
+    "方向",
+    "开平",
+    "手数",
+    "成交价",
+    "成交额",
+    "手续费",
+    "平仓盈亏",
+    "净盈亏",
+    "备注",
+]
+# 资金变动记录表的列。和程序界面「资金变动」Tab 一致。
+# 额外带上「变动后余额」，方便在 Excel 里对账权益变化。
+CHANGE_COLUMNS = ["时间", "类型", "金额", "来源", "备注", "变动后余额"]
 
 # 回测摘要：和历史回测页、params_snapshot 现在能看到的字段对齐。
 BACKTEST_SUMMARY_COLUMNS = [
@@ -484,47 +498,68 @@ def _account_frames(root: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     从当前账户分析账本做出两张表。
 
-    账户成交是开仓和平仓，表名是「交易记录」。资金明细是初始资金、入金、出金、每日结算差额和交易盈亏，表名是「资金变动记录」。
-    还没初始化账户时，两张表各留一行说明，不把空表交给人猜。
+    交易记录：数据来自 trade_records()，和程序界面「交易记录」Tab 完全同结构
+    （包括平仓盈亏、净盈亏、成交额等财务列），不再直接读 book.trades 原始成交。
+
+    资金变动记录：数据来自 cashflow_records()，和界面「资金变动」Tab 一致，
+    额外带上变动后余额方便对账。
     """
+    from src.account.signal_book import cashflow_records, trade_records
+
     book = load_book(root)
     if book is None:
         return (
             _empty(FILL_COLUMNS, "还没有账户分析账本。到「账户分析」点一次初始化后再导出。"),
             _empty(CHANGE_COLUMNS, "还没有资金变动。"),
         )
-    trades = []
-    for row in book.get("trades") or []:
-        trades.append(
+    # 交易记录：用 trade_records() 带平仓配对后的盈亏字段
+    rows = trade_records(book)
+    fills_list = []
+    for r in rows:
+        pnl = r.get("pnl")
+        pnl_text = f"{float(pnl):+.2f}" if pnl is not None else "—"
+        net = r.get("net_pnl")
+        net_text = f"{float(net):+.2f}" if net is not None else "—"
+        fills_list.append(
             {
-                "时间": row.get("time"),
-                "品种": row.get("symbol"),
-                "方向": row.get("direction"),
-                "开平": row.get("offset"),
-                "价格": row.get("price"),
-                "手数": row.get("volume"),
-                "合约乘数": row.get("multiplier"),
-                "原因": row.get("reason"),
+                "时间": r.get("time"),
+                "合约": r.get("symbol"),
+                "方向": r.get("direction"),
+                "开平": r.get("offset"),
+                "手数": r.get("volume"),
+                "成交价": r.get("price"),
+                "成交额": r.get("amount"),
+                "手续费": r.get("commission"),
+                "平仓盈亏": pnl_text,
+                "净盈亏": net_text,
+                "备注": r.get("note") or "",
             }
         )
-    fills = pd.DataFrame(trades, columns=FILL_COLUMNS) if trades else _empty(FILL_COLUMNS, "这本账还没有开仓或平仓。")
+    fills = (
+        pd.DataFrame(fills_list, columns=FILL_COLUMNS)
+        if fills_list
+        else _empty(FILL_COLUMNS, "这本账还没有开仓或平仓。")
+    )
+    # 资金变动：用 cashflow_records()
+    cf_rows = cashflow_records(book)
     running = 0.0
-    changes = []
-    for row in book.get("changes") or []:
-        amount = round(float(row.get("amount") or 0), 2)
+    changes_list = []
+    for r in cf_rows:
+        amount = round(float(r.get("amount") or 0), 2)
         running = round(running + amount, 2)
-        changes.append(
+        changes_list.append(
             {
-                "时间": row.get("time"),
-                "方式": change_kind_name(row.get("kind")),
+                "时间": r.get("time"),
+                "类型": r.get("name") or "",
                 "金额": amount,
-                "备注": row.get("note") or "",
+                "来源": r.get("source") or "",
+                "备注": r.get("note") or "",
                 "变动后余额": running,
             }
         )
     change_frame = (
-        pd.DataFrame(changes, columns=CHANGE_COLUMNS)
-        if changes
+        pd.DataFrame(changes_list, columns=CHANGE_COLUMNS)
+        if changes_list
         else _empty(CHANGE_COLUMNS, "这本账还没有资金变动。")
     )
     return fills, change_frame
