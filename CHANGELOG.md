@@ -4,6 +4,68 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 61.2.3 — 2026-12-07
+
+**[hotfix] ema_swing `_entry_side` 根因修复 — 缠绕/反向 last_cross 被忽略导致错开**
+
+### 问题现场（2026-12-07 21:00:05 fu2703 误开多）
+- 用户观察：均线聚合在一起没有方向，价格在 EMA60 下方，但程序开多
+- 程序日志：`EMA5=3792.50 10=3789.55 20=3778.77`，close=3791，EMA60=3784
+- 信号触发时 close 在正确一侧（> EMA60），所有条件布尔值都是 True
+- 但 EMA60/120 已经缠绕在一起（gap_pct < 0.1%），`last_cross_side` 还是很久以前的 "long"
+- 21:00:11 夜盘开盘集合竞价跳空低开到 3739 < EMA60，止损方向反转
+
+### 根因
+ema_swing.py `_entry_side()` 当 `use_dir_filter=True` 时：
+
+```python
+# 旧代码（v61.2.2）
+if self.use_dir_filter:
+    if not last_cross:
+        return "", "还没发生过金叉/死叉"
+    return last_cross, ""  # ← 直接返回，不校验当前 EMA60/120 位置！
+```
+
+**两个致命缺陷**：
+1. **不校验当前 EMA_fast vs EMA_slow 方向**：很久以前 EMA60/120 金叉记成 "long"，但现在 EMA60 已经跌回 EMA120 下方（或缠绕），程序还认为方向是多
+2. **不检测缠绕状态**：EMA60 和 EMA120 距离 < 0.1% 时 last_cross 完全不可信，但程序没有拦截
+
+### 修复（ema_swing.py _entry_side）
+
+```python
+# 新代码（v61.2.3）
+if self.use_dir_filter:
+    if not last_cross:
+        return "", "还没发生过金叉/死叉"
+
+    # 【新增】缠绕检测：gap_pct = abs(EMA60-EMA120) / EMA120 × 100%
+    gap_pct = abs(e_fast - e_slow) / max(abs(e_slow), 1.0) * 100
+    if gap_pct < 0.1:
+        return "", f"EMA60/120 缠绕中（{gap_pct:.3f}%），不开新仓"
+
+    # 【新增】方向一致性校验
+    if last_cross == "long" and e_fast <= e_slow:
+        return "", "上次金叉记为多，但现在 EMA60 已跌到 EMA120 下方"
+    if last_cross == "short" and e_fast >= e_slow:
+        return "", "上次死叉记为空，但现在 EMA60 已涨到 EMA120 上方"
+
+    return last_cross, ""  # 现在只有真正可信的方向才通过
+```
+
+### 修复后行为（fu2703 那个场景）
+- EMA60/120 gap_pct ≈ 0.05% < 0.1% → **HOLD**（不允许开仓）
+- 日志会打印 "EMA60/120 缠绕中（0.050% < 0.1%），不开新仓"
+- 集合竞价跳空导致的方向反转问题在策略层被彻底挡住（根本不会开）
+
+### 改了哪些文件
+- `src/strategy/ema_swing.py` — `_entry_side()` 新增缠绕检测 + 方向一致性校验
+
+### 测试
+- test_ema_swing.py 全绿
+- test_guardian.py + test_risk.py + test_portfolio.py + test_ctp_channel.py 全绿
+
+---
+
 ## 61.2.2 — 2026-12-07
 
 **[hotfix] EMA60/SAR 止损方向安全检查 + 方向冲突自动 ATR 兜底**

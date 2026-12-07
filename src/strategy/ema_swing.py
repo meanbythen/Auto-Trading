@@ -929,12 +929,39 @@ class EmaSwingStrategy(StrategyBase):
         e_fast: float,
         e_slow: float,
     ) -> tuple[str, str]:
-        """按勾选的开仓条件决定做多/做空。返回 (方向, 不能开仓的说明)。"""
+        """按勾选的开仓条件决定做多/做空。返回 (方向, 不能开仓的说明)。
+
+        关键设计：use_dir_filter=True 时，必须同时满足——
+          1. last_cross 存在（历史上发生过金叉/死叉）
+          2. 当前 EMA_fast / EMA_slow 方向和 last_cross 一致
+          3. EMA_fast / EMA_slow 没有缠绕（差距不能太小）
+        否则 last_cross 就是过时的信息，不能用来开仓。
+        """
         if self.use_dir_filter:
             if not last_cross:
                 return "", (
                     f"还没有 EMA{self.fast_ma}/{self.slow_ma} 金叉或死叉，"
                     f"EMA{self.fast_ma}={e_fast:.2f} EMA{self.slow_ma}={e_slow:.2f}"
+                )
+            # ── 当前方向一致性校验 ──
+            # 缠绕检测：EMA_fast 和 EMA_slow 距离 < 0.1% → last_cross 不可信
+            slow_ref = max(abs(e_slow), 1.0)
+            gap_pct = abs(e_fast - e_slow) / slow_ref * 100.0
+            if gap_pct < 0.1:
+                return "", (
+                    f"EMA{self.fast_ma}/{self.slow_ma} 缠绕中（差距 {gap_pct:.3f}% < 0.1%），"
+                    f"last_cross='{last_cross}' 不可信，不开新仓"
+                )
+            # 方向一致性：last_cross 必须和当前 EMA_fast vs EMA_slow 位置一致
+            if last_cross == "long" and e_fast <= e_slow:
+                return "", (
+                    f"EMA{self.fast_ma}/{self.slow_ma} 上次金叉记为多，"
+                    f"但现在 EMA{self.fast_ma}={e_fast:.2f} 已经跌到 EMA{self.slow_ma}={e_slow:.2f} 下方"
+                )
+            if last_cross == "short" and e_fast >= e_slow:
+                return "", (
+                    f"EMA{self.fast_ma}/{self.slow_ma} 上次死叉记为空，"
+                    f"但现在 EMA{self.fast_ma}={e_fast:.2f} 已经涨到 EMA{self.slow_ma}={e_slow:.2f} 上方"
                 )
             return last_cross, ""
         if self.use_sig_filter:
