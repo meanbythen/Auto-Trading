@@ -1,17 +1,13 @@
-"""GlobalRiskManager — 全局组合风控管理器（Phase 1 骨架）.
+"""GlobalRiskManager — 全局组合风控管理器.
 
-聚合 Layer 1（腿级）+ Layer 2（品种级，Phase 2 实现）+ Layer 3（组合级，Phase 2 实现）。
-Phase 1 只接入 Layer 1，Layer 2 / 3 留 stub，先把统一接口和腿注册表搭好。
+聚合 Layer 1（腿级）+ Layer 2（品种级）+ Layer 3（组合级，Phase 2 实现）。
 
-用法（Phase 1）：
-    manager = GlobalRiskManager.from_config(cfg)
-    # 每条腿注册
-    manager.register_leg("sar_trend_lh2703", policy=leg_policy_a)
-    manager.register_leg("ema_swing_fu2701", policy=leg_policy_b)
-    # 下单前评估
-    ok, reason = manager.can_open(leg_name="sar_trend_lh2703", symbol="lh2703", side="buy", now=time.time())
-    # 成交后更新状态
-    manager.on_fill(leg_name="sar_trend_lh2703", pnl=-320, equity_after=96800, now=time.time())
+Phase 1: Layer 1 腿级风控 ✅
+Phase 2: Layer 2 品种风控 ✅（单品种净/毛敞口、板块集中度、交割月）
+         Layer 3 组合风控 — 留 stub
+
+三层串联顺序：Layer 1 通过 → Layer 2 通过 → Layer 3 通过 → 放行
+任意一层拒绝 = 拦截。
 """
 
 from __future__ import annotations
@@ -33,38 +29,62 @@ from src.risk.leg_risk import (
     reset_daily,
     trigger_cool_down,
 )
+from src.risk.symbol_risk import (
+    PositionSnapshot,
+    SymbolRiskPolicy,
+    SymbolRiskState,
+    evaluate_close as symbol_evaluate_close,
+    evaluate_open as symbol_evaluate_open,
+    refresh_positions,
+)
 
 
 @dataclass
 class GlobalRiskConfig:
-    """Phase 1 全局配置。Phase 2 再加 Layer 2/3 的字段。"""
+    """全局风控配置（三层都在这里）。"""
 
-    # --- Layer 2 品种风控（Phase 2 实现，留占位） ---
-    enable_symbol_risk: bool = False
+    # --- Layer 2 品种风控 ---
+    symbol_policy: SymbolRiskPolicy = field(default_factory=SymbolRiskPolicy)
 
-    # --- Layer 3 组合风控（Phase 2 实现，留占位） ---
+    # --- Layer 3 组合风控（Phase 2 留占位） ---
     enable_portfolio_risk: bool = False
     max_portfolio_net_exposure_pct: float = 0.0  # 0 = 不限
 
     # 腿的默认策略（未在 legs_by_name 里单独配的腿用这个）
     default_leg_policy: LegRiskPolicy = field(default_factory=LegRiskPolicy)
 
+    # 合约乘数映射（symbol -> multiplier），板块集中度计算需要
+    multiplier: dict[str, float] = field(default_factory=dict)
+
     @classmethod
     def from_dict(cls, cfg: dict[str, Any] | None) -> "GlobalRiskConfig":
         r = (cfg or {}).get("risk") or {}
         global_cfg = r.get("global") or {}
         leg_cfg = r.get("leg") or {}
+        sym_cfg = r.get("symbol") or {}
         default = LegRiskPolicy.from_dict((leg_cfg or {}).get("default") or {})
+        symbol_policy = SymbolRiskPolicy.from_dict(sym_cfg if isinstance(sym_cfg, dict) else {})
+        # 从 config.yaml 的 contracts[*].multiplier 提取
+        contracts = ((cfg or {}).get("risk") or {}).get("contracts") or {}
+        if not contracts:
+            contracts = (cfg or {}).get("contracts") or {}
+        multiplier: dict[str, float] = {}
+        for sym, v in contracts.items():
+            if isinstance(v, dict):
+                mult = v.get("multiplier")
+                if mult is not None:
+                    multiplier[str(sym).lower()] = float(mult)
         return cls(
-            enable_symbol_risk=bool(r.get("symbol_enabled") or False),
+            symbol_policy=symbol_policy,
             enable_portfolio_risk=bool(global_cfg.get("enabled") or False),
             max_portfolio_net_exposure_pct=float(global_cfg.get("max_portfolio_net_exposure_pct") or 0),
             default_leg_policy=default,
+            multiplier=multiplier,
         )
 
 
 class GlobalRiskManager:
-    """全局组合风控管理器。Phase 1 只做腿级风控聚合，Layer 2/3 后续接入。"""
+    """全局组合风控管理器（三层）。"""
 
     def __init__(
         self,
@@ -74,8 +94,12 @@ class GlobalRiskManager:
     ) -> None:
         self.config = config or GlobalRiskConfig()
         self.clock = clock
-        # leg_name -> (policy, state)
+        # Layer 1: leg_name -> (policy, state)
         self._legs: dict[str, tuple[LegRiskPolicy, LegRiskState]] = {}
+        # Layer 2: 品种风控状态（跨腿聚合）
+        self._symbol_state = SymbolRiskState()
+        # Layer 2: 每条腿的持仓（leg_name -> {symbol -> PositionSnapshot}），每次评估前合并
+        self._leg_positions: dict[str, dict[str, PositionSnapshot]] = {}
 
     # ─── 腿注册 ──────────────────────────────────────────────────────────
 
@@ -119,30 +143,38 @@ class GlobalRiskManager:
         leg_name: str,
         symbol: str | None = None,
         side: str | None = None,
+        volume: int = 1,
         force: bool = False,
         now: float | None = None,
     ) -> tuple[bool, str]:
-        """评估某条腿此刻能不能开仓。
-
-        Phase 1 只跑 Layer 1（腿级）。Phase 2 会串上 Layer 2/3：
-          Layer 1 通过 → Layer 2 通过 → Layer 3 通过 → 放行
-        """
+        """评估某条腿此刻能不能开仓。三层串联：Layer 1 → Layer 2 → Layer 3。"""
         now = now if now is not None else self.clock()
 
-        # 没注册的腿 → 用默认 policy，不拦截（Legacy 兼容）
+        # --- Layer 1: 腿级风控 ---
         pair = self._legs.get(leg_name)
         if pair is None:
-            return self._apply_layer_1(self.config.default_leg_policy, LegRiskState(leg_name=leg_name), now)
-
-        policy, state = pair
-        ok, reason = self._apply_layer_1(policy, state, now)
+            ok, reason = self._apply_layer_1(self.config.default_leg_policy, LegRiskState(leg_name=leg_name), now)
+        else:
+            policy, state = pair
+            ok, reason = self._apply_layer_1(policy, state, now)
         if not ok:
-            return False, reason
+            return False, f"[Layer1] {reason}"
 
-        # Layer 2 占位（Phase 2）
-        # if self.config.enable_symbol_risk: ...
+        # --- Layer 2: 品种级风控（symbol 没传或平仓就跳过） ---
+        if symbol and side and not force and "close" not in side.lower() and "平" not in side:
+            self._refresh_symbol_state()
+            ok2, reason2 = symbol_evaluate_open(
+                self.config.symbol_policy,
+                self._symbol_state,
+                symbol=symbol,
+                side=side,
+                volume=volume,
+                multiplier=self.config.multiplier,
+            )
+            if not ok2:
+                return False, f"[Layer2] {reason2}"
 
-        # Layer 3 占位（Phase 2）
+        # --- Layer 3: 组合风控（Phase 2 留占位） ---
         # if self.config.enable_portfolio_risk: ...
 
         return True, "通过"
@@ -190,7 +222,47 @@ class GlobalRiskManager:
         state = trigger_cool_down(state, policy, now=now)
         self._legs[leg_name] = (policy, state)
 
-    # ─── 日切 ─────────────────────────────────────────────────────────────
+    # ─── Layer 2 品种风控接口（runner 每轮 scan 后同步一次） ──────────────
+
+    def update_leg_positions(
+        self,
+        leg_name: str,
+        positions: dict[str, PositionSnapshot],
+    ) -> None:
+        """同步某条腿的当前持仓到 Layer 2。runner 每轮 scan 后调。
+
+        positions: symbol -> PositionSnapshot（long_lots / short_lots）
+        """
+        self._leg_positions[leg_name] = dict(positions)
+        # 触发一次刷新
+        self._refresh_symbol_state()
+
+    def update_equity(self, equity: float) -> None:
+        """更新账户总权益（板块集中度分母）。每次对账后调。"""
+        self._symbol_state = SymbolRiskState(
+            positions=self._symbol_state.positions,
+            equity=float(equity),
+            sector_gross=self._symbol_state.sector_gross,
+        )
+
+    def _refresh_symbol_state(self) -> None:
+        """把所有腿的持仓合并成 Layer 2 的 symbol_positions."""
+        merged: dict[str, PositionSnapshot] = {}
+        for leg_pos in self._leg_positions.values():
+            for sym, snap in leg_pos.items():
+                cur = merged.get(sym, PositionSnapshot(symbol=sym))
+                merged[sym] = PositionSnapshot(
+                    symbol=sym,
+                    long_lots=cur.long_lots + snap.long_lots,
+                    short_lots=cur.short_lots + snap.short_lots,
+                )
+        self._symbol_state = refresh_positions(
+            self._symbol_state,
+            merged,
+            equity=self._symbol_state.equity,
+            multiplier=self.config.multiplier,
+            policy=self.config.symbol_policy,
+        )
 
     def reset_daily(self) -> None:
         """日切：把所有腿的日计数清零。熔断只有 daily_loss 自动解除。"""

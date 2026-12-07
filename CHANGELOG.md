@@ -4,6 +4,81 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 61.1.0 — 2026-12-07
+
+**[feat] 全局组合风控 Phase 2 Layer 2 品种风控**
+
+### 新增文件
+`src/risk/symbol_risk.py` — Layer 2 品种风控四件套：
+- `SymbolRiskPolicy`（配置）：单品种净/毛敞口限额、板块集中度、交割月风控、板块覆盖
+- `SymbolRiskState`（状态）：合约跨腿聚合敞口 + 板块聚合毛手数
+- `evaluate_open` / `record_position_change` 等纯函数
+
+### 规则一览
+| 规则 | 说明 | 默认 |
+|------|------|------|
+| 单品种净敞口上限 | 多 - 空 的绝对值，跨腿聚合 | 0（不限） |
+| 单品种毛敞口上限 | \|多\| + \|空\|，跨腿聚合 | 0（不限） |
+| 板块集中度 | 同一板块所有合约毛敞口价值 / 总权益 ≤ % | 0（不限） |
+| 交割月风控 | 进入交割月前 N 天告警/减仓 | 留占位 |
+
+### 板块映射
+从合约代码推断板块，fallback 覆盖主流品种：
+- 黑色系（rb/hc/i/j/jm）、化工（fu/sc/ta/pp/v/pg）、农产品（c/m/y/p/lh/jd）
+- 贵金属（au/ag）、有色金属（cu/al/zn/ni）、股指（IF/IC/IH）、国债（T/TF）
+- 支持 config.yaml 的 `symbol_overrides` 覆盖
+
+### 接入 GlobalRiskManager
+`GlobalRiskManager.can_open()` 现在三层串联：
+```
+Layer 1 腿级 → Layer 2 品种级 → Layer 3 组合级（Phase 2 留占位）
+任意一层拒绝 = 拦截
+```
+
+新增接口：
+- `update_leg_positions(leg_name, positions)` — runner 每轮 scan 后同步
+- `update_equity(equity)` — 每次对账后更新
+- `_refresh_symbol_state()` — 内部合并所有腿持仓到 symbol 维度
+
+### 三层风控完整架构
+
+```
+Layer 1 腿级（leg_risk.py）
+  ✓ 腿级日亏熔断
+  ✓ 腿级最大回撤
+  ✓ 腿级冷却期
+  ✓ 腿级下单节奏
+  ✓ 腿间完全隔离
+
+Layer 2 品种级（symbol_risk.py）
+  ✓ 单品种净敞口上限
+  ✓ 单品种毛敞口上限
+  ✓ 板块集中度
+  - 交割月风控（留占位）
+
+Layer 3 组合级（留 stub，Phase 2 实现）
+  - 组合净敞口限额
+  - VaR / CVaR
+  - 多空对冲比
+  - 风险预算分配
+```
+
+### 配置示例
+```yaml
+risk:
+  symbol:
+    max_net_exposure_per_symbol: 3
+    max_gross_exposure_per_symbol: 6
+    max_sector_concentration_pct: 30.0
+  contracts:
+    lh2703: {multiplier: 16.0}
+    fu2701: {multiplier: 10.0}
+```
+
+### 验证
+- Layer 2 测试全部通过（净敞口拦截、多空对冲放行、板块集中度）
+- test_guardian / test_risk / test_portfolio 全过（66 passed）
+
 ## 61.0.0 — 2026-12-07
 
 **[feat] 全局组合风控 Phase 1 骨架搭建（Layer 1 腿级风控 + 全局管理器）**
