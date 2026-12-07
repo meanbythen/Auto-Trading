@@ -296,6 +296,18 @@ class FillReconcileMixin:
             except Exception:  # noqa: BLE001
                 pass
 
+        # ── 三层组合风控（61.4）成交回调 ──────────────────────
+        mgr = getattr(self, "global_risk", None)
+        if mgr is not None:
+            try:
+                leg_name = str(getattr(decision, "leg_name", "") or symbol)
+                mgr.on_fill(
+                    leg_name=leg_name,
+                    pnl=float(gross - fee if decision.action == StrategyAction.CLOSE else -fee),
+                )
+            except Exception as exc:  # noqa: BLE001 - 新风控异常不阻断主链路
+                logger.debug("[GlobalRiskManager] on_fill 失败（忽略）: {}", exc)
+
         if fill_event_id and direction:
             from src.account.outbox import POSITION_CHANGED, enqueue
 

@@ -38,6 +38,7 @@ from src.kernel.trace import new_trace_id, set_trace_id
 from src.login import AppLoginManager
 from src.ops import journal
 from src.risk import PositionSizer, RiskService
+from src.risk.global_manager import GlobalRiskManager, LegRiskPolicy
 from src.scheduler.flatten_manager import FlattenManagerMixin
 from src.scheduler.login_flow import LoginFlowMixin
 from src.scheduler.order_executor import OrderExecutorMixin
@@ -327,6 +328,28 @@ class TradingBot(
         from src.strategy.leg_config import cfg_for_leg, parse_legs
 
         legs = parse_legs(cfg)
+        # ── 三层组合风控（61.4 新体系）──────────────────────────
+        self.global_risk = GlobalRiskManager.from_config(cfg)
+        for leg in legs:
+            leg_sym = str(leg.get("symbol") or "").strip()
+            if leg_sym and leg_sym not in self.global_risk._legs:
+                self.global_risk.register_leg(leg_sym)
+            else:
+                # config 里 legs_by_name 有，但没覆盖 symbol 名 → 也注册一份
+                name_key = str(leg.get("leg_name") or leg_sym)
+                if name_key not in self.global_risk._legs:
+                    self.global_risk.register_leg(name_key)
+        # 挂到旧 RiskService 上，让 risk_chain._global_risk gate 能取到
+        self.risk.global_mgr = self.global_risk
+        self.risk.primary_leg = next(
+            (str(l.get("symbol") or "") for l in legs if str(l.get("symbol") or "").strip()),
+            "",
+        )
+        logger.info(
+            "[GlobalRiskManager] 已初始化，注册腿: {}",
+            list(self.global_risk._legs.keys()),
+        )
+
         trade = cfg.get("trade", {}) or {}
         primary_symbol = str(trade.get("symbol", "") or "").strip().lower()
         primary = next(

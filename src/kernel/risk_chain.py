@@ -160,6 +160,44 @@ def _portfolio(intent: TradeIntent, risk: Any) -> GateResult | None:
     return None
 
 
+def _global_risk(intent: TradeIntent, risk: Any) -> GateResult | None:
+    """三层组合风控（61.4 新体系）。Layer1→2→3 串联。
+
+    放在旧 _portfolio 之后：旧风控跑过一遍，新风控再兜底。
+    平仓单跳过 Layer 1（腿级熔断不拦平仓），Layer 2/3 仍拦开仓。
+    """
+    mgr = getattr(risk, "global_mgr", None)
+    if mgr is None:
+        return None  # 没挂 GlobalRiskManager → 跳过（旧版 runner 兼容）
+    leg_name = getattr(intent, "leg_name", "") or getattr(risk, "primary_leg", "")
+    if not leg_name:
+        # 旧 TradeIntent 没有 leg_name，先按 symbol 兜底，实际 runner 接入时会补
+        leg_name = intent.symbol
+    side = intent.side
+    is_open = _is_open(side)
+    # force 开仓跳过所有层
+    if intent.force and is_open:
+        return None
+    try:
+        ok, reason = mgr.can_open(
+            leg_name=leg_name,
+            symbol=intent.symbol,
+            side=side,
+            volume=int(intent.volume or 0),
+            force=intent.force,
+        )
+    except Exception as exc:  # noqa: BLE001 - 新风控异常不能拦住旧风控链路
+        logger.warning("[GlobalRiskManager] can_open 抛异常（不阻断）: {}", exc)
+        return None
+    if not ok:
+        return GateResult(
+            False,
+            "global_risk_block",
+            f"三层风控拦截: {reason}",
+        )
+    return None
+
+
 # 发单前两段：先拦暂停/记账/重复信号，执行器可能还要先平反向仓，再拦手数和柜台。
 # 顺序必须和常驻原来的判断一致，不能对调。
 EARLY_RULES: tuple[Callable[[TradeIntent, Any], GateResult | None], ...] = (
@@ -174,6 +212,7 @@ SEND_RULES: tuple[Callable[[TradeIntent, Any], GateResult | None], ...] = (
     _books,
     _guardian,
     _portfolio,
+    _global_risk,
 )
 
 
