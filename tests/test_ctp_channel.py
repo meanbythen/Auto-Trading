@@ -1105,19 +1105,20 @@ def test_other_accounts_orders_are_not_our_errors() -> None:
 
 
 def test_foreign_report_notice_live_is_not_shared_sim() -> None:
-    """实盘说其他终端/手机；仿真才说公用账号。"""
+    """实盘说其他终端/CTP条件单；仿真才说公用账号。"""
     from src.trader.ctp_logic import foreign_report_notice
 
     live = foreign_report_notice("live")
     sim = foreign_report_notice("sim")
-    assert "手机同花顺" in live
+    assert "同花顺" in live
+    assert "CTP 条件止损" in live
     assert "仿真公用" not in live
     assert "别人的单" in sim
-    assert "手机同花顺" not in sim
+    assert "CTP 条件止损" not in sim
 
 
 def test_live_foreign_order_log_does_not_say_sim_shared() -> None:
-    """真实账号收到手机端平仓回报时，日志不能写成仿真公用账号。"""
+    """真实账号收到其他终端/CTP条件单回报时，日志不能写成仿真公用账号。"""
     from loguru import logger
 
     settings = _settings()
@@ -1133,7 +1134,7 @@ def test_live_foreign_order_log_does_not_say_sim_shared() -> None:
         logger.remove(hid)
     blob = "".join(seen)
     assert "仿真公用账号" not in blob
-    assert "手机同花顺" in blob
+    assert "同花顺" in blob
     # 同一个 order 的多次状态变化只触发一次 foreign_report
     assert gateway.foreign_reports == 1
 

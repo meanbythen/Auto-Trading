@@ -4,6 +4,64 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 61.3.1 — 2026-12-07
+
+**[feature] 集合竞价跳空后动态止损修正（fill 方向安全 + ATR fallback）**
+
+### 问题
+完整的 fill 方向安全链之前只做到 runner 层：
+1. `entry_stop()`：信号 close 时做 EMA/SAR 方向安全检查 ✅（61.2.2）
+2. `_maybe_place_protective_stop()`：runner 层 fill_price vs stop_price 方向冲突 → 跳过 CTP 条件单 ✅（61.2.1）
+3. **`strategy.on_filled()`**：❌ 直接把信号时的 `initial_stop` 写进 `pos.initial_stop`，**完全没校验 fill_price 方向**！
+
+后果：集合竞价跳空 fill_price 越过 stop_price 方向 → pos.initial_stop 还是那个反方向的值 →
+runner 内部 `_check_touch_stop` 扫描时 LastPrice 永远在止损价"应该在"的一侧 → **瞬间触发止损平仓**！
+
+今天 fu2703 场景完整链：
+```
+entry_stop(close=3791, EMA60=3784) → stop=3784 ✅（close > EMA60 方向正确）
+↓ 集合竞价跳空
+fill_price=3739 < stop=3784（方向反转！止损在成交价上方）
+↓ runner 层跳过 CTP 条件单 ✅
+↓ strategy.on_filled(initial_stop=3784)
+↓ pos.initial_stop=3784, fill_price=3739 < 3784 ← 方向反了！
+↓ runner._check_touch_stop: LastPrice=3739 ≤ trail_stop=3784 → 瞬间平仓
+```
+
+### 修复：三层完整方向校验 + ATR fallback
+
+| 层 | 文件 | 检查时机 | 冲突后动作 |
+|----|------|---------|-----------|
+| L1 策略 entry_stop | ema_swing.py | **信号 close 时** | 方向冲突 → 切 ATR |
+| L2 runner 挂单 | ctp_trader.py | **fill 后挂 CTP 条件单时** | 方向冲突 → 跳过挂单 |
+| **L3 strategy on_filled** | **ema_swing.py** | **fill 后写 pos 时** | **方向冲突 → ATR 重算安全止损** |
+
+**L3 这次新增**：`on_filled` 新签名 `on_filled(symbol, action, price, volume, initial_stop=None, bars=None)`。
+- runner 在 `_apply_fill_accounting` 里把 `self._last_bars[symbol][0]`（evaluate 时用的已收盘 bars）传进来
+- on_filled 内部：
+  ```python
+  if new_side == "long" and price <= stop_in:
+      direction_violated = True
+  elif new_side == "short" and price >= stop_in:
+      direction_violated = True
+  
+  if direction_violated:
+      atr = latest_atr(bars, close_s, bias_atr_period)
+      stop = price ± (stop_atr_mult × atr)   # ATR 重算安全方向
+      logger.warning("fill_price 方向冲突已修正 ... old_stop → new_stop")
+  ```
+- ATR 拿不到 → 1% 固定比例兜底（比裸奔强）
+
+### 兼容性
+- trend_base 基类 on_filled 加 **kwargs 兜底
+- fill_reconcile 里 try/except TypeError：旧策略（DailyBodyStrategy）不接受 bars → 降级不传
+- 零 breaking change
+
+### 测试
+- ema_swing + runner + ctp_channel + guardian + risk + state_store 全绿
+
+---
+
 ## 61.3.0 — 2026-12-07
 
 **[feature] housekeeping 磁盘健康检查系统（成熟量化软件标准做法）**

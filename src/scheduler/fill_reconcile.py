@@ -195,13 +195,28 @@ class FillReconcileMixin:
         # 2) 再同步策略持仓和风控净仓。
         ok = True
         try:
-            self.strategy.on_filled(
-                symbol,
-                decision.action,
-                fill_price,
-                vol,
-                initial_stop=decision.stop_price,
-            )
+            # bars 参数：给支持集合竞价跳空方向修正的策略传 ATR 计算所需 K 线。
+            # 不支持的策略（DailyBodyStrategy 等）用 **kwargs 兜底忽略。
+            cached = getattr(self, "_last_bars", {}).get(str(symbol).lower()) if hasattr(self, "_last_bars") else None
+            signal_bars = cached[0] if cached and isinstance(cached, tuple) else None
+            try:
+                self.strategy.on_filled(
+                    symbol,
+                    decision.action,
+                    fill_price,
+                    vol,
+                    initial_stop=decision.stop_price,
+                    bars=signal_bars,
+                )
+            except TypeError:
+                # 旧策略 on_filled 不接受 bars 参数（DailyBodyStrategy 等）
+                self.strategy.on_filled(
+                    symbol,
+                    decision.action,
+                    fill_price,
+                    vol,
+                    initial_stop=decision.stop_price,
+                )
         except Exception as exc:  # noqa: BLE001
             # 账本已写、策略没写：置暂停开仓，避免账实继续分叉。
             ok = False

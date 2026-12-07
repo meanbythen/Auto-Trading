@@ -117,6 +117,7 @@ class TrendStrategyBase(StrategyBase):
         price: float,
         volume: int,
         initial_stop: float | None = None,
+        **kwargs: Any,
     ) -> None:
         pos = self.positions.setdefault(symbol, PositionState(symbol=symbol))
         pending = self._pending.pop(symbol, None) or {}

@@ -476,6 +476,8 @@ class EmaSwingStrategy(StrategyBase):
         price: float,
         volume: int,
         initial_stop: float | None = None,
+        *,
+        bars: pd.DataFrame | None = None,
     ) -> None:
         pos = self.positions.setdefault(symbol, PositionState(symbol=symbol))
         pending = self._pending.pop(symbol, None) or {}
@@ -489,7 +491,49 @@ class EmaSwingStrategy(StrategyBase):
                 pos.side = new_side
                 pos.volume = volume
                 pos.entry_price = price
-            stop = float(initial_stop if initial_stop is not None else pending.get("stop") or price)
+            stop_in = float(initial_stop if initial_stop is not None else pending.get("stop") or price)
+
+            # ── 集合竞价跳空后的方向安全校验 ──
+            # 信号 close 时 entry_stop() 已经做过一次方向检查（EMA/SAR close 站对边），
+            # 但集合竞价跳空后 fill_price 可能越过 stop_price 方向。
+            # 如果方向冲突，用 ATR 重算一个安全的 stop_price，防止 runner 内部
+            # _check_touch_stop 瞬间触发平仓（开多 stop 在上方会导致 LastPrice≤stop 永远成立）。
+            stop = stop_in
+            direction_violated = False
+            if stop_in > 0 and price > 0:
+                if new_side == "long" and price <= stop_in:
+                    # 开多：fill_price 在 stop_price 下方（止损本来应该在下方支撑）
+                    # 说明信号 close 到 fill_price 之间跳空了，stop 方向反转
+                    direction_violated = True
+                elif new_side == "short" and price >= stop_in:
+                    # 开空：fill_price 在 stop_price 上方（止损本来应该在上方压力）
+                    direction_violated = True
+
+            if direction_violated:
+                # 用 ATR 重算安全止损
+                atr_v: float | None = None
+                if bars is not None and len(bars) > 1:
+                    try:
+                        close_s = pd.to_numeric(bars["close"], errors="coerce").astype(float)
+                        atr_v = latest_atr(bars, close_s, self.bias_atr_period)
+                    except Exception:  # noqa: BLE001
+                        atr_v = None
+                if atr_v is not None and atr_v > 0:
+                    mult = self.stop_atr_mult * atr_v
+                    stop = price - mult if new_side == "long" else price + mult
+                    logger.warning(
+                        "fill_price 方向冲突已修正 symbol={} side={} fill={} old_stop={} → new_stop={} ({}×ATR={:.2f})",
+                        symbol, new_side, price, stop_in, stop, self.stop_atr_mult, atr_v,
+                    )
+                else:
+                    # 连 ATR 都拿不到，用 1% 固定比例兜底（比裸奔强）
+                    pct = max(0.001, float(self.stop_atr_mult or 1.0) * 0.01)
+                    stop = price * (1 - pct if new_side == "long" else 1 + pct)
+                    logger.warning(
+                        "fill_price 方向冲突已修正 symbol={} side={} fill={} old_stop={} → new_stop={} (ATR 不可用，1%固定比例)",
+                        symbol, new_side, price, stop_in, stop,
+                    )
+
             pos.initial_stop = stop
             pos.trail_stop = stop
             pos.trail_armed = True
