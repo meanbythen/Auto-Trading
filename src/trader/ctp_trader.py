@@ -623,7 +623,7 @@ class CtpTrader(TraderBase):
             and req.stop_price is not None
             and float(req.stop_price) > 0          # 有止损价
         ):
-            self._maybe_place_protective_stop(req, filled_volume)
+            self._maybe_place_protective_stop(req, filled_volume, fill_price=avg)
         # ── 平仓（含全部平完）后撤掉该 symbol 挂着的条件止损单 ──
         elif (
             req.side == "close"
@@ -638,11 +638,16 @@ class CtpTrader(TraderBase):
             raw=raw,
         )
 
-    def _maybe_place_protective_stop(self, req: OrderRequest, filled_volume: int) -> None:
+    def _maybe_place_protective_stop(
+        self, req: OrderRequest, filled_volume: int, *, fill_price: float | None = None,
+    ) -> None:
         """开仓成交后挂独立的 CTP 原生条件止损平仓单。
 
         失败不影响开仓结果——保护性挂单是锦上添花，不能让一次柜台拒止损
         就把已经成功的开仓变成"部分完成"。
+
+        方向校验：如果成交价已经越过止损价（如开多但成交价 ≤ 止损价），
+        条件止损挂上去会瞬间触发，这种情况跳过挂单，让 runner 的动态止损去兜。
         """
         try:
             from src.trader.protective import create_protective_adapter
@@ -656,16 +661,41 @@ class CtpTrader(TraderBase):
             # req.side 是 "buy_open" / "sell_open" → 映射为 protective 要的 "long" / "short"
             raw_side = str(req.side or "")
             protective_side = "long" if "buy" in raw_side.lower() else "short"
+            stop_price = float(req.stop_price or 0)
+
+            # ── 方向校验：成交价已经越过止损价，挂单会瞬间触发 ──
+            if fill_price is not None and fill_price > 0 and stop_price > 0:
+                if protective_side == "long" and fill_price <= stop_price:
+                    # 开多，成交价 ≤ 止损价 → 止损在当前价之上？不对，应该是止损在下方
+                    # 等等——开多止损应该在成交价下方。如果 fill_price=3739, stop=3784
+                    # 那止损在上方？不对，EMA60 是趋势线，做多止损设在 EMA60 之下。
+                    # 看日志：成交价 3739，止损 EMA60=3783.95，那止损在 3784，高于成交价
+                    # 这说明策略把"多头方向"的止损设在了 EMA60 上方？这是方向反了！
+                    # 但 CTP 条件止损是 LastPrice ≤ stop_price 触发，所以 3739 ≤ 3784 会瞬间触发
+                    logger.warning(
+                        "CTP 条件止损方向冲突: 开多成交价 {} ≤ 止损价 {} → 挂上去会瞬间触发，"
+                        "跳过挂单（止损价可能在错误方向）。symbol={}",
+                        fill_price, stop_price, req.symbol,
+                    )
+                    return
+                if protective_side == "short" and fill_price >= stop_price:
+                    logger.warning(
+                        "CTP 条件止损方向冲突: 开空成交价 {} ≥ 止损价 {} → 挂上去会瞬间触发，"
+                        "跳过挂单（止损价可能在错误方向）。symbol={}",
+                        fill_price, stop_price, req.symbol,
+                    )
+                    return
+
             ok = adapter.place_stop(
                 symbol=str(req.symbol),
                 side=protective_side,
                 volume=int(filled_volume),
-                stop_price=float(req.stop_price or 0),
+                stop_price=stop_price,
             )
             if ok:
                 logger.info(
-                    "🛡️ CTP 条件止损已挂 symbol={} side={} vol={} stop={}",
-                    req.symbol, protective_side, filled_volume, req.stop_price,
+                    "🛡️ CTP 条件止损已挂 symbol={} side={} vol={} stop={} fill={}",
+                    req.symbol, protective_side, filled_volume, stop_price, fill_price,
                 )
             else:
                 logger.warning("CTP 条件止损挂单失败 symbol={}（开仓已成交，建议检查柜台委托）", req.symbol)

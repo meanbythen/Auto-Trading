@@ -4,6 +4,61 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 61.2.1 — 2026-12-07
+
+**[hotfix] CTP 条件止损单被程序自己误撤 + 方向校验缺失**
+
+### 问题现场（2026-12-07 21:00 fu2703 多单）
+- 开仓成交 3739 后，程序发 CTP 条件止损单 StopPrice=3783.94
+- **3 秒后 submit() 的 auto_cancel 逻辑把条件单当普通单撤了**
+- protective adapter 以为止损已挂（`_stop_refs` 存了 ref=3），实际上柜台单被程序请求撤销
+- 程序状态：账本以为条件止损平了多仓 → reconcile 发现"柜台 1 手，账本 0 手"
+- 条件止损方向也有问题：成交价 3739 ≤ 止损价 3784，挂上去瞬间触发
+
+### 根因
+[ctp_gateway.py:553](file:///d:/Auto-Trading/src/trader/ctp_gateway.py#L553) submit() 函数对所有非 terminal 状态的委托一视同仁调 `_cancel_stale()`。
+CTP 条件单（stop_price > 0）是柜台挂着等触发的，永远不会在 submit_wait_sec（3秒）内变成 terminal——被误杀。
+
+### 修复
+
+**Bug 1 — submit() 对条件止损单跳过 auto_cancel**
+```python
+# 以前：所有单子 submit_wait_sec 后没终态就撤
+if not is_terminal(order.status) and self.settings.submit_auto_cancel():
+    self._cancel_stale(order)
+
+# 现在：条件止损单（stop_price > 0）跳过 auto_cancel
+is_protective = stop_price is not None and float(stop_price) > 0
+if is_protective:
+    # 条件单状态正确 → 记一条 skip 日志
+    # 条件单非预期终态 → 记 warning
+elif not is_terminal(order.status) and self.settings.submit_auto_cancel():
+    self._cancel_stale(order)
+```
+生命周期改由 protective adapter 管理：开仓成交后挂（已发），平仓时撤（已发）。
+
+**Bug 2 — 方向校验（成交价越过止损价时跳过挂单）**
+```python
+# _maybe_place_protective_stop 新增 fill_price 参数 + 方向校验
+if protective_side == "long" and fill_price <= stop_price:
+    # 开多，成交价 ≤ 止损价 → 挂上去瞬间触发 → 跳过，让 runner 动态止损兜
+    return
+if protective_side == "short" and fill_price >= stop_price:
+    # 开空，成交价 ≥ 止损价 → 同理
+    return
+```
+
+### 改了哪些文件
+- `src/trader/ctp_gateway.py` — submit() 区分条件单/普通单，条件单跳过 auto_cancel
+- `src/trader/ctp_trader.py` — `_maybe_place_protective_stop` 加 fill_price 参数 + 方向校验
+- `ctp_gateway.submit` / `protective.place_stop` 日志加 symbol/ref/stop 字段
+
+### 测试
+- 旧测试 116 个全绿
+- CTP channel + protective 相关测试全过
+
+---
+
 ## 61.2.0 — 2026-12-07
 
 **[feat] 全局组合风控 Phase 3 Layer 3 组合风控（三层全部落地）**

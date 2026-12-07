@@ -548,9 +548,24 @@ class CtpGateway:
         else:
             logger.info(note)
         waiter.wait(self.settings.submit_wait_sec())
-        # 常驻：等不到终态就撤，避免过时委托继续成交。
-        # 交易台：挂单留着，人才能点撤选中、测批量撤，华泰截图也能看到「已报」。
-        if not is_terminal(order.status) and self.settings.submit_auto_cancel():
+        # 条件止损单（带 stop_price > 0）是柜台挂着等触发的，
+        # 永远不会在 submit_wait_sec 内变成 terminal，所以不能 auto_cancel。
+        # 它的生命周期由 protective adapter 管理（开仓成交后挂，平仓时撤）。
+        is_protective = stop_price is not None and float(stop_price) > 0
+        if is_protective:
+            if order.status not in {"submitted", "partial", "b", "c"}:
+                # 条件单非预期终态（rejected/cancelled/filled），记一条
+                logger.warning(
+                    "CTP 条件止损单 {} 非预期终态 {}：{}",
+                    order.order_ref, order.status, order.message,
+                )
+            else:
+                logger.info(
+                    "CTP 条件止损单已挂入柜台 symbol={} ref={} stop={}（跳过自动撤单）",
+                    symbol, order.order_ref, stop_price,
+                )
+        elif not is_terminal(order.status) and self.settings.submit_auto_cancel():
+            # 普通限价单：等不到终态就撤，避免过时委托继续成交。
             self._cancel_stale(order)
         return order
 
