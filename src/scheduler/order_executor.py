@@ -348,6 +348,8 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
 
     def adopt_broker_position(self, symbol: str) -> tuple[bool, str]:
         """把柜台有、账本没有的持仓认领进信号账户（只补账本，不重复加内存仓位）。"""
+        from src.risk.commission import fee_open
+
         lock = getattr(self, "_trade_lock", None)
         with (lock if lock is not None else nullcontext()):
             pos = self._position_for(symbol)
@@ -365,12 +367,16 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
                 (name for name in positions if str(name).lower() == str(symbol).lower()),
                 str(symbol),
             )
+            contracts = (self.cfg.get("risk") or {}).get("contracts") or {}
+            fee = fee_open(contracts, booked, volume)
             decision = StrategyDecision(
                 StrategyAction.BUY_OPEN if side == "long" else StrategyAction.SELL_OPEN,
                 booked,
                 "对账认领柜台持仓",
             )
-            balance = self._record_signal_account(booked, decision, volume, price, "flat")
+            balance = self._record_signal_account(
+                booked, decision, volume, price, "flat", fee=fee
+            )
             if balance is None and not self.cfg.get("dry_run", True):
                 self._ledger_failed = True
                 logger.error(

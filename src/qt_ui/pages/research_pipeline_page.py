@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import datetime as _dt
 import threading
 from pathlib import Path
 from typing import Any
 
 from loguru import logger
-from PySide6.QtCore import Qt, QUrl, Signal, QRect, QSize
-from PySide6.QtGui import QDesktopServices, QIcon, QColor, QPixmap, QPainter, QBrush, QPen, QFont
+from PySide6.QtCore import Qt, QUrl, Signal, QSize
+from PySide6.QtGui import QDesktopServices, QIcon, QColor, QPixmap, QPainter, QBrush, QPen
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,

@@ -4,6 +4,43 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 60.51.1 — 2026-12-07
+
+**[fix] 对账认领柜台持仓漏算开仓手续费**
+
+### 问题
+`OrderExecutorMixin.adopt_broker_position()` 在对账认领柜台已有持仓时，
+调 `_record_signal_account` 没传 `fee` 参数，默认 0.0。导致：
+- 程序自动下单成功但成交回报被 outbox 去重跳过（极少见）
+- 程序后来对账发现柜台有仓但账本没有，自动认领补记
+- 补记时**开仓手续费 = 0**，只有后来补记平仓时 `manual_close` 才算了平仓手续费
+- 结果：净盈亏虚高了一笔开仓手续费（lh = 30.28 元/手）
+
+实盘例子（lh2703 今日）：
+```
+柜台实际盈亏: +1382 （毛利 1440 - 手续费 ~58）
+程序交易记录: +1410 （毛利 1440 - 手续费 30）
+差 30 元正是漏算的开仓手续费
+```
+
+### 改动（仅 `src/scheduler/order_executor.py`）
+`adopt_broker_position` 补上：
+```python
+from src.risk.commission import fee_open
+contracts = (self.cfg.get("risk") or {}).get("contracts") or {}
+fee = fee_open(contracts, booked, volume)
+...
+_record_signal_account(..., fee=fee)
+```
+
+### 验证
+- 导入正常
+- `fee_open(contracts, "lh2703", 1)` 在 config.yaml 上返回 30.28（正确）
+
+### 注意
+账本里已有的旧记录（比如今日 lh2703 的开仓行 `commission=0.0`）不会被自动修正。
+从下次对账认领开始，新的记录会正确计算手续费。
+
 ## 60.51.0 — 2026-12-07
 
 **[feat] 交易台手工下单新增「止损价」输入框**

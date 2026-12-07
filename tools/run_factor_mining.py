@@ -157,7 +157,7 @@ def main() -> int:
                         merged.append(seg_bars)
 
                 if not merged:
-                    print(f"✗ 所有时段都没拉到 K 线")
+                    print("✗ 所有时段都没拉到 K 线")
                     skipped.append(f"{sym}：多段拉取全空")
                     continue
 

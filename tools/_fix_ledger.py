@@ -3,7 +3,9 @@
    账本错误：开空 9145 → 平空 9135（都是 reconcile 错误 fallback）
    修复后：账本价和柜台一致，今日盈亏从假 160 变真实 1380
 """
-import json, shutil, os
+import json
+import shutil
+import os
 
 B = "data/signal_account_huatai_live_01.json"
 BACKUP = B + ".bak-" + "20261207-fix"

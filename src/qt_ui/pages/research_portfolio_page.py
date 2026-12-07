@@ -51,11 +51,9 @@ from PySide6.QtWidgets import (
 
 from src.qt_ui.context import AppContext
 from src.qt_ui.models.catalog import (
-    engine_choices,
     period_combo,
     read_period,
     universe_products,
-    universe_symbols,
 )
 from src.qt_ui.widgets.dialogs import wrap_slot
 

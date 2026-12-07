@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import copy
-import json
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from pathlib import Path
@@ -15,7 +14,6 @@ from typing import Any, Callable
 
 from loguru import logger
 
-import pandas as pd
 
 from src.backtest.rollover import dispatch_backtest
 from src.backtest.optimizer import optimize_strategy, save_optimization_report
@@ -23,7 +21,6 @@ from src.research.filter_combo import (
     run_filter_combos,
     build_per_symbol_recommendations,
     format_filter_combo_table,
-    FILTER_COMBOS,
 )
 from src.utils.config_loader import load_config, save_config
 
@@ -637,7 +634,7 @@ class OptimizationPipeline:
         diagnosis: list[dict[str, Any]],
     ) -> str:
         lines: list[str] = []
-        lines.append(f"# 全流程优化报告")
+        lines.append("# 全流程优化报告")
         lines.append(f"\n**时间**: {datetime.now():%Y-%m-%d %H:%M:%S}  ")
         lines.append(f"**策略**: {self.cfg.engine}  ")
         lines.append(f"**品种**: {', '.join(self.cfg.symbols)}  ")
