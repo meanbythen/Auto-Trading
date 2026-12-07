@@ -2850,6 +2850,20 @@ class TradingBot(
 
     def run_forever(self) -> None:
         """阻塞运行：定时登录 + 周期扫描。Ctrl+C 或 stop() 退出。"""
+        # 启动时先跑一次磁盘 housekeeping（成熟系统惯例）：
+        # 清旧日志、CTP 连接残留、state .bak 轮转、过期 K 线缓存。
+        # 幂等安全，删不掉就跳过，不会影响交易。
+        try:
+            from src.ops.housekeeping import run_housekeeping
+
+            run_housekeeping(
+                Path(self.data_dir),
+                Path(self.logs_dir),
+                keep_symbols=getattr(self, "symbols", None),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("磁盘清理跳过（不影响交易）: {}", exc)
+
         caps = self.trader_capabilities
         # GUI 通道只交易「当前选中」这一个品种，关注列表留多少都不影响启动。
         # 扫描清单可能多于 1 个（选中品种 + 已有持仓），那是为了给旧仓止损/清仓，不参与开仓。

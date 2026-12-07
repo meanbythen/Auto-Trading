@@ -4,6 +4,54 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 61.3.0 — 2026-12-07
+
+**[feature] housekeeping 磁盘健康检查系统（成熟量化软件标准做法）**
+
+### 问题
+磁盘文件"手动清"是反模式。量化系统长期运行会积累：
+- 旧日志（最多 457 MB，占 logs/ 95%）
+- CTP SDK 连接残留目录（ctp_flow_* 几十个 probe/diag 目录）
+- state 文件的 .bak 调试备份（每次启动都写新的，堆一堆）
+- K 线缓存旧合约 CSV（合约到期后删不掉）
+
+### 方案：housekeeping.py 统一清理模块
+
+`src/ops/housekeeping.py` — 幂等 + 安全，每个清理函数独立，删不掉就跳过。
+
+| 清理函数 | 对象 | Retention | 说明 |
+|---------|------|-----------|------|
+| `cleanup_logs` | logs/*.log + *.jsonl | 7 天 | 按文件名日期匹配，保留最近 N 天 |
+| `cleanup_ctp_residue` | data/ctp_flow_* | 24 小时 | 保留 mtime 最新的一个 CTP 目录 |
+| `cleanup_state_backups` | data/*.bak* | 每组 3 份 | 按主文件名分组，每组只留最近 N 份 |
+| `cleanup_kline_cache` | data/klines/*.csv | 30 天 | strategy.legs 里的品种全留，其他过期删 |
+| 额外 | data/*.tmp | — | 启动时写一半崩溃留下的残片，直接删 |
+
+入口 `run_housekeeping(data_dir, logs_dir, keep_symbols=[...])` 返回汇总 dict。
+
+### 挂载点
+`runner.run_forever()` 最开头调用。所有启动路径（实盘启动、runner 启动）都自动跑一遍。
+外面再套 try-except，housekeeping 挂了不影响交易主流程。
+
+### 手动效果（本次）
+清理前：logs 457 MB，16 个旧日志文件
+清理后：logs 132 MB（只留最近 7 天）
+总释放：**327.2 MB**
+
+### 成熟软件惯例
+这跟 vn.py / Backtrader / QuantConnect 的 housekeeping 做法一致：
+- **State（状态文件）** 不自动删，只在 schema_version 变更时迁移
+- **Cache（K 线缓存）** 可重建，LRU + 过期双重清理
+- **Log（日志）** 按天轮转 + 保留 N 天
+- **SDK 残留** 启动时扫目录名 pattern 清
+
+### 改了哪些文件
+- `src/ops/housekeeping.py` — 新增统一清理模块
+- `src/scheduler/runner.py` — run_forever 开头加 housekeeping 调用
+- `data/bot_state_huatai_live_01.json` — 清理当前状态（手动）
+
+---
+
 ## 61.2.5 — 2026-12-07
 
 **[cleanup] 磁盘遗留 symbol 清理 + restore_positions 按 legs 过滤**
