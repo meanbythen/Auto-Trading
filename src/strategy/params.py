@@ -172,6 +172,10 @@ ENGINE_SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         # 注意：和 sig_filter（信号排列）层级重叠，单独开几乎无额外效果，建议搭配 ADX 使用。
         "use_ema_spread_filter": False,
         "ema_spread_atr_mult": 0.5,
+        # EMA_fast/slow 方向均线缠绕过滤：大级别收敛时 last_cross 方向信息过期，不开新仓。
+        # 和上面的 ema_spread_filter 是两回事：这里看 EMA60/120 差距百分比，上面看信号 EMA 排列宽度。
+        "use_dir_gap_filter": True,
+        "dir_gap_min_pct": 0.1,
         "no_open_before_close_min": 30,
         "flatten_at_close": False,
     },
