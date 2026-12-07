@@ -4,6 +4,71 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 61.2.5 — 2026-12-07
+
+**[cleanup] 磁盘遗留 symbol 清理 + restore_positions 按 legs 过滤**
+
+### 问题
+实盘状态文件 `data/bot_state_huatai_live_01.json` 里残留了旧配置的 symbol：
+```
+positions: [fu2703, lh2703, fu2701, ag2702, lh2701]
+```
+后面三个都是 flat volume=0（旧配置遗留），每次启动都被 `restore_positions` 全灌进账本。
+虽然 volume=0 不影响实盘开平仓，但会污染 reconcile memory 和 UI 展示。
+
+### 修复
+1. **清了当前状态文件**：删掉 fu2701/ag2702/lh2701，只留 fu2703/lh2703
+2. **restore_positions 加 allowed_symbols 参数**（`src/utils/state_store.py`）：
+   ```python
+   def restore_positions(strategy, raw, *, allowed_symbols=None) -> None:
+   ```
+   - 传了 allowed_symbols → 只恢复集合里的 symbol，跳过的打 INFO 日志
+   - 跳过的如果有非 flat 持仓 → 打 WARNING（防止真丢失）
+   - 没传 → 旧行为不变（测试兼容）
+3. **runner._load_persisted_state 传 self.symbols**（`src/scheduler/runner.py`）：
+   ```python
+   restore_positions(self.strategy, positions,
+                     allowed_symbols={s.lower() for s in self.symbols})
+   ```
+
+### 效果
+下次启动时，磁盘里如果还残留旧 symbol 就会被自动跳过，保存时也不会再写回去。
+级联清理，一次到位。
+
+### 测试
+- test_state_store.py + test_runner_*.py 全绿
+
+---
+
+## 61.2.4 — 2026-12-07
+
+**[hotfix] protective limit_price 取整 + foreign_report 文案修正**
+
+### protective.py limit_price 没取整（影响止损挂单）
+CTP 条件止损单触发时，柜台会按 StopPrice 自动发一个平仓限价单。
+旧代码 limit_price = stop_price - 1.0（卖平）得到 3782.95。
+fu 的最小变动价是 1 元整数倍，SHFE 拒非整数倍限价单：
+```
+21:00:13 OnRtnOrder 编号 14212 状态 5 柜台号  48:已撤单报单被拒绝SHFE:价格非最小单位的倍数
+```
+修：`limit_price = round(limit_price)` 取整。
+
+### foreign_report 文案去掉"其他用户"误导
+实盘实盘账号不可能有"其他用户的单"。编号 14212 是 CTP 条件止损单触发时
+柜台自己生成的平仓限价单（OrderSysID 为空），不是别人的单。
+改文案：实盘场景说"CTP 条件止损触发时柜台自动发的平仓限价单、或同花顺等其他终端"，
+仿真才说"公用账号可能是别人的单"。
+
+### 改了哪些文件
+- `src/trader/protective.py` — limit_price 取整
+- `src/trader/ctp_logic.py` — foreign_report_notice 文案分场景
+- `data/bot_state_huatai_live_01.json` — 清理遗留 symbol
+
+### 测试
+- test_ctp_channel.py + test_guardian.py + test_risk.py 全绿
+
+---
+
 ## 61.2.3 — 2026-12-07
 
 **[hotfix] ema_swing `_entry_side` 根因修复 — 缠绕/反向 last_cross 被忽略导致错开**

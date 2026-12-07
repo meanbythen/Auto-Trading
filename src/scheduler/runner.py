@@ -856,7 +856,13 @@ class TradingBot(
         """启动时恢复持仓/当日盈亏/开仓计数（主流程序标配）。"""
         st = load_state(self.state_path)
         self.trading_day = str(st.get("trading_day") or futures_trading_day())
-        restore_positions(self.strategy, st.get("positions") or {})
+        # 只恢复当前 strategy.legs 里有的 symbol。
+        # 旧配置留下来的、已不在 legs 里的 legacy symbol 会被跳过。
+        restore_positions(
+            self.strategy,
+            st.get("positions") or {},
+            allowed_symbols={s.lower() for s in getattr(self, "symbols", None) or []},
+        )
         manual = st.get("manual_holdings") or {}
         self._manual_holdings = {
             str(key).lower(): dict(value)

@@ -492,21 +492,51 @@ def manual_open_without_bot(
     return result
 
 
-def restore_positions(strategy: Any, raw: dict[str, Any]) -> None:
-    """把磁盘持仓灌回策略（同结构 PositionState）。"""
+def restore_positions(
+    strategy: Any,
+    raw: dict[str, Any],
+    *,
+    allowed_symbols: set[str] | None = None,
+) -> None:
+    """把磁盘持仓灌回策略（同结构 PositionState）。
+
+    allowed_symbols: 如果传了，只恢复在这个集合里的 symbol。
+      用来过滤掉 legacy 配置留下来的、当前 strategy.legs 里已没有的 symbol。
+      过滤掉的如果有非 flat 的持仓，会打 WARNING——那是真丢失了，要人工看。
+    """
     if not raw:
         return
     positions = getattr(strategy, "positions", None)
     if positions is None:
         return
+    restored: list[str] = []
+    dropped: list[str] = []
+    dropped_non_flat: list[str] = []
     for sym, d in raw.items():
         if not isinstance(d, dict):
+            continue
+        sym_str = str(sym)
+        if allowed_symbols is not None and sym_str.lower() not in allowed_symbols:
+            dropped.append(sym_str)
+            if str(d.get("side", "flat")) != "flat":
+                dropped_non_flat.append(sym_str)
             continue
         side = d.get("side", "flat")
         if side not in ("flat", "long", "short"):
             side = "flat"
-        positions[str(sym)] = PositionState.from_dict(str(sym), d)
+        positions[sym_str] = PositionState.from_dict(sym_str, d)
         extremes = getattr(strategy, "_extreme", None)
         if isinstance(extremes, dict) and d.get("extreme") is not None and side != "flat":
-            extremes[str(sym)] = float(d["extreme"])
-    logger.info("已从磁盘恢复持仓: {}", list(raw.keys()))
+            extremes[sym_str] = float(d["extreme"])
+        restored.append(sym_str)
+    logger.info("已从磁盘恢复持仓: {}", restored)
+    if dropped:
+        logger.info(
+            "跳过磁盘里不在当前 legs 的遗留 symbol: {}（会在下次保存时清掉）",
+            dropped,
+        )
+    if dropped_non_flat:
+        logger.warning(
+            "⚠️ 磁盘里有持仓但被跳过（不在 allowed_symbols）: {} — 请核对是不是 leg 配置漏了！",
+            dropped_non_flat,
+        )
