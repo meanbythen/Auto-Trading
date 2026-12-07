@@ -183,6 +183,18 @@ class EmaSwingStrategy(StrategyBase):
         self.ema_spread_atr_mult = _non_negative_float(
             box.get("ema_spread_atr_mult", 0.5), 0.5
         )
+        # —— EMA60/120 方向均线缠绕过滤（强制版）——
+        # 这和上面的 spread_filter 是两回事：
+        #   spread_filter 看信号 EMA5/10/20 的排列宽度（相对 ATR）
+        #   dir_gap_filter 看大级别 EMA60/120 的收敛度（绝对 gap_pct）
+        # 大级别收敛时 last_cross 方向信息过期，即使小级别多头排列也不开仓。
+        # 默认 True，关掉等于回退到 v61.2.3 之前的行为。
+        self.use_dir_gap_filter = config_flag(
+            box.get("use_dir_gap_filter", True), default=True
+        )
+        self.dir_gap_min_pct = _non_negative_float(
+            box.get("dir_gap_min_pct", 0.1), 0.1
+        )
         # 尾盘空仓不开：填 0 等于关掉这一条。
         self.no_open_before_close_min = parse_close_guard_min(
             box.get("no_open_before_close_min", self.NO_OPEN_BEFORE_CLOSE_MIN),
@@ -987,13 +999,13 @@ class EmaSwingStrategy(StrategyBase):
                     f"还没有 EMA{self.fast_ma}/{self.slow_ma} 金叉或死叉，"
                     f"EMA{self.fast_ma}={e_fast:.2f} EMA{self.slow_ma}={e_slow:.2f}"
                 )
-            # ── 当前方向一致性校验 ──
-            # 缠绕检测：EMA_fast 和 EMA_slow 距离 < 0.1% → last_cross 不可信
+            # ── EMA_fast/slow 缠绕检测（大级别方向过滤）──
+            # 关掉 use_dir_gap_filter 或 dir_gap_min_pct=0 就跳过这一层。
             slow_ref = max(abs(e_slow), 1.0)
             gap_pct = abs(e_fast - e_slow) / slow_ref * 100.0
-            if gap_pct < 0.1:
+            if self.use_dir_gap_filter and self.dir_gap_min_pct > 0 and gap_pct < self.dir_gap_min_pct:
                 return "", (
-                    f"EMA{self.fast_ma}/{self.slow_ma} 缠绕中（差距 {gap_pct:.3f}% < 0.1%），"
+                    f"EMA{self.fast_ma}/{self.slow_ma} 缠绕中（差距 {gap_pct:.3f}% < {self.dir_gap_min_pct:.2f}%），"
                     f"last_cross='{last_cross}' 不可信，不开新仓"
                 )
             # 方向一致性：last_cross 必须和当前 EMA_fast vs EMA_slow 位置一致
