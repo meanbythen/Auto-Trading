@@ -105,12 +105,8 @@ def main() -> int:
 
     if _want_gui(argv):
         if _want_legacy_ui(argv):
-            try:
-                from src.qt_ui.widgets.coord_picker import _legacy_unavailable_hint
-                # 旧版 Tk UI 已删除，提示并回退到新版
-                print("旧版 CustomTkinter 界面已废弃，自动回退到新版 Qt 界面。", file=sys.stderr)
-            except ImportError:
-                pass
+            # 旧版 Tk UI 已删除，提示并回退到新版
+            print("旧版 CustomTkinter 界面已废弃，自动回退到新版 Qt 界面。", file=sys.stderr)
         try:
             from src.qt_ui import run_app as qt_run_app
 

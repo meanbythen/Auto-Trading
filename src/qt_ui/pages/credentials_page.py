@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
+from loguru import logger
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -40,6 +42,8 @@ from src.domain.trading_account import (
     SIMNOW_TD_FRONT_BACKUP,
     SIMNOW_MD_FRONT_PRIMARY,
     SIMNOW_MD_FRONT_BACKUP,
+    TradingAccount,
+    normalize_environment,
 )
 from src.qt_ui.context import AppContext
 from src.qt_ui.widgets.card import Card, FormGrid
@@ -423,11 +427,11 @@ class ConnectionDialog(QDialog):
         if hasattr(self, "password_edit") and self.password_edit.text():
             account = self._account
             if account is not None:
-                env = ta.normalize_environment(account.environment)
+                env = normalize_environment(account.environment)
                 channel = account.channel
                 ref = account.password_ref
                 if not ref:
-                    if channel == ta.CHANNEL_GUI:
+                    if channel == CHANNEL_GUI:
                         ref = f"secret://gui/{account.account_id}/password"
                     else:
                         ref = f"secret://ctp/{env}/{account.account_id}/password"

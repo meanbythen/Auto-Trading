@@ -142,8 +142,8 @@ footer .sources .src-url { display: block; margin-top: .15rem; font-size: .82rem
   <p class="lede">对一套面向国内期货的程序化交易桌面系统做全量审查：架构分层、交易链路、回测口径、数据管道、UI 线程与异常处理，并给出覆盖现有全部功能的蓝图与分阶段优化路线。</p>
   <div class="meta-row">
     <span class="chip">复核基线 49.23.1</span>
-    <span class="chip">348 个 Python 文件</span>
-    <span class="chip">143,030 行</span>
+    <span class="chip">349 个 Python 文件</span>
+    <span class="chip">143,392 行</span>
     <span class="chip">7 个主页签 + 研究子页</span>
     <span class="chip">225 个测试文件</span>
     <span class="chip">复核日期 2026-11-21</span>
@@ -380,7 +380,7 @@ flowchart TB
   <div class="card">
     <h4>结构性欠债</h4>
     <ul>
-      <li><strong>编排层过重</strong>：<code>runner.py</code> 143,030 行、<code>order_executor.py</code> 143,030 行，扫描、风控、记账、通道混杂。</li>
+      <li><strong>编排层过重</strong>：<code>runner.py</code>、<code>order_executor.py</code> 体量很大，扫描、风控、记账、通道混杂。</li>
       <li><strong>超大文件普遍</strong>：19 个文件超过 1000 行，<code>optimizer.py</code> 2773 行、<code>rule_dsl.py</code> 2521 行。</li>
       <li><strong>事实源分散</strong>：策略仓位、风控净仓、信号账本、柜台持仓四份状态，靠约定同步。</li>
       <li><strong>缺少显式状态机</strong>：下单/撤单/部分成交靠零散标记与文件意向维持。</li>

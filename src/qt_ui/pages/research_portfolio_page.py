@@ -603,7 +603,7 @@ class PortfolioTab(QWidget):
         if self._running:
             return
         legs_cfg = [c.data() for c in self._legs]
-        symbols = [l["symbol"] for l in legs_cfg]
+        symbols = [leg["symbol"] for leg in legs_cfg]
         if not symbols:
             QMessageBox.warning(self, "提示", "请先添加腿")
             return

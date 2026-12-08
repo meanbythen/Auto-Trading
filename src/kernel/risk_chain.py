@@ -115,7 +115,14 @@ def _volume(intent: TradeIntent, _risk: Any) -> GateResult | None:
 
 
 def _working(intent: TradeIntent, _risk: Any) -> GateResult | None:
-    if intent.can_query_orders and intent.has_working_order:
+    """有未完成委托时的闸门。
+
+    拦开新仓 + 同方向加仓，不拦平仓/止损/收盘清仓。
+    平仓/止损必须能发出去，哪怕上一笔还没最终回报——
+    那上一笔自然会被柜台拒掉（已有反向持仓），
+    或被后来的成交回报覆盖。拦截只会让止损/清仓越拖越危险。
+    """
+    if intent.can_query_orders and intent.has_working_order and _is_open(intent.side):
         return GateResult(False, "order_working", "上一笔还没有最终回报，先不报新单")
     return None
 

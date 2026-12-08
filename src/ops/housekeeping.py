@@ -229,9 +229,7 @@ def cleanup_kline_cache(
         if not csv.is_file():
             continue
         # 文件名例子: fu2701@tq_15m.csv / lh2703@tq_5m.csv / bu0_15m.csv
-        sym_candidate = csv.name.split("@")[0].split("_")[0]
-        # 去掉末尾数字当品种名？不对。先看策略 leg symbol 命名
-        # 保守点：keep_symbols 就精确匹配，不保留的才过期删
+        # 保守点：keep_symbols 精确匹配文件名里的合约段，不保留的才过期删
         # 如果没传 keep_symbols，就只删过期的旧合约
         if keep_symbols:
             # 精确匹配

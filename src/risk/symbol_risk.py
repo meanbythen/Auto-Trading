@@ -208,11 +208,8 @@ def _check_sector_concentration(
         return ""
     multiplier = multiplier or {}
     sector = policy.sector_of(symbol)
-    # 当前板块毛手数（不包含本 symbol）
-    current_sector_gross = state.sector_gross.get(sector, 0) - state.positions.get(symbol, PositionSnapshot(symbol)).gross
-    # 加上本次下单后本 symbol 的毛手数
+    # 加上本次下单后本 symbol 的毛手数；集中度按价值占比，不再单独用毛手数闸门
     new_symbol_gross = new_long + new_short
-    new_sector_gross = current_sector_gross + new_symbol_gross
     # 近似按合约价值估算板块集中度：每手价值 = price * multiplier；简化用手数 × multiplier 总和
     # 但评估阶段我们没有 price，只能用手数 × multiplier 做 proxy
     mult = float(multiplier.get(symbol, 10.0) or 10.0)

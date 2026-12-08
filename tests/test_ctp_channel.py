@@ -291,9 +291,18 @@ def test_locked_position_splits_into_two_rows() -> None:
 
 
 def test_orders_newest_time_first() -> None:
-    """委托按时间从新到旧，同一秒编号大的在上。"""
-    import pytest
-    pytest.skip("旧版 Tkinter 的 ctp_probe 模块已移除，新版 Qt 独立实现了委托排序")
+    """委托按时间从新到旧，同一秒编号大的在上。
+
+    旧版 Tk 探针模块已删；这里只锁死排序规则本身，界面实现各自复用同一约定。
+    """
+
+    def _order_row_sort_key(row: tuple[str, ...]) -> tuple[str, int]:
+        # (时间, 报单号数字)——reverse=True 时新时间在上，同秒大号在上
+        try:
+            order_no = int(str(row[2]))
+        except (TypeError, ValueError):
+            order_no = 0
+        return (str(row[0]), order_no)
 
     rows = [
         ("10:38:44", "bu2612", "1"),

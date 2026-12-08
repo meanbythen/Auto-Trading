@@ -31,6 +31,8 @@
 | PERF-06 | 10 品种一轮 evaluate | ms | 0.305 | ≤ 8000 | 通过 |
 | PERF-07 | 回测吞吐（4000 根） | bars/s | 3071.7 | ≥ 1500 | 通过 |
 | PERF-09 | 单笔入账 + SQLite 投影 | ms | 22.7 | ≤ 200 | 通过 |
+| PERF-12 | keltner 增量相对整段重算 | × | （机台采样，见下节） | ≥ 1.2 | 见 62.1.1 |
+| PERF-13 | multi_tf 增量相对整段重算 | × | （机台采样，见下节） | ≥ 1.2 | 见 62.1.1 |
 
 说明：
 
@@ -78,6 +80,21 @@ P2 改造前先用 cProfile 定位：`daily_body` 指标开销≈0，`keltner` �
 一致性：改造前后 `multi_tf` 的逐笔成交、权益、拒单记录完全一致；`keltner` 成交与权益一致，仅 12 条止损价存在约 1e-12 的浮点求和顺序差异。PERF-07 基线不重设（同机同依赖，仍在门禁内）。
 
 复现方法：用 `cProfile` 跑一次 `run_backtest` 看 `src/indicators` 与策略文件的累计耗时；再用同一份 4000 根固定 K 线各自计时 5 次取中位数。评测脚本为一次性文件，跑完即删，不进 Git。
+
+### 3.2 PERF-12 / PERF-13 入库（2026-12-08，62.1.1）
+
+用例：`tests/perf/test_perf_indicators.py`。固定 `perf_bars` 后半段窗口，比较「增量 evaluate」与「清状态后整段 seed」的耗时比（越高越好，门槛 ≥ 1.2×）。
+
+| 用例 | 本机中位加速比 | 本机 p95 | 门槛 |
+|---|---|---|---|
+| PERF-12 keltner | ≈ 2.6× | ≈ 3.1× | ≥ 1.2× |
+| PERF-13 multi_tf | ≈ 4.5× | ≈ 5.4× | ≥ 1.2× |
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -m perf tests\perf\test_perf_indicators.py -q
+# 写入/更新 build/perf/baseline.json 时：
+$env:PERF_WRITE_BASELINE="1"; .\.venv\Scripts\python.exe -m pytest -m perf tests\perf\test_perf_indicators.py
+```
 
 ---
 

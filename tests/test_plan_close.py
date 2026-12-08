@@ -214,7 +214,6 @@ class TestPlanCloseBoundaryCombos:
         """今+昨刚好够：td=6, yd=4, close=10 → 2 slices，无 leftover。"""
         for prefer in ("yd", "td"):
             slices = plan_close("cu2401", 10, today=6, yesterday=4, prefer=prefer)
-            offsets = [s.offset for s in slices]
             volumes = [s.volume for s in slices]
             assert volumes == [6, 4] or volumes == [4, 6], f"偏好 {prefer} 顺序: {volumes}"
             # 没有 leftover：slices 只有 2 个
@@ -257,8 +256,8 @@ class TestPlanCloseWithFrozenAndPrefer:
 
     def test_simultaneous_cancels_not_block(self):
         """两笔平仓同时发：第一笔平 4 今，第二笔平 2 今（冻结后应该全从昨仓拿）。"""
-        # 第一笔 plan_close：平 4 今（prefer=td），今仓 6 昨仓 4
-        s1 = plan_close("cu2401", 4, today=6, yesterday=4, prefer="td", frozen_today=0, frozen_yesterday=0)
+        # 第一笔 plan_close：平 4 今（prefer=td），今仓 6 昨仓 4——只验证第二笔在冻结后仍能开
+        plan_close("cu2401", 4, today=6, yesterday=4, prefer="td", frozen_today=0, frozen_yesterday=0)
         # 第一笔占用 4 今 → frozen_td 增加 4
         frozen_td_after_first = 4
         frozen_yd_after_first = 0

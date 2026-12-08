@@ -1,6 +1,7 @@
 """品种优选：同样手数、不看保证金，至少两项指标超过基准才进备选。"""
 
 from pathlib import Path
+from typing import Any
 
 from src.backtest.metrics import TradeRecord, peak_margin
 from src.screen.picker import (
@@ -98,18 +99,16 @@ def test_aligned_backtest_runner_follows_rollover_switch(monkeypatch) -> None:
     """历史回测勾了主力换月，交叉测试默认也要分段，不能只测当前合约。"""
     from src.screen.picker import aligned_backtest_runner
 
-    seen: dict[str, str] = {}
+    seen: dict[str, Any] = {}
 
-    def fake_roll(cfg, **kwargs):
-        seen["path"] = "roll"
-        return "rolled"
+    def fake_dispatch(cfg, **kwargs):
+        bt = cfg.get("backtest") if isinstance(cfg.get("backtest"), dict) else {}
+        path = "roll" if bt.get("rollover_main") else "plain"
+        seen["path"] = path
+        return "rolled" if path == "roll" else "plain"
 
-    def fake_plain(cfg, **kwargs):
-        seen["path"] = "plain"
-        return "plain"
-
-    monkeypatch.setattr("src.backtest.rollover.run_backtest_rollover", fake_roll)
-    monkeypatch.setattr("src.backtest.engine.run_backtest", fake_plain)
+    # 交叉测试入口已统一走 dispatch_backtest，不再直接调 run_backtest / rollover
+    monkeypatch.setattr("src.backtest.rollover.dispatch_backtest", fake_dispatch)
     runner = aligned_backtest_runner()
     assert runner({"backtest": {"rollover_main": True}}, symbol="fu2701") == "rolled"
     assert seen["path"] == "roll"

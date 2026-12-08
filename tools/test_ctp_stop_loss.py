@@ -187,9 +187,7 @@ def _extract_settings(cfg: dict[str, Any]) -> dict[str, str]:
         from src.utils.secret_store import default_store
 
         store = default_store()
-        # 1. 账号自己的密码引用
-        accounts = (cfg.get("config") or {}).get("accounts") or []
-        # 2. profile 里的 password_ref
+        # 密码优先读 profile.password_ref，没有再退到环境变量
         ref = str(profile_box.get("password_ref") or "").strip()
         if ref:
             password = store.resolve(ref) or ""
