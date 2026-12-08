@@ -505,6 +505,42 @@ class EmaSwingStrategy(StrategyBase):
                 pos.entry_price = price
             stop_in = float(initial_stop if initial_stop is not None else pending.get("stop") or price)
 
+            # ── foreign 成交（外部终端/重启后遗留）止损价兜底 ──
+            # foreign 成交 initial_stop=None + pending.get("stop")=None
+            # → stop_in = price（止损在开仓价上 → 裸奔或永远触发）
+            # 修复：如果 stop_in 等于 price，用 ATR 算一个安全止损，方向靠下（多）或靠上（空）。
+            is_foreign_case = (
+                initial_stop is None
+                and not pending
+                and (stop_in == price or stop_in <= 0)
+            )
+            if is_foreign_case:
+                atr_v = None
+                if bars is not None and len(bars) > 1:
+                    try:
+                        close_s = pd.to_numeric(bars["close"], errors="coerce").astype(float)
+                        atr_v = latest_atr(bars, close_s, self.bias_atr_period)
+                    except Exception:  # noqa: BLE001
+                        atr_v = None
+                if atr_v and atr_v > 0:
+                    mult = self.stop_atr_mult * atr_v
+                    foreign_stop = price - mult if new_side == "long" else price + mult
+                    logger.info(
+                        "foreign 成交重算止损 | symbol={} side={} fill={} "
+                        "→ stop={} ({}×ATR={:.2f})",
+                        symbol, new_side, price, foreign_stop, self.stop_atr_mult, atr_v,
+                    )
+                    stop_in = foreign_stop
+                else:
+                    pct = max(0.005, float(self.stop_atr_mult or 2.5) * 0.01)
+                    foreign_stop = price * (1 - pct if new_side == "long" else 1 + pct)
+                    logger.info(
+                        "foreign 成交重算止损(ATR不可用) | symbol={} side={} fill={} "
+                        "→ stop={} ({}%)",
+                        symbol, new_side, price, foreign_stop, pct * 100,
+                    )
+                    stop_in = foreign_stop
+
             # ── 集合竞价跳空后的方向安全校验 ──
             # 信号 close 时 entry_stop() 已经做过一次方向检查（EMA/SAR close 站对边），
             # 但集合竞价跳空后 fill_price 可能越过 stop_price 方向。

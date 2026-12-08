@@ -872,14 +872,28 @@ class CtpGateway:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("创建外部终端报单记录失败：{}", exc)
                     return
-            if extra.get("symbol") and not order.symbol:
-                order.symbol = str(extra.get("symbol") or "")
-            if extra.get("direction") and not order.direction:
-                order.direction = str(extra.get("direction") or "")
-            if extra.get("offset") and not order.offset:
-                order.offset = str(extra.get("offset") or "")
-            if extra.get("price") and not order.price:
-                order.price = float(extra.get("price") or 0)
+            # 用 CTP detail 覆盖已有字段（CTP 是权威来源）。
+            # 61.5.6 修复：之前只在 order.symbol 为空时才更新，
+            # 但 OnRtnOrder 先到创建 foreign order 时 symbol 可能是空/错的，
+            # OnRtnTrade/query_trade_history 后到不会再覆盖 → 锁死错误 symbol。
+            # 现在：只要 CTP detail 给了值，就无条件覆盖（CTP 是权威来源）。
+            ctp_sym = str(extra.get("symbol") or "")
+            ctp_dir = str(extra.get("direction") or "")
+            ctp_off = str(extra.get("offset") or "")
+            ctp_price = float(extra.get("price") or 0)
+            if ctp_sym and (not order.symbol or order.symbol != ctp_sym):
+                if order.symbol and order.symbol != ctp_sym:
+                    logger.warning(
+                        "CTP OnRtnOrder symbol 覆盖 | ref={} old={} new={}",
+                        order_ref, order.symbol, ctp_sym,
+                    )
+                order.symbol = ctp_sym
+            if ctp_dir and (not order.direction or order.direction != ctp_dir):
+                order.direction = ctp_dir
+            if ctp_off and (not order.offset or order.offset != ctp_off):
+                order.offset = ctp_off
+            if ctp_price and (not order.price or abs(order.price - ctp_price) > 0.001):
+                order.price = ctp_price
             if exchange_id:
                 order.exchange_id = exchange_id
             if order_sys_id and str(order_sys_id).strip():
@@ -950,6 +964,19 @@ class CtpGateway:
                 # 不是这次登录由本程序发出的成交（手机同花顺、其他终端）。
                 # 但同一个柜台账号的成交是真实持仓变化，必须入账才能保持账本与柜台一致。
                 self._note_foreign_report()
+                # 🔍 诊断：打印 CTP 原始字段，确认 symbol/direction/offset/price 全对
+                logger.info(
+                    "🔍 CTP foreign 成交 raw | ref={} symbol={} direction={} offset={} "
+                    "price={} vol={} trade_id={} time={}",
+                    order_ref,
+                    extra.get("symbol"),
+                    extra.get("direction"),
+                    extra.get("offset"),
+                    price,
+                    volume,
+                    extra.get("trade_id"),
+                    extra.get("time"),
+                )
                 try:
                     from src.trader.ctp_logic import TrackedOrder
 
@@ -962,10 +989,44 @@ class CtpGateway:
                         price=float(price or 0),
                         foreign=True,
                     )
+                    # 61.5.7：把 CTP 原始 trade_date/time/commission 塞进 meta，
+                    # 下游 fill_reconcile._record_signal_account 要用来写账本真实成交时间。
+                    order.meta = dict(order.meta or {})
+                    order.meta["_ctp_trade_date"] = str(extra.get("trade_date") or "")
+                    order.meta["_ctp_time"] = str(extra.get("time") or "")
+                    order.meta["_ctp_commission"] = float(extra.get("commission") or 0)
                     self.table.add(order)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("创建外部终端成交记录失败：{}", exc)
                     return
+            else:
+                # 已有 order —— 验证 symbol 是否跟 CTP 一致，不一致就用 CTP 的（权威来源）
+                ctp_symbol = str(extra.get("symbol") or "")
+                if ctp_symbol and order.symbol and ctp_symbol != symbol_key(order.symbol):
+                    logger.warning(
+                        "CTP 成交 symbol 与 table 不一致 → 用 CTP 覆盖 | ref={} "
+                        "old_symbol={} new_symbol={} price={} vol={}",
+                        order_ref, order.symbol, ctp_symbol, price, volume,
+                    )
+                    order.symbol = ctp_symbol
+                # 61.5.11：重启后 query_order_history 创建的 TrackedOrder 全设了 foreign=True，
+                # 即使其中一部分是程序自己之前发的单。CTP 回调进来说明这笔单已经是真实成交了，
+                # 把 foreign 改成 False，让 fill_reconcile 当成程序管理的持仓处理。
+                # 真正的外部终端单也一样——我们也要管理止损，foreign=False 是正确的默认。
+                if order.foreign:
+                    logger.info(
+                        "foreign 成交修正为非 foreign | ref={} symbol={} price={}",
+                        order_ref, order.symbol, price,
+                    )
+                    order.foreign = False
+                # 61.5.7：也把 CTP 原始时间/手续费塞进已有 order 的 meta（后到的 OnRtnTrade 可能带完整信息）
+                order.meta = dict(order.meta or {})
+                if extra.get("trade_date"):
+                    order.meta["_ctp_trade_date"] = str(extra.get("trade_date"))
+                if extra.get("time"):
+                    order.meta["_ctp_time"] = str(extra.get("time"))
+                if extra.get("commission"):
+                    order.meta["_ctp_commission"] = float(extra.get("commission") or 0)
             order.last_trade_received_at = received_at
             apply_trade(order, price, volume)
             logger.info(
@@ -1430,30 +1491,35 @@ class CtpGateway:
     def _account_fill(self, report: dict[str, Any] | None) -> None:
         """在锁外记账。出错只记日志，下一轮回调或对账还会再补。
 
-        事件化（60.22.24）：EventBus 有订阅者时优先 publish_safe，
-        没有时 fallback 调 fill_handler。两条都没有就跳过。
+        双轨并行（61.5.3 修复）：
+        ① fill_handler（记账主路，FillReconcileMixin._on_ctp_fill）—— 必须调，不然账本不更新
+        ② EventBus order_filled（旁路通知，runner reconcile + UI 刷新）—— 有订阅者就调
+
+        v61.5.2 及以前是 else if：EventBus 有订阅者时 fill_handler 被跳过 →
+        query_trade_history 拉回的 4 笔走 EventBus（reconcile 收到了），
+        但 fill_reconcile 记账方法从未被调用 → 账本不更新！
         """
         if not report or (self.fill_handler is None and self.event_bus is None):
             return
         ref = str(report.get("order_ref") or "")
-        done: bool | None = None
 
-        # 双轨：EventBus 优先
+        # ① 先记账（fill_handler 是记账主路，必须走）
+        handler_ok: bool | None = None
+        if self.fill_handler is not None:
+            try:
+                handler_ok = self.fill_handler(report)
+            except Exception:  # noqa: BLE001
+                logger.exception("成交记账失败，报单 {}", ref)
+                return  # 记账异常就不更新 accounted_volume，下一轮回调再补
+
+        # ② 再通知 EventBus（旁路，runner reconcile + UI 刷新）
         if self.event_bus is not None and self.event_bus.has_handlers("order_filled"):
             try:
                 self.event_bus.publish_safe("order_filled", report, suppress_log=True)
-                done = True  # EventBus 不返回 bool，视为成功
             except Exception:  # noqa: BLE001
                 logger.exception("EventBus order_filled publish 异常，报单 {}", ref)
-                done = None  # 不确定成功与否，不影响 accounted_volume 更新
-        elif self.fill_handler is not None:
-            try:
-                done = self.fill_handler(report)
-            except Exception:  # noqa: BLE001
-                logger.exception("成交记账失败，报单 {}", ref)
-                return  # handler 异常就不更新 accounted_volume，下一轮回调再补
 
-        if done is False:
+        if handler_ok is False:
             return  # handler 显式返回 False 表示不记账
 
         with self._lock:

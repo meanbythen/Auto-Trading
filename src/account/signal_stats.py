@@ -236,6 +236,8 @@ def refresh_derived(
     # CTP 账：summary.pnl 以期货公司当日盈亏为准，和日历 daily_pnl 保持同一口径。
     # close_pnl 保持配对平仓的毛盈亏（从 trade_records 真实算出），不再强行改写，
     # 两套口径的差额自动吸收到 summary.other 里（pnl 改了后 other 要跟着重算）。
+    # return_rate 也必须跟着新 pnl 重算，否则 UI 上「交易盈亏」和「收益率」
+    # 会分别显示两套口径的数字（pnl 是期货公司口径，return_rate 还是配对口径）。
     broker_daily = _ctp_broker_daily(book)
     if broker_daily:
         span_pnl = round(
@@ -243,11 +245,14 @@ def refresh_derived(
             2,
         )
         report.summary.pnl = span_pnl
-        # other = end - start - deposit + withdraw - pnl，pnl 变了 other 必须跟着变
         s = report.summary
+        # pnl 变了，other 必须跟着重算：other = end - start - deposit + withdraw - pnl
         s.other = round(
             s.end_equity - s.start_equity - s.deposit + s.withdraw - s.pnl, 2
         )
+        # return_rate 也用新 pnl 重算，保证口径一致
+        if s.start_equity > 0:
+            s.return_rate = round(span_pnl / s.start_equity, 6)
 
 
 def _ctp_broker_daily(book: dict[str, Any]) -> dict[date, float]:

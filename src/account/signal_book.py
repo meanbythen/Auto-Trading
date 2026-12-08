@@ -505,6 +505,10 @@ def append_trade(
     返回 True 表示新记上了。
     """
     if offset not in {"开仓", "平仓"} or direction not in {"多", "空"}:
+        logger.error(
+            "账本拒记：offset={!r} direction={!r}（必须是 开仓/平仓 + 多/空） | symbol={}",
+            offset, direction, symbol,
+        )
         return False
     px = round(float(price), 4)
     vol = int(volume)
@@ -716,6 +720,7 @@ def record_program_trade(
     multiplier: float,
     reason: str = "",
     bar_id: str = "",
+    when: str | None = None,  # 61.5.12：CTP 真实成交时间，透传给 append_trade
     commission: float = 0.0,
     fill_key: str = "",
     stop_price: float | None = None,
@@ -752,6 +757,7 @@ def record_program_trade(
             multiplier=multiplier,
             reason=reason,
             bar_id=bar_id,
+            when=when,  # 61.5.12：CTP 真实成交时间
             commission=commission,
             fill_key=fill_key,
             stop_price=stop_price,

@@ -114,8 +114,24 @@ class FillReconcileMixin:
         fill_event_id = ""
         book_id = ""
         if not self.cfg.get("dry_run", True):
+            # ── 推断交易方向 ──
+            # 平仓方向依赖"平仓前持仓方向"；foreign 成交（程序内存无仓）
+            # 时 side_before=flat，需要从 CTP 原始 direction+offset 反推：
+            #   平仓+买 → 平空 → direction="空"
+            #   平仓+卖 → 平多 → direction="多"
+            ctp_dir = str((decision.meta or {}).get("_ctp_direction") or "")
+            ctp_off = str((decision.meta or {}).get("_ctp_offset") or "")
             if decision.action == StrategyAction.CLOSE:
-                direction = "多" if side_before == "long" else "空" if side_before == "short" else ""
+                if side_before == "long":
+                    direction = "多"
+                elif side_before == "short":
+                    direction = "空"
+                else:
+                    # side_before=flat，从 CTP 原始码反推
+                    if ctp_off in ("1", "3", "4"):  # 平仓/平今/平昨
+                        direction = "空" if ctp_dir == "0" else "多" if ctp_dir == "1" else ""
+                    else:
+                        direction = ""
                 offset = "平仓"
             elif decision.action == StrategyAction.BUY_OPEN:
                 direction, offset = "多", "开仓"
@@ -459,31 +475,91 @@ class FillReconcileMixin:
         """
         把这一笔写进信号账户，返回记完后的余额。
 
-        只在程序自己已经记账之后调用。下单失败、只点了但没确认成交，都不会走到这里。
-        模拟模式直接返回，避免完整模拟测试把假价格写进当前账本。
-        开仓本身不改余额（手续费会扣）；平仓后余额变了，才写回配置里的账户权益。
-        同一份回报用同一个 fill_key 再来一次时，账本会跳过，这里返回 None。
+        CTP 常驻模式下，offset/direction 统一从 CTP 原始码推断（唯一权威源）：
+          OffsetFlag:  "0"=开仓 "1"=平仓 "2"=平昨 "3"=平今 "4"=平今平昨
+          DirectionFlag: "0"=买  "1"=卖
+          推断：开仓→offset="开仓" direction=买→"多"/卖→"空"
+                平仓→offset="平仓" direction=买→"空"/卖→"多"（平仓方向反推）
+
+        不再依赖 StrategyAction 中间层，也不再依赖策略内存态 side_before。
+        只有 CTP 原始码缺失时才 fallback 到旧逻辑（极低概率）。
         """
-        if decision.action == StrategyAction.CLOSE:
-            if side_before == "long":
-                direction = "多"
-            elif side_before == "short":
-                direction = "空"
+        meta = decision.meta or {}
+        ctp_off = str(meta.get("_ctp_offset") or "").strip()
+        ctp_dir = str(meta.get("_ctp_direction") or "").strip()
+
+        if ctp_off and ctp_dir in ("0", "1"):
+            # ── 主路径：从 CTP 原始码一次性推断 ──
+            if ctp_off == "0":
+                offset = "开仓"
+                direction = "多" if ctp_dir == "0" else "空"
+            elif ctp_off in ("1", "2", "3", "4"):
+                offset = "平仓"
+                # 平仓方向反推：买(0)→平空(空)，卖(1)→平多(多)
+                direction = "空" if ctp_dir == "0" else "多"
             else:
+                offset, direction = "", ""
+            if not offset or not direction:
+                logger.error(
+                    "CTP 原始码异常，无法推断账本字段 | symbol={} ctp_off={} ctp_dir={}",
+                    symbol, ctp_off, ctp_dir,
+                )
                 return None
-            offset = "平仓"
-        elif decision.action == StrategyAction.BUY_OPEN:
-            direction = "多"
-            offset = "开仓"
-        elif decision.action == StrategyAction.SELL_OPEN:
-            direction = "空"
-            offset = "开仓"
+            logger.info(
+                "📐 CTP 原始码推断 → 账本({},{}) | symbol={} ctp_off={} ctp_dir={}",
+                offset, direction, symbol, ctp_off, ctp_dir,
+            )
         else:
-            return None
+            # ── Fallback：没有 CTP 原始码时才走旧逻辑（极低概率） ──
+            logger.warning(
+                "CTP 原始码缺失，Fallback 到 StrategyAction 推断 | symbol={} ctp_off={} ctp_dir={}",
+                symbol, ctp_off, ctp_dir,
+            )
+            if decision.action == StrategyAction.CLOSE:
+                if side_before == "long":
+                    direction = "多"
+                elif side_before == "short":
+                    direction = "空"
+                else:
+                    logger.error(
+                        "Fallback 也无法推断方向（side_before=flat, ctp_off={}, ctp_dir={}）→ 拒记 | {}",
+                        ctp_off, ctp_dir, symbol,
+                    )
+                    return None
+                offset = "平仓"
+            elif decision.action == StrategyAction.BUY_OPEN:
+                direction, offset = "多", "开仓"
+            elif decision.action == StrategyAction.SELL_OPEN:
+                direction, offset = "空", "开仓"
+            else:
+                logger.error(
+                    "Fallback：不认识的 action={} → return None | {}",
+                    decision.action, symbol,
+                )
+                return None
         if self.cfg.get("dry_run", True):
             return None
         try:
             from src.account.signal_book import record_program_trade, write_capital_to_config
+
+            meta_local = decision.meta or {}
+            # ── 从 CTP meta 拿真实成交时间 ──────────────
+            # detail 里有 trade_date(YYYYMMDD) + time(HH:mm:ss)，
+            # 组合成 YYYY-MM-DD HH:MM:SS 格式传给账本，不要用 now_iso()。
+            when = ""
+            td = str(meta_local.get("_ctp_trade_date") or "")
+            tm = str(meta_local.get("_ctp_time") or "")
+            if td and tm:
+                if len(td) == 8:
+                    when = f"{td[:4]}-{td[4:6]}-{td[6:8]} {tm}"
+                else:
+                    when = f"{td} {tm}"
+            logger.info(
+                "📒 入账 | symbol={} offset={} direction={} price={} vol={} "
+                "fill_key={} ctp_time={} when={}",
+                symbol, offset, direction, fill_price, vol, fill_key,
+                f"{td} {tm}", when or "(fallback to now)",
+            )
 
             before = float(self.sizer.capital)
             balance = record_program_trade(
@@ -496,10 +572,11 @@ class FillReconcileMixin:
                 volume=vol,
                 multiplier=self._contract_multiplier(symbol),
                 reason=str(decision.reason or ""),
-                bar_id=str((decision.meta or {}).get("bar_id") or ""),
+                bar_id=str(meta_local.get("bar_id") or ""),
                 commission=float(fee or 0),
                 fill_key=fill_key,
                 stop_price=stop_price,
+                when=when or None,  # ✅ 传 CTP 真实成交时间，不要用 now
             )
             if balance is None:
                 self._record_event(
@@ -583,6 +660,15 @@ class FillReconcileMixin:
         meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
         meta["bar_id"] = str(report.get("bar_id") or meta.get("bar_id") or "")
         meta["trace_id"] = str(report.get("trace_id") or meta.get("trace_id") or "")
+        # 61.5.4 修复：把 CTP 原始 direction/offset 放进 meta，
+        # 下游 _apply_fill_accounting / _record_signal_account 需要用它们在
+        # side_before="flat"（foreign 成交、程序内存无持仓）时反推交易方向。
+        meta["_ctp_direction"] = direction  # "0"=买 "1"=卖
+        meta["_ctp_offset"] = offset        # "0"=开仓 "1"=平仓 "3"=平今 "4"=平昨
+        # 61.5.7 修复：CTP 原始成交时间/手续费。
+        # on_trade 里已经把 TrackedOrder.meta["_ctp_trade_date"] / ["_ctp_time"] / ["_ctp_commission"]
+        # 塞进了 report["meta"]，meta 是 report["meta"] 的 dict() 副本 → 直接从 meta 读就行。
+        # ❌ 之前错误地用了 extra.get(...)，但 extra 在本函数未定义 → NameError。
         decision = StrategyDecision(
             action=action,
             symbol=str(report.get("symbol") or ""),
@@ -715,19 +801,21 @@ class FillReconcileMixin:
             message = str(getattr(result, "message", "") or "")
             already_flat = "没有可平仓位" in message or "平仓量超过持仓量" in message
             if decision.action == StrategyAction.CLOSE and already_flat:
-                if self._book_external_close(
-                    decision.symbol, "柜台已无持仓（可能已在别处平掉），补记平仓"
-                ):
-                    logger.warning(
-                        "{} 柜台拒绝平仓（已无仓），已补记程序账，不再重报",
-                        decision.symbol,
-                    )
-                    return
-                logger.info(
-                    "{} 柜台确认已无仓（{}）。本地账本已是空仓，按成交回报处理，不告警",
-                    decision.symbol,
-                    message,
+                # 柜台那边已经空了（可能用户在外部终端已平）。
+                # 不再自记账本补记平仓 —— 账本成交只认 CTP 柜台回报。
+                # 如果 CTP OnRtnTrade 已经推过来，账本会有那条平仓记录；
+                # 如果还没推，就等推送或下次 reconcile。这里只清策略内存。
+                logger.warning(
+                    "{} 柜台拒绝平仓（已无仓: {}），"
+                    "不再补记账本，等待 CTP 成交回报",
+                    decision.symbol, message,
                 )
+                # 清策略内存，让策略别再反复想对这个位置平仓
+                from src.strategy.types import PositionState
+                pos_key = str(decision.symbol or "")
+                positions = getattr(self.strategy, "positions", None)
+                if positions is not None and pos_key in positions:
+                    positions[pos_key] = PositionState(symbol=pos_key)
                 return
             if decision.action == StrategyAction.CLOSE and "未成交" in message:
                 key = str(decision.symbol or "").strip().lower()

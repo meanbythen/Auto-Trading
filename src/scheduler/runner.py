@@ -38,7 +38,7 @@ from src.kernel.trace import new_trace_id, set_trace_id
 from src.login import AppLoginManager
 from src.ops import journal
 from src.risk import PositionSizer, RiskService
-from src.risk.global_manager import GlobalRiskManager, LegRiskPolicy
+from src.risk.global_manager import GlobalRiskManager
 from src.scheduler.flatten_manager import FlattenManagerMixin
 from src.scheduler.login_flow import LoginFlowMixin
 from src.scheduler.order_executor import OrderExecutorMixin
@@ -342,7 +342,7 @@ class TradingBot(
         # 挂到旧 RiskService 上，让 risk_chain._global_risk gate 能取到
         self.risk.global_mgr = self.global_risk
         self.risk.primary_leg = next(
-            (str(l.get("symbol") or "") for l in legs if str(l.get("symbol") or "").strip()),
+            (str(leg.get("symbol") or "") for leg in legs if str(leg.get("symbol") or "").strip()),
             "",
         )
         logger.info(
@@ -1460,17 +1460,25 @@ class TradingBot(
                 self._install_position(key, at_broker, self._reconcile_price(key, at_broker), "broker")
                 self._frozen_symbols.add(key)
             elif at_broker == 0 and at_ledger != 0 and key in confirmed:
-                # 账本有、柜台没有：两轮确认后补记平仓。
-                price = self._reconcile_price(key, at_ledger)
-                if price > 0:
-                    self.manual_close(key, price, reason="对账确认柜台无持仓，补记平仓")
-                    if positions is not None:
-                        booked = self._position_key(key)
-                        positions[booked] = PositionState(symbol=booked)
-                    self._frozen_symbols.discard(key)
-                    self._phantom_rounds.pop(key, None)
-                else:
-                    self._safe_event("reconcile_phantom_no_price", symbol=key, ledger=at_ledger)
+                # 账本有、柜台没有：柜台那边已经空了，程序要跟着停手。
+                # 但**不要自己写账本补记平仓** —— 账本成交只允许来自 CTP 柜台回报
+                # （OnRtnTrade 回调、或启动时 _pull_trade_history 拉历史）。
+                # 这里只清策略内存仓位，防止策略继续对一个已关闭的位置发单。
+                logger.warning(
+                    "{} 幽灵仓: 账本有 {} 手、柜台空；清策略内存，"
+                    "等待 CTP 成交回报补账",
+                    key, at_ledger,
+                )
+                if positions is not None:
+                    booked = self._position_key(key)
+                    positions[booked] = PositionState(symbol=booked)
+                self._frozen_symbols.discard(key)
+                self._phantom_rounds.pop(key, None)
+                self._safe_event(
+                    "reconcile_phantom_wait_ctp",
+                    symbol=key, ledger=at_ledger,
+                    note="不再自补账本，等待 CTP 成交回报",
+                )
             elif at_broker != 0 and at_ledger != 0 and at_broker != at_ledger:
                 # 柜台和账本各说各话：内存对齐柜台，不冻结（等人工核对账本）。
                 self._install_position(key, at_broker, self._reconcile_price(key, at_broker), "broker")
@@ -1507,21 +1515,48 @@ class TradingBot(
             return
         self._apply_reconcile(self._call_reconcile(), phase="startup")
         # 补拉今天所有成交（OnRtnTrade 只推本 session 之后的，登录前外部终端的单不会自动推）
-        # query_trade_history 内部会对每条调 on_trade → 完整记账链路
+        # 同步拉一次 + 异步延迟再拉一次（CTP 有时需要几秒才能把全部回调收齐）
         self._pull_trade_history()
+        self._schedule_delayed_trade_pull(delay=8.0)
         self._startup_reconcile_pending = False
 
+    def _schedule_delayed_trade_pull(self, delay: float = 8.0) -> None:
+        """延迟再拉一次成交历史，兜底 CTP 回调慢的情况。"""
+        try:
+            import threading
+
+            def _pull() -> None:
+                try:
+                    import time
+                    time.sleep(delay)
+                    self._pull_trade_history()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("延迟拉成交历史异常: {}", exc)
+
+            threading.Thread(target=_pull, daemon=True, name="delayed-trade-pull").start()
+            logger.info("{} 秒后延迟再拉一次成交历史", delay)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("启动延迟拉取线程失败: {}", exc)
+
     def _pull_trade_history(self) -> None:
-        """启动对账后拉一遍今天所有成交，确保外部终端的单也进账本。"""
+        """启动对账后拉一遍今日全部成交（含夜盘），确保外部终端的单也进账本。"""
         gateway = getattr(getattr(self, "trader", None), "gateway", None)
         if gateway is None or not hasattr(gateway, "query_trade_history"):
             return
         try:
+            before = len(getattr(gateway, "trades", []) or [])
             ok, rows = gateway.query_trade_history()
+            after = len(rows)
             if ok:
-                logger.info("启动时拉到 {} 条今日成交（已通过 on_trade 入账）", len(rows))
+                # query_trade_history 内部会对每条 trade 调 on_trade → 完整记账链路
+                # 已记过的靠 outbox + fill_key 去重跳过，不会重复写账本
+                logger.info(
+                    "拉成交历史: 查询前 gateway.trades={}, 查询后={}, "
+                    "已通过 on_trade 入账",
+                    before, after,
+                )
             else:
-                logger.warning("启动时拉成交历史失败")
+                logger.warning("拉成交历史超时或失败")
         except Exception as exc:  # noqa: BLE001
             logger.warning("拉成交历史异常: {}", exc)
 
@@ -3002,16 +3037,13 @@ class TradingBot(
         from src.login.prepare import startup_should_login
 
         # 准备按钮刚刚登录过，这里再登录会把交易菜单再点开一次。
-        md_attempted = False
         if caps.orders_via_broker:
             # 柜台通道自己登录 CTP，不再点交易软件。连不上时 logged_in 保持 False，下一轮重试。
             self._gui_price_ready = True
             self._arm_ctp()
-            md_attempted = True
         elif startup_should_login(self.cfg):
             self.do_login()
             self._arm_ctp()
-            md_attempted = True
         else:
             logger.info("启动前刚刚登录过，常驻不再登录第二次。只核对对手价。")
             self.logged_in = True

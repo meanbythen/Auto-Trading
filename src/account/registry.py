@@ -146,9 +146,22 @@ class AccountRegistry:
         if not path.exists():
             return None
         try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            text = path.read_text(encoding="utf-8")
+            data = yaml.safe_load(text) or {}
+        except KeyboardInterrupt:
+            # 启动时用户 Ctrl+C 打断了文件读取，别让崩溃捕获器炸栈
+            raise
         except (OSError, yaml.YAMLError) as exc:
             logger.warning("账号注册表读不出来，回退旧 ctp_profiles: {}", exc)
+            # 尝试从 .bak 恢复（save 是原子写，但旧版本可能留下半截文件）
+            bak = path.with_suffix(path.suffix + ".bak")
+            if bak.exists():
+                try:
+                    bak_data = yaml.safe_load(bak.read_text(encoding="utf-8")) or {}
+                    logger.info("从 .bak 恢复账号注册表")
+                    return cls.from_mapping(bak_data)
+                except Exception:  # noqa: BLE001
+                    pass
             return None
         if not isinstance(data, dict):
             logger.warning("账号注册表格式不对（顶层不是字典），回退旧 ctp_profiles: {}", path)
@@ -160,6 +173,13 @@ class AccountRegistry:
         path = Path(root) / REGISTRY_REL
         text = yaml.safe_dump(self.to_mapping(), allow_unicode=True, sort_keys=False)
         path.parent.mkdir(parents=True, exist_ok=True)
+        # 替换前先留 .bak，万一 YAML 半截坏了下次能恢复
+        if path.exists():
+            try:
+                import shutil
+                shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
+            except Exception:  # noqa: BLE001
+                pass
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(text, encoding="utf-8")
         tmp.replace(path)

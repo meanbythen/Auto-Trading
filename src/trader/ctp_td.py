@@ -331,10 +331,13 @@ class OpenctpClient:
         self.api.ReqQryTradingAccount(field, self._next_id())
 
     def query_trades(self, settings: Any) -> None:
-        """查询今天的成交，给持仓窗口对照。"""
+        """查询今日全部成交（柜台默认返回当前交易日，含夜盘）。"""
         field = self.tdapi.CThostFtdcQryTradeField()
         field.BrokerID = settings.broker_id
         field.InvestorID = settings.user_id
+        # 注意：不要随便加 TradeTimeStart/TradeTimeEnd 等字段！
+        # 华泰 CTP 不认这些非标准字段，ReqQryTrade 会直接返回空列表
+        # （柜台默认就是返回本交易日全部成交，夜盘自动包含在内）
         self.api.ReqQryTrade(field, self._next_id())
 
     def query_instruments(self, settings: Any, keyword: str = "") -> None:
@@ -515,6 +518,7 @@ def build_spi(tdapi: Any, client: OpenctpClient) -> Any:
                     "direction": str(getattr(data, "Direction", "") or ""),
                     "offset": str(getattr(data, "OffsetFlag", "") or ""),
                     "time": str(getattr(data, "TradeTime", "") or ""),
+                    "trade_date": str(getattr(data, "TradeDate", "") or ""),  # YYYYMMDD
                     "exchange": str(getattr(data, "ExchangeID", "") or ""),
                     "hedge": str(getattr(data, "HedgeFlag", "") or ""),
                     "order_sys_id": str(getattr(data, "OrderSysID", "") or "").strip(),
@@ -536,6 +540,7 @@ def build_spi(tdapi: Any, client: OpenctpClient) -> Any:
                     "price": float(getattr(data, "Price", 0) or 0),
                     "volume": int(getattr(data, "Volume", 0) or 0),
                     "time": str(getattr(data, "TradeTime", "") or ""),
+                    "trade_date": str(getattr(data, "TradeDate", "") or ""),  # YYYYMMDD
                     "exchange": str(getattr(data, "ExchangeID", "") or ""),
                     "hedge": str(getattr(data, "HedgeFlag", "") or ""),
                     "order_sys_id": str(getattr(data, "OrderSysID", "") or "").strip(),

@@ -149,6 +149,16 @@ class ConfigPage(QWidget):
         self.preset_combo.setMinimumWidth(200)
         self.preset_combo.setMaximumWidth(420)
         controls.addWidget(self.preset_combo)
+        self.new_preset_btn = QPushButton("存为新档")
+        self.new_preset_btn.setObjectName("Ghost")
+        self.new_preset_btn.setToolTip("把当前 config.yaml 状态另存为一条新存档（不动已有存档）")
+        self.new_preset_btn.clicked.connect(self.save_as_new_preset)
+        controls.addWidget(self.new_preset_btn)
+        self.overwrite_preset_btn = QPushButton("覆盖存档")
+        self.overwrite_preset_btn.setObjectName("Ghost")
+        self.overwrite_preset_btn.setToolTip("用当前 config.yaml 状态覆盖下拉里选中的那条存档")
+        self.overwrite_preset_btn.clicked.connect(self.overwrite_selected_preset)
+        controls.addWidget(self.overwrite_preset_btn)
         self.rename_preset_btn = QPushButton("修改名称")
         self.rename_preset_btn.setObjectName("Ghost")
         self.rename_preset_btn.setToolTip("点「修改名称」后可直接编辑存档名，再点「保存名称」写回")
@@ -1124,6 +1134,58 @@ class ConfigPage(QWidget):
         self.context.emit_log(f"已恢复基线存档: {label}", CHANNEL_SYSTEM)
 
     @wrap_slot
+    def save_as_new_preset(self) -> None:
+        """把当前配置另存为一条新存档（不覆盖已有）。"""
+        from src.qt_ui.models.config_presets import add_preset
+
+        # 有未保存修改时先写盘，避免存档和 config.yaml 不一致
+        if self._dirty:
+            self.save(auto=False)
+        try:
+            cfg = self._collect_cfg()
+            entry = add_preset(self.context.root_dir, cfg)
+        except Exception as exc:  # noqa: BLE001
+            error(self, "存档失败", str(exc))
+            return
+        self._refresh_presets(select_id=entry.get("id"))
+        self.status.setText(f"已存为新档: {entry.get('name')}")
+        self.status.setStyleSheet("color: #30D158;")
+        self.context.emit_log(f"配置存档已留下: {entry.get('name')}", CHANNEL_SYSTEM)
+
+    @wrap_slot
+    def overwrite_selected_preset(self) -> None:
+        """用当前配置覆盖下拉里选中的那条存档。"""
+        from src.qt_ui.models.config_presets import get_preset, update_preset
+
+        vid = self._preset_ids.get(self.preset_combo.currentText())
+        if not vid:
+            warn(self, "还没有存档", "请先点「存为新档」建一条，再来覆盖。")
+            return
+        entry = get_preset(self.context.root_dir, vid)
+        if not entry:
+            error(self, "找不到存档", "这条存档被删了，请重新选择。")
+            return
+        label = str(entry.get("name") or vid)
+        if not confirm(
+            self,
+            "覆盖存档",
+            f"用当前配置覆盖这条存档？\n\n{label}\n\n存档 id 和名字保留，内容替换成当前状态。",
+        ):
+            return
+        if self._dirty:
+            self.save(auto=False)
+        try:
+            cfg = self._collect_cfg()
+            result = update_preset(self.context.root_dir, vid, cfg)
+        except Exception as exc:  # noqa: BLE001
+            error(self, "覆盖失败", str(exc))
+            return
+        self._refresh_presets(select_id=vid)
+        self.status.setText(f"已覆盖存档: {result.get('name')}")
+        self.status.setStyleSheet("color: #30D158;")
+        self.context.emit_log(f"已覆盖配置存档: {result.get('name')}", CHANNEL_SYSTEM)
+
+    @wrap_slot
     def toggle_rename_preset(self) -> None:
         """同一个按钮两态：先「修改名称」进入编辑，再「保存名称」写回。"""
         if not self._preset_renaming:
@@ -1404,17 +1466,9 @@ class ConfigPage(QWidget):
         else:
             suffix = "；常驻运行中，停止后重新启动才会用新配置" if self.context.running else ""
             self.status.setText(f"已保存到 config/config.yaml{suffix}")
-            # 与旧版一致：手动保存时顺带留一份整页存档，之后可在上面下拉里一键换回。
-            try:
-                from src.qt_ui.models.config_presets import add_preset
-
-                entry = add_preset(self.context.root_dir, cfg)
-                self.context.emit_log(f"配置存档已留下: {entry.get('name')}", CHANNEL_SYSTEM)
-            except Exception as exc:  # noqa: BLE001 - 存档失败不影响配置已保存
-                self.context.emit_log(f"配置文件已保存，但存档没有留下: {exc}", CHANNEL_SYSTEM)
-        self.status.setStyleSheet("color: #30D158;")
-        if not auto:
-            self.reload()
+            self.status.setStyleSheet("color: #30D158;")
+            if not auto:
+                self.reload()
 
     def save_if_dirty(self) -> None:
         if self._dirty:

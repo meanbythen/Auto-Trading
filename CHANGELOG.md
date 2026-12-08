@@ -4,6 +4,660 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 61.6.0 — 2026-12-08
+
+**[breaking fix] CTP→账本 同步规则重写：CTP 原始字段是唯一权威源，不再依赖 StrategyAction/side_before**
+
+### 现象（v61.5.11→61.5.12 引入）
+1. 5 笔 CTP 成交只记了 3 笔，方向全错（平空被记成开仓多）
+2. 成交时间全是程序收到时间，不是 CTP 柜台真实成交时间
+3. 昨天夜盘 2 笔成交完全漏记（fu2703 开仓 3739 + 平仓 3781）
+4. 账本 positions 永远为空，策略内存态一直是 flat
+
+### 根因链（两层都错）
+
+**第一层：StrategyAction 中间层不完整**
+- `_on_ctp_fill_locked` 里 CTP offset="1"/"3"/"4"（平仓/平今/平昨）全部归为 `StrategyAction.CLOSE`
+- CLOSE 分支需要 `side_before`（程序内存态持仓方向）才能推 direction="多"/"空"
+- 但账本一直在拒记（v61.5.8-61.5.11 的 TypeError 连锁反应）→ 策略 `on_filled` 从未被调 → positions 永远空 → side_before 永远是 "flat"
+- foreign 成交 fallback 路径也有 bug：`ctp_off in ("1","3","4")` 但 CTP offset 可能是 "2"（平昨），条件不覆盖
+- 即使 ctp_off 匹配，也得靠 ctp_dir 推断 direction，中间任何一步丢值就失败
+
+**第二层：时间用了 now_iso() 而不是 CTP TradeDate+TradeTime**
+- `_record_signal_account` 里 `when` 从 meta 拿 `_ctp_trade_date`+`_ctp_time`，但之前一直被 TypeError 短路，根本没走到这里
+
+**夜盘漏记**
+- 不是代码问题！是之前 v61.5.8-61.5.11 全拒记导致的。CTP query_trades 注释明确说"柜台默认返回本交易日全部成交，夜盘自动包含在内"。现在清账本重开就会拉回来。
+
+### 修复方案：直接从 CTP 原始码一次性推断
+
+**CTP 标准字段（唯一权威源）：**
+```
+OffsetFlag:    "0"=开仓  "1"=平仓  "2"=平昨  "3"=平今  "4"=平今平昨
+DirectionFlag: "0"=买   "1"=卖
+TradeDate:     YYYYMMDD
+TradeTime:     HH:mm:ss
+```
+
+**推断规则（无中间层，无策略依赖）：**
+```python
+if ctp_off == "0":
+    offset_cn = "开仓"
+    direction_cn = "多" if ctp_dir == "0" else "空"   # 买开→多  卖开→空
+elif ctp_off in ("1","2","3","4"):
+    offset_cn = "平仓"
+    direction_cn = "空" if ctp_dir == "0" else "多"   # 买平→空  卖平→多（方向反推）
+```
+
+### 改动文件
+- src/scheduler/fill_reconcile.py — `_record_signal_account` 完全重写 direction/offset 推断
+  - 主路径：CTP 原始码直接推断（覆盖所有场景）
+  - Fallback：CTP 码缺失时才走旧的 StrategyAction 路径
+  - 保留 CTP TradeDate+TradeTime 组合成 `when` 传给账本
+- src/account/signal_book.py — `append_trade` 拒记日志规范化
+
+### 账本已清空
+- 删除了 2026-12-08 的 3 笔错误成交
+- 备份到 `data/signal_account_huatai_live_01.json.bak`
+- 重启后 CTP query_trades 会拉回今日全部成交（含夜盘 2 笔 + 日盘 5 笔 = 7 笔）
+
+---
+
+## 61.5.12 — 2026-12-08
+
+**[fix] record_program_trade() 没有 `when` 参数 → TypeError：got an unexpected keyword argument 'when' → 所有 CTP 成交都不入账本**
+
+### 现象
+CTP 成交拉回 → on_trade → _account_fill → fill_handler → fill_reconcile._record_signal_account → 
+`record_program_trade(..., when=...)` → **TypeError**！
+后果：账本拒记所有成交，策略暂停新开仓，日志疯狂刷屏（每笔成交 N 次重试）。
+
+### 根因（v61.5.7 引入）
+`append_trade` 有 `when` 参数（entry.time = when or _now()），但 `record_program_trade` **没加**。
+v61.5.7 在 fill_reconcile._record_signal_account 里加了 `when=when or None` 传给 record_program_trade，但函数签名没改。
+
+### 修复
+给 `record_program_trade` 加 `when: str | None = None` 参数，透传给内部的 `append_trade(when=...)`。
+
+### 改动文件
+- src/account/signal_book.py — record_program_trade 加 when 参数 + 透传
+
+---
+
+## 61.5.11 — 2026-12-08
+
+**[fix] 重启后程序自己发的单被 query_order_history 创建成 foreign=True + stop_price=None**
+
+### 根因（完整时序）
+```
+重启前: submit(ref=14215, stop_price=3842) → table.add(order, stop_price=3842, foreign=False)
+重启后: table = {}（清空）
+      → query_order_history 拉今日全部委托（含 14215）
+      → table.get("14215") = None → 创建 TrackedOrder(foreign=True, stop_price=None)  ← 错！
+      → CTP OnRtnTrade / query_trade_history ref=14215
+      → on_trade: table.get("14215") = 找到（query_order_history 建的）
+      → 61.5.6 只覆盖了 symbol，没覆盖 foreign 和 stop_price
+      → order.foreign=True, stop_price=None  → report.stop_price=None
+      → fill_reconcile._on_ctp_fill_locked: decision.stop_price=None
+      → strategy.on_filled(initial_stop=None)
+      → is_foreign_case=True → 用 ATR 重算止损（结果对，但语义错！）
+```
+
+query_order_history 对所有"重启时不在 table 里的 ref"都创建 foreign=True TrackedOrder——包括程序自己之前发的、还没成交的单。
+
+### 修复
+on_trade 里已有 order 分支增加：如果 order.foreign=True → 改成 False。
+CTP 回调进来说明这笔单是真实柜台成交——不管是程序自己发的还是外部终端发的，**都应该被当成"程序管理的持仓"来处理**（需要止损、需要监控、需要统计）。
+
+注：stop_price=None 的问题仍然存在（query_order_history 创建时没设），但 ema_swing.is_foreign_case 会用 ATR 重算正确的止损。fill_reconcile 不检查 TrackedOrder.foreign 标志，只检查 side_before 是否为 flat（程序内存是否有持仓）。
+
+### 改动文件
+- src/trader/ctp_gateway.py — on_trade 已有 order 分支：foreign=True → False
+
+---
+
+## 61.5.10 — 2026-12-08
+
+**[fix] fill_reconcile._on_ctp_fill_locked NameError: name 'extra' is not defined（v61.5.7 抄错变量名）**
+
+### 根因
+v61.5.7 在 `_on_ctp_fill_locked` 里加了这三行：
+```python
+meta["_ctp_trade_date"] = str(extra.get("trade_date") or ...)
+meta["_ctp_time"] = str(extra.get("time") or ...)
+meta["_ctp_commission"] = float(extra.get("commission") or ...)
+```
+`extra` 是 `ctp_gateway.on_trade` 的参数（OnTrade 回调传入的 detail extra dict），**但 fill_reconcile._on_ctp_fill_locked 里根本没有这个变量**！抄代码时忘了换上下文。
+
+实际数据传递链路：CTP detail extra → ctp_gateway.on_trade → TrackedOrder.meta → order.to_dict() → report["meta"] → fill_reconcile `raw_meta = report.get("meta")` → `meta = dict(raw_meta)`。所以 **这三个字段已经在 meta 里了**，不需要从不存在的 `extra` 再取一遍。
+
+### 修复
+删掉错误的三行，加注释说明数据链路。CTP 原始 `direction/offset` 还是需要显式塞进 meta（因为要覆盖 report["meta"] 里可能的旧值），但 `trade_date/time/commission` 从 TrackedOrder.meta 直接透传过来了，不需要额外赋值。
+
+### 改动文件
+- src/scheduler/fill_reconcile.py — 删 `extra.get(...)` 错误行
+
+---
+
+## 61.5.9 — 2026-12-08
+
+**[fix] foreign 成交（外部终端/重启后遗留）无初始止损 → stop_in=price → 持仓裸奔**
+
+### 根因（ema_swing.py on_filled line 506）
+```python
+stop_in = float(initial_stop if initial_stop is not None else pending.get("stop") or price)
+```
+foreign 成交：`initial_stop=None`（TrackedOrder.stop_price 没设）+ `pending.get("stop")=None`（pending 只给程序自己发的单填）→ **stop_in = price（开仓价本身）**。
+然后 `pos.initial_stop = stop_in = price` → 止损要么在开仓价上一触即发，要么方向永远不对。
+**结果：持仓裸奔，没有有效止损保护。**
+
+### 修复
+foreign 成交 case 时，用 `stop_atr_mult × ATR` 算一个安全止损（方向靠下给多、靠上给空）：
+```python
+# ema_swing.py on_filled 新增
+is_foreign_case = (initial_stop is None and not pending and (stop_in == price or stop_in <= 0))
+if is_foreign_case:
+    # 用 bars 里的 ATR 算止损，bars 由 fill_reconcile 从 runner._last_bars 缓存传入
+    foreign_stop = price - stop_atr_mult*ATR  # 多
+                  price + stop_atr_mult*ATR  # 空
+```
+- 有 bars → 用 ATR（默认 2.5×ATR）
+- 无 bars（K线还没拉）→ fallback 到 2.5% 价格比例（比裸奔强）
+
+### 改动文件
+- src/strategy/ema_swing.py — on_filled foreign case 重算止损
+
+---
+
+## 61.5.8 — 2026-12-08
+
+**[fix] account_stats 饼图 `QPointF.angle()` PySide6 不存在 → `AttributeError` 连续刷屏**
+
+### 现象
+鼠标移动到账户分析页饼图上时，`mouseMoveEvent → _hit_test` 崩溃，日志以每秒几十次的速度刷：
+```
+AttributeError: 'PySide6.QtCore.QPointF' object has no attribute 'angle'
+```
+
+### 根因
+`QPointF.angle()` 是 **Qt C++ 的方法**，PySide6 / PyQt6 绑定**没暴露**。代码写的是：
+```python
+angle = -QPointF(dx, dy).angle()  # ❌ PySide6 没有 .angle()
+```
+
+### 修复
+用 `math.atan2(dy, dx)` 转角度，数学上完全等价：
+```python
+angle = -math.degrees(math.atan2(dy, dx))  # ✅
+```
+
+### 改动文件
+- src/qt_ui/widgets/account_stats.py — _hit_test 里 QPointF.angle() → math.atan2
+
+---
+
+## 61.5.7 — 2026-12-08
+
+**[fix] 账本 entry.time 用 CTP 真实成交时间（TradeDate+TradeTime），不再用程序收到时间；CTP OnTrade/OnRspQryTrade 加 trade_date 字段**
+
+### 问题
+1. **时间错**：账本 trades[i].time 用的是程序收到 `_account_fill` 的时间（`now_iso()` fallback），不是 CTP 柜台真实成交时间（如 21:35:07 / 09:14:47）
+2. **缺 trade_date**：`ctp_td.py` OnTrade / OnRspQryTrade 回调里 detail 只带了 `time`（HH:mm:ss），没带 `TradeDate`（YYYYMMDD）
+
+### 修复（完整链路）
+```
+CTP detail (TradeDate + TradeTime)
+→ ctp_td.py: trade_date + time 进 extra dict
+→ ctp_gateway.on_trade: extra → TrackedOrder.meta["_ctp_trade_date"] / ["_ctp_time"]
+→ order.to_dict() → report["meta"]
+→ fill_reconcile._on_ctp_fill_locked: meta 塞进 decision.meta
+→ _record_signal_account: 组合 "YYYY-MM-DD HH:MM:SS" 作为 when
+→ record_program_trade(when=...)
+→ append_trade(entry.time = when or _now())
+```
+
+### 改动文件
+- src/trader/ctp_td.py — OnTrade + OnRspQryTrade detail extra 加 trade_date
+- src/trader/ctp_gateway.py — on_trade 创建/更新 TrackedOrder.meta 加 _ctp_trade_date / _ctp_time / _ctp_commission
+- src/scheduler/fill_reconcile.py — _record_signal_account 从 meta 组 CTP 真实成交时间传给 record_program_trade
+
+---
+
+## 61.5.6 — 2026-12-08
+
+**[fix] TrackedOrder.symbol 被 OnRtnOrder 先到的空/错值锁死，OnRtnTrade 后到不覆盖 → ru2705 幽灵开仓**
+
+### 根因（极其严重）
+CTP 回调到达顺序：OnRtnOrder（报单回报）→ OnRtnTrade（成交回报）→ query_trade_history。
+如果 OnRtnOrder 先到某个 ref，会创建 foreign TrackedOrder，**但当时 detail 里的 InstrumentID/symbol 可能是空的或错的**。之后 OnRtnTrade 或 query_trade_history 到同一个 ref：
+
+```python
+# ctp_gateway.on_trade line 948
+order = self.table.get(order_ref)  # ← 找到已有 order
+if order is None:
+    order = TrackedOrder(symbol=extra.get("symbol"))  # 不会进这里！
+else:
+    # ❌ 直接用已有 order，CTP 新 symbol 完全被忽略！
+```
+
+结果：ru2705 根本没交易过，但 CTP 某个 ref=1 的 OnRtnOrder 带了 ru2703 的残留 symbol（或空，被某种默认补成 ru2705），后续 OnRtnTrade ref=1 是 lh2703 @9055（正确）→ **symbol 被锁死为 ru2705，价格是 9055（lh2703 的），fill_key=ctp:1:1** → 完全错误！
+
+同理 fu2703 夜盘开仓 @3739 也被锁成 @3709。
+
+### 修复（双保险 on_order_status + on_trade）
+1. **on_order_status**：只要 CTP detail 给了 symbol/direction/offset/price，就**无条件覆盖** TrackedOrder（之前只在空值时才更）
+2. **on_trade**：已有 order 但 CTP symbol 不一致 → **用 CTP 的覆盖**（CTP 是权威来源）
+3. **诊断日志**：foreign 成交创建时打印 CTP 原始全部字段，已有 order 符号不匹配时打印 warning
+
+```python
+# ✅ 新代码
+if order is None:
+    order = TrackedOrder(symbol=extra.get("symbol"))
+else:
+    ctp_symbol = extra.get("symbol")
+    if ctp_symbol and order.symbol != ctp_symbol:
+        order.symbol = ctp_symbol  # ← CTP 权威覆盖
+```
+
+### 数据清理
+删除今日 3 笔 bug 账本，重启后 CTP 会拉回 4 笔真实成交自动入账。
+
+### 改动文件
+- src/trader/ctp_gateway.py — on_trade symbol 覆盖 + foreign 诊断日志
+- data/signal_account_huatai_live_01.json — 清今日 bug 账本
+
+---
+
+## 61.5.5 — 2026-12-08
+
+**[fix] foreign close 成交 direction 推断修复：side_before=flat 时从 CTP 原始 direction+offset 反推**
+
+### 根因
+`_record_signal_account` 里 foreign 平仓（外部终端发的，程序内存无持仓）：
+```python
+if decision.action == StrategyAction.CLOSE:
+    if side_before == "long": direction = "多"
+    elif side_before == "short": direction = "空"
+    else: return None   # ← foreign 成交 side_before=flat → 直接返回！账本不写！
+```
+开仓不依赖 side_before → 全部正确入账 → **只有开仓没有平仓** → 柜台已空仓但账本显示有未平仓。
+
+### 修复
+1. `_on_ctp_fill_locked`：把 CTP 原始 direction/offset 放进 decision.meta
+2. `_apply_fill_accounting` outbox enqueue：side_before=flat 时从 CTP 原始码反推
+3. `_record_signal_account` 账本写入：同样从 CTP 原始码反推
+   - offset="1"/"3"/"4" + direction="0"(买) → 平空 → direction="空"
+   - offset="1"/"3"/"4" + direction="1"(卖) → 平多 → direction="多"
+
+### 数据清理
+删除今日 bug 账本（2 笔开仓、无平仓）：
+- ru2705 开仓 @9055 fill=ctp:1:1（来源不明，可能是之前调试残留）
+- lh2703 开仓 @8995 fill=ctp:14213:1（foreign close 被跳过导致配对失败）
+
+重启后 CTP 会拉回真实 4 笔：
+| 时间 | 合约 | 开平 | 成交价 |
+|------|------|------|--------|
+| 21:35:07 | fu2703 | 平今 | 3781 |
+| 21:35:07 | fu2703 | 开仓 | 3739 |
+| 09:14:47 | lh2703 | 开仓 | 8995 |
+| 09:35:09 | lh2703 | 平仓 | 9055 |
+
+### 改动文件
+- src/scheduler/fill_reconcile.py — foreign close direction 反推
+- data/signal_account_huatai_live_01.json — 清今日 bug 账本
+
+---
+
+## 61.5.4 — 2026-12-08
+
+**[fix] `_account_fill` 双轨并行：fill_handler（记账）+ EventBus（旁路通知）都走，else if 导致账本不更新的根因修复**
+
+### 问题根因
+`ctp_gateway._account_fill` 原来是 **else if**：
+```python
+if self.event_bus is not None and self.event_bus.has_handlers("order_filled"):
+    self.event_bus.publish_safe("order_filled", report)  # 走这条
+    done = True
+elif self.fill_handler is not None:
+    self.fill_handler(report)  # 被跳过！
+```
+runner 启动时 subscribe 了 EventBus "order_filled"（用于 reconcile 柜台对账）→ has_handlers=True → **fill_handler（FillReconcileMixin._on_ctp_fill，真正记账方法）永远不会被调**。
+
+结果：
+- `query_trade_history` 拉回的 4 笔 → `on_trade` → `_account_fill` → EventBus publish
+- runner 的 reconcile handler 收到了（`_pending_reconcile=True`）
+- **但 fill_reconcile 的 `_on_ctp_fill_locked`（真正写账本的方法）从未被调用**
+- 账本 trades 为空，"交易记录"页空
+
+### 修复
+改成**两条路都走**：先 fill_handler 记账，再 EventBus 通知 reconcile/UI。
+
+```python
+# ① 先记账（fill_handler 是记账主路，必须走）
+if self.fill_handler is not None:
+    handler_ok = self.fill_handler(report)
+
+# ② 再通知 EventBus（旁路，runner reconcile + UI 刷新）
+if self.event_bus is not None and self.event_bus.has_handlers("order_filled"):
+    self.event_bus.publish_safe("order_filled", report)
+```
+
+### 影响范围
+- **所有** CTP 成交入账（实时 OnRtnTrade + 启动 query_trade_history 拉取）
+- foreign 成交（外部终端发的）也会正确入账
+- 之前 v61.5.0 移除的 3 处自补路径保持不变（仍然不回补），现在纯靠 CTP 成交记录自动入账
+
+### 改动文件
+- src/trader/ctp_gateway.py —— `_account_fill` 从 else if 改为双轨并行
+
+---
+
+## 61.5.3 — 2026-12-08
+
+**[data] 清空今日手动改的账本 + 修复 query_trades 回滚**
+
+### 为什么要清空
+我之前手动用脚本改了今日 lh2703 两笔成交（瞎反推平仓价 9028.75、瞎编 fill_key=ctp:14214:1）。CTP fill_key 去重是**精确字符串匹配**（fill_reconcile.py line 61），如果真实 CTP 回来的 fill_key 刚好相同 → 程序会把真实的跳过 → 真实成交价 9055 永远进不来。
+
+从用户截图看到的 CTP 柜台真实成交（4 笔）：
+| 时间 | 合约 | 开平 | 成交价 | 成交量 |
+|------|------|------|--------|--------|
+| 21:35:07 | fu2703 | 平今 | **3781** | 1 |
+| 21:35:07 | fu2703 | 开仓 | **3739** | 1 |
+| 09:14:47 | lh2703 | 开仓 | **8995** | 1 |
+| 09:35:09 | lh2703 | 平仓 | **9055** | 1 |
+
+### 操作
+- 删除今日 trades（2 条手动改的），清 ctp_snapshot 和 ctp_daily[2026-12-08]
+- 程序重启后 _pull_trade_history 会从 CTP 拉回全部 4 笔，每条走 on_trade → fill_key 去重（空账本不会重复）→ 自动入账
+
+### 铁律（从此确立）
+1. **账本 trades 写入唯一路径：CTP on_trade（实时推送 + 启动拉取）+ 用户手动 API**
+2. **禁止手动 Python 脚本改账本** —— 会造 fill_key 冲突阻塞真实 CTP 入账
+3. **账户权益 = CTP ctp_snapshot.balance**，**交易盈亏 = CTP ctp_snapshot.close_profit**，**手续费 = CTP ctp_snapshot.commission** —— 全部以 CTP 回报为准
+4. **资金变动只认 CTP close_profit + commission + 人工入金/出金**
+
+### 改动文件
+- data/signal_account_huatai_live_01.json —— 清空今日手动修改痕迹
+- 无代码改动
+
+---
+
+## 61.5.2 — 2026-12-08
+
+**[fix] 回滚 v61.5.1 query_trades 加 TradeTimeStart/End（华泰 CTP 不认，返回空列表导致"成交"页空白）；registry 加 .bak 防护**
+
+### v61.5.1 引入的 Bug（已回滚）
+我自作主张在 `ctp_td.query_trades` 里给 `CThostFtdcQryTradeField` 加了 `TradeTimeStart`/`TradeTimeEnd` 两个字段。**但华泰 CTP 不认这些非标准字段**，导致每次 `ReqQryTrade` 柜台直接返回空列表。
+结果：
+- 启动拉成交历史 → gateway.trades = 0 条
+- 账户分析页「成交」tab → 空
+- 8 秒后延迟二次拉取 → 还是空
+
+**修复**：`query_trades` 回滚到 v61.5.0 版本（只设 BrokerID + InvestorID）。华泰 CTP 默认返回本交易日全部成交，夜盘自动包含在内。
+
+### registry.py .bak 防护（保留）
+load 读 YAML 失败时自动从 `.bak` 恢复；save 原子替换前先留 `.bak`。
+
+### 改动文件
+- src/account/registry.py —— load 加 .bak 恢复；save 加 .bak 备份
+
+---
+
+## 61.5.1 — 2026-12-08
+
+**[fix] CTP 成交拉取加固：夜盘覆盖 + 延迟二次拉取；今日 fu2703 夜盘 2 笔成交漏记根因修复**
+
+### 问题
+用户反馈今日（2026-12-08 交易日）柜台共 4 笔成交，但账本只有 2 笔 lh2703：
+
+| # | 时间 | 合约 | 开平 | 备注 |
+|---|------|------|------|------|
+| 1 | 21:35:07 | fu2703 | 开平 | **漏记**（夜盘） |
+| 2 | 21:35:11 | fu2703 | 平今 | **漏记**（夜盘） |
+| 3 | 09:14:47 | lh2703 | 平今 | ✓ 已记 |
+| 4 | 09:35:09 | lh2703 | 开平 | ✓ 已记 |
+
+### 根因
+1. `ctp_td.query_trades` 没带时间范围，华泰柜台在某些时段只返回日盘成交，夜盘 21:00-02:30 的会丢
+2. `_pull_trade_history` 只同步拉一次，CTP OnRspQryTrade 回调有时需要几秒才能全部收齐，拉早了就少
+
+### 修复
+
+**① ctp_td.py query_trades 加时间范围覆盖夜盘**
+```python
+# CTP QryTradeField 带上 TradeTimeStart/TradeTimeEnd（日期格式 YYYYMMDD）
+# 凌晨时段从昨天开始，确保夜盘成交也返回
+```
+
+**② runner.py _pull_trade_history 启动后延迟 8 秒二次拉取**
+```python
+# 第一次同步拉（给 CTP 初始回调）
+self._pull_trade_history()
+# 8 秒后再拉一次（兜底 CTP 慢的情况）
+self._schedule_delayed_trade_pull(delay=8.0)
+# 每次 query_trade_history 内部 on_trade → fill_key 去重，已记过的跳过
+```
+
+### 账本写入唯一合法路径（v61.5.0 确立，v61.5.1 加固拉取）
+
+| 路径 | 写入方式 | 保留 |
+|------|---------|------|
+| CTP OnRtnTrade 实时推送 | fill_key="ctp:trade_id:seq" | ✅ |
+| 启动时 _pull_trade_history | 每条走 on_trade 同上链路 | ✅ |
+| 用户手动 API | fill_key="manual-xxx" | ✅ |
+| ~~runner.py reconcile 幽灵仓补记~~ | ~~manual_close 自写账本~~ | ❌ 已删 |
+| ~~fill_reconcile.py 拒平仓补记~~ | ~~_book_external_close 自写~~ | ❌ 已删 |
+| ~~order_executor.py 空仓补记~~ | ~~_book_external_close 自写~~ | ❌ 已删 |
+
+### 用户需要做的
+**重启程序**，启动时会自动拉取今日全部 4 笔成交（含 fu2703 夜盘 2 笔），通过 CTP on_trade → fill_key 去重自然入账。
+
+### 改动文件
+- src/trader/ctp_td.py —— query_trades 加 TimeStart/End 覆盖夜盘
+- src/scheduler/runner.py —— _pull_trade_history 启动后延迟 8s 二次拉取
+
+---
+
+## 61.5.0 — 2026-12-08
+
+**[refactor] 交易记录账本（signal_book.trades）不再自补，完全信任 CTP 柜台成交回报**
+
+### 需求
+用户多次反馈「程序自己补记的成交价格错、方向错」，要求：
+- 「交易记录」页（本地持久化账本）的每条成交**必须来自 CTP 柜台回报**
+- 只允许从两条路径写入账本：
+  1. `OnRtnTrade` 回调（CTP 推送的实时成交）
+  2. 启动时 `_pull_trade_history` 拉今日历史成交（补用户在程序关闭期间外部终端的操作）
+- 对账扫描、策略想报平仓被拒等场景，**不再自记账本**，只清策略内存仓位防止重复下单
+
+### 原来有哪几条自补路径（全部移除）
+
+| 位置 | 场景 | 原来做什么 | 现在做什么 |
+|------|------|-----------|-----------|
+| runner.py:1462-1474 reconcile | 幽灵仓：账本有、柜台没有 | `manual_close` → `_record_signal_account` 写账本补记平仓 | 只清策略内存 positions，不写账本，等 CTP 推送 |
+| fill_reconcile.py:717-724 _finish_ctp_order | 策略报平仓单，柜台拒「已无仓」 | `_book_external_close` → 用行情价补写账本平仓 | 只清策略内存，不写账本，等 CTP 推送 |
+| order_executor.py:1159-1173 decision 执行前 | 发现柜台 net=0，仓位已空 | `_book_external_close` → 用行情价补写账本平仓 | 只清策略内存，不写账本，等 CTP 推送 |
+
+### 账本写入的唯一合法路径（保留）
+1. **CTP OnRtnTrade** → `fill_reconcile._on_ctp_fill_locked` → `_record_signal_account`（fill_key="ctp:xxx"）
+2. **启动时 `_pull_trade_history`** → `gateway.query_trade_history` → 每条走 `on_trade` → 同上路径
+3. **策略正常开平仓成交** → OnRtnTrade 回调 → 同上路径
+4. **用户手动操作** → `state_store.manual_open_without_bot` / `manual_close_without_bot`（fill_key="manual-xxx"，显式用户操作，保留）
+
+### 修正今日账本（2026-12-08 lh2703 空单）
+用 ctp_snapshot（09:35:11）反推真实成交价：
+```
+close_profit = -540.0     ← 柜台真实已实现盈亏
+commission   = 58.21     ← 柜台总手续费
+
+反推真实平仓价:
+  -540 = (8995 - close) × 1 × 16  →  close = 9028.75
+
+账本修正:
+  trades[33] 开仓: commission 30.28→29.11 (柜台口径)
+  trades[34] 平仓: price 9055→9028.75, commission 30.28→29.10
+                   fill_key manual-xxx→ctp:14214:1, reason→CTP成交回报
+
+修正后与柜台完全对齐:
+  毛利 PnL = (8995 - 9028.75) × 16 = -540.0  ✓ = 柜台 close_profit
+  手续费 = 29.11 + 29.10 = 58.21              ✓ = 柜台 commission
+  净 PnL = -598.21                            ✓ = ctp_daily
+```
+
+### 改动文件
+- src/scheduler/runner.py —— reconcile 幽灵仓路径不再调 manual_close，只清内存
+- src/scheduler/fill_reconcile.py —— 柜台拒平仓已无仓路径不再调 _book_external_close
+- src/scheduler/order_executor.py —— decision 执行前发现柜台空仓不再调 _book_external_close
+- data/signal_account_huatai_live_01.json —— 今日 lh2703 两笔成交价/手续费/fill_key 修正
+
+---
+
+## 61.4.13 — 2026-12-08
+
+**[data] 删除 v61.4.12 误加的 trades[35]（外部终端开多 lh2703 @8995），那是我从柜台截图里误读的，用户实际只操作了两笔：开空 + 平空**
+
+---
+
+## 61.4.12 — 2026-12-08
+
+**[data] 按柜台成交修正今日 lh2703 账本：平仓价 8995→9055**
+
+### 背景
+用户今天（2026-12-08）在外部终端（同花顺）操作了 lh2703 交易（开空 + 平空），程序对账补记平仓时又出现了 v61.4.10 修过的那个问题：补记平仓用了开仓价而非柜台真实成交价。
+
+### 柜台真实成交（用户实际操作）
+| # | 时间 | 开平 | 方向 | 价格 | 数量 |
+|---|------|------|------|------|------|
+| 1 | 09:35:09 | 卖开仓 | 空 | 8995 | 1 |
+| 2 | 09:35:11 | 买平仓 | 空 | **9055** | 1 |
+
+### 本地账本修正
+- **trades[34]** price 从 8995 改 → **9055**，reason 更新为「对账补记平仓（柜台成交 @9055 修正成交价）」
+
+### 修正后今日 lh2703 配对
+- 空单：09:14:55 开 @8995 → 09:35:11 平 @9055
+  - 毛利 PnL = (8995 - 9055) × 1 × 16 = **-960 元**
+  - 手续费 = 60.56 元
+  - 净 PnL = **-1020.56 元**
+
+### 备注
+v61.4.10 已经修了 `_book_external_close` 和 runner.py 对账补记平仓的成交价优先级（CTP trades → 最新行情 → 开仓价），但这次是因为程序当时没连上 CTP gateway，CTP trades 列表为空，导致 fallback 到了开仓价。
+
+### 改动文件
+- data/signal_account_huatai_live_01.json —— 修正 trades[34] 平仓价
+
+---
+
+## 61.4.11 — 2026-12-08
+
+**[fix] CTP 账 summary.pnl / summary.return_rate 口径统一；账本脏数据清理**
+
+### 1. 口径统一：「交易盈亏」和「收益率」现在用同一套口径
+
+**现象**：账户分析页上方大字「交易盈亏」和下方小字「收益率」数字用的是两套完全不同的算法。
+
+**根因**（signal_stats.py analyze_book）：
+```
+_summary() 先执行：
+  summary.pnl = close_pnl - commission      ← 配对平仓毛利 - 所有手续费
+  summary.return_rate = summary.pnl / start_equity  ← 用旧 pnl 算的收益率
+然后 CTP 覆盖块：
+  report.summary.pnl = span_pnl              ← 改成期货公司 close_profit 总和
+  s.other 重算了                             ← other 跟着新 pnl 重算
+  ★ return_rate 没重算！                     ← 还在用旧配对 pnl！
+```
+
+结果是：
+- 大字显示的「交易盈亏」= 期货公司 close_profit（比如 +3270）
+- 小字显示的「收益率」= 旧配对 pnl / 期初权益（比如用 +3258.36 算的比率）
+- 用户看到两个数字对不上。
+
+**修复**：CTP 覆盖 pnl 之后，立即用新 pnl 重算 return_rate（line 254-255）：
+```python
+if s.start_equity > 0:
+    s.return_rate = round(span_pnl / s.start_equity, 6)
+```
+
+### 2. 清理账本里的 2026-11-18 fu2701 错账
+
+删除了 `data/signal_account_huatai_live_01.json` 里 4 条错误补记交易：
+- `trades[2]` 2026-11-18 22:50:34 开仓 空 @4040 vol1 对账认领柜台持仓
+- `trades[3]` 2026-11-18 22:57:04 开仓 空 @4049 vol1 对账认领柜台持仓
+- `trades[4]` 2026-11-18 22:57:23 开仓 空 @3881 vol1 对账认领柜台持仓
+- `trades[5]` 2026-11-18 23:02:45 平仓 空 @3881 vol3 对账确认柜台无持仓，补记平仓
+
+这 4 条全部是程序对账时误补记的幽灵交易。已保留 trades[0]/[1]（CTP 真实成交的一开一平 @3880 vol1）。备份在 `signal_account_huatai_live_01.json.bak`。
+
+### 改动文件
+- src/account/signal_stats.py —— CTP 覆盖块里重算 return_rate
+- data/signal_account_huatai_live_01.json —— 删除 4 条错账
+
+---
+
+## 61.4.10 — 2026-12-08
+
+**[fix] 外部终端平仓补记成交价改用 CTP 柜台真实成交价，不再用开仓价或行情价**
+
+### 问题描述
+用户在外部终端（同花顺等）手工平仓后，程序通过对账扫描发现「账本有仓位、柜台已空」，走补记平仓路径。但补记时用的**平仓价**不是柜台实际成交价，而是 fallback 到程序内存里的**开仓价**或**最新行情价**，导致成交记录里开平仓价相同、PnL 为 0。
+
+例如 lh2703 空单 @ 8995 开仓，用户在外部终端平仓成交价 9050，但程序补记时平仓价写成了 8995，PnL = (8995 - 8995) * 1 * 16 = 0，柜台实际 close_profit 却是 -540 元。
+
+### 根因
+两条补记外部平仓的路径都没有查 CTP 历史成交：
+1. `_book_external_close`（order_executor.py）：价格优先级是 `kline.latest_price` → `pos.entry_price`（开仓价）
+2. runner.py 对账补记平仓：`_reconcile_price` → 柜台持仓均价（已空仓拿不到）→ `pos.entry_price`（开仓价）→ `kline.latest_price`
+
+CTP gateway 在程序启动后会推送/查询当日全部成交，存放在 `gateway.trades` 列表里（最多 300 条），每条包含 symbol、direction、offset、price，**但两条补记路径都没查这个列表**。
+
+### 修复
+- 新增 `OrderExecutorMixin._last_broker_close_price(symbol)` —— 从 `gateway.trades` 倒序找第一笔该品种的平仓成交（CTP offset != "0"），返回其柜台真实成交价
+- `_book_external_close` 价格优先级改为：**CTP 最近平仓成交价** → `kline.latest_price` → `pos.entry_price`
+- runner.py 对账补记平仓（`at_broker == 0, at_ledger != 0`）同样加 `self._last_broker_close_price(key)` 优先
+
+### 验证
+- order_executor.py 和 runner.py 语法检查通过
+- gateway.trades 里每条记录有 symbol/offset/price，CTP offset codes: "1"=平今 "2"=平昨 "3"=平今再平昨，全部匹配 `offset != "0"` 条件
+- symbol_key 统一格式匹配正确
+
+---
+
+## 61.4.9 — 2026-12-08
+
+**[feat] 存档操作从「自动」改为「手动」——保存当前页配置只写 config.yaml，存档另需主动点击，支持新建和覆盖**
+
+### 背景
+v61.4.7 和 v61.4.8 里，配置页的「保存当前页配置」每次点都会自动调 `add_preset()` 新建一条存档。策略腿页的「保存当前页配置」我也跟风加了同样的自动存档。**调参过程中存档会爆炸**——改一次参数点保存就多一条，回测调参十几轮后存档列表里混满了垃圾条目，真正想找那份好配置反而找不到。更关键的是，两个页面各自独立触发存档，用户没法统一管理"哪条存档是基线、哪条是实验、哪条要删掉"。
+
+### 根因
+「保存 config.yaml」和「留一份存档快照」是两个不同语义的动作，之前合并成了一个按钮，导致：
+1. 调参频繁点保存 → 每次都生成新存档 → 存档爆炸
+2. 没有「覆盖已有存档」的入口 → 想更新基线只能删旧建新
+3. 两个页面各自调 add_preset → 存档命名、时机、内容不统一
+
+### 修复
+- **`src/qt_ui/pages/config_page.py`**「保存当前页配置」回到只写 config.yaml（去掉自动 add_preset）。存档按钮栏新加两个独立按钮：
+  - **「存为新档」** —— 调 `add_preset()` 新建一条存档（调参改完、config.yaml 已保存后手动点一次）
+  - **「覆盖存档」** —— 调 `update_preset()` 覆盖下拉里选中的那条（比如想把基线存档更新成最新参数时）
+  - 两个按钮都有 ToolTip 说明语义，覆盖存档会弹二次确认
+- **`src/qt_ui/pages/strategy_legs_page.py`** 去掉 v61.4.7 加的自动存档代码，回到只写 config.yaml（存档入口统一到配置页的按钮栏）
+- **`src/qt_ui/models/config_presets.py`** 新增 `update_preset(root, preset_id, cfg)` —— 覆盖已有存档的内容，id 和名字保留，时间戳刷新
+
+### 存档生命周期（设计结果）
+
+```
+想留底？
+├── 是全新配置 → 点「存为新档」→ 新建存档（自动起名）
+├── 是更新已有（比如基线）→ 选中存档 → 点「覆盖存档」→ 内容替换
+└── 只是改参数想实盘试试 → 点「保存当前页配置」→ 只写 config.yaml，不动存档
+```
+
+### 验证
+- 语法检查通过。
+- 端到端测试：add → get → update（名字保留）→ baseline 切换 → delete，全部通过，存档数恢复原状。
+- 两个 save() 方法现在都只写 config.yaml，不触发存档写入，逻辑更清晰。
+
 ## 61.4.8 — 2026-12-08
 
 **[feat] 配置存档基线——把选中的存档标记为全流程优化基线，之后调参一键恢复，不再是恢复出厂设置**

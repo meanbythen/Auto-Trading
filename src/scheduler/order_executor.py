@@ -1162,15 +1162,19 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             and self.trader_capabilities.orders_via_broker
             and self._broker_net_for(decision.symbol) == 0
         ):
-            booked = self._book_external_close(
-                decision.symbol, "柜台已无持仓（可能已在别处平掉），补记平仓"
+            # 柜台已经空了，不再报平仓。也不 self._book_external_close 自记账本 ——
+            # 账本成交只认 CTP 柜台回报，等 OnRtnTrade 推送或下次启动拉历史。
+            # 这里只清策略内存，让别再对这个已关闭的位置发单。
+            logger.warning(
+                "{} 柜台已经空仓，不再报平仓，等待 CTP 成交回报",
+                decision.symbol,
             )
-            if booked:
-                logger.warning(
-                    "{} 柜台已经空仓，不再报平仓，已按现价补记程序账",
-                    decision.symbol,
-                )
-            return booked
+            from src.strategy.types import PositionState
+            key = str(decision.symbol or "")
+            positions = getattr(self.strategy, "positions", None)
+            if positions is not None and key in positions:
+                positions[key] = PositionState(symbol=key)
+            return True
         if decision.action == StrategyAction.CLOSE:
             key = str(decision.symbol or "").strip().lower()
             last_try = float((getattr(self, "_close_attempt_at", {}) or {}).get(key) or 0)
@@ -1740,21 +1744,54 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
         except (TypeError, ValueError):
             return None
 
+    def _last_broker_close_price(self, symbol: str) -> float:
+        """
+        从 CTP gateway 的 trades 列表里找该品种最近的一笔平仓成交价。
+
+        柜台推送或查询回来的成交会进入 gateway.trades，CTP offset != "0" 就是平仓。
+        找不到（gateway 还没连上或 trades 里没有该品种平仓）返回 0。
+        """
+        from src.trader.ctp_logic import symbol_key
+
+        gateway = getattr(getattr(self, "trader", None), "gateway", None)
+        trades = getattr(gateway, "trades", None) if gateway is not None else None
+        if not isinstance(trades, list) or not trades:
+            return 0.0
+        key = str(symbol_key(symbol) or "").lower()
+        # trades 是 append-only，最新的在末尾，倒序找第一笔平仓。
+        for row in reversed(trades):
+            if not isinstance(row, dict):
+                continue
+            row_sym = str(row.get("symbol") or "").lower()
+            if row_sym and row_sym != key:
+                continue
+            offset = str(row.get("offset") or "")
+            if offset and offset != "0":  # "1"=平今 "2"=平昨 "3"=平今再平昨
+                px = float(row.get("price") or 0)
+                if px > 0:
+                    return px
+        return 0.0
+
     def _book_external_close(self, symbol: str, reason: str) -> bool:
         """柜台已经空了，只补记程序账，不再向柜台报平仓。"""
         pos = self._position_for(symbol)
         if pos is None or str(getattr(pos, "side", "flat") or "flat") == "flat":
             return False
-        price = 0.0
-        try:
-            price = float(self.kline.latest_price(symbol) or 0)
-        except Exception:  # noqa: BLE001
-            price = 0.0
+        # 价格优先级：CTP 最近成交（柜台真实成交价） → 最新行情 → 内存开仓价
+        price = self._last_broker_close_price(symbol)
+        if price <= 0:
+            try:
+                price = float(self.kline.latest_price(symbol) or 0)
+            except Exception:  # noqa: BLE001
+                price = 0.0
         if price <= 0:
             price = float(getattr(pos, "entry_price", 0) or 0)
         if price <= 0:
             logger.warning("柜台已空但没有平仓价，无法补记 {}", symbol)
             return False
+        logger.info("补记外部平仓成交价来源: {} | {} @{}",
+                    "CTP成交" if self._last_broker_close_price(symbol) > 0 else ("行情" if not price else "开仓价"),
+                    symbol, price)
         closed, _balance = self._manual_close_locked(symbol, price, reason=reason)
         if closed is None:
             return False

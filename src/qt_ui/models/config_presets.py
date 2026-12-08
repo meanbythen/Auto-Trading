@@ -139,6 +139,27 @@ def get_preset(root: Path | str, preset_id: str) -> dict[str, Any] | None:
     return None
 
 
+def update_preset(root: Path | str, preset_id: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    """用当前配置覆盖一份已有存档；id 和名字保留，时间戳刷新。"""
+    pid = str(preset_id or "").strip()
+    if not pid:
+        raise ValueError("请先选一份配置存档")
+    items = load_presets(root)
+    now = datetime.now()
+    found: dict[str, Any] | None = None
+    for item in items:
+        if str(item.get("id") or "") == pid:
+            found = item
+            break
+    if not found:
+        raise ValueError("找不到这份配置存档")
+    found["config"] = clean_config(cfg)
+    found["time"] = now.isoformat(timespec="seconds")
+    save_presets(root, items)
+    logger.info("已覆盖配置存档 {}", found.get("name"))
+    return found
+
+
 def delete_preset(root: Path | str, preset_id: str) -> str:
     """
     删掉一份配置存档。

@@ -1,0 +1,31 @@
+fix: v61.6.0 CTP→账本同步规则重写（唯一权威源）
+
+核心修复：账本 direction/offset 不再依赖 StrategyAction/side_before 中间层，
+直接从 CTP 原始码一次性推断。
+
+根因链（v61.5.x 层层递进引入）：
+- v61.5.7: fill_reconcile 加 when 参数给 record_program_trade，但函数签名没改 → TypeError
+- v61.5.8: 账户分析饼图 QPointF.angle() PySide6 不存在 → math.atan2
+- v61.5.9: foreign 成交 initial_stop=None → 止损=开仓价 → 裸奔
+- v61.5.10: _on_ctp_fill_locked 抄 ctp_gateway 代码忘了换上下文 → NameError: extra not defined
+- v61.5.11: query_order_history 创建 foreign=True，on_trade 修正为 False
+- v61.5.12: record_program_trade 加 when 参数透传
+- v61.6.0: _record_signal_account 重写，CTP 原始码直接推断账本字段
+
+推断规则（覆盖所有 10 种 CTP 组合）：
+  OffsetFlag="0"(开仓) → offset=开仓 + DirectionFlag="0"(买)→direction=多 / "1"(卖)→空
+  OffsetFlag in {"1","2","3","4"}(平仓/平昨/平今/平今平昨) → offset=平仓 + direction 反推
+
+改动文件：
+- src/scheduler/fill_reconcile.py — _record_signal_account 重写
+- src/account/signal_book.py — record_program_trade 加 when 参数 + append_trade 拒记日志
+- src/trader/ctp_gateway.py — on_trade symbol/foreign/time 覆盖
+- src/trader/ctp_td.py — OnTrade/OnRspQryTrade detail extra 加 trade_date 字段
+- src/strategy/ema_swing.py — on_filled 加 foreign case 检测用 ATR 重算止损
+- src/account/registry.py — save 前 copy2 .bak 原子替换
+- src/qt_ui/widgets/account_stats.py — QPointF.angle() → math.atan2
+- src/scheduler/runner.py — reconcile 幽灵仓只清内存不补记
+- src/scheduler/order_executor.py — 拒平仓
+
+账本已清空今日错误 3 笔，备份到 data/signal_account_huatai_live_01.json.bak
+重启后 CTP query_trades 会拉回今日全部成交（含夜盘 2 笔 + 日盘 5 笔 = 7 笔）
