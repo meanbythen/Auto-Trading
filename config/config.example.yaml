@@ -51,6 +51,7 @@ live:
     - fu2701
     - lh2701
     allow_live: false
+    # 扫描间隔只认 schedule.scan_interval_sec；不要再写 multi_symbol.scan_interval_sec（已废弃）
 
 schedule:
   login_times:
@@ -648,7 +649,9 @@ backtest:
   #   fu: 1
   #   lh: 2
   # 组合回测共享资金账判断「滑点余量」用的允许滑点，默认 2 跳；只影响同日抢资金的排序。
-  # allowed_slip_ticks: 2
+  allowed_slip_ticks: 2.0
+  # 主力换月：品种在「主力合约表」里时按各期主力分段；关掉或表里没有该品种则固定单合约。
+  rollover_main: true
   # 打开后回测开仓再套挂机的过期K和追价上限。默认关，不改原来的回测成绩。
   mirror_live_gates: false
   # 涨跌停/部分成交/挂单超时（默认开启，会改变回测成绩；要复现旧成绩就改成 false/0）：
@@ -848,6 +851,21 @@ risk:
   max_daily_loss: 5000
   min_order_interval_sec: 60
   max_orders_per_day: 20
+  # Layer1 腿默认（风控页）：日亏 / 间隔 / 每天次数等。程序优先读这里，并与上面根键双写兼容旧读法。
+  # 填 0 表示该维关闭。连亏冷却：连续亏满 cool_down_after 笔后，停开 cool_down_duration 秒。
+  leg:
+    default:
+      max_daily_loss: 5000
+      max_drawdown_pct: 0
+      min_order_interval_sec: 60
+      max_orders_per_day: 20
+      cool_down_after_consecutive_losses: 0
+      cool_down_duration_sec: 0
+  # Layer2 单品种/板块敞口（手数或占权益%）。0=不限。
+  symbol:
+    max_net_exposure_per_symbol: 0
+    max_gross_exposure_per_symbol: 0
+    max_sector_concentration_pct: 0
   # 组合风控（跨品种/跨账号）。默认 observe：只记录「本应拦截」，不改变报单。
   # mode: off 关闭 | observe 只留痕 | enforce 真正拦单。上限为 0 表示该维度不限。
   # 组合风险热度 = 各持仓「入场价到止损价」的最大亏损之和 ÷ 权益；取代原来的总手数敞口。
@@ -858,6 +876,14 @@ risk:
     max_symbol_lots: 0
     max_heat_pct: 0
     pending_ttl_sec: 60
+    max_net_exposure_pct: 0
+    max_gross_exposure_pct: 0
+    max_var_95_pct: 0
+    max_cvar_95_pct: 0
+    var_lookback_days: 60
+    hedge_ratio_min: 0
+    hedge_ratio_max: 0
+    hedge_ratio_min_gross_pct: 0
   # 账户从最高点回撤时少开/暂停；波动突然放大时只减半，不暂停开仓。日最大亏损仍只看当天。
   # 1 手账户减半仍是 1 手，不会被强平。enabled: false 就不再压这一层。
   dynamic:
@@ -911,3 +937,5 @@ ui:
   config_splitter: [900, 460]
   # 策略腿页左右分栏宽度（列表 / 右侧字段编辑区）。
   legs_splitter: [820, 460]
+  # 风控管理页视图：simple=精简 | advanced=高级闸门
+  risk_view: simple

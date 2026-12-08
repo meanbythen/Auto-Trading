@@ -1751,11 +1751,14 @@ def _force_close_at_end(run: _BacktestRun) -> None:
 
 def _params_snapshot(setup: _BacktestSetup, run: _BacktestRun) -> dict[str, Any]:
     """回测参数快照：结果区据此说明这次用了哪些口径。"""
+    from src.risk.limits_view import RiskLimitsView
+
     cfg, st, strategy = run.cfg, run.st, run.strategy
     trade, risk = run.trade, run.risk
     limits, fill = run.limits, run.fill
     bars_signal, bars_trail = run.bars_signal, setup.bars_trail
     trade_from = setup.trade_from
+    risk_limits = RiskLimitsView.from_risk(risk)
     return {
         "engine": st.get("engine"),
         # 参数来源：leg=按策略腿快照跑，template=全局模板。
@@ -1839,9 +1842,9 @@ def _params_snapshot(setup: _BacktestSetup, run: _BacktestRun) -> dict[str, Any]
         "margin_usage_pct": float(risk.get("margin_usage_pct", 80) or 0),
         "fixed_volume": int(trade.get("volume", 1)),
         "min_volume": int(risk.get("min_volume", 1)),
-        "max_daily_loss": float(risk.get("max_daily_loss", 1000)),
-        "min_order_interval_sec": int(risk.get("min_order_interval_sec", 60)),
-        "max_orders_per_day": int(risk.get("max_orders_per_day", 20)),
+        "max_daily_loss": float(risk_limits.max_daily_loss or 1000),
+        "min_order_interval_sec": int(risk_limits.min_order_interval_sec or 60),
+        "max_orders_per_day": int(risk_limits.max_orders_per_day or 20),
         # 这一笔仓最多要交多少保证金。收益率用它做分母，不拿来改手数。
         "margin_used": peak_margin(run.trades, run.mult, setup.margin_rate),
         "margin_rate": setup.margin_rate,

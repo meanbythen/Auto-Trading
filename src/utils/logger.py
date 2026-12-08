@@ -58,7 +58,22 @@ def _install_exception_hooks() -> None:
             return "BaseException"
         return f"{exc_type.__module__}.{exc_type.__name__}"
 
+    def _is_exit_signal(exc_type) -> bool:
+        """Ctrl+C / 进程退出：不算程序崩溃，避免刷「崩溃未捕获」。"""
+        try:
+            return isinstance(exc_type, type) and issubclass(exc_type, (KeyboardInterrupt, SystemExit))
+        except Exception:  # noqa: BLE001
+            return False
+
     def _log_crash(exc_type, exc_value, exc_tb, *, thread: str = "main") -> None:
+        # 终端 Ctrl+C、关窗打断 Qt 回调时常见；记一行 info 即可，别当致命崩溃
+        if _is_exit_signal(exc_type):
+            logger.info(
+                "[正常中断] thread={} exc={}（多半是 Ctrl+C 或正在退出，不是业务崩溃）",
+                thread,
+                _format_exc_type(exc_type),
+            )
+            return
         tb_text = "".join(_tb.format_exception(exc_type, exc_value, exc_tb)) if exc_tb else str(exc_value)
         logger.error(
             "[崩溃未捕获] thread={} exc={} msg={}\n{}",
@@ -71,6 +86,13 @@ def _install_exception_hooks() -> None:
     # 主线程（含 Qt 事件循环里未捕获的异常）
     def _sys_hook(exc_type, exc_value, exc_tb):
         _log_crash(exc_type, exc_value, exc_tb, thread="main")
+        # KeyboardInterrupt / SystemExit：交给默认钩子结束进程，不再当 error 刷屏
+        if _is_exit_signal(exc_type):
+            try:
+                sys.__excepthook__(exc_type, exc_value, exc_tb)
+            except Exception:
+                pass
+            return
         # 保留默认行为：如果用户没改过 sys.excepthook，原来的默认是打印到 stderr
         if not getattr(_install_exception_hooks, "_prev_sys", None):
             try:

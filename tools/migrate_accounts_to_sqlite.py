@@ -29,18 +29,19 @@ if str(_ROOT) not in sys.path:
 import yaml
 from loguru import logger
 
-from src.account.sqlite_migrate import DEFAULT_DB_REL, migrate
+from src.account.sqlite_migrate import migrate
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="账号注册表 > SQLite（建表 + 旧配置导入）")
     parser.add_argument("--root", default=str(_ROOT), help="项目根目录（默认仓库根）")
-    parser.add_argument("--db", default="", help=f"目标库（默认 <root>/{DEFAULT_DB_REL.as_posix()}）")
+    parser.add_argument("--db", default="", help="目标库（默认 WorkspacePaths.trading_db）")
     parser.add_argument("--dry-run", action="store_true", help="用内存库试跑，不写磁盘")
     args = parser.parse_args(argv)
 
     root = Path(args.root)
-    db_path = Path(args.db) if args.db else root / DEFAULT_DB_REL
+    # 未指定 --db 时交给 migrate 走 WorkspacePaths，保证与运行时同一路径
+    db_path = Path(args.db) if args.db else None
     try:
         result = migrate(root, db_path, dry_run=args.dry_run)
     except (OSError, ValueError, sqlite3.Error, yaml.YAMLError) as exc:

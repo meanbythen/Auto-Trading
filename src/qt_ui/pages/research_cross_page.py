@@ -194,15 +194,18 @@ class CrossTestPage(QWidget):
         self.risk_pct.setValue(_as_float(risk.get("risk_per_trade_pct"), 0.0))
         form.add("每笔风险", self.risk_pct, "本页显示值；点「按配置页重新填入」才从交易配置抄来")
 
+        from src.risk.limits_view import RiskLimitsView
+
+        limits = RiskLimitsView.from_risk(risk)
         self.interval = QSpinBox()
         self.interval.setRange(0, 86400)
         self.interval.setSuffix(" 秒")
-        self.interval.setValue(max(0, _as_int(risk.get("min_order_interval_sec"), 0)))
+        self.interval.setValue(max(0, _as_int(limits.min_order_interval_sec, 0)))
         form.add("开仓间隔", self.interval, "本页显示值")
 
         self.max_orders = QSpinBox()
         self.max_orders.setRange(1, 10000)
-        self.max_orders.setValue(max(1, _as_int(risk.get("max_orders_per_day"), 1)))
+        self.max_orders.setValue(max(1, _as_int(limits.max_orders_per_day, 1)))
         form.add("每天最多开仓", self.max_orders, "本页显示值")
 
         self.flatten = QCheckBox("收盘前清仓")
@@ -393,11 +396,14 @@ class CrossTestPage(QWidget):
         self._fill_periods(period)
         self.engine_list.clear()
         self._fill_engines()
+        from src.risk.limits_view import RiskLimitsView
+
+        limits = RiskLimitsView.from_risk(risk)
         self.capital.setValue(_as_float(risk.get("capital"), 0.0))
         self.volume.setValue(max(1, _as_int(trade.get("volume"), 1)))
         self.risk_pct.setValue(_as_float(risk.get("risk_per_trade_pct"), 0.0))
-        self.interval.setValue(max(0, _as_int(risk.get("min_order_interval_sec"), 0)))
-        self.max_orders.setValue(max(1, _as_int(risk.get("max_orders_per_day"), 1)))
+        self.interval.setValue(max(0, _as_int(limits.min_order_interval_sec, 0)))
+        self.max_orders.setValue(max(1, _as_int(limits.max_orders_per_day, 1)))
         self.flatten.setChecked(bool(strategy.get("flatten_at_close")))
         self._fill_symbols()
         self.status.setText("已按配置页填入周期、行情、手数、风险、开仓次数与账户权益。")

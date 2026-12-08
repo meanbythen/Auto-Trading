@@ -349,6 +349,9 @@ class TradingBot(
             "[GlobalRiskManager] 已初始化，注册腿: {}",
             list(self.global_risk._legs.keys()),
         )
+        from src.risk.gate import RiskGate
+
+        RiskGate.attach(self)
 
         trade = cfg.get("trade", {}) or {}
         primary_symbol = str(trade.get("symbol", "") or "").strip().lower()
@@ -558,8 +561,12 @@ class TradingBot(
         # 手工录入与后台扫描共用一把交易锁，避免同时改同一份策略仓位。
         self._trade_lock = threading.RLock()
 
-        self.event_log = root / "data" / "events.jsonl"
-        self.market_health_log = root / "data" / "market_health.jsonl"
+        from src.utils.workspace_paths import WorkspacePaths
+
+        # 账户与运行时落盘路径一律经 WorkspacePaths，避免各处手写 data/
+        self.paths = WorkspacePaths.from_root(root)
+        self.event_log = self.paths.events
+        self.market_health_log = self.paths.market_health
         self._order_timeline = OrderTimeline(root)
         self.event_log.parent.mkdir(parents=True, exist_ok=True)
         # 休市日历外置：读不到就用内置 2026 表（老行为）。实盘启动再检查覆盖范围。
@@ -568,7 +575,7 @@ class TradingBot(
         self.holiday_calendar = calendar_from_config(cfg, root)
         # 退出保护标记：上次退出还有持仓/挂单时留下，下次启动先对账。
         # 路径要在读盘之前定好：_load_persisted_state 里会顺带落一次状态。
-        self._unprotected_path = root / "data" / "unprotected_positions.json"
+        self._unprotected_path = self.paths.unprotected_positions
         self.state_path = default_state_path(root)
         # 下单意图写前日志：点击前先落盘，成功后清除。若程序在点击与记账之间崩溃，
         # 下次启动会看到这个文件，提示人工核对交易软件持仓，避免重复开仓/漏平仓。
@@ -715,7 +722,10 @@ class TradingBot(
 
         启动对账本来就在报单前跑三方核对，这里只负责让人知道「仓不是自己平的」。
         """
-        actions = self.root / "data" / "guardian_actions.jsonl"
+        from src.utils.workspace_paths import WorkspacePaths
+
+        paths = getattr(self, "paths", None) or WorkspacePaths.from_root(self.root)
+        actions = paths.guardian_actions
         if not actions.exists():
             return
         try:
@@ -1818,7 +1828,10 @@ class TradingBot(
         try:
             path = getattr(self, "market_health_log", None)
             if path is None:
-                path = self.root / "data" / "market_health.jsonl"
+                from src.utils.workspace_paths import WorkspacePaths
+
+                paths = getattr(self, "paths", None) or WorkspacePaths.from_root(self.root)
+                path = paths.market_health
                 self.market_health_log = path
             path.parent.mkdir(parents=True, exist_ok=True)
             if path.exists() and path.stat().st_size >= EVENT_LOG_MAX_BYTES:
@@ -2997,12 +3010,15 @@ class TradingBot(
         # 清旧日志、CTP 连接残留、state .bak 轮转、过期 K 线缓存。
         # 幂等安全，删不掉就跳过，不会影响交易。
         try:
-            from src.ops.housekeeping import run_housekeeping
+            from src.utils.workspace_paths import HousekeepingPort, WorkspacePaths
 
-            run_housekeeping(
-                Path(self.data_dir),
-                Path(self.logs_dir),
-                keep_symbols=getattr(self, "symbols", None),
+            paths = getattr(self, "paths", None) or WorkspacePaths.from_root(Path(self.root))
+            # 若配置改过日志目录，与常驻 logs_dir 对齐
+            logs = Path(self.logs_dir)
+            if logs != paths.logs:
+                paths = paths.with_logs(logs)
+            HousekeepingPort(paths).run(
+                keep_symbols=list(getattr(self, "symbols", None) or []),
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("磁盘清理跳过（不影响交易）: {}", exc)

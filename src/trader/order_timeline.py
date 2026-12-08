@@ -47,7 +47,13 @@ class OrderTimeline:
 
     def __init__(self, root: Path | str | None) -> None:
         self.root = Path(root) if str(root or "").strip() else None
-        self.path = self.root / "data" / FILE_NAME if self.root is not None else None
+        if self.root is None:
+            self.path = None
+        else:
+            from src.utils.workspace_paths import WorkspacePaths
+
+            # 账户分析/订单可观测事件统一走 WorkspacePaths，不手写 data/
+            self.path = WorkspacePaths.from_root(self.root).order_timeline
         self.rows: list[dict[str, Any]] = []
 
     def record(self, stage: str, *, trace_id: str = "", **fields: Any) -> dict[str, Any]:

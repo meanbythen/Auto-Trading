@@ -618,9 +618,14 @@ class OptimizePanel(QWidget):
         self.margin_usage.setValue(self._as_float(risk.get("margin_usage_pct"), 0.0))
         self.volume_ro.setValue(int(self._as_float(trade.get("volume"), 1)))
         self.min_volume.setValue(int(self._as_float(risk.get("min_volume"), 1)))
-        self.max_loss.setValue(self._as_float(risk.get("max_daily_loss"), 0.0))
-        self.interval.setValue(int(self._as_float(risk.get("min_order_interval_sec"), 0)))
-        self.max_orders.setValue(int(self._as_float(risk.get("max_orders_per_day"), 1)))
+        from src.risk.limits_view import RiskLimitsView
+
+        limits = RiskLimitsView.from_risk(risk)
+        self.max_loss.setValue(self._as_float(limits.max_daily_loss, 0.0))
+        self.interval.setValue(int(self._as_float(limits.min_order_interval_sec, 0)))
+        self.max_orders.setValue(
+            max(1, int(self._as_float(limits.max_orders_per_day, 1)))
+        )
 
     def _select_source(self, code: str) -> None:
         from src.data.quote_check import normalize_source
@@ -677,9 +682,13 @@ class OptimizePanel(QWidget):
         risk["margin_usage_pct"] = float(self.margin_usage.value())
         trade["volume"] = int(self.volume_ro.value())
         risk["min_volume"] = int(self.min_volume.value())
-        risk["max_daily_loss"] = float(self.max_loss.value())
-        risk["min_order_interval_sec"] = int(self.interval.value())
-        risk["max_orders_per_day"] = int(self.max_orders.value())
+        from src.risk.limits_view import RiskLimitsView
+
+        RiskLimitsView.from_values(
+            max_daily_loss=float(self.max_loss.value()),
+            min_order_interval_sec=int(self.interval.value()),
+            max_orders_per_day=int(self.max_orders.value()),
+        ).apply_to_risk(risk)
         logger.info(
             "开仓限制已写入本次优化 | 测试权益={:g} 风险%={} 模式={} 品种={}",
             risk["capital"],
@@ -745,8 +754,11 @@ class OptimizePanel(QWidget):
 
         fill_text = FillModel.from_cfg(cfg, symbol).describe()
 
+        from src.risk.limits_view import RiskLimitsView
+
         risk_now = cfg.get("risk") or {}
         trade_now = cfg.get("trade") or {}
+        limits_now = RiskLimitsView.from_risk(risk_now)
         limit_snap = {
             "apply_limits": bool(risk_now.get("apply_limits", True)),
             "sizing_mode": risk_now.get("sizing_mode"),
@@ -754,9 +766,9 @@ class OptimizePanel(QWidget):
             "risk_per_trade_pct": risk_now.get("risk_per_trade_pct"),
             "fixed_volume": trade_now.get("volume"),
             "min_volume": risk_now.get("min_volume"),
-            "max_daily_loss": risk_now.get("max_daily_loss"),
-            "min_order_interval_sec": risk_now.get("min_order_interval_sec"),
-            "max_orders_per_day": risk_now.get("max_orders_per_day"),
+            "max_daily_loss": limits_now.max_daily_loss,
+            "min_order_interval_sec": limits_now.min_order_interval_sec,
+            "max_orders_per_day": limits_now.max_orders_per_day,
             "skipped_opens": {},
         }
 

@@ -13,10 +13,13 @@ from PySide6.QtCore import QObject, Signal
 
 from src.kernel.events import Event, EventBus
 from src.qt_ui.widgets.bot_worker import BotWorker
-from src.utils import load_config, save_config, setup_logger
+from src.utils import load_config, save_config
 from src.utils.log_center import CHANNEL_ACTION, CHANNEL_RUN, CHANNEL_SYSTEM, channel_of
 from src.utils.paths import project_root
 from src.utils.ui_log import ui_sink_filter
+from src.utils.workspace_paths import LogPort, WorkspacePaths
+from src.risk.limits_view import RiskLimitsView
+from src.risk.sizing_policy import SizingPolicy
 
 # 同一条日志在窗口内重复出现就只留第一条，避免 10 秒一次的柜台刷新把日志刷满。
 LOG_DEDUPE_WINDOW_SEC = 600.0
@@ -44,10 +47,10 @@ class AppContext:
 
         ensure_runtime_layout()
         self.cfg: dict[str, Any] = copy.deepcopy(cfg) if cfg is not None else load_config()
-        setup_logger(
-            log_dir=str(self.root_dir / self.cfg.get("logging", {}).get("dir", "logs")),
-            level="INFO",
-        )
+        logs_sub = str(self.cfg.get("logging", {}).get("dir", "logs") or "logs")
+        self.paths = WorkspacePaths.from_root(self.root_dir, logs_subdir=logs_sub)
+        self.log_port = LogPort(self.paths)
+        self.log_port.setup(level="INFO")
         self.bridge = QtBridge()
         self._log_sink_id: int | None = None
         self._log_lock = threading.Lock()
@@ -161,6 +164,24 @@ class AppContext:
 
     def clone_cfg(self) -> dict[str, Any]:
         return copy.deepcopy(self.cfg)
+
+    def risk_limits(self) -> RiskLimitsView:
+        """日亏/间隔/次数：页面只经此读，不直读 risk 裸键。"""
+        return RiskLimitsView.from_cfg(self.cfg)
+
+    def sizing_policy(self, leg: dict[str, Any] | None = None) -> SizingPolicy:
+        """仓位口径（可含腿覆盖）。"""
+        return SizingPolicy.from_cfg(self.cfg, leg=leg)
+
+    def last_alert(self) -> dict[str, Any] | None:
+        """最近一条告警：共用 ops.last_alert，页内不解析 alerts.jsonl。"""
+        try:
+            from src.ops.alerts import last_alert as _last
+
+            limits = self.risk_limits()
+            return _last(self.root_dir, max_daily_loss=float(limits.max_daily_loss or 0))
+        except Exception:  # noqa: BLE001
+            return None
 
     def reload(self) -> dict[str, Any]:
         # 测试或首次运行时还没有落盘文件：保留内存里的同一份，避免回退到示例配置。

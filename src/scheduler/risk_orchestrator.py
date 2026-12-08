@@ -259,24 +259,23 @@ class RiskOrchestratorMixin:
 
         常驻机器人启动时就把限额固定下来了，之后改配置只改文件不改内存；
         不同步的话机器人会一直按旧限额熔断、界面按新限额删告警。
+        日亏/间隔/次数优先读 risk.leg.default，并双写根键，避免旧读法拿到 0。
         """
-        risk_cfg = self.cfg.get("risk") or {}
-        if max_daily_loss is None:
-            try:
-                raw = risk_cfg.get("max_daily_loss", self.risk.max_daily_loss)
-                assert raw is not None
-                max_daily_loss = float(raw)
-            except (TypeError, ValueError, AssertionError):
-                return
-        if min_order_interval_sec is None:
-            raw = risk_cfg.get("min_order_interval_sec", self.risk.min_order_interval_sec)
-            assert raw is not None
-            min_order_interval_sec = int(raw)
-        if max_orders_per_day is None:
-            raw = risk_cfg.get("max_orders_per_day", self.risk.max_orders_per_day)
-            assert raw is not None
-            max_orders_per_day = int(raw)
-        self.cfg.setdefault("risk", {})["max_daily_loss"] = max_daily_loss
+        from src.risk.limits_view import RiskLimitsView
+
+        if max_daily_loss is None or min_order_interval_sec is None or max_orders_per_day is None:
+            view = RiskLimitsView.from_cfg(self.cfg)
+            if max_daily_loss is None:
+                max_daily_loss = float(view.max_daily_loss)
+            if min_order_interval_sec is None:
+                min_order_interval_sec = int(view.min_order_interval_sec)
+            if max_orders_per_day is None:
+                max_orders_per_day = int(view.max_orders_per_day)
+        RiskLimitsView.from_values(
+            max_daily_loss=float(max_daily_loss),
+            min_order_interval_sec=int(min_order_interval_sec),
+            max_orders_per_day=int(max_orders_per_day),
+        ).apply_to(self.cfg)
         self.risk.set_max_daily_loss(float(max_daily_loss))
         self.risk.set_order_limits(min_order_interval_sec, max_orders_per_day)
 
@@ -364,7 +363,10 @@ class RiskOrchestratorMixin:
                 continue
             leg_cfg = cfg_for_leg(cfg, leg, symbol=name)
             new_cfgs[name] = leg_cfg
-            sizer = PositionSizer(leg_cfg)
+            # cfg_for_leg 已合并仓位覆盖；Sizer 经 SizingPolicy 读口径
+            from src.risk.sizing_policy import SizingPolicy
+
+            sizer = PositionSizer.from_policy(leg_cfg, SizingPolicy.from_cfg(leg_cfg))
             old = self._sizer_for(name)
             if old is not None:
                 sizer.capital = old.capital
@@ -428,12 +430,17 @@ class RiskOrchestratorMixin:
         和下单共用交易锁：避免下一轮扫描按旧参数算手数或旧时段开仓。
         UI 只发这一条命令，不再直接改 bot 的字段。
         """
+        from src.risk.limits_view import RiskLimitsView
+
         interval = int((cfg.get("schedule") or {}).get("scan_interval_sec") or 30)
         sessions = list((cfg.get("schedule") or {}).get("trading_sessions") or [])
-        contracts = (cfg.get("risk") or {}).get("contracts")
-        limit = float((cfg.get("risk") or {}).get("max_daily_loss") or 0)
-        min_interval = (cfg.get("risk") or {}).get("min_order_interval_sec")
-        orders = (cfg.get("risk") or {}).get("max_orders_per_day")
+        risk_box = cfg.get("risk") or {}
+        contracts = risk_box.get("contracts")
+        # 经稳定端口读限额，避免根键清空后同步成 0
+        limits = RiskLimitsView.from_cfg(cfg)
+        limit = float(limits.max_daily_loss or 0)
+        min_interval = int(limits.min_order_interval_sec or 0)
+        orders = int(limits.max_orders_per_day or 0)
         with self._trade_lock:
             self.scan_interval = interval
             self.cfg = cfg
@@ -443,6 +450,16 @@ class RiskOrchestratorMixin:
             self._refresh_leg_runtime(self.cfg)
             self._refresh_sessions()
             self.sync_risk_limits(limit, min_interval, orders)
+            # 统一经 RiskGate.reload：刷新 GRM 策略并同步 Guardian 限额
+            from src.risk.gate import RiskGate
+
+            gate = getattr(self, "risk_gate", None)
+            if gate is None:
+                gate = RiskGate.attach(self)
+            try:
+                gate.reload(self.cfg)
+            except Exception:  # noqa: BLE001
+                pass
             # 单笔最大手数改了要立刻生效；公共配置与当前券商档案取小，和启动时一致。
             ctp = (cfg.get("trade") or {}).get("ctp") or {}
             from src.trader.ctp_limits import effective_max_order_volume

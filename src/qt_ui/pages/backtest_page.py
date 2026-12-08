@@ -321,32 +321,60 @@ class BacktestPanel(QWidget):
         return card
 
     def _build_limits_card(self) -> Card:
-        card = Card("开仓和止损限制", "账户权益可改，只影响回测；关掉「启用限制」后固定 1 手")
+        card = Card(
+            "开仓和止损限制",
+            "回测只认本页数字，不自动跟「风控管理」页同步。"
+            "在风控页改完后，请点「按配置页重新填入」再跑。"
+            "启用限制后走与实盘同一套算仓/日亏/间隔；关掉则固定 1 手。",
+        )
         form = _form()
         self.limits_on = QCheckBox("启用开仓限制")
-        form.add("启用限制", self.limits_on, "关掉后固定 1 手")
+        form.add("启用限制", self.limits_on, "关掉后固定 1 手，不算每笔风险%")
         self.sizing = QComboBox()
         self.sizing.addItem("按风险比例", "risk_pct")
         self.sizing.addItem("固定手数", "fixed")
         self.sizing.setEnabled(False)
-        form.add("仓位模式", self.sizing)
+        form.add(
+            "仓位模式",
+            self.sizing,
+            "fixed=最多开固定手数，仍先按每笔风险%算，算不出 1 手就不开",
+        )
         self.capital = QDoubleSpinBox()
         self.capital.setRange(0.0, 1e9)
         # 旧版权益可填 41857.8 这类小数，不能用整数框四舍五入。
         self.capital.setDecimals(2)
         self.capital.setGroupSeparatorShown(True)
         form.add("账户权益(元)", self.capital, "可改成准备投入的资金；点「按配置页重新填入」抄回当前余额")
-        self.risk_pct = _spin(form, "每笔风险%", 0.0, 100.0, 2, "跟配置页一致，2 表示权益的 2%")
+        self.risk_pct = _spin(
+            form,
+            "每笔风险%",
+            0.0,
+            100.0,
+            2,
+            "本页这项才进回测；风控页改了必须点「按配置页重新填入」",
+        )
         self.margin_usage = _spin(form, "仓位上限%", 0.0, 100.0, 1, "跟配置页一致；权益×此比例内交保证金")
         self.volume_ro = _int_spin(form, "固定手数", 1, 1000, "跟配置页一致")
         self.min_volume = _int_spin(form, "最少手数", 1, 1000, "跟配置文件 risk.min_volume 一致")
-        self.max_loss = _spin(form, "日最大亏损(元)", 0.0, 1e9, 2, "当天亏到这里就停开；0=不限")
-        self.interval = _int_spin(form, "开盘最小间隔秒", 0, 86400, "跟配置页一致")
-        self.max_orders = _int_spin(form, "每天最多开仓", 1, 10000, "跟配置页一致，次数换日清零")
+        self.max_loss = _spin(
+            form,
+            "日最大亏损(元)",
+            0.0,
+            1e9,
+            2,
+            "对应风控页 Layer1「单日最大亏损」；0=不限",
+        )
+        self.interval = _int_spin(
+            form, "开盘最小间隔秒", 0, 86400, "对应风控页 Layer1「下单最小间隔」"
+        )
+        self.max_orders = _int_spin(
+            form, "每天最多开仓", 1, 10000, "对应风控页 Layer1「每日最多开仓」；0 在风控页表示不限"
+        )
         card.body().addWidget(form)
         row = QHBoxLayout()
         copy_btn = QPushButton("按配置页重新填入")
         copy_btn.setObjectName("Ghost")
+        copy_btn.setToolTip("把风控管理/配置里正在用的权益、每笔风险%、日亏等抄到本页")
         copy_btn.clicked.connect(self._copy_from_config)
         row.addWidget(copy_btn)
         write_btn = QPushButton("把本页参数写入配置页")
@@ -500,16 +528,25 @@ class BacktestPanel(QWidget):
         self._refresh_source_hint()
 
     def _refresh_limits_display(self) -> None:
-        """开仓限制的默认值来自配置页；改这里只影响本次回测。"""
+        """开仓限制的默认值来自配置页；改这里只影响本次回测。
+
+        日亏/间隔/次数优先读 risk.leg.default（风控页 Layer 1），
+        旧配置才落在 risk 根上；只读根键会在「按配置页重新填入」时变成 0。
+        """
+        from src.risk.limits_view import RiskLimitsView
+
         risk = self.context.cfg.get("risk") or {}
+        if not isinstance(risk, dict):
+            risk = {}
         trade = self.context.cfg.get("trade") or {}
         self.risk_pct.setValue(_as_float(risk.get("risk_per_trade_pct"), 0.0))
         self.margin_usage.setValue(_as_float(risk.get("margin_usage_pct"), 0.0))
         self.volume_ro.setValue(int(_as_float(trade.get("volume"), 1)))
         self.min_volume.setValue(int(_as_float(risk.get("min_volume"), 1)))
-        self.max_loss.setValue(_as_float(risk.get("max_daily_loss"), 0.0))
-        self.interval.setValue(int(_as_float(risk.get("min_order_interval_sec"), 0)))
-        self.max_orders.setValue(int(_as_float(risk.get("max_orders_per_day"), 1)))
+        limits = RiskLimitsView.from_risk(risk)
+        self.max_loss.setValue(_as_float(limits.max_daily_loss, 0.0))
+        self.interval.setValue(int(_as_float(limits.min_order_interval_sec, 0)))
+        self.max_orders.setValue(max(1, int(_as_float(limits.max_orders_per_day, 1))))
 
     def _copy_from_config(self) -> None:
         """从当前配置抄一份到本页；引擎与周期按所选合约的策略腿，不改磁盘。"""
@@ -640,15 +677,55 @@ class BacktestPanel(QWidget):
         risk["margin_usage_pct"] = float(self.margin_usage.value())
         trade["volume"] = int(self.volume_ro.value())
         risk["min_volume"] = int(self.min_volume.value())
-        risk["max_daily_loss"] = float(self.max_loss.value())
-        risk["min_order_interval_sec"] = int(self.interval.value())
-        risk["max_orders_per_day"] = int(self.max_orders.value())
+        from src.risk.limits_view import RiskLimitsView
+
+        RiskLimitsView.from_values(
+            max_daily_loss=float(self.max_loss.value()),
+            min_order_interval_sec=int(self.interval.value()),
+            max_orders_per_day=int(self.max_orders.value()),
+        ).apply_to_risk(risk)
         logger.info(
             "开仓限制已写入本次回测 | 测试权益={:g} 风险%={} 模式={} 品种={}",
             risk["capital"],
             risk["risk_per_trade_pct"],
             risk["sizing_mode"],
             symbol or "?",
+        )
+
+    def _limits_run_summary(
+        self,
+        cfg: dict[str, Any],
+        symbol: str,
+        start: str,
+        end: str,
+        engine: str,
+        use_rollover: bool,
+    ) -> str:
+        """开跑前把「本次真正生效」的风控写进日志，避免只改了风控页却以为回测已变。"""
+        risk = cfg.get("risk") if isinstance(cfg.get("risk"), dict) else {}
+        trade = cfg.get("trade") if isinstance(cfg.get("trade"), dict) else {}
+        apply = bool(risk.get("apply_limits", True))
+        page_pct = float(self.risk_pct.value())
+        cfg_pct = float((self.context.cfg.get("risk") or {}).get("risk_per_trade_pct") or 0)
+        tip = ""
+        if apply and abs(page_pct - cfg_pct) > 1e-9:
+            tip = (
+                f"｜注意：本页每笔风险 {page_pct:g}% ≠ 风控页 {cfg_pct:g}%，"
+                f"回测只用本页；要跟风控页一致请点「按配置页重新填入」"
+            )
+        if not apply:
+            limits = "开仓限制=关（固定1手）"
+        else:
+            limits = (
+                f"开仓限制=开 模式={risk.get('sizing_mode')} "
+                f"每笔风险={risk.get('risk_per_trade_pct')}% "
+                f"固定上限={trade.get('volume')}手 "
+                f"日亏={risk.get('max_daily_loss')} "
+                f"间隔={risk.get('min_order_interval_sec')}s"
+            )
+        return (
+            f"开始历史回测 {symbol} engine={engine} 行情={self.source.currentText()} "
+            f"区间={start}~{end} 换月={'是' if use_rollover else '否'}｜{limits}{tip}"
         )
 
     def _apply_evaluation(self, cfg: dict[str, Any]) -> None:
@@ -684,10 +761,7 @@ class BacktestPanel(QWidget):
         use_rollover = self.rollover.isChecked()
         chain = self.chain.isChecked()
         self._begin("回测进行中，请稍候…")
-        self.context.emit_log(
-            f"开始历史回测 {symbol} engine={engine} 行情={self.source.currentText()} "
-            f"区间={start}~{end} 换月={'是' if use_rollover else '否'}"
-        )
+        self.context.emit_log(self._limits_run_summary(cfg, symbol, start, end, engine, use_rollover))
 
         def _work() -> None:
             try:
@@ -1222,9 +1296,13 @@ class BacktestPanel(QWidget):
         risk["risk_per_trade_pct"] = float(self.risk_pct.value())
         risk["margin_usage_pct"] = float(self.margin_usage.value())
         risk["min_volume"] = int(self.min_volume.value())
-        risk["max_daily_loss"] = float(self.max_loss.value())
-        risk["min_order_interval_sec"] = int(self.interval.value())
-        risk["max_orders_per_day"] = int(self.max_orders.value())
+        from src.risk.limits_view import RiskLimitsView
+
+        RiskLimitsView.from_values(
+            max_daily_loss=float(self.max_loss.value()),
+            min_order_interval_sec=int(self.interval.value()),
+            max_orders_per_day=int(self.max_orders.value()),
+        ).apply_to_risk(risk)
         risk.pop("margin_per_lot", None)
         risk.pop("max_position", None)
         cfg.setdefault("trade", {})["volume"] = int(self.volume_ro.value())

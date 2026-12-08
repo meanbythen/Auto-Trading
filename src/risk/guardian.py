@@ -55,11 +55,15 @@ class RiskGuardian:
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any]) -> "RiskGuardian":
-        risk = cfg.get("risk", {})
+        # 优先 risk.leg.default（风控页 Layer 1）；旧配置才落在 risk 根上
+        from src.risk.limits_view import RiskLimitsView
+
+        risk = cfg.get("risk", {}) if isinstance(cfg.get("risk"), dict) else {}
+        view = RiskLimitsView.from_risk(risk)
         return cls(
-            max_daily_loss=float(risk.get("max_daily_loss", 1000)),
-            min_order_interval_sec=int(risk.get("min_order_interval_sec", 60)),
-            max_orders_per_day=int(risk.get("max_orders_per_day", 20)),
+            max_daily_loss=float(view.max_daily_loss or 1000),
+            min_order_interval_sec=int(view.min_order_interval_sec or 60),
+            max_orders_per_day=int(view.max_orders_per_day or 20),
         )
 
     def _policy(self) -> RiskPolicy:

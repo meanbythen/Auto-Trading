@@ -26,6 +26,17 @@ class WheelGuard(QObject):
     """应用级过滤器：设置项吞掉滚轮，再把滚轮转给页面滚动条。"""
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        # Ctrl+C / 关进程时，解释器可能正在执行本过滤器；异常若冒出 C++ 层，
+        # 会刷「Error calling Python override…」并被当成未捕获崩溃。这里吞掉退出类异常。
+        try:
+            return self._filter_wheel(obj, event)
+        except (KeyboardInterrupt, SystemExit):
+            return False
+        except Exception:  # noqa: BLE001 - 滚轮保护绝不能拖垮主界面
+            return False
+
+    def _filter_wheel(self, obj: QObject, event: QEvent) -> bool:
+        """真正的滚轮处理；与 eventFilter 分开方便单独测、单独吃异常。"""
         if event.type() != QEvent.Type.Wheel or not isinstance(obj, QWidget):
             return False
         if _setting_host(obj) is None:

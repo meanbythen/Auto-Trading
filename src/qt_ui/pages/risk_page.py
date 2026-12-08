@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.qt_ui.widgets.dialogs import wrap_slot
+from src.qt_ui.widgets.dialogs import confirm, error, warn, wrap_slot
 from src.qt_ui.context import AppContext
 from src.qt_ui.widgets.card import Card, FormGrid
 from src.risk import dynamic as dynamic_mod
@@ -46,6 +46,14 @@ from src.risk.kelly import (
     win_rate_pct_display,
 )
 from src.risk.sizing import DEFAULT_MARGIN_USAGE_PCT
+from src.risk.starter_presets import (
+    SIMPLE_LIVE_LABEL,
+    dual_leg_commodity_preset,
+    merge_risk_preset,
+    preset_help_text,
+    simple_live_help_text,
+    simple_live_preset,
+)
 
 
 class RiskPage(QWidget):
@@ -58,6 +66,11 @@ class RiskPage(QWidget):
         self._dirty = False
         self._loading = False
         self._kelly_live_cache: tuple[float, str] | None = None
+        self._preset_ids: dict[str, str] = {}
+        self._preset_renaming = False
+        self._renaming_id = ""
+        self._view_mode = "simple"  # simple | full；只影响看见什么，不改开仓公式
+        self._advanced_form_widgets: list[QWidget] = []
         self._build_ui()
         self.reload()
 
@@ -67,16 +80,90 @@ class RiskPage(QWidget):
         root.setContentsMargins(22, 14, 22, 14)
         root.setSpacing(10)
 
-        bar = QHBoxLayout()
-        self.status = QLabel("全局三层风控：Layer 1 腿级 → Layer 2 品种级 → Layer 3 组合级")
+        self.status = QLabel(
+            "「保存到配置文件」= 程序真正在用的那份；「存为新档」= 另留备份，两者不要混。"
+        )
         self.status.setObjectName("CardNote")
-        bar.addWidget(self.status, 1)
+        root.addWidget(self.status)
+
+        # 左：展示档 / 存档 / 模板；右：写进正在用的配置文件
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        view_label = QLabel("展示")
+        view_label.setStyleSheet("color: #8A94A6;")
+        bar.addWidget(view_label)
+        self.view_mode = QComboBox()
+        self.view_mode.addItem("精简（日常够用）", "simple")
+        self.view_mode.addItem("完整（组合/高级）", "full")
+        self.view_mode.setToolTip(
+            "只改本页显示哪些项，不改开仓公式。"
+            "精简档隐藏凯利、VaR、冷却、动态减仓等；数字仍可在完整档改。"
+        )
+        self.view_mode.currentIndexChanged.connect(self._on_view_mode_changed)
+        bar.addWidget(self.view_mode)
+        archive_label = QLabel("风控存档")
+        archive_label.setStyleSheet("color: #8A94A6;")
+        bar.addWidget(archive_label)
+        self.preset_combo = QComboBox()
+        self.preset_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.preset_combo.setMinimumWidth(180)
+        self.preset_combo.setMaximumWidth(360)
+        bar.addWidget(self.preset_combo)
+        self.new_preset_btn = QPushButton("存为新档")
+        self.new_preset_btn.setObjectName("Ghost")
+        self.new_preset_btn.setToolTip(
+            "另存一份备份到 data/risk_presets.json（最多 30 份）。"
+            "不等于写进正在用的配置；常驻仍看「保存到配置文件」写过的内容。"
+        )
+        self.new_preset_btn.clicked.connect(self.save_as_new_preset)
+        bar.addWidget(self.new_preset_btn)
+        self.overwrite_preset_btn = QPushButton("覆盖存档")
+        self.overwrite_preset_btn.setObjectName("Ghost")
+        self.overwrite_preset_btn.setToolTip("用当前表单覆盖下拉里选中的备份（仍不自动改正在用的配置）")
+        self.overwrite_preset_btn.clicked.connect(self.overwrite_selected_preset)
+        bar.addWidget(self.overwrite_preset_btn)
+        self.rename_preset_btn = QPushButton("修改名称")
+        self.rename_preset_btn.setObjectName("Ghost")
+        self.rename_preset_btn.setToolTip("点后可改存档名，再点「保存名称」写回")
+        self.rename_preset_btn.clicked.connect(self.toggle_rename_preset)
+        bar.addWidget(self.rename_preset_btn)
+        self.apply_preset_btn = QPushButton("一键应用")
+        self.apply_preset_btn.setObjectName("Ghost")
+        self.apply_preset_btn.setToolTip(
+            "把选中备份盖到表单，并写入 config/config.yaml（相当于应用 + 保存到配置文件）"
+        )
+        self.apply_preset_btn.clicked.connect(self.apply_preset)
+        bar.addWidget(self.apply_preset_btn)
+        self.delete_preset_btn = QPushButton("删除存档")
+        self.delete_preset_btn.setObjectName("Ghost")
+        self.delete_preset_btn.setToolTip("只删备份，不改正在用的配置文件")
+        self.delete_preset_btn.clicked.connect(self.delete_preset)
+        bar.addWidget(self.delete_preset_btn)
+        simple_btn = QPushButton("一键精简存档")
+        simple_btn.setObjectName("Ghost")
+        simple_btn.setToolTip(simple_live_help_text())
+        simple_btn.clicked.connect(self._one_click_simple_archive)
+        bar.addWidget(simple_btn)
+        starter_btn = QPushButton("起步模板")
+        starter_btn.setObjectName("Ghost")
+        starter_btn.setToolTip(preset_help_text())
+        starter_btn.clicked.connect(self._apply_dual_leg_preset)
+        bar.addWidget(starter_btn)
         reload_btn = QPushButton("重新载入")
         reload_btn.setObjectName("Ghost")
+        reload_btn.setToolTip(
+            "放弃页面上还没保存的改动，从 config/config.yaml 重新读回。"
+            "不会删存档，也不会把表单写盘。"
+        )
         reload_btn.clicked.connect(self.reload)
         bar.addWidget(reload_btn)
-        save_btn = QPushButton("保存风控配置")
+        bar.addStretch(1)
+        save_btn = QPushButton("保存到配置文件")
         save_btn.setObjectName("Primary")
+        save_btn.setToolTip(
+            "把当前表单写入 config/config.yaml——程序真正在用的那份。"
+            "和「存为新档」不是一回事：那边只是备份，不会替代这一步。"
+        )
         save_btn.clicked.connect(lambda: self.save())
         bar.addWidget(save_btn)
         root.addLayout(bar)
@@ -96,30 +183,35 @@ class RiskPage(QWidget):
         tab0_body_layout.setSpacing(10)
 
         # Layer 1：腿级默认
-        tab0_body_layout.addWidget(self._build_layer1_card())
+        self._card_l1 = self._build_layer1_card()
+        tab0_body_layout.addWidget(self._card_l1)
         # Layer 2：品种级
-        tab0_body_layout.addWidget(self._build_layer2_card())
+        self._card_l2 = self._build_layer2_card()
+        tab0_body_layout.addWidget(self._card_l2)
         # Layer 3：组合级
-        tab0_body_layout.addWidget(self._build_layer3_card())
-        # 仓位计算 + 持仓管理（合并旧的资金/凯利/动态减仓/下单上限）
-        tab0_body_layout.addWidget(self._build_position_sizing_card())
-        tab0_body_layout.addWidget(self._build_position_management_card())
+        self._card_l3 = self._build_layer3_card()
+        tab0_body_layout.addWidget(self._card_l3)
+        # 仓位计算 + 持仓管理
+        self._card_sizing = self._build_position_sizing_card()
+        tab0_body_layout.addWidget(self._card_sizing)
+        self._card_mgmt = self._build_position_management_card()
+        tab0_body_layout.addWidget(self._card_mgmt)
         tab0_body_layout.addStretch(1)
 
         tab0_scroll.setWidget(tab0_body)
         tab0_layout.addWidget(tab0_scroll, 1)
         tabs.addTab(tab0, "三层风控配置")
 
-        # ---- Tab 1：高级风险分析（只读工具） ----
+        # ---- Tab 1：高级风险分析（只读工具；精简档隐藏） ----
         tab1 = QWidget()
         tab1_layout = QVBoxLayout(tab1)
         tab1_layout.setContentsMargins(4, 4, 4, 4)
         tab1_layout.setSpacing(10)
         tab1_layout.addWidget(self._build_advanced_risk_card())
         tab1_layout.addStretch(1)
-        tabs.addTab(tab1, "高级风险分析")
+        self._tab_advanced_idx = tabs.addTab(tab1, "高级风险分析")
 
-        # ---- Tab 2：实时状态（三层 snapshot，只读） ----
+        # ---- Tab 2：实时状态 ----
         tab2 = QWidget()
         tab2_layout = QVBoxLayout(tab2)
         tab2_layout.setContentsMargins(4, 4, 4, 4)
@@ -134,6 +226,7 @@ class RiskPage(QWidget):
         tab2_layout.addStretch(1)
         tabs.addTab(tab2, "实时风控状态")
 
+        self.tabs = tabs
         root.addWidget(tabs, 1)
 
     # ───────── Layer 1：腿级风控（默认值，策略腿可覆盖）─────────
@@ -160,6 +253,7 @@ class RiskPage(QWidget):
         self.l1_max_dd.setSuffix(" %")
         self.l1_max_dd.valueChanged.connect(self.mark_dirty)
         form.add("回撤熔断", self.l1_max_dd, "该腿权益从峰值回撤超此%停止开仓；0=不限")
+        self._advanced_form_widgets.append(self.l1_max_dd)
 
         self.l1_min_interval = QSpinBox()
         self.l1_min_interval.setRange(0, 86400)
@@ -178,13 +272,16 @@ class RiskPage(QWidget):
         self.l1_cool_after.setSuffix(" 笔")
         self.l1_cool_after.valueChanged.connect(self.mark_dirty)
         form.add("连亏几笔冷却", self.l1_cool_after, "连续亏损达此值触发冷却；0=关闭冷却")
+        self._advanced_form_widgets.append(self.l1_cool_after)
 
         self.l1_cool_duration = QSpinBox()
         self.l1_cool_duration.setRange(0, 86400)
         self.l1_cool_duration.setSuffix(" 秒")
         self.l1_cool_duration.valueChanged.connect(self.mark_dirty)
         form.add("冷却时长", self.l1_cool_duration, "触发冷却后多久恢复开仓；平仓不解锁")
+        self._advanced_form_widgets.append(self.l1_cool_duration)
 
+        self._form_l1 = form
         card.body().addWidget(form)
         return card
 
@@ -220,7 +317,9 @@ class RiskPage(QWidget):
         self.l2_max_sector.setSuffix(" %")
         self.l2_max_sector.valueChanged.connect(self.mark_dirty)
         form.add("板块集中度", self.l2_max_sector, "同一板块毛敞口价值 / 权益 × 100；0=不限")
+        self._advanced_form_widgets.append(self.l2_max_sector)
 
+        self._form_l2 = form
         card.body().addWidget(form)
         return card
 
@@ -228,10 +327,35 @@ class RiskPage(QWidget):
     def _build_layer3_card(self) -> Card:
         card = Card(
             "Layer 3 · 组合级风控",
-            "全组合净/毛敞口、VaR(95%)/CVaR(95%)、多空对冲比。"
+            "账户热度是全账户总闸（持仓到止损最大亏损之和 ÷ 权益）。"
+            "下面敞口 / VaR / 对冲比是硬闸，0=关闭；小账户可先只开热度。"
             "跑实盘前需先把合约乘数填全（合约乘数映射）。",
         )
         form = FormGrid()
+
+        # 账户热度总闸（与 GRM 敞口/VaR 同属 portfolio 段，但语义是「全账户还能冒多少险」）
+        self.l3_heat_mode = QComboBox()
+        self.l3_heat_mode.addItem("观察（只记日志）", "observe")
+        self.l3_heat_mode.addItem("强制拦截", "enforce")
+        self.l3_heat_mode.addItem("关闭", "off")
+        self.l3_heat_mode.currentIndexChanged.connect(self.mark_dirty)
+        form.add(
+            "热度模式",
+            self.l3_heat_mode,
+            "观察=超限只写日志不拦单；强制=真拦开仓；关闭=不查热度",
+        )
+
+        self.l3_max_heat = QDoubleSpinBox()
+        self.l3_max_heat.setRange(0, 100)
+        self.l3_max_heat.setDecimals(2)
+        self.l3_max_heat.setSingleStep(0.5)
+        self.l3_max_heat.setSuffix(" %")
+        self.l3_max_heat.valueChanged.connect(self.mark_dirty)
+        form.add(
+            "账户热度上限",
+            self.l3_max_heat,
+            "已持仓+本笔到止损的预计亏损 ÷ 权益；0=不限。凯利只管单笔，热度管全账户",
+        )
 
         self.l3_max_net_pct = QDoubleSpinBox()
         self.l3_max_net_pct.setRange(0, 500)
@@ -241,6 +365,7 @@ class RiskPage(QWidget):
         self.l3_max_net_pct.setValue(50.0)
         self.l3_max_net_pct.valueChanged.connect(self.mark_dirty)
         form.add("组合净敞口上限", self.l3_max_net_pct, "全组合净敞口价值 / 权益 × 100；0=不限")
+        self._advanced_form_widgets.append(self.l3_max_net_pct)
 
         self.l3_max_gross_pct = QDoubleSpinBox()
         self.l3_max_gross_pct.setRange(0, 2000)
@@ -250,6 +375,7 @@ class RiskPage(QWidget):
         self.l3_max_gross_pct.setValue(150.0)
         self.l3_max_gross_pct.valueChanged.connect(self.mark_dirty)
         form.add("组合毛敞口上限", self.l3_max_gross_pct, "全组合毛敞口价值 / 权益 × 100；0=不限")
+        self._advanced_form_widgets.append(self.l3_max_gross_pct)
 
         self.l3_max_var = QDoubleSpinBox()
         self.l3_max_var.setRange(0, 100)
@@ -259,6 +385,7 @@ class RiskPage(QWidget):
         self.l3_max_var.setValue(2.0)
         self.l3_max_var.valueChanged.connect(self.mark_dirty)
         form.add("VaR(95%) 上限", self.l3_max_var, "历史模拟法 95% VaR / 权益 × 100；0=不限")
+        self._advanced_form_widgets.append(self.l3_max_var)
 
         self.l3_max_cvar = QDoubleSpinBox()
         self.l3_max_cvar.setRange(0, 100)
@@ -268,6 +395,7 @@ class RiskPage(QWidget):
         self.l3_max_cvar.setValue(4.0)
         self.l3_max_cvar.valueChanged.connect(self.mark_dirty)
         form.add("CVaR(95%) 上限", self.l3_max_cvar, "条件 VaR / 权益 × 100；0=不限")
+        self._advanced_form_widgets.append(self.l3_max_cvar)
 
         self.l3_var_lookback = QSpinBox()
         self.l3_var_lookback.setRange(30, 500)
@@ -275,6 +403,7 @@ class RiskPage(QWidget):
         self.l3_var_lookback.setValue(60)
         self.l3_var_lookback.valueChanged.connect(self.mark_dirty)
         form.add("VaR 历史样本", self.l3_var_lookback, "每日收盘后 record_daily_pnl 累计的样本天数")
+        self._advanced_form_widgets.append(self.l3_var_lookback)
 
         self.l3_hedge_min = QDoubleSpinBox()
         self.l3_hedge_min.setRange(0, 100)
@@ -283,6 +412,7 @@ class RiskPage(QWidget):
         self.l3_hedge_min.setValue(0.5)
         self.l3_hedge_min.valueChanged.connect(self.mark_dirty)
         form.add("多空比下限", self.l3_hedge_min, "多头手数 / 空头手数；低于此值或高于上限被拦")
+        self._advanced_form_widgets.append(self.l3_hedge_min)
 
         self.l3_hedge_max = QDoubleSpinBox()
         self.l3_hedge_max.setRange(0, 100)
@@ -291,6 +421,7 @@ class RiskPage(QWidget):
         self.l3_hedge_max.setValue(2.0)
         self.l3_hedge_max.valueChanged.connect(self.mark_dirty)
         form.add("多空比上限", self.l3_hedge_max, "多头手数 / 空头手数")
+        self._advanced_form_widgets.append(self.l3_hedge_max)
 
         self.l3_hedge_min_gross = QDoubleSpinBox()
         self.l3_hedge_min_gross.setRange(0, 100)
@@ -300,7 +431,9 @@ class RiskPage(QWidget):
         self.l3_hedge_min_gross.setValue(20.0)
         self.l3_hedge_min_gross.valueChanged.connect(self.mark_dirty)
         form.add("对冲比跳过阈值", self.l3_hedge_min_gross, "毛敞口 / 权益 < 此值时对冲比不检查（单边敞口太小无意义）")
+        self._advanced_form_widgets.append(self.l3_hedge_min_gross)
 
+        self._form_l3 = form
         card.body().addWidget(form)
         return card
 
@@ -352,10 +485,10 @@ class RiskPage(QWidget):
         form2.add("单笔最大手数", self.max_volume, "仓位计算时的单笔上限，默认 20；不是发单前的额外拦截")
         card.body().addWidget(form2)
 
-        # ---- 凯利公式 ----
-        title3 = QLabel("凯利公式（可选）")
-        title3.setObjectName("CardSectionTitle")
-        card.body().addWidget(title3)
+        # ---- 凯利公式（精简档整块隐藏）----
+        self._kelly_title = QLabel("凯利公式（可选 · 只管本品种这一笔）")
+        self._kelly_title.setObjectName("CardSectionTitle")
+        card.body().addWidget(self._kelly_title)
         form3 = FormGrid()
         self.kelly_enabled = QCheckBox("启用凯利公式")
         self.kelly_enabled.toggled.connect(self._on_kelly_changed)
@@ -386,6 +519,7 @@ class RiskPage(QWidget):
         self.kelly_payoff.setValidator(QDoubleValidator(0.01, 100.0, 2, self.kelly_payoff))
         self.kelly_payoff.textChanged.connect(self._on_kelly_changed)
         form3.add("凯利盈亏比", self.kelly_payoff, "平均盈利 ÷ 平均亏损，不是盈利因子")
+        self._kelly_form = form3
         card.body().addWidget(form3)
 
         self.kelly_status = QLabel("")
@@ -662,7 +796,12 @@ class RiskPage(QWidget):
         self._sync_kelly_enabled()
         self._refresh_kelly_status()
         self._dirty = False
-        self.status.setText("已载入三层风控配置；旧 max_heat_pct / corr_threshold 已归档")
+        keep = self._preset_ids.get(self.preset_combo.currentText()) if hasattr(self, "preset_combo") else None
+        self._refresh_presets(keep)
+        self._load_view_mode_from_cfg()
+        self.status.setText(
+            "已载入。改完点右侧「保存到配置文件」；想留备份再点「存为新档」。「重新载入」= 放弃未保存改动"
+        )
         self.status.setStyleSheet("color: #8A94A6;")
 
     def _load_layers(self, risk: dict) -> None:
@@ -683,8 +822,12 @@ class RiskPage(QWidget):
         self.l2_max_gross.setValue(float(sym_cfg.get("max_gross_exposure_per_symbol") or 0))
         self.l2_max_sector.setValue(float(sym_cfg.get("max_sector_concentration_pct") or 0))
 
-        # Layer 3
+        # Layer 3（含账户热度总闸）
         port_cfg = risk.get("portfolio") if isinstance(risk.get("portfolio"), dict) else {}
+        mode = str(port_cfg.get("mode") or "observe").strip().lower()
+        mode_idx = self.l3_heat_mode.findData(mode)
+        self.l3_heat_mode.setCurrentIndex(mode_idx if mode_idx >= 0 else 0)
+        self.l3_max_heat.setValue(float(port_cfg.get("max_heat_pct") or 0))
         self.l3_max_net_pct.setValue(float(port_cfg.get("max_net_exposure_pct") or 0))
         self.l3_max_gross_pct.setValue(float(port_cfg.get("max_gross_exposure_pct") or 0))
         self.l3_max_var.setValue(float(port_cfg.get("max_var_95_pct") or 0))
@@ -747,7 +890,6 @@ class RiskPage(QWidget):
         risk["risk_per_trade_pct"] = float(self.risk_pct.value())
         risk["margin_usage_pct"] = float(self.margin_pct.value())
         risk["kelly"] = self._kelly_cfg_from_form()
-        risk.pop("max_daily_loss", None)  # 已并入 Layer 1
 
         # ── 三层风控（61.4 新体系）───────────────────────────────
         leg_cfg = risk.setdefault("leg", {})
@@ -758,6 +900,14 @@ class RiskPage(QWidget):
         default["max_orders_per_day"] = int(self.l1_max_orders.value())
         default["cool_down_after_consecutive_losses"] = int(self.l1_cool_after.value())
         default["cool_down_duration_sec"] = int(self.l1_cool_duration.value())
+        # 经稳定端口双写腿默认与根键
+        from src.risk.limits_view import RiskLimitsView
+
+        RiskLimitsView.from_values(
+            max_daily_loss=float(self.l1_max_loss.value()),
+            min_order_interval_sec=int(self.l1_min_interval.value()),
+            max_orders_per_day=int(self.l1_max_orders.value()),
+        ).apply_to_risk(risk)
 
         sym_cfg = risk.setdefault("symbol", {})
         sym_cfg["max_net_exposure_per_symbol"] = float(self.l2_max_net.value())
@@ -765,6 +915,10 @@ class RiskPage(QWidget):
         sym_cfg["max_sector_concentration_pct"] = float(self.l2_max_sector.value())
 
         port_cfg = risk.setdefault("portfolio", {})
+        # 账户热度总闸：必须写入，不能再 pop（此前误当旧字段清掉）
+        heat_mode = self.l3_heat_mode.currentData()
+        port_cfg["mode"] = str(heat_mode or "observe")
+        port_cfg["max_heat_pct"] = float(self.l3_max_heat.value())
         port_cfg["max_net_exposure_pct"] = float(self.l3_max_net_pct.value())
         port_cfg["max_gross_exposure_pct"] = float(self.l3_max_gross_pct.value())
         port_cfg["max_var_95_pct"] = float(self.l3_max_var.value())
@@ -773,13 +927,8 @@ class RiskPage(QWidget):
         port_cfg["hedge_ratio_min"] = float(self.l3_hedge_min.value())
         port_cfg["hedge_ratio_max"] = float(self.l3_hedge_max.value())
         port_cfg["hedge_ratio_min_gross_pct"] = float(self.l3_hedge_min_gross.value())
-        # 清掉旧 portfolio 字段（max_heat_pct / corr_threshold 已是旧体系，不再生效）
-        for _legacy in ("max_heat_pct", "corr_threshold"):
-            port_cfg.pop(_legacy, None)
-
-        # 旧单品种全局下单频率/次数（已并入 Layer 1 default_leg_policy）
-        for _legacy in ("min_order_interval_sec", "max_orders_per_day"):
-            risk.pop(_legacy, None)
+        # corr_threshold 已废弃；热度字段保留
+        port_cfg.pop("corr_threshold", None)
 
         # 旧 global 段（如果还留着，迁移到 portfolio_policy 后清掉）
         risk.pop("global", None)
@@ -823,12 +972,405 @@ class RiskPage(QWidget):
         if isinstance(item, dict):
             item["max_order_volume"] = value
 
+    # ---------- 精简 / 完整展示 ----------
+    @staticmethod
+    def _set_form_row_visible(widget: QWidget, visible: bool) -> None:
+        """按 FormGrid 行显隐：标签、值、说明一起藏。"""
+        parent = widget.parentWidget()
+        # 勾选框可能包在 host 里
+        host = widget
+        grid_host = parent
+        if parent is not None and not isinstance(parent, FormGrid):
+            host = parent
+            grid_host = parent.parentWidget()
+        if not isinstance(grid_host, FormGrid):
+            widget.setVisible(visible)
+            return
+        idx = grid_host.grid.indexOf(host)
+        if idx < 0:
+            widget.setVisible(visible)
+            return
+        row, _col, _rs, _cs = grid_host.grid.getItemPosition(idx)
+        for col in range(grid_host.grid.columnCount()):
+            item = grid_host.grid.itemAtPosition(row, col)
+            if item is not None and item.widget() is not None:
+                item.widget().setVisible(visible)
+
+    def _load_view_mode_from_cfg(self) -> None:
+        ui = self.context.cfg.get("ui") if isinstance(self.context.cfg, dict) else {}
+        mode = "simple"
+        if isinstance(ui, dict):
+            raw = str(ui.get("risk_view") or "simple").strip().lower()
+            if raw in {"simple", "full"}:
+                mode = raw
+        self._view_mode = mode
+        idx = self.view_mode.findData(mode)
+        self.view_mode.blockSignals(True)
+        self.view_mode.setCurrentIndex(idx if idx >= 0 else 0)
+        self.view_mode.blockSignals(False)
+        self._apply_view_mode(mode, persist=False)
+
+    def _on_view_mode_changed(self, *_args: object) -> None:
+        if self._loading:
+            return
+        mode = str(self.view_mode.currentData() or "simple")
+        self._apply_view_mode(mode, persist=True)
+
+    def _apply_view_mode(self, mode: str, *, persist: bool) -> None:
+        """精简=少显示；完整=全显示。不改表单数值与开仓公式。"""
+        simple = mode != "full"
+        self._view_mode = "simple" if simple else "full"
+        for widget in self._advanced_form_widgets:
+            self._set_form_row_visible(widget, not simple)
+        # 凯利整块、动态减仓卡、高级分析 Tab
+        for w in (self._kelly_title, self._kelly_form, self.kelly_status):
+            w.setVisible(not simple)
+        self._card_mgmt.setVisible(not simple)
+        # 高级分析 Tab：精简时藏起来（仍保留实时状态）
+        if hasattr(self, "tabs") and hasattr(self, "_tab_advanced_idx"):
+            self.tabs.setTabVisible(self._tab_advanced_idx, not simple)
+            if simple and self.tabs.currentIndex() == self._tab_advanced_idx:
+                self.tabs.setCurrentIndex(0)
+        # 卡片说明随档切换
+        if simple:
+            self._card_l1.note_label.setText(
+                "日常够用：日亏、开仓间隔、每日次数。回撤/冷却在「完整」档。"
+            )
+            self._card_l2.note_label.setText("单品种最多几手；板块集中度在「完整」档。")
+            self._card_l3.note_label.setText(
+                "双腿时可开账户热度；VaR/对冲比等在「完整」档（填 0=关）。"
+            )
+            self._card_sizing.note_label.setText(
+                "本金、单笔风险%、保证金、单笔最大手数。凯利在「完整」档。"
+            )
+        else:
+            self._card_l1.note_label.setText(
+                "腿与腿完全隔离；默认值在每个策略腿单独配置时可覆盖。"
+            )
+            self._card_l2.note_label.setText(
+                "跨腿聚合：同一品种的多条腿净/毛敞口、板块集中度。"
+            )
+            self._card_l3.note_label.setText(
+                "账户热度是全账户总闸；下面敞口/VaR/对冲比填 0=关。"
+            )
+            self._card_sizing.note_label.setText(
+                "单笔开仓手数 = min(风险手数, 保证金上限, 下单上限)"
+            )
+        if persist:
+            try:
+                cfg = copy.deepcopy(self.context.cfg)
+                ui = cfg.setdefault("ui", {})
+                if not isinstance(ui, dict):
+                    ui = {}
+                    cfg["ui"] = ui
+                ui["risk_view"] = self._view_mode
+                self.context.save(cfg)
+            except Exception as exc:  # noqa: BLE001
+                self.status.setText(f"展示档已切换，但记住偏好失败：{exc}")
+                self.status.setStyleSheet("color: #FF9F0A;")
+                return
+        tip = "精简档：只显示日常项" if simple else "完整档：显示全部风控项"
+        self.status.setText(tip + "（不改开仓公式；数值仍按配置文件）")
+        self.status.setStyleSheet("color: #8A94A6;")
+
+    def _fill_risk_patch_into_form(self, merged: dict[str, Any]) -> None:
+        """把 merge 后的 risk 字典灌进控件（不写盘）。"""
+        self._loading = True
+        try:
+            self.risk_pct.setValue(float(merged.get("risk_per_trade_pct") or 0))
+            self.margin_pct.setValue(float(merged.get("margin_usage_pct") or 0))
+            kelly = merged.get("kelly") if isinstance(merged.get("kelly"), dict) else {}
+            self.kelly_enabled.setChecked(bool(kelly.get("enabled", False)))
+            self.kelly_fraction.setCurrentText(
+                label_from_fraction(float(kelly.get("fraction") or 0.25))
+            )
+            self.kelly_max.setValue(float(kelly.get("max_f_pct") or 1.0))
+            auto = bool(kelly.get("auto_from_ledger", True))
+            self.kelly_source.setCurrentText(SOURCE_AUTO if auto else SOURCE_MANUAL)
+            self._load_layers(merged)
+            dyn = merged.get("dynamic") if isinstance(merged.get("dynamic"), dict) else {}
+            if "enabled" in dyn:
+                self.dyn_enabled.setChecked(bool(dyn.get("enabled")))
+        finally:
+            self._loading = False
+        self._sync_kelly_enabled()
+        self._refresh_kelly_status()
+
+    @wrap_slot
+    def _one_click_simple_archive(self) -> None:
+        """填精简数 → 保存到配置文件 → 另存「精简实盘」档 → 切到精简展示。"""
+        from datetime import datetime
+
+        from src.qt_ui.models.risk_presets import add_preset
+
+        if not confirm(
+            self,
+            "一键精简存档",
+            "将写入精简风控（日亏/间隔/次数/1 手；关掉凯利、热度、VaR、冷却等），\n"
+            "保存到正在用的配置文件，并另留一份存档。\n\n"
+            "不改策略止损与开仓公式。确定？",
+        ):
+            return
+        risk = {}
+        if isinstance(self.context.cfg.get("risk"), dict):
+            risk = copy.deepcopy(self.context.cfg["risk"])
+        try:
+            form_cfg = self._collect()
+            if isinstance(form_cfg.get("risk"), dict):
+                risk = copy.deepcopy(form_cfg["risk"])
+        except Exception:  # noqa: BLE001
+            pass
+        merged = merge_risk_preset(risk, simple_live_preset())
+        self._fill_risk_patch_into_form(merged)
+        self.max_volume.setValue(1)
+        self.mark_dirty()
+        self.save(auto=False)
+        if self._dirty:
+            # save 失败时不要继续存档
+            return
+        try:
+            cfg = self._collect()
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            entry = add_preset(
+                self.context.root_dir,
+                cfg,
+                name=f"{SIMPLE_LIVE_LABEL}-{stamp}",
+            )
+        except Exception as exc:  # noqa: BLE001
+            error(self, "存档失败", f"配置已写入，但备份失败：{exc}")
+            return
+        self._refresh_presets(select_id=str(entry.get("id") or ""))
+        # 切到精简展示并记住
+        idx = self.view_mode.findData("simple")
+        self.view_mode.blockSignals(True)
+        self.view_mode.setCurrentIndex(idx if idx >= 0 else 0)
+        self.view_mode.blockSignals(False)
+        self._apply_view_mode("simple", persist=True)
+        self.status.setText(
+            f"已精简并保存；存档「{entry.get('name')}」。靠策略止损 + 日亏/手数即可。"
+        )
+        self.status.setStyleSheet("color: #30D158;")
+
+    # ---------- 风控存档 ----------
+    def _refresh_presets(self, select_id: str | None = None) -> None:
+        """刷新风控存档下拉。"""
+        from src.qt_ui.models.risk_presets import load_presets
+
+        if self._preset_renaming:
+            self._set_rename_mode(False)
+        items = load_presets(self.context.root_dir)
+        self._preset_ids = {}
+        labels: list[str] = []
+        chosen = ""
+        for item in items:
+            label = str(item.get("name") or item.get("id") or "")
+            vid = str(item.get("id") or "")
+            if not label or not vid:
+                continue
+            if label in self._preset_ids:
+                label = f"{label} ({vid})"
+            self._preset_ids[label] = vid
+            labels.append(label)
+            if select_id and vid == select_id:
+                chosen = label
+        if not labels:
+            labels = ["（还没有风控存档）"]
+        elif not chosen:
+            chosen = labels[0]
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.clear()
+        self.preset_combo.addItems(labels)
+        if chosen in labels:
+            self.preset_combo.setCurrentText(chosen)
+        self.preset_combo.blockSignals(False)
+        self.preset_combo.updateGeometry()
+
+    @wrap_slot
+    def save_as_new_preset(self) -> None:
+        """当前风控另存为新档。"""
+        from src.qt_ui.models.risk_presets import add_preset
+
+        if self._dirty:
+            self.save(auto=False)
+        try:
+            cfg = self._collect()
+            entry = add_preset(self.context.root_dir, cfg)
+        except Exception as exc:  # noqa: BLE001
+            error(self, "存档失败", str(exc))
+            return
+        self._refresh_presets(select_id=str(entry.get("id") or ""))
+        self.status.setText(f"已存为新档: {entry.get('name')}")
+        self.status.setStyleSheet("color: #30D158;")
+
+    @wrap_slot
+    def overwrite_selected_preset(self) -> None:
+        """覆盖选中的风控存档。"""
+        from src.qt_ui.models.risk_presets import get_preset, update_preset
+
+        vid = self._preset_ids.get(self.preset_combo.currentText())
+        if not vid:
+            warn(self, "还没有存档", "请先点「存为新档」建一条，再来覆盖。")
+            return
+        entry = get_preset(self.context.root_dir, vid)
+        if not entry:
+            error(self, "找不到存档", "这条存档被删了，请重新选择。")
+            return
+        label = str(entry.get("name") or vid)
+        if not confirm(
+            self,
+            "覆盖存档",
+            f"用当前风控覆盖这条存档？\n\n{label}\n\n名字保留，内容换成现在这一套。",
+        ):
+            return
+        if self._dirty:
+            self.save(auto=False)
+        try:
+            cfg = self._collect()
+            result = update_preset(self.context.root_dir, vid, cfg)
+        except Exception as exc:  # noqa: BLE001
+            error(self, "覆盖失败", str(exc))
+            return
+        self._refresh_presets(select_id=vid)
+        self.status.setText(f"已覆盖存档: {result.get('name')}")
+        self.status.setStyleSheet("color: #30D158;")
+
+    @wrap_slot
+    def toggle_rename_preset(self) -> None:
+        """修改名称 ↔ 保存名称。"""
+        if not self._preset_renaming:
+            vid = self._preset_ids.get(self.preset_combo.currentText())
+            if not vid:
+                warn(self, "还没有存档", "请先点「存为新档」，再来改名。")
+                return
+            self._renaming_id = vid
+            self._set_rename_mode(True)
+            return
+        self._save_renamed_preset()
+
+    def _set_rename_mode(self, editing: bool) -> None:
+        self._preset_renaming = editing
+        self.rename_preset_btn.setText("保存名称" if editing else "修改名称")
+        self.preset_combo.setEditable(editing)
+        if editing:
+            self.preset_combo.setInsertPolicy(QComboBox.NoInsert)
+            line = self.preset_combo.lineEdit()
+            if line is not None:
+                line.setFocus()
+                line.selectAll()
+        else:
+            self._renaming_id = ""
+
+    def _save_renamed_preset(self) -> None:
+        from src.qt_ui.models.risk_presets import rename_preset
+
+        name = self.preset_combo.currentText().strip()
+        if not name:
+            warn(self, "名称不能为空", "请输入存档名称。")
+            return
+        pid = self._renaming_id
+        try:
+            saved = rename_preset(self.context.root_dir, pid, name)
+        except ValueError as exc:
+            warn(self, "修改名称失败", str(exc))
+            return
+        self._set_rename_mode(False)
+        self._refresh_presets(pid)
+        self.status.setText(f"存档名称已改为：{saved}")
+        self.status.setStyleSheet("color: #30D158;")
+
+    @wrap_slot
+    def apply_preset(self) -> None:
+        """一键应用选中风控存档并写回 config.yaml。"""
+        from src.qt_ui.models.risk_presets import apply_payload_to_config, get_preset, summary_text
+
+        vid = self._preset_ids.get(self.preset_combo.currentText())
+        if not vid:
+            warn(self, "还没有存档", "请先点「存为新档」或「起步模板」后再存档。")
+            return
+        entry = get_preset(self.context.root_dir, vid)
+        payload = (entry or {}).get("payload")
+        if not isinstance(payload, dict):
+            error(self, "找不到存档", "这一份读不出来，请重新保存一次。")
+            return
+        label = self.preset_combo.currentText()
+        if not confirm(
+            self,
+            "一键应用风控存档",
+            f"将用这一份盖住当前风控，并写入配置文件：\n\n{label}\n\n"
+            f"{summary_text(payload)}\n\n确定？",
+        ):
+            return
+        merged = apply_payload_to_config(self.context.cfg, payload)
+        try:
+            self.context.save(merged)
+        except Exception as exc:  # noqa: BLE001
+            error(self, "一键应用失败", f"写配置文件失败：{exc}")
+            return
+        if self.context.running:
+            try:
+                self.context.worker.apply_runtime_config(merged)
+            except Exception as exc:  # noqa: BLE001
+                self.status.setText(f"已写入文件，但同步常驻失败：{exc}")
+                self.status.setStyleSheet("color: #FF453A;")
+                self.reload()
+                self._refresh_presets(vid)
+                return
+        self._dirty = False
+        self.reload()
+        self._refresh_presets(vid)
+        tip = "；常驻已同步，下一轮扫描生效" if self.context.running else ""
+        self.status.setText(f"已一键应用风控存档：{label}{tip}")
+        self.status.setStyleSheet("color: #30D158;")
+
+    @wrap_slot
+    def delete_preset(self) -> None:
+        """删除选中的风控存档（不改正在用的配置）。"""
+        from src.qt_ui.models.risk_presets import delete_preset
+
+        vid = self._preset_ids.get(self.preset_combo.currentText())
+        if not vid:
+            warn(self, "还没有存档", "没有可删的风控存档。")
+            return
+        label = self.preset_combo.currentText()
+        if not confirm(self, "删除存档", f"删除这份风控备份？\n\n{label}\n\n不会改正在用的配置。"):
+            return
+        try:
+            removed = delete_preset(self.context.root_dir, vid)
+        except Exception as exc:  # noqa: BLE001
+            error(self, "删除失败", str(exc))
+            return
+        self._refresh_presets()
+        self.status.setText(f"已删除风控存档：{removed}")
+        self.status.setStyleSheet("color: #8A94A6;")
+
+    @wrap_slot
+    def _apply_dual_leg_preset(self) -> None:
+        """把双腿商品起步模板填进表单；不写盘，需再保存或存为新档。"""
+        if self._loading:
+            return
+        risk = {}
+        if isinstance(self.context.cfg.get("risk"), dict):
+            risk = copy.deepcopy(self.context.cfg["risk"])
+        try:
+            form_cfg = self._collect()
+            if isinstance(form_cfg.get("risk"), dict):
+                risk = copy.deepcopy(form_cfg["risk"])
+        except Exception:  # noqa: BLE001
+            pass
+        merged = merge_risk_preset(risk, dual_leg_commodity_preset())
+        self._fill_risk_patch_into_form(merged)
+        self.mark_dirty()
+        self.status.setText(
+            "已填入起步模板。要生效请点「保存到配置文件」；想留备份再点「存为新档」"
+        )
+        self.status.setStyleSheet("color: #FF9F0A;")
+
     # ---------- 保存 ----------
     def mark_dirty(self) -> None:
         if self._loading or self._dirty:
             return
         self._dirty = True
-        self.status.setText("有未保存修改：点「保存风控配置」写回；切页会自动保存")
+        self.status.setText("有未保存修改：点「保存到配置文件」写回正在用的配置；切页也会自动保存")
         self.status.setStyleSheet("color: #FF9F0A;")
 
     @wrap_slot

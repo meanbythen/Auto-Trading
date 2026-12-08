@@ -647,10 +647,11 @@ class RunPage(QWidget):
             # 旧版界面和常驻共用一份 cfg，柜台资金能直接同步到风控配置；Qt 版常驻
             # 用的是启动时的副本，这里把柜台权益写回界面这份，风控页才不会两套数字。
             self._sync_runtime_capital(runtime_capital)
-        loss_limit = float(risk.get("max_daily_loss") or 0)
+        limits = self.context.risk_limits()
+        loss_limit = float(limits.max_daily_loss or 0)
         risk_pct = risk.get("risk_per_trade_pct")
         margin_pct = risk.get("margin_usage_pct")
-        max_orders = int(float(risk.get("max_orders_per_day") or 0))
+        max_orders = int(float(limits.max_orders_per_day or 0))
 
         if running and status.get("daily_pnl") is not None:
             pnl = float(status.get("daily_pnl") or 0)

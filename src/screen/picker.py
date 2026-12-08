@@ -295,6 +295,8 @@ def prepare_screen_cfg(
     if spec.get("has_flatten", True):
         st["flatten_at_close"] = bool(spec.get("flatten_at_close", True))
 
+    from src.risk.limits_view import RiskLimitsView
+
     trade = out.setdefault("trade", {})
     risk = out.setdefault("risk", {})
     if spec.get("fair_compare", True):
@@ -304,9 +306,10 @@ def prepare_screen_cfg(
         risk["apply_limits"] = True
         # 交叉测试按固定手数比；仓位靠固定手数，日亏损放宽到几乎不拦。
         risk.pop("max_position", None)
-        risk["max_daily_loss"] = 1_000_000_000_000
-        risk["max_orders_per_day"] = 100_000
-        risk["min_order_interval_sec"] = 0
+        # 必须经端口双写腿默认，否则公平对比仍会被旧小限额熔断
+        max_loss = 1_000_000_000_000
+        max_orders = 100_000
+        min_interval = 0
         _attach_universe_contracts(risk)
         disable_margin_cap(out)
         if spec.get("ignore_equity"):
@@ -325,9 +328,14 @@ def prepare_screen_cfg(
             if "risk_per_trade_pct" in spec:
                 risk["risk_per_trade_pct"] = float(spec.get("risk_per_trade_pct") or 0)
             if "min_order_interval_sec" in spec:
-                risk["min_order_interval_sec"] = max(0, int(spec.get("min_order_interval_sec") or 0))
+                min_interval = max(0, int(spec.get("min_order_interval_sec") or 0))
             if "max_orders_per_day" in spec:
-                risk["max_orders_per_day"] = max(1, int(spec.get("max_orders_per_day") or 1))
+                max_orders = max(1, int(spec.get("max_orders_per_day") or 1))
+        RiskLimitsView.from_values(
+            max_daily_loss=float(max_loss),
+            min_order_interval_sec=int(min_interval),
+            max_orders_per_day=int(max_orders),
+        ).apply_to_risk(risk)
         return out, volume
 
     _attach_universe_contracts(risk)
@@ -344,9 +352,11 @@ def prepare_screen_cfg(
     risk["risk_per_trade_pct"] = float(spec.get("risk_per_trade_pct") or 0)
     risk["min_volume"] = max(1, int(spec.get("min_volume") or 1))
     risk.pop("max_position", None)
-    risk["max_daily_loss"] = float(spec.get("max_daily_loss") or 0)
-    risk["min_order_interval_sec"] = max(0, int(spec.get("min_order_interval_sec") or 0))
-    risk["max_orders_per_day"] = max(1, int(spec.get("max_orders_per_day") or 1))
+    RiskLimitsView.from_values(
+        max_daily_loss=float(spec.get("max_daily_loss") or 0),
+        min_order_interval_sec=max(0, int(spec.get("min_order_interval_sec") or 0)),
+        max_orders_per_day=max(1, int(spec.get("max_orders_per_day") or 1)),
+    ).apply_to_risk(risk)
     disable_margin_cap(out)
     return out, volume
 

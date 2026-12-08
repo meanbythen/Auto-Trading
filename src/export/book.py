@@ -47,7 +47,9 @@ SHEET_HELP: list[tuple[str, str]] = [
 
 def default_workbook_path(root: Path | str) -> Path:
     """默认导出文件：data/Auto-Trading导出.xlsx。"""
-    return Path(root) / "data" / WORKBOOK_NAME
+    from src.utils.workspace_paths import WorkspacePaths
+
+    return WorkspacePaths.from_root(root).workbook_export(WORKBOOK_NAME)
 
 
 def index_frame(counts: dict[str, int] | None = None) -> pd.DataFrame:

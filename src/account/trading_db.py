@@ -20,6 +20,7 @@ from src.account.sqlite_migrate import (
     resolve_registry,
 )
 
+# 相对项目根的默认库路径（兼容旧脚本）；运行时请用 WorkspacePaths.trading_db
 DEFAULT_DB_REL = Path("data") / "trading.db"
 DB_LOCK = threading.RLock()
 
@@ -52,8 +53,14 @@ def storage_settings(root: str | Path, cfg: dict[str, Any] | None = None) -> Sto
         data = loaded if isinstance(loaded, dict) else {}
     raw = data.get("storage") if isinstance(data, dict) else {}
     storage = raw if isinstance(raw, dict) else {}
-    db_value = Path(str(storage.get("database") or DEFAULT_DB_REL.as_posix()))
-    db_path = db_value if db_value.is_absolute() else base / db_value
+    from src.utils.workspace_paths import WorkspacePaths
+
+    raw_db = storage.get("database")
+    if raw_db:
+        db_value = Path(str(raw_db))
+        db_path = db_value if db_value.is_absolute() else base / db_value
+    else:
+        db_path = WorkspacePaths.from_root(base).trading_db
     return StorageSettings(
         sqlite_enabled=_bool(storage.get("sqlite_enabled"), True),
         db_path=db_path,
@@ -62,10 +69,12 @@ def storage_settings(root: str | Path, cfg: dict[str, Any] | None = None) -> Sto
 
 
 def resolve_db_path(root: str | Path, db_path: str | Path | None = None) -> Path:
+    from src.utils.workspace_paths import WorkspacePaths
+
     if db_path is None:
         return storage_settings(root).db_path
     path = Path(db_path)
-    return path if path.is_absolute() else Path(root) / path
+    return path if path.is_absolute() else WorkspacePaths.from_root(root).root / path
 
 
 def connect(db_path: str | Path) -> sqlite3.Connection:

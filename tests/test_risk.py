@@ -579,3 +579,42 @@ def test_risk_service_blocks_open_on_portfolio_error(tmp_path) -> None:
     assert result.ok is False
     assert result.code == "portfolio_unavailable"
     assert close_result.ok is True
+
+
+def test_working_order_blocks_open_but_allows_close() -> None:
+    """有未完成委托时：拦开仓，不拦平仓/收盘清仓（62.1.2）。"""
+    from src.kernel.risk_chain import TradeIntent, run_send_gates
+
+    class _EmptyRisk:
+        guardian = None
+        global_mgr = None
+        write_alerts = False
+
+        def record_decision(self, *args, **kwargs):
+            return None
+
+    risk = _EmptyRisk()
+    open_blocked = run_send_gates(
+        TradeIntent(
+            symbol="fu2703",
+            side="buy_open",
+            volume=1,
+            can_query_orders=True,
+            has_working_order=True,
+        ),
+        risk,
+    )
+    close_ok = run_send_gates(
+        TradeIntent(
+            symbol="fu2703",
+            side="close",
+            volume=1,
+            can_query_orders=True,
+            has_working_order=True,
+            force=True,
+        ),
+        risk,
+    )
+    assert open_blocked.ok is False
+    assert open_blocked.code == "order_working"
+    assert close_ok.ok is True

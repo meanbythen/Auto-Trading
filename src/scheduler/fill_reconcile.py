@@ -62,23 +62,27 @@ class FillReconcileMixin:
         gross: float,
         fee: float,
     ) -> None:
-        """成交后更新风控：有 GlobalRiskManager 只走 on_fill；否则走旧 on_order_filled。"""
-        mgr = getattr(self, "global_risk", None)
-        if mgr is not None:
-            try:
-                leg_name = str(getattr(decision, "leg_name", "") or symbol)
-                mgr.on_fill(
-                    leg_name=leg_name,
-                    pnl=float(
-                        gross - fee if decision.action == StrategyAction.CLOSE else -fee
-                    ),
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("[GlobalRiskManager] on_fill 失败（忽略）: {}", exc)
-            return
+        """成交后更新风控：统一经 RiskGate（有 GRM 走 on_fill，否则 Guardian）。"""
+        from src.risk.gate import RiskGate
+
+        gate = getattr(self, "risk_gate", None)
+        if gate is None:
+            gate = RiskGate.attach(self)
+        pnl = float(
+            gross - fee if decision.action == StrategyAction.CLOSE else -fee
+        )
         try:
-            self.risk.on_order_filled(decision.action.value, volume, symbol=symbol)
+            gate.on_fill(
+                side=decision.action.value,
+                volume=volume,
+                symbol=symbol,
+                pnl=pnl,
+                leg_name=str(getattr(decision, "leg_name", "") or symbol),
+            )
         except Exception as exc:  # noqa: BLE001
+            if gate.uses_global():
+                logger.debug("[RiskGate] on_fill 失败（忽略）: {}", exc)
+                return
             logger.exception("风控净仓同步失败: {}", exc)
             message = f"风控净仓同步失败，已停止开新仓，请人工核对：{exc}"
             try:
@@ -397,9 +401,7 @@ class FillReconcileMixin:
                 symbol, str((decision.meta or {}).get("bar_id", "") or "")
             )
 
-        # ── 风控成交后更新（单一入口）──────────────────────
-        # 有 GRM：只走 on_fill；净仓由 scan 的 update_leg_positions 同步。
-        # 无 GRM（回测/旧路径）：走 RiskService.on_order_filled。
+        # ── 风控成交后更新（RiskGate 单一入口）────────────────
         self._sync_risk_after_fill(
             decision,
             symbol=symbol,
@@ -469,8 +471,9 @@ class FillReconcileMixin:
 
         # 3) 当日盈亏：CTP 跟柜台（下一轮扫描对账时刷新，成交回调里不再查一次，以免拖住报单）。
         # 其它通道跟账本。账本没记上时退回原算法。
-        # Phase 6：如果已接 GlobalRiskManager，跳过 elif 路径的 update_pnl（Layer 1 on_fill 已做）。
-        _gm = getattr(self, "global_risk", None)
+        # 有 GRM（经 RiskGate）时 Layer1 on_fill 已记账，跳过下方 update_pnl。
+        _gate = getattr(self, "risk_gate", None)
+        _gm = _gate.global_risk if _gate is not None else getattr(self, "global_risk", None)
         if self._uses_ctp_broker_funds():
             self._apply_broker_equity()
         elif balance is not None:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from loguru import logger
@@ -49,6 +48,7 @@ from src.qt_ui.context import AppContext
 from src.qt_ui.widgets.card import Card, FormGrid
 from src.qt_ui.widgets.dialogs import error, warn, wrap_slot
 from src.utils.log_center import CHANNEL_ACTION
+from src.utils.workspace_paths import WorkspacePaths
 from src.trader.ctp_fronts import split_fronts
 
 
@@ -672,9 +672,9 @@ class CredentialsPage(QWidget):
         try:
             from src.account.sqlite_migrate import sync_projection
 
-            sync_projection(
-                self.context.root_dir, Path(self.context.root_dir) / "data" / "trading.db"
-            )
+            paths = getattr(self.context, "paths", None)
+            db_path = paths.trading_db if paths is not None else WorkspacePaths.from_root(self.context.root_dir).trading_db
+            sync_projection(self.context.root_dir, db_path)
         except Exception:  # noqa: BLE001 - 投影失败不影响账号与交易
             pass
         self.context.emit_log(f"账号注册表已更新：{action} {account_id}", CHANNEL_ACTION)

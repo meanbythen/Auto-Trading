@@ -47,7 +47,10 @@ _HALT_LIMIT_RE = re.compile(r"已超过限额\s*([0-9]+(?:\.[0-9]+)?)")
 
 
 def alerts_path(root: Path | str) -> Path:
-    return Path(root) / "data" / FILE_NAME
+    from src.utils.workspace_paths import WorkspacePaths
+
+    # 与 WorkspacePaths.alerts 同文件；FILE_NAME 仅供旧调用方识别文件名
+    return WorkspacePaths.from_root(root).alerts
 
 
 def _rotate_if_needed(path: Path) -> None:

@@ -43,7 +43,9 @@ _FIELDS = [
 
 
 def _csv_path(root: Path | str) -> Path:
-    return Path(root) / "data" / FILE_NAME
+    from src.utils.workspace_paths import WorkspacePaths
+
+    return WorkspacePaths.from_root(root).slippage_csv(FILE_NAME)
 
 
 def _migrate_header(path: Path) -> None:
@@ -367,7 +369,9 @@ def _load_market_bars(
     symbol: str,
 ) -> Any | None:
     """只读本地清洗 K 线；优先配置的数据源，兼容未带来源后缀的旧库存。"""
-    path = Path(root) / "data" / "klines" / "market.sqlite"
+    from src.utils.workspace_paths import WorkspacePaths
+
+    path = WorkspacePaths.from_root(root).klines / "market.sqlite"
     if not path.exists():
         return None
     from src.data.bar_store import BarStore
@@ -492,7 +496,9 @@ def reject_summary(root: Path | str, *, days: int = 30) -> dict[str, Any]:
 
     数据来自 data/events.jsonl；没有文件时返回空统计，调用方要如实说「没有记录」。
     """
-    path = Path(root) / "data" / "events.jsonl"
+    from src.utils.workspace_paths import WorkspacePaths
+
+    path = WorkspacePaths.from_root(root).events
     by_session = {"日盘": 0, "夜盘": 0, "其他": 0}
     out: dict[str, Any] = {
         "total": 0,
@@ -758,7 +764,9 @@ def save_slippage_calibration(
         account=account,
     )
     record["generated_at"] = datetime.now().isoformat(timespec="seconds")
-    path = Path(root) / "data" / CALIBRATION_FILE
+    from src.utils.workspace_paths import WorkspacePaths
+
+    path = WorkspacePaths.from_root(root).calibration_json(CALIBRATION_FILE)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return record
@@ -766,7 +774,9 @@ def save_slippage_calibration(
 
 def load_slippage_calibration(root: Path | str) -> dict[str, Any]:
     """读取校准记录；文件不存在、不是 JSON 对象或解析失败时返回空 dict。"""
-    path = Path(root) / "data" / CALIBRATION_FILE
+    from src.utils.workspace_paths import WorkspacePaths
+
+    path = WorkspacePaths.from_root(root).calibration_json(CALIBRATION_FILE)
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):

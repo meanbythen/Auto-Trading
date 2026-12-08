@@ -32,6 +32,7 @@ AUDIT_REL = Path("data") / "accounts_audit.jsonl"
 # 审计文件只保留一代：超过这个大小先改名为 .1 再继续写。
 AUDIT_MAX_BYTES = 5 * 1024 * 1024
 # 迁移后内容完全相同的旧账本移到这里，宁可多留一份也不删除。
+# 相对项目根；真正绝对路径请用 WorkspacePaths.legacy_archive
 LEGACY_ARCHIVE_REL = Path("data") / "archive" / "legacy_books"
 _ARCHIVE_KEYS = ("book_name", "state_name", "intent_name")
 # v2：连接与账号分离。连接不含资金号和密码，一条连接可被多个账号引用。
@@ -602,7 +603,9 @@ def _repoint_active_book(
     root: Path, renamed: dict[str, str], registry: AccountRegistry
 ) -> None:
     """迁移后把 active_account.json 里的旧账本记号换成账号，避免启动仍落在旧文件。"""
-    path = root / "data" / "active_account.json"
+    from src.utils.workspace_paths import WorkspacePaths
+
+    path = WorkspacePaths.from_root(root).active_account
     if not path.exists() or not renamed:
         return
     try:
@@ -647,8 +650,11 @@ def archive_duplicate_legacy_books(
     from src.domain.accounts import LEGACY_BOOK_IDS, book_layout
 
     base = Path(root)
-    data_dir = base / "data"
-    archive_dir = base / LEGACY_ARCHIVE_REL
+    from src.utils.workspace_paths import WorkspacePaths
+
+    paths = WorkspacePaths.from_root(base)
+    data_dir = paths.data
+    archive_dir = paths.legacy_archive
     used = {str(item.book_id or "").strip().lower() for item in registry.accounts}
     targets: list[tuple[str, dict[str, str]]] = []
     for account in registry.accounts:
@@ -717,7 +723,10 @@ def migrate_legacy_books(
     from src.domain.accounts import LEGACY_BOOK_IDS, book_layout
 
     base = Path(root)
-    data_dir = base / "data"
+    from src.utils.workspace_paths import WorkspacePaths
+
+    paths = WorkspacePaths.from_root(base)
+    data_dir = paths.data
     layout_of = {}
     owners: dict[str, list[str]] = {}
     for account in registry.accounts:
@@ -760,8 +769,9 @@ def migrate_legacy_books(
                 except OSError as exc:
                     logger.warning("迁移账本 {} → {} 失败: {}", src, dst, exc)
                     skipped.append(target[key])
-            old_intents = data_dir / "intents" / old_book
-            new_intents = data_dir / "intents" / new_book
+            # 委托意图目录：按账本 id 分子目录，一律经 WorkspacePaths.intent_dir
+            old_intents = paths.intent_dir(old_book) if old_book else paths.intents
+            new_intents = paths.intent_dir(new_book)
             try:
                 if _copy_ledger_path(old_intents, new_intents):
                     copied.append(f"intents/{new_book}")

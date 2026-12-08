@@ -416,12 +416,14 @@ def plan_from_config(
 def status_text(cfg: dict[str, Any] | None) -> str:
     """配置页那一行给人看的说明。"""
     box = kelly_box(cfg)
+    heat_hint = "全账户还能冒多少险看「账户热度上限」，不在凯利里。"
     if not box.get("enabled"):
-        return "凯利关着。手数按固定风险百分比或固定手数模式计算。"
+        return f"凯利关着。手数按固定风险百分比或固定手数模式计算。{heat_hint}"
     if box.get("auto_from_ledger", True):
         return (
-            "分腿动态凯利已启用：胜率和盈亏比按每条腿最近净平仓自动算，"
-            "下面手填的两项不参与（要改用手填值：配置 risk.kelly.auto_from_ledger: false）；"
-            "样本不足或负期望用固定风险；是否停手看日亏/回撤熔断。"
+            "分腿动态凯利已启用：只决定本品种这一笔想冒多少险；"
+            "胜率和盈亏比按每条腿最近净平仓自动算，手填两项不参与"
+            "（要手填：配置 risk.kelly.auto_from_ledger: false）；"
+            f"样本不足或负期望用固定风险。{heat_hint}"
         )
-    return plan_from_config(cfg).reason
+    return f"{plan_from_config(cfg).reason} {heat_hint}"

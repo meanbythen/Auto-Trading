@@ -158,7 +158,9 @@ def apply_active_session(
     secrets: dict[str, Any] | None = None,
 ) -> ResolvedSession | None:
     """配置加载时调用；只有真的选过账号（文件存在）才覆盖旧开关。"""
-    path = Path(root) / "data" / "active_account.json"
+    from src.utils.workspace_paths import WorkspacePaths
+
+    path = WorkspacePaths.from_root(root).active_account
     if not path.exists():
         return None
     try:

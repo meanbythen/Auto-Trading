@@ -1,7 +1,7 @@
 """策略腿页：每条腿 = 合约 + 策略 + 周期，可再加独立风控、策略外止损与清仓。
 
 左侧是列表；右侧跟着当前选中的腿或字段切换：
-策略参数 / 这条腿的风控管理 / 这条腿的策略外止损 / 这条腿的清仓时刻。
+策略参数 / 这条腿的仓位覆盖 / 这条腿的策略外止损 / 这条腿的清仓时刻。
 """
 
 from __future__ import annotations
@@ -47,8 +47,8 @@ from src.strategy.leg_config import (
     snapshot_leg_params,
 )
 
-_FIELD_LABELS = {"risk": "风控管理", "stop": "止损", "flatten": "清仓时刻"}
-_FIELD_TITLES = {"risk": "风控管理", "stop": "策略外止损", "flatten": "清仓时刻"}
+_FIELD_LABELS = {"risk": "仓位覆盖", "stop": "止损", "flatten": "清仓时刻"}
+_FIELD_TITLES = {"risk": "仓位覆盖", "stop": "策略外止损", "flatten": "清仓时刻"}
 
 # 列表列宽：表头和每一行共用，保证纵向对齐。
 _COL_SYMBOL = 84
@@ -89,7 +89,7 @@ class _Editor(QWidget):
 
 
 class RiskEditor(_Editor):
-    """这条腿的独立风控；只覆盖本腿，优先于全局风控。"""
+    """这条腿的仓位覆盖：只改手数算法，不改日亏等组合闸门。"""
 
     MODES = [("按风险比例", "risk_pct"), ("固定手数", "fixed")]
 
@@ -103,7 +103,7 @@ class RiskEditor(_Editor):
             self.mode.addItem(label, code)
         index = self.mode.findData(str(base.get("sizing_mode") or "risk_pct"))
         self.mode.setCurrentIndex(max(0, index))
-        form.add("仓位模式", self.mode, "只覆盖这条腿；没加本字段时继承全局风控")
+        form.add("仓位模式", self.mode, "只覆盖这条腿；没加本字段时继承风控页仓位计算")
 
         self.risk_pct = _double(base.get("risk_per_trade_pct"), 0.5)
         form.add("单笔风险%", self.risk_pct, "止损越远开得越少")
@@ -120,7 +120,10 @@ class RiskEditor(_Editor):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(form)
-        note = QLabel("本字段一旦添加，全局的仓位模式、单笔风险%、保证金占用% 对这条腿不再生效。")
+        note = QLabel(
+            "本字段一旦添加，风控页的仓位模式、单笔风险%、保证金占用% 对这条腿不再生效；"
+            "日亏/间隔/次数仍用风控页 Layer1。"
+        )
         note.setObjectName("CardNote")
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -598,7 +601,7 @@ class StrategyLegsPage(QWidget):
             ("策略", _COL_ENGINE),
             ("策略参数", _COL_PARAM),
             ("周期", _COL_PERIOD),
-            ("风控管理", _COL_RISK),
+            ("仓位覆盖", _COL_RISK),
             ("止损", _COL_STOP),
             ("清仓", _COL_FLATTEN),
             ("操作", _COL_OPS),
@@ -784,7 +787,7 @@ class StrategyLegsPage(QWidget):
             self.panel_title.setText(f"{_FIELD_TITLES[section]} · {symbol}")
             self.remove_field_btn.show()
             notes = {
-                "risk": "这条腿的个性风控优先于全局：仓位模式、单笔风险、保证金占用与手数只覆盖本腿。",
+                "risk": "只改本腿怎么算手数（仓位模式/单笔风险%/固定手数）；日亏、开仓间隔、每天次数仍在「交易→风控管理」页，对每条腿都生效。",
                 "stop": "策略外止损叠加在策略自身止损之外；止损周期、触发方式和通用止损只覆盖本腿。",
                 "flatten": "只覆盖这条腿；留空时按「品种与合约.xlsx」的清仓时刻。",
             }

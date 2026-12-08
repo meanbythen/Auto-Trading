@@ -4,6 +4,127 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 62.5.4 — 2026-12-08
+
+小更新。对齐示例配置，消掉「可能拼错或已废弃」的误报。
+
+- **仍在用**：`risk.leg.default`、组合/品种敞口、回测滑点余量与主力换月、`ui.risk_view` 补进 `config.example.yaml`。
+- **已废弃**：本机配置里删掉不再读取的 `live.multi_symbol.scan_interval_sec`（扫描间隔只认 `schedule.scan_interval_sec`）。风控数字本身没改。
+
+## 62.5.3 — 2026-12-08
+
+小更新。修好历史回测算手数时报「没有 leg_quota」就失败。
+
+- 原因：改仓位端口时，组合腿配额字段写到了错误位置，新建 `PositionSizer` 时没带上。
+- 影响：历史回测、实盘算仓都会用到；开平仓规则本身没变。
+
+## 62.5.2 — 2026-12-08
+
+小更新。均线波段「EMA缠绕过滤」把方向均线与信号均线放在同一栏。
+
+- **布局**：方向均线缠绕阈值放到「EMA缠绕过滤」里，紧跟信号均线阈值下方；右侧仍是阈值框 +「开仓」勾选。
+- **名称**：原「缠绕阈值(ATR倍)」改为「信号均线缠绕阈值（ATR倍）」；原「缠绕阈值(%)」改为「方向均线缠绕阈值（%）」。开平仓规则不变。
+
+## 62.5.1 — 2026-12-08
+
+小更新。账户分析相关落盘路径全部改走 `WorkspacePaths`，不再各处手写 `data/...`。
+
+- **账户页 / 交易账号页**：导出账本、读账、投影 `trading.db` 都经路径表。
+- **账本与会话**：当前账号、账本、持仓、委托意图、滑点、告警、订单时间线统一解析。
+- **常驻运行**：事件、行情健康、退出保护、冷备动作文件也走同一套路径；启动清理复用 bot 上的路径表。
+
+## 62.5.0 — 2026-12-08
+
+功能更新。接口稳定重构第一轮落地：风控/仓位/闸门/路径走统一端口，策略腿改称「仓位覆盖」。
+
+- **风控限额端口**：`RiskLimitsView` 统一读写日亏、开仓间隔、每天次数；运行页、回测、优化、交叉、实盘同步不再各读一套键。
+- **仓位端口**：`SizingPolicy` 合并风控页默认与腿上覆盖；算手数仍走原公式。
+- **运行时闸**：`RiskGate` 统一成交后记账与配置热更新（有三层风控优先，否则旧 Guardian）。
+- **策略腿**：原「风控管理」字段改名为「仓位覆盖」，说明只改手数算法。
+- **工作区路径**：`WorkspacePaths` / `LogPort` / `HousekeepingPort`；启动清理与界面日志初始化经路径表。
+- **界面上下文**：`AppContext` 提供 `risk_limits` / `sizing_policy` / `last_alert`；页面禁止直连内核实现（有检测）。
+
+## 62.4.4 — 2026-12-08
+
+小更新。实盘与策略研究各页统一按风控页 Layer1（腿默认）读日亏/间隔/次数。
+
+- **实盘**：运行页展示、配置保存后同步限额，都优先读 `risk.leg.default`；运行中改风控会刷新三层策略且保留当日状态。
+- **研究**：策略优化、交叉测试「按配置页重新填入」与写入本次任务时双写腿默认+根键；组合回测日亏闸、回测报告摘要同口径。
+- **交叉公平对比**：放宽日亏时同步改腿默认，避免仍被配置里旧的小限额拦住。
+
+## 62.4.3 — 2026-12-08
+
+小更新。历史回测「日最大亏损」能正确从风控页 Layer1 抄过来。
+
+- **取值**：优先 `risk.leg.default`（腿级单日最大亏损 / 间隔 / 次数），不再只读已清空的根键 `risk.max_daily_loss`。
+- **双写**：风控页保存时腿默认与根键一起写，回测 Guardian 与「按配置页重新填入」口径一致。
+
+## 62.4.2 — 2026-12-08
+
+小更新。说清：历史回测只认本页「每笔风险%」，不自动跟风控管理页同步。
+
+- 开仓限制卡片写明：改风控页后须点「按配置页重新填入」。
+- 开跑日志写出本次真正生效的模式 / 每笔风险% / 日亏；若与风控页不一致会提示。
+- 设计未变：启用限制时回测仍走同一套算仓与日亏/间隔拦截。
+
+## 62.4.1 — 2026-12-08
+
+小更新。Ctrl+C / 退出时不再把 `KeyboardInterrupt` 当成「崩溃未捕获」吓人。
+
+- 滚轮保护 `eventFilter` 里吞掉中断类异常，避免刷 `Error calling Python override…`。
+- 全局异常钩子：`KeyboardInterrupt` / `SystemExit` 只记「正常中断」，不当业务崩溃。
+- 说明：真正双开仍由单实例锁拦住；这类日志多半是终端中断或关进程时打断了 Qt 回调。
+
+## 62.4.0 — 2026-12-08
+
+功能更新。风控页「精简 / 完整」两档展示，并支持一键精简存档。
+
+- **展示档**：下拉「精简（日常够用）」只显示日亏、间隔、次数、单品种手数、热度、仓位基础项；凯利、VaR、冷却、动态减仓、高级分析等藏到「完整」。**不改开仓公式**，只改看见什么。
+- **一键精简存档**：填入精简数（日亏 3000、间隔 60 秒、每天 10 次、1 手；关掉凯利/热度/VaR/冷却等）→ 写入正在用的配置 → 另留「精简实盘」备份。
+- 偏好记在 `ui.risk_view`（`simple` / `full`）。
+
+## 62.3.1 — 2026-12-08
+
+小更新。说清「保存到配置文件」和「存为新档」不是一回事，并调整按钮排布。
+
+- **不合并成一个按钮**：前者写正在用的 `config/config.yaml`；后者只往 `data/risk_presets.json` 留备份。合并会导致调参时存档爆炸或误以为备份等于已生效。
+- **排布**：「重新载入」挪到左侧存档按钮旁（= 放弃未保存改动）；右侧主按钮改名为「保存到配置文件」。
+- 顶部说明与悬浮提示写清两套去向。
+
+## 62.3.0 — 2026-12-08
+
+功能更新。风控页支持多份「风控存档」，用法对齐交易配置存档。
+
+- **风控存档**：下拉 + 存为新档 / 覆盖 / 改名 / 一键应用 / 删除；内容写在 `data/risk_presets.json`（最多 30 份），与交易配置整页存档分开，只含风控与单笔最大手数。
+- **起步模板**：原「双腿商品起步」改成「起步模板」，只填表不写盘；需要留底时再「存为新档」。
+- **一键应用**：盖住当前 `risk` 并写回 `config.yaml`；常驻在跑时会尽量同步，下一轮扫描生效。
+
+## 62.2.1 — 2026-12-08
+
+小更新。双腿起步包把单笔风险调到约 4 万账户能常见开出 1 手。
+
+- **单笔风险 / 凯利上限**：起步包由 0.8% / 1% 改为 **4% / 4%**（约 4.2 万时≈1600 元）；0.8% 只有约 330 元，生猪常见止损距下往往算不出 1 手。
+- **热度 / 腿日亏**：热度观察上限改为 **8%**，腿日亏约 1600 元，与双腿各 1 手的止损风险量级对齐。
+- 已点过旧起步包的：再点一次「双腿商品起步」并保存即可。
+
+## 62.2.0 — 2026-12-08
+
+功能更新。组合风控：凯利管单笔、账户热度管全账户；风控页可保存热度并一键起步。
+
+- **职责说清**：凯利只定「这一品种这一笔」；`risk.portfolio.max_heat_pct` + 模式（观察/强制/关）是全账户总闸；GRM 三层仍是硬闸，填 0 即关。
+- **风控页**：新增热度上限与模式，保存时不再误删热度；提供「双腿商品起步（约4万权益）」一键填表（先观察 4% 热度）。
+- **日志**：热度命中时写清「仅观察不拦 / 强制拦截」与当前热度数字。
+- **方案**：见 [组合风控与资金管理升级方案.md](docs/系统评估升级/组合风控与资金管理升级方案.md)（P0/P1 本版；多腿缩放与相关/VaR 为后续）。
+
+## 62.1.2 — 2026-12-08
+
+小更新。修「收盘清仓时间到却平不出去」：挂单闸门、条件止损误挂、平仓前撤单。
+
+- **挂单闸门**：有未完成委托时只拦开新仓，不拦平仓 / 止损 / 收盘清仓（协作者已改方向，本版归入 62.x）。
+- **即时平仓**：策略平仓决策里误带的止损价不再交给 CTP；否则柜台会当成条件单挂着等触发，看起来像又报了一张止损。
+- **平仓前撤单**：报平仓前尽量撤掉该合约未完成委托（含 CTP 条件止损），避免和挂单抢仓。
+- **版本纠正**：先前误把工程债清零标成 `61.6.1`，与当日 `62.0.0`/`62.1.0`/`62.1.1` 冲突；以本版为准。
+
 ## 62.1.1 — 2026-12-08
 
 小更新。清掉交接遗留里的工程债：测试红项、ruff、runner 类型检查、重指标 PERF。
@@ -85,31 +206,7 @@
 - **夜盘漏记**：去重键优先用 TradeID，其次带交易日；避免报单号隔天复用把新成交当成「已记过」。
 - 已清掉本机今日 3 笔用接收时间误记的 CTP 行；请**关掉程序再打开**，让柜台重新拉回今日（含夜盘）成交。
 
----
-
-## 61.6.1 — 2026-12-08
-
-**[fix] 收盘清仓被 `has_working_order` 闸门卡住，2 分钟发不出平仓单**
-
-### 现象
-14:55:04 evaluate() 返回「收盘清仓时间到，均线波段强制平仓」→ 风控链 `_working` 闸门拦截 → 
-日志疯狂刷屏「上一笔 fu2703 还没有最终回报，先不报新单」（14:55:06 → 14:57:51，2 分钟约 30 次）。
-直到前一笔条件止损单 ref=14216 被柜台撤掉（状态=5），has_working_order 才变成 False，新的平仓单 ref=14217 才发出去（14:57:52）。
-
-### 根因
-`risk_chain._working()` 对所有方向一视同仁拦截（开仓 + 平仓 + 收盘清仓 + 止损）。
-但 `_paused`、`_health`、`_ledger`、`_books` 四个闸门**都只拦开仓**。
-`_working` 独独没有 `_is_open(intent.side)` 条件，和其他闸门行为不一致。
-
-### 修复
-给 `_working` 加上 `and _is_open(intent.side)`，只拦开新仓，不拦平仓/止损/收盘清仓。
-平仓必须能发出去，哪怕上一笔还没最终回报——那上一笔自然会被柜台拒掉（已有反向持仓），
-或被后来的成交回报覆盖。拦截只会让止损/清仓越拖越危险。
-
-### 改动文件
-- src/kernel/risk_chain.py — `_working` 加 `and _is_open(intent.side)` 条件
-
----
+> 说明：曾有协作者把「收盘清仓被挂单闸门卡住」误写成又一个 `61.6.1` 小节；该修复已并入上方 **62.1.2**，此处不再重复。
 
 ## 61.6.0 — 2026-12-08
 
@@ -2660,7 +2757,8 @@ force_roll → resolve_main_table(cfg, None) → load_main_periods(table)
 `
 
 复用 rollover.py 公开的三件套：
-- esolve_main_table(cfg, None) — 找主力合约表
+- 
+esolve_main_table(cfg, None) — 找主力合约表
 - load_main_periods(table) — 按品种分组读时段
 - keep_old_contract_on_rollover_day(periods) + clip_periods(periods, start, end) — 时段处理
 
@@ -2767,7 +2865,8 @@ if not use_roll and is_main_symbol:
 
 ### 为什么加这段 WARNING
 
-v60.34.7 全流程测试时发现：un_backtest.py --symbols lh0 --no-rollover 会走非 rollover 路径（run_backtest），里面调天勤拉 DCE.lh0，天勤报 "non-existent instrument"。但用户**看不到任何解释**——只看到后面 DatafeedRouter 静默回退 akshare 拿了 1023 根 K 线，然后回测能跑，但结果用的是 akshare 的数据（数据源可能有差异）。
+v60.34.7 全流程测试时发现：
+un_backtest.py --symbols lh0 --no-rollover 会走非 rollover 路径（run_backtest），里面调天勤拉 DCE.lh0，天勤报 "non-existent instrument"。但用户**看不到任何解释**——只看到后面 DatafeedRouter 静默回退 akshare 拿了 1023 根 K 线，然后回测能跑，但结果用的是 akshare 的数据（数据源可能有差异）。
 
 ENH-1：给用户一个显式的"你现在的组合有问题"的提示
 ENH-2：区分"你强制不换月"和"自动判断不换月"两种场景，提示更精准
@@ -2791,7 +2890,9 @@ OK: bars=1023 trades=6
 
 ### BUG-1: optimize_last.json 不持久化 DSR/PBO（运行时算了但没存）
 
-根因：OptimizationResult dataclass 里没有 overfit 字段，un_strategy_optimization 在 L3023-3043 构建好的 obustness_box（含 pbo/dsr 两个 dict）只传给了 _gate_freeze_and_monte_carlo 做硬门判断，没存进 OptimizationResult。
+根因：OptimizationResult dataclass 里没有 overfit 字段，
+un_strategy_optimization 在 L3023-3043 构建好的 
+obustness_box（含 pbo/dsr 两个 dict）只传给了 _gate_freeze_and_monte_carlo 做硬门判断，没存进 OptimizationResult。
 
 修复：
 - src/backtest/optimizer.py:1474 — OptimizationResult dataclass 加 overfit 字段
@@ -2821,9 +2922,12 @@ OK: bars=1023 trades=6
 根因：params_snapshot.rollover 在正常换月路径是 True（bool），_fallback 路径是 False（bool），非 rollover 路径根本没有这个字段。调用方无法统一判断。
 
 修复（3 条路径全部统一）：
-- ollover.py:348-358 — _fallback() 写 {"enabled": False, "mode": "fallback", "segments": [], "note": ...}
-- ollover.py:391-402 — dispatch_backtest() 非 rollover 路径也补 dict（避免 run_backtest 没写这个字段）
-- ollover.py:627-644 — 正常换月路径写完整 dict（enabled/mode/segments/skipped/chain_capital/table/note/main_contract）
+- 
+ollover.py:348-358 — _fallback() 写 {"enabled": False, "mode": "fallback", "segments": [], "note": ...}
+- 
+ollover.py:391-402 — dispatch_backtest() 非 rollover 路径也补 dict（避免 run_backtest 没写这个字段）
+- 
+ollover.py:627-644 — 正常换月路径写完整 dict（enabled/mode/segments/skipped/chain_capital/table/note/main_contract）
 - 旧字段（rollover_segments/rollover_table/rollover_skipped...）**全部保留**向后兼容
 
 统一后所有路径的 params_snapshot.rollover 都是 dict，至少有 enabled(bool) + mode(str) + segments(list)。
@@ -2998,8 +3102,10 @@ portfolio.py runner 和 picker.py ligned_backtest_runner._run 之前各自内�
 - **语法检查**：所有改动文件 py_compile 通过
 - **自动判断逻辑**：14 用例全过（具体合约/主力连续/边界/强制覆盖）
 - **端到端 CLI**：
-  - un_backtest --symbols lh2703 → 换月模式=自动，固定跑 lh2703 一段（bars=2550, 25笔, PF=1.50）
-  - un_backtest --symbols lh2703 --rollover → 换月模式=强制主力连续，7 段分段（lh2603→lh2605→→lh2703），合并 bars=3345, 27笔, PF=2.98## 60.34.4 — 2026-12-06
+  - 
+un_backtest --symbols lh2703 → 换月模式=自动，固定跑 lh2703 一段（bars=2550, 25笔, PF=1.50）
+  - 
+un_backtest --symbols lh2703 --rollover → 换月模式=强制主力连续，7 段分段（lh2603→lh2605→→lh2703），合并 bars=3345, 27笔, PF=2.98## 60.34.4 — 2026-12-06
 
 **[逻辑修正] portfolio 组合回测 rollover 判断从全局 True 改为自动识别**
 

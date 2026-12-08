@@ -860,6 +860,7 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             if action == StrategyAction.SELL_OPEN
             else None
         )
+        # 手数计算器按腿 cfg 构建；PositionSizer 内部经 SizingPolicy 读仓位口径
         sizer = sizer_for(self, decision.symbol)
         if sizer is None:
             return 0, "没有可用的手数计算器"
@@ -956,6 +957,68 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
         if activity is None or not hasattr(activity, "describe"):
             return ""
         return str(activity.describe() or "")
+
+    @staticmethod
+    def _strip_close_stop_price(decision: StrategyDecision) -> float | None:
+        """即时平仓去掉 stop_price；返回被清掉的原值。contingent_stop 元数据保留。"""
+        if getattr(decision, "action", None) != StrategyAction.CLOSE:
+            return None
+        if bool((decision.meta or {}).get("contingent_stop")):
+            return None
+        try:
+            old = float(decision.stop_price or 0)
+        except (TypeError, ValueError):
+            old = 0.0
+        if old <= 0:
+            return None
+        decision.stop_price = 0.0
+        return old
+
+    def _cancel_working_before_close(self, symbol: str) -> None:
+        """平仓前尽量撤掉该合约未完成委托（含 CTP 条件止损）。
+
+        原理：保护性条件止损挂着时，has_working_order=True；若不先撤，
+        即时平仓要么被闸门挡住，要么和条件单抢仓。撤单失败只打日志，仍继续报平仓。
+        """
+        trader = getattr(self, "trader", None)
+        if trader is None:
+            return
+        key = str(symbol or "").strip()
+        if not key:
+            return
+        has_working = getattr(trader, "has_working_order", None)
+        try:
+            busy = bool(callable(has_working) and has_working(key))
+        except Exception:  # noqa: BLE001
+            busy = False
+        # 有记录的条件止损也撤，不依赖 has_working 查询是否滞后
+        adapter = getattr(trader, "_protective_adapter", None) or getattr(
+            self, "_protective_adapter", None
+        )
+        if adapter is not None and hasattr(adapter, "cancel_stop"):
+            try:
+                adapter.cancel_stop(key, side=None)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("{} 撤条件止损失败（继续平仓）: {}", key, exc)
+        if not busy:
+            return
+        cancel = getattr(trader, "cancel_all_working", None)
+        if not callable(cancel):
+            return
+        try:
+            result = cancel(key)
+            ok = bool(getattr(result, "ok", True))
+            msg = str(getattr(result, "message", "") or "")
+            if ok:
+                logger.warning(
+                    "{} 平仓前已请求撤销未完成委托{}",
+                    key,
+                    f"：{msg}" if msg else "",
+                )
+            else:
+                logger.warning("{} 平仓前撤单未完全成功：{}（仍继续报平仓）", key, msg)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("{} 平仓前撤单异常（仍继续报平仓）: {}", key, exc)
 
     def _trade_intent(
         self,
@@ -1182,6 +1245,19 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             if last_try and (time.monotonic() - last_try) < 8.0:
                 logger.info("{} 刚报过平仓，8 秒内不连发", decision.symbol)
                 return False
+            # 收盘清仓/止损平仓前：先撤该合约未完成挂单（含 CTP 条件止损）。
+            # 否则「上一笔没最终回报」会拖到条件单撤掉；即便闸门放行，也会和挂单打架。
+            self._cancel_working_before_close(decision.symbol)
+            # 策略 CLOSE 常把 trail_stop 填进 stop_price（记账用）。
+            # 若原样交给 CTP，会被当成 ContingentCondition 条件单挂着等触发，
+            # 收盘清仓就变成「又挂了一张止损」而不是即时平仓（现场 14:57:52 ref=14217）。
+            stripped = self._strip_close_stop_price(decision)
+            if stripped is not None:
+                logger.info(
+                    "{} 平仓改为即时限价，去掉误带的止损价 {}",
+                    decision.symbol,
+                    stripped,
+                )
         early = run_early_gates(
             self._trade_intent(decision, volume=1),
             getattr(self, "risk", None),

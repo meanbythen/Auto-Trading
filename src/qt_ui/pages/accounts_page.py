@@ -47,6 +47,7 @@ from src.qt_ui.widgets.account_stats import AccountStatsPanel
 from src.qt_ui.widgets.card import Card
 from src.qt_ui.widgets.dialogs import confirm, error, info, warn, wrap_slot
 from src.utils.log_center import CHANNEL_ACTION
+from src.utils.workspace_paths import WorkspacePaths
 from src.trader.ctp_display import (
     account_pairs,
     cancelled_volume,
@@ -165,6 +166,14 @@ class AccountsPage(QWidget):
         self._auto_timer = QTimer(self)
         self._auto_timer.setInterval(10000)
         self._auto_timer.timeout.connect(lambda: self._pull_counter(silent=True))
+
+    @property
+    def workspace(self) -> WorkspacePaths:
+        """账户分析一律经 WorkspacePaths，不手写 data/ 相对路径。"""
+        paths = getattr(self.context, "paths", None)
+        if isinstance(paths, WorkspacePaths):
+            return paths
+        return WorkspacePaths.from_root(self.context.root_dir)
 
     # ---------- 界面 ----------
     def _build_ui(self) -> None:
@@ -416,7 +425,7 @@ class AccountsPage(QWidget):
         from src.export.book import default_workbook_path
         from src.export.bundle import export_all
 
-        default_path = default_workbook_path(self.context.root_dir)
+        default_path = default_workbook_path(self.workspace.root)
         path, _selected = QFileDialog.getSaveFileName(
             self,
             "导出全部到一个 Excel",
@@ -428,7 +437,7 @@ class AccountsPage(QWidget):
         if not path.lower().endswith(".xlsx"):
             path += ".xlsx"
         try:
-            out, counts = export_all(self.context.root_dir, path)
+            out, counts = export_all(self.workspace.root, path)
         except Exception as exc:  # noqa: BLE001
             error(self, "导出失败", str(exc))
             return
@@ -593,7 +602,7 @@ class AccountsPage(QWidget):
             active_id = getattr(self, "_current_id", None)
             if active_id:
                 from src.account.workspace import load_named_book
-                book = load_named_book(self.context.root_dir, active_id)
+                book = load_named_book(self.workspace.root, active_id)
                 if isinstance(book, dict):
                     from src.account.signal_book import open_position_rows
                     opens = open_position_rows(book, multipliers)
@@ -1077,7 +1086,7 @@ class AccountsPage(QWidget):
         ):
             return
         cfg = load_config()
-        path = resolve_universe_path(cfg, root=self.context.root_dir)
+        path = resolve_universe_path(cfg, root=self.workspace.root)
         try:
             sync_ctp_contract_to_universe(path, fields)
         except PermissionError:
@@ -1140,7 +1149,7 @@ class AccountsPage(QWidget):
 
     @wrap_slot
     def reload(self) -> None:
-        root = self.context.root_dir
+        root = self.workspace.root
         names = labels(root)
         if self._follow_active:
             target = resolve_choice(load_active_id(root), root)
@@ -1168,10 +1177,10 @@ class AccountsPage(QWidget):
         if not text:
             self._render(None)
             return
-        account_id = resolve_choice(text, self.context.root_dir)
+        account_id = resolve_choice(text, self.workspace.root)
         self._current_id = account_id
         try:
-            book = load_named_book(self.context.root_dir, account_id)
+            book = load_named_book(self.workspace.root, account_id)
         except Exception as exc:  # noqa: BLE001 - 账本文件坏了只清空表格
             self._render(None)
             self.ledger_table.setRowCount(0)
@@ -1389,7 +1398,7 @@ class AccountsPage(QWidget):
         if self._current_id is None:
             warn(self, "记出入金", "先选一本账再记出入金。")
             return
-        book = load_named_book(self.context.root_dir, self._current_id)
+        book = load_named_book(self.workspace.root, self._current_id)
         if not isinstance(book, dict):
             warn(self, "记出入金", "这本账还没有内容，先做一笔交易或开户。")
             return
@@ -1399,7 +1408,7 @@ class AccountsPage(QWidget):
         amount, when, note = values
         try:
             add_cash(book, kind, amount, note=note, when=when)
-            save_named_book(self.context.root_dir, self._current_id, book)
+            save_named_book(self.workspace.root, self._current_id, book)
         except Exception as exc:  # noqa: BLE001 - 写盘失败提示给用户
             error(self, "记出入金失败", str(exc))
             return

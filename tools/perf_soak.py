@@ -136,7 +136,10 @@ def collect_runtime(root: Path) -> dict[str, Any]:
     目的是审计隐性增长：状态文件里的持仓、当日已用K线/时段等字典，
     以及账本投影表行数。这些数应当随交易笔数走，不随扫描轮次走。
     """
-    data_dir = root / "data"
+    from src.utils.workspace_paths import WorkspacePaths
+
+    paths = WorkspacePaths.from_root(root)
+    data_dir = paths.data
     totals = dict.fromkeys(_COUNT_KEYS, 0)
     cache_entries = 0
     cache_mb = 0.0
@@ -170,13 +173,16 @@ def collect_runtime(root: Path) -> dict[str, Any]:
         "fetch_cache_entries": cache_entries,
         "fetch_cache_mb": round(cache_mb, 2),
         "files": files,
-        "db_tables": _table_counts(data_dir / "trading.db"),
+        "db_tables": _table_counts(paths.trading_db),
     }
 
 
 def collect_storage(root: Path) -> dict[str, Any]:
     """采集存储与积压指标，全部只读。"""
-    db_path = root / "data" / "trading.db"
+    from src.utils.workspace_paths import WorkspacePaths
+
+    paths = WorkspacePaths.from_root(root)
+    db_path = paths.trading_db
     pending, failed = _outbox_counts(db_path)
     try:
         free_gb = round(psutil.disk_usage(str(root)).free / (MB * 1024), 1)
@@ -185,8 +191,8 @@ def collect_storage(root: Path) -> dict[str, Any]:
     return {
         "trading_db_mb": _file_mb(db_path),
         "wal_mb": _file_mb(Path(str(db_path) + "-wal")),
-        "logs_mb": _dir_mb(root / "logs"),
-        "alerts_mb": _file_mb(root / "data" / "alerts.jsonl"),
+        "logs_mb": _dir_mb(paths.logs),
+        "alerts_mb": _file_mb(paths.alerts),
         "outbox_pending": pending,
         "outbox_failed": failed,
         "disk_free_gb": free_gb,

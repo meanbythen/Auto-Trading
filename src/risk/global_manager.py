@@ -60,12 +60,20 @@ class GlobalRiskConfig:
 
     @classmethod
     def from_dict(cls, cfg: dict[str, Any] | None) -> "GlobalRiskConfig":
+        from src.risk.limits_view import RiskLimitsView
+
         r = (cfg or {}).get("risk") or {}
         global_cfg = r.get("global") or {}
         leg_cfg = r.get("leg") or {}
         sym_cfg = r.get("symbol") or {}
         port_cfg = r.get("portfolio") or {}
-        default = LegRiskPolicy.from_dict((leg_cfg or {}).get("default") or {})
+        # 经稳定端口灌 Layer1；旧配置只有根键时也能填上
+        raw_default = dict((leg_cfg or {}).get("default") or {})
+        view = RiskLimitsView.from_risk(r)
+        raw_default["max_daily_loss"] = view.max_daily_loss
+        raw_default["min_order_interval_sec"] = view.min_order_interval_sec
+        raw_default["max_orders_per_day"] = view.max_orders_per_day
+        default = LegRiskPolicy.from_dict(raw_default)
         symbol_policy = SymbolRiskPolicy.from_dict(sym_cfg if isinstance(sym_cfg, dict) else {})
         portfolio_policy = PortfolioRiskPolicy.from_dict(port_cfg if isinstance(port_cfg, dict) else {})
         # 从 config.yaml 的 contracts[*].multiplier 提取
@@ -156,6 +164,33 @@ class GlobalRiskManager:
 
     def list_legs(self) -> list[str]:
         return sorted(self._legs.keys())
+
+    def reload_policies(self, cfg: dict[str, Any] | None) -> None:
+        """
+        配置页/风控页保存后刷新三层策略，不重置当日盈亏与冷却状态。
+
+        原理：register_leg 会新建空状态；这里只换 policy，state 原样留下，
+        这样运行中改日亏/热度立刻生效，不必停常驻。
+        """
+        self.config = GlobalRiskConfig.from_dict(cfg)
+        default = self.config.default_leg_policy
+        for name, (_old_policy, state) in list(self._legs.items()):
+            self._legs[name] = (
+                LegRiskPolicy(
+                    leg_name=name,
+                    max_daily_loss=default.max_daily_loss,
+                    max_drawdown_pct=default.max_drawdown_pct,
+                    min_order_interval_sec=default.min_order_interval_sec,
+                    max_orders_per_day=default.max_orders_per_day,
+                    cool_down_after_consecutive_losses=default.cool_down_after_consecutive_losses,
+                    cool_down_duration_sec=default.cool_down_duration_sec,
+                ),
+                state,
+            )
+        logger.info(
+            "[GlobalRiskManager] 已按新配置刷新策略（保留状态），腿数={}",
+            len(self._legs),
+        )
 
     def get_leg_state(self, leg_name: str) -> LegRiskState | None:
         """只读当前腿状态（拷贝）。"""

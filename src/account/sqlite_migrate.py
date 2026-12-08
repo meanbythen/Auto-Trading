@@ -267,7 +267,12 @@ def migrate(
     注册表校验不通过时不写库，problems 原样返回给调用方打印。
     """
     root = Path(root)
-    target = Path(db_path) if db_path is not None else root / DEFAULT_DB_REL
+    if db_path is not None:
+        target = Path(db_path)
+    else:
+        from src.utils.workspace_paths import WorkspacePaths
+
+        target = WorkspacePaths.from_root(root).trading_db
     registry, source = resolve_registry(root)
     problems = registry.validate()
     result: dict[str, Any] = {
@@ -310,7 +315,12 @@ def sync_projection(root: str | Path, db_path: str | Path | None = None) -> str 
     库不存在时不动（首次落库由写连接建），返回 None；失败只回传错误文本，
     由调用方记日志，不能影响账号配置保存和交易。
     """
-    target = Path(db_path) if db_path is not None else Path(root) / DEFAULT_DB_REL
+    if db_path is not None:
+        target = Path(db_path)
+    else:
+        from src.utils.workspace_paths import WorkspacePaths
+
+        target = WorkspacePaths.from_root(root).trading_db
     if not target.exists():
         return None
     try:

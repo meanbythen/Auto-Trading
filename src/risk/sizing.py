@@ -38,12 +38,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
 from src.domain.contracts import DEFAULT_CONTRACTS as DEFAULT_CONTRACTS
 from src.domain.contracts import DEFAULT_MULTIPLIER, build_contracts
+
+if TYPE_CHECKING:
+    from src.risk.sizing_policy import SizingPolicy
 
 # 仓位上限默认 80%：权益里最多拿出这么多交保证金，其余留作缓冲。
 DEFAULT_MARGIN_USAGE_PCT = 80.0
@@ -78,26 +81,22 @@ class PositionSizer:
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         self._cfg = cfg
-        risk = cfg.get("risk", {})
-        trade = cfg.get("trade", {})
-        # fixed = 固定手数；risk_pct = 按风险百分比（推荐）
-        self.mode = str(risk.get("sizing_mode", "risk_pct")).lower()
-        self.fixed_volume = int(trade.get("volume", 1))
-        self.capital = float(risk.get("capital", 1_000_000))
+        # 经 SizingPolicy 统一合并全局 + 腿覆盖，避免各处手拆 risk 字典
+        from src.risk.sizing_policy import SizingPolicy
+
+        policy = SizingPolicy.from_cfg(cfg)
+        self.mode = str(policy.sizing_mode or "risk_pct").lower()
+        self.fixed_volume = int(policy.fixed_volume)
+        self.capital = float(policy.capital)
         # 柜台「可用资金」。常驻 CTP 对账后写入；没写时仓位上限仍只看权益。
         # 有数时：保证金预算再和可用资金取较小值，避免按本地估的占用重复扣一遍。
         self.cash_available: float | None = None
-        self.risk_pct = float(risk.get("risk_per_trade_pct", 0.5))
-        self.min_volume = int(risk.get("min_volume", 1))
+        self.risk_pct = float(policy.risk_per_trade_pct)
+        self.min_volume = int(policy.min_volume)
         # 保证金上限是否跳过。只有交叉测试/研究显式打开；实盘默认必须按表算。
-        self.ignore_margin_cap = bool(risk.get("ignore_margin_cap", False))
+        self.ignore_margin_cap = bool(policy.ignore_margin_cap)
         # 仓位上限%：权益里最多拿出这么多交保证金。≤0 表示本层关闭（按全部权益估）。
-        try:
-            self.margin_usage_pct = float(
-                risk.get("margin_usage_pct", DEFAULT_MARGIN_USAGE_PCT)
-            )
-        except (TypeError, ValueError):
-            self.margin_usage_pct = DEFAULT_MARGIN_USAGE_PCT
+        self.margin_usage_pct = float(policy.margin_usage_pct)
 
         self.contracts = build_contracts(cfg)
         # 多品种组合分配：品种 → 这条腿最多几手（含已持有）。None=不启用。
@@ -105,6 +104,15 @@ class PositionSizer:
         self.leg_quota: dict[str, int] | None = None
         # 组合分配时各腿的每手保证金，用来给「已持有的其它腿」估占用。
         self.leg_lot_margin: dict[str, float] = {}
+
+    @classmethod
+    def from_policy(cls, cfg: dict[str, Any], policy: "SizingPolicy") -> "PositionSizer":
+        """用已算好的 SizingPolicy 建 sizer（仍从 cfg 取合约表）。"""
+        import copy
+
+        local = copy.deepcopy(cfg)
+        policy.apply_to_cfg(local)
+        return cls(local)
 
     def set_leg_quota(
         self,

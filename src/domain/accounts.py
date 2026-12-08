@@ -287,7 +287,9 @@ def profile_of(account_id: Any = None, *, root: str | Path | None = None) -> dic
 
 def active_file(root: str | Path) -> Path:
     """当前选中哪一本，记在这个小文件里。不写进配置，避免改你正在用的策略数字。"""
-    return Path(root) / "data" / "active_account.json"
+    from src.utils.workspace_paths import WorkspacePaths
+
+    return WorkspacePaths.from_root(root).active_account
 
 
 def load_active_id(root: str | Path) -> str:
@@ -308,20 +310,26 @@ def load_active_id(root: str | Path) -> str:
 
 def book_file(root: str | Path, account_id: Any = None) -> Path:
     """当前（或指定）账的账本路径。"""
+    from src.utils.workspace_paths import WorkspacePaths
+
     name = profile_of(account_id, root=root)["book_name"]
-    return Path(root) / "data" / name
+    return WorkspacePaths.from_root(root).book_file(str(name))
 
 
 def periods_folder(root: str | Path, account_id: Any = None) -> Path:
     """当前（或指定）账的旧账期文件夹。"""
+    from src.utils.workspace_paths import WorkspacePaths
+
     name = profile_of(account_id, root=root)["periods_dir"]
-    return Path(root) / "data" / name
+    return WorkspacePaths.from_root(root).periods_folder(str(name))
 
 
 def state_file(root: str | Path, account_id: Any = None) -> Path:
     """当前（或指定）账的程序持仓文件。"""
+    from src.utils.workspace_paths import WorkspacePaths
+
     name = profile_of(account_id, root=root)["state_name"]
-    return Path(root) / "data" / name
+    return WorkspacePaths.from_root(root).bot_state(str(name))
 
 
 def intent_file(root: str | Path, account_id: Any = None) -> Path:
@@ -330,11 +338,15 @@ def intent_file(root: str | Path, account_id: Any = None) -> Path:
 
     只为兼容升级前崩溃遗留的记录（启动时仍会读、会清）；新委托写在 intent_dir 里，一笔一个文件。
     """
+    from src.utils.workspace_paths import WorkspacePaths
+
     name = profile_of(account_id, root=root)["intent_name"]
-    return Path(root) / "data" / name
+    return WorkspacePaths.from_root(root).intent_file(str(name))
 
 
 def intent_dir(root: str | Path, account_id: Any = None) -> Path:
     """当前（或指定）账按笔存放委托意图的目录：一笔一个 JSON，互不覆盖。"""
+    from src.utils.workspace_paths import WorkspacePaths
+
     aid = normalize_id(account_id) if account_id is not None else load_active_id(root)
-    return Path(root) / "data" / "intents" / aid
+    return WorkspacePaths.from_root(root).intent_dir(str(aid))

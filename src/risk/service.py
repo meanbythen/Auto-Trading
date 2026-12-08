@@ -177,6 +177,19 @@ class RiskService:
         if not decision.blocked:
             return True, decision.code, decision.reason
         blocked = decision.enforced
+        mode = str(getattr(getattr(self.portfolio, "limits", None), "mode", "") or "")
+        # 账户热度主闸：日志一眼分清观察 / 强制（P1）
+        if decision.code == "portfolio_heat_limit":
+            tag = "强制拦截" if blocked else "仅观察不拦"
+            logger.warning(
+                "账户热度总闸[{}] mode={} heat={:.0f}/{:.0f} 本笔风险={:.0f} | {}",
+                tag,
+                mode or "?",
+                float(decision.heat or 0.0),
+                float(decision.heat_budget or 0.0),
+                float(decision.risk_cash or 0.0),
+                decision.reason,
+            )
         self.record_decision(
             "portfolio",
             intent,
@@ -190,6 +203,7 @@ class RiskService:
                 "heat_budget": decision.heat_budget,
                 "risk_cash": decision.risk_cash,
                 "snapshot": decision.digest,
+                "mode": mode,
             },
         )
         if blocked:

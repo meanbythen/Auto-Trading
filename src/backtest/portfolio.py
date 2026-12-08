@@ -1290,10 +1290,13 @@ def run_portfolio_backtest(
     weight_of = allocated.get("weights") or {}
     for leg in legs:
         leg.weight = _number(weight_of.get(leg.symbol))
-    usage_value = _number(_box((cfg or {}).get("risk")).get("margin_usage_pct"))
+    from src.risk.limits_view import RiskLimitsView
+
+    risk_box = _box((cfg or {}).get("risk"))
+    usage_value = _number(risk_box.get("margin_usage_pct"))
     usage = usage_value if usage_value > 0 else None
-    loss_value = _number(_box((cfg or {}).get("risk")).get("max_daily_loss"))
-    risk_rate = _number(_box((cfg or {}).get("risk")).get("risk_per_trade_pct"))
+    loss_value = _number(RiskLimitsView.from_risk(risk_box).max_daily_loss)
+    risk_rate = _number(risk_box.get("risk_per_trade_pct"))
     risk_pct = (risk_rate / 100.0) if risk_rate > 0 else 0.01
     backtest_box = _box((cfg or {}).get("backtest"))
     raw_slip = backtest_box.get("slippage_by_symbol")
