@@ -16,6 +16,7 @@ from src.qt_ui.widgets.bot_worker import BotWorker
 from src.utils import load_config, save_config, setup_logger
 from src.utils.log_center import CHANNEL_ACTION, CHANNEL_RUN, CHANNEL_SYSTEM, channel_of
 from src.utils.paths import project_root
+from src.utils.ui_log import ui_sink_filter
 
 # 同一条日志在窗口内重复出现就只留第一条，避免 10 秒一次的柜台刷新把日志刷满。
 LOG_DEDUPE_WINDOW_SEC = 600.0
@@ -69,7 +70,12 @@ class AppContext:
         self.bridge.call_requested.connect(self._run_callable)
 
     def _attach_log_sink(self) -> None:
-        """把 loguru 的每条日志转成 Qt 信号；格式保持简洁。"""
+        """把 loguru 的每条日志转成 Qt 信号；格式保持简洁。
+
+        先走 ui_sink_filter：拉 K 线、对账通过等过程明细只进文件；
+        扫描解说仅在文案变化时（bind ui=True）上窗口，避免同一根 15 分钟 K
+        被扫描间隔反复刷屏，看起来像「没播报」。
+        """
 
         def _sink(message: Any) -> None:
             try:
@@ -78,8 +84,15 @@ class AppContext:
                 raw = str(record["message"]) if record is not None else text
                 level = str(record["level"].name) if record is not None else ""
                 channel = channel_of(record) if record is not None else CHANNEL_ACTION
-                if level in {"WARNING", "ERROR", "CRITICAL"}:
-                    # 警告和错误每次都保留，避免合并后漏掉反复出现的问题。
+                # 扫描解说一旦判定「文案变了」就强制上屏，不被 10 分钟去重吞掉。
+                extra = (record.get("extra") if record is not None else None) or {}
+                force_show = extra.get("ui") is True
+                if level in {"WARNING", "ERROR", "CRITICAL"} or force_show:
+                    # 警告/错误、以及新的扫描解说：每次都保留。
+                    if force_show:
+                        with self._log_lock:
+                            self._log_skipped.pop(f"{level}|{raw}", None)
+                            self._log_seen[f"{level}|{raw}"] = time.monotonic()
                     self.bridge.log_line.emit(text)
                     self.bridge.log_record.emit(text, channel)
                 else:
@@ -87,7 +100,12 @@ class AppContext:
             except Exception:  # noqa: BLE001 - 窗口销毁后丢弃
                 pass
 
-        self._log_sink_id = logger.add(_sink, level="INFO", format="{time:HH:mm:ss} | {level:<7} | {message}")
+        self._log_sink_id = logger.add(
+            _sink,
+            level="INFO",
+            format="{time:HH:mm:ss} | {level:<7} | {message}",
+            filter=ui_sink_filter,
+        )
 
     def _emit_log_line(self, line: str, key: str, channel: str = CHANNEL_ACTION) -> None:
         """同一条内容短时间内重复出现只保留第一次；被省略的次数会标在再次出现的行尾。"""
@@ -158,7 +176,8 @@ class AppContext:
         return path
 
     def start_bot(self, cfg: dict[str, Any], on_stopped: Callable[[], None] | None = None) -> None:
-        self.worker.start(cfg, on_stopped)
+        # 把常驻成交/柜台更新桥到界面总线，账户分析无需只靠 10 秒轮询。
+        self.worker.start(cfg, on_stopped, ui_events=self.events)
 
     def desk_login_block_reason(self) -> str:
         """交易台自己还登着柜台时返回提示；只是接管常驻连接不算重复登录。"""

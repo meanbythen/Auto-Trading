@@ -142,10 +142,10 @@ footer .sources .src-url { display: block; margin-top: .15rem; font-size: .82rem
   <p class="lede">对一套面向国内期货的程序化交易桌面系统做全量审查：架构分层、交易链路、回测口径、数据管道、UI 线程与异常处理，并给出覆盖现有全部功能的蓝图与分阶段优化路线。</p>
   <div class="meta-row">
     <span class="chip">复核基线 49.23.1</span>
-    <span class="chip">366 个 Python 文件</span>
-    <span class="chip">153,196 行</span>
+    <span class="chip">348 个 Python 文件</span>
+    <span class="chip">143,030 行</span>
     <span class="chip">7 个主页签 + 研究子页</span>
-    <span class="chip">210 个测试文件</span>
+    <span class="chip">225 个测试文件</span>
     <span class="chip">复核日期 2026-11-21</span>
   </div>
 
@@ -380,7 +380,7 @@ flowchart TB
   <div class="card">
     <h4>结构性欠债</h4>
     <ul>
-      <li><strong>编排层过重</strong>：<code>runner.py</code> 1344 行、<code>order_executor.py</code> 1635 行，扫描、风控、记账、通道混杂。</li>
+      <li><strong>编排层过重</strong>：<code>runner.py</code> 143,030 行、<code>order_executor.py</code> 143,030 行，扫描、风控、记账、通道混杂。</li>
       <li><strong>超大文件普遍</strong>：19 个文件超过 1000 行，<code>optimizer.py</code> 2773 行、<code>rule_dsl.py</code> 2521 行。</li>
       <li><strong>事实源分散</strong>：策略仓位、风控净仓、信号账本、柜台持仓四份状态，靠约定同步。</li>
       <li><strong>缺少显式状态机</strong>：下单/撤单/部分成交靠零散标记与文件意向维持。</li>
@@ -646,7 +646,7 @@ stateDiagram-v2
 <tr><td>运行链路完整性</td><td><strong>B</strong></td><td>正常路径闭环，审计与对账意识强</td><td>5 个断点（并发、对账、部分成交、柜台保护、移仓）</td></tr>
 <tr><td>异常处理</td><td><strong>C+</strong></td><td>大部分 I/O 有 try 与降级；K 线失败退回本地</td><td>CTP 关键回调无兜底、关窗不 join、无线程异常钩子</td></tr>
 <tr><td>可观测性</td><td><strong>B+</strong></td><td>events.jsonl、告警冷却、健康检查、回测审计</td><td>告警缺 run_id/账号/合约；文件不轮转</td></tr>
-<tr><td>测试</td><td><strong>B</strong></td><td>100 个测试文件，覆盖 DSL、UI 回归、风控</td><td>缺断线/部分成交/重启的故障注入与契约测试</td></tr>
+<tr><td>测试</td><td><strong>B</strong></td><td>225 个测试文件，覆盖 DSL、UI 回归、风控</td><td>缺断线/部分成交/重启的故障注入与契约测试</td></tr>
 <tr><td>风控设计</td><td><strong>A-</strong></td><td>暂停只拦开仓、账本失败不改仓、过期 K 线只拦开仓</td><td>依赖本地止损与本地对账</td></tr>
 <tr><td>文档</td><td><strong>A-</strong></td><td>文档分层清晰：README / CHANGELOG / 实盘说明书 / 配置说明书 / 策略编辑器 / TODO；阶段文档已归档</td><td>缺一页「故障恢复手册」与状态机图</td></tr>
 </tbody>

@@ -1,13 +1,14 @@
 """
-技术指标工具
-功能：计算 Pinbar 形态、抛物线 SAR、简单趋势过滤。
-原理：全部基于 OHLC 数值计算，不依赖同花顺截图，更稳定、可回测。
+技术指标工具（实盘/回测热路径统一入口）。
+
+功能：Pinbar、SAR、EMA/ATR 等策略侧实现；并 re-export `src.indicators` 通用函数。
+调用约定：调度与回测优先 `from src.strategy.indicators import …`，避免第三处复制 ATR。
+因子/表达式研究可直接 `from src.indicators…`。
 """
 
 from __future__ import annotations
 
-# ── vNext 兼容层：从新 indicators 包 re-export 通用指标 ──────────────────
-# 原有 EMA/ATR/SAR/SuperTrend/Pinbar/MACD 等 strategy 特有实现保持不动。
+# ── 通用指标：从 src.indicators 包 re-export（勿在本文件再写一套）────────
 try:
     # 可选兼容层导入（vNext indicators 包），供外部 re-export 使用
     from src.indicators.basic import (  # noqa: F401

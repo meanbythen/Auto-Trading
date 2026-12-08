@@ -211,6 +211,13 @@ class RunPage(QWidget):
         cards: dict[str, Card] = {}
         for key, title in STATUS_CARDS:
             card = Card(title)
+            if key == "positions":
+                # 与柜台持仓对照：启动认账本、运行认柜台。见持仓权威状态机文档。
+                card.setToolTip(
+                    "程序持仓=策略内存（或上次保存的 bot_state）。\n"
+                    "启动时按信号账校准；挂机后以柜台查询为准修内存。\n"
+                    "对照账户分析「柜台持仓」页；细则见 docs/系统评估升级/持仓权威状态机.md"
+                )
             value = QLabel("-")
             value.setObjectName("MetricValue")
             detail = QLabel("")
@@ -263,7 +270,10 @@ class RunPage(QWidget):
         return card
 
     def _build_log_card(self) -> Card:
-        card = Card("运行日志", "只保留最近 4000 行")
+        card = Card(
+            "运行日志",
+            "扫描解说在结论/K线变化时播报；完整每轮见 logs/run_日期.log",
+        )
         self.log_view = LogView()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(LOG_MAX_BLOCKS)

@@ -224,10 +224,11 @@ def format_position_text(positions: dict[str, Any] | None) -> str:
     return " · ".join(parts) if parts else "空仓"
 
 
-def open_position_rows(positions: dict[str, Any] | None) -> list[dict[str, Any]]:
+def memory_open_rows(positions: dict[str, Any] | None) -> list[dict[str, Any]]:
     """
-    列出程序账上还开着的仓。
+    列出策略内存 / bot_state 里还开着的仓（不是信号账配对净仓）。
 
+    与 `signal_book.open_position_rows(book)` 同名易混，故用 memory_ 前缀。
     每一项有品种、方向、手数、开仓价。空仓和手数是 0 的不放进来。
     """
     rows: list[dict[str, Any]] = []
@@ -247,6 +248,10 @@ def open_position_rows(positions: dict[str, Any] | None) -> list[dict[str, Any]]
             }
         )
     return rows
+
+
+# 兼容旧名一期：勿新增调用；账本净仓请用 signal_book.open_position_rows。
+open_position_rows = memory_open_rows
 
 
 def mark_position_closed(positions: dict[str, Any], symbol: str) -> dict[str, Any] | None:
@@ -406,7 +411,7 @@ def manual_close_without_bot(
     path = default_state_path(root)
     moment = datetime.now().strftime("%Y%m%d%H%M%S%f")
     # 放在函数内导入，避免和 state_store 启动时的导入顺序打结。
-    from src.account.signal_book import load_book, record_program_trade, today_realized_pnl
+    from src.account.signal_book import load_book, record_program_trade
 
     def _apply(state: dict[str, Any]) -> tuple[dict[str, Any] | None, float | None]:
         closed = mark_position_closed(state.setdefault("positions", {}), symbol)
@@ -428,7 +433,13 @@ def manual_close_without_bot(
         )
         book = load_book(root)
         if book is not None:
-            state["daily_pnl"] = today_realized_pnl(book)
+            # 无机器人时 bot_state 里的日亏：非华泰用已实现；华泰等柜台同步，先留已实现兜底。
+            from src.account.daily_pnl_authority import fuse_pnl, realized_pnl
+
+            fused = fuse_pnl(book)
+            state["daily_pnl"] = float(
+                fused if fused is not None else realized_pnl(book)
+            )
         return closed, balance
 
     _state, result = update_state(path, _apply)

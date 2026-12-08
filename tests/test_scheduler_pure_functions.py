@@ -65,3 +65,13 @@ def test_ctp_fill_key_returns_empty_for_blank_ref() -> None:
     assert ctp_fill_key("", 10) == ""
     assert ctp_fill_key("   ", 10) == ""
     assert ctp_fill_key(None, 10) == ""
+
+
+def test_ctp_fill_key_prefers_trade_id_and_avoids_cross_day_collision() -> None:
+    """TradeID 优先；没有时带交易日，避免报单号隔天复用撞键漏记夜盘。"""
+    assert ctp_fill_key("2", 1, trade_id="  888  ") == "ctp:tid:888"
+    day1 = ctp_fill_key("2", 1, trade_date="20261207")
+    day2 = ctp_fill_key("2", 1, trade_date="20261208")
+    assert day1 == "ctp:20261207:2:1"
+    assert day2 == "ctp:20261208:2:1"
+    assert day1 != day2

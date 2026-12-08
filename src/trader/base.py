@@ -166,19 +166,16 @@ class TraderBase(ABC):
     def set_fill_handler(self, handler: Callable[..., Any] | None) -> None:
         """注册成交/回报回调。None 表示取消。默认实现存一个 attr。
 
-        事件化（60.22.24）：EventBus 注入后，通道会优先 publish_safe("order_filled")。
-        这个旧 handler 只在 EventBus 没有订阅者时 fallback 生效。
+        通道语义分两种（62.1.0 起写清，勿再写成「有总线就不调 handler」一刀切）：
+        - 柜台 CTP：gateway 内先调 fill_handler 记账，再 publish order_filled 通知对账。
+        - sim：账记在 order_executor；此处 _notify_fill 只作「总线或 handler」旁路通知。
         """
         self._fill_handler: Callable[..., Any] | None = handler
 
     def _notify_fill(self, report: dict[str, Any]) -> None:
-        """双轨成交通知（60.22.24）。
+        """旁路通知（sim 等）：有 EventBus 订阅者则只发事件，否则调 fill_handler。
 
-        EventBus 有订阅者 → publish_safe("order_filled", report, suppress_log=True)
-        否则 fallback 调 self._fill_handler(report)（如果有）
-        两条都没有 → 跳过，不做任何事
-
-        注意：用 getattr 拿 _event_bus / _fill_handler，兼容子类没调 super().__init__() 的情况。
+        不用于 CTP 入账。CTP 必须走 notify_fill_book_then_bus / gateway._account_fill。
         """
         bus = getattr(self, "_event_bus", None)
         handler = getattr(self, "_fill_handler", None)
@@ -194,6 +191,31 @@ class TraderBase(ABC):
                 handler(report)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("fill_handler 异常: {}", exc)
+
+    def notify_fill_book_then_bus(self, report: dict[str, Any]) -> bool:
+        """柜台语义：先 fill_handler 记账，再 EventBus 通知。返回 handler 是否成功。
+
+        CTP gateway 主路径与本方法同序；单测与文档以此为准。
+        """
+        handler = getattr(self, "_fill_handler", None)
+        handler_ok = True
+        if handler is not None:
+            try:
+                result = handler(report)
+                if result is False:
+                    handler_ok = False
+            except Exception as exc:  # noqa: BLE001
+                handler_ok = False
+                logger.warning("fill_handler 异常: {}", exc)
+        bus = getattr(self, "_event_bus", None)
+        if bus is not None:
+            try:
+                bus.publish_safe(self.FILL_EVENT, report, suppress_log=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "EventBus {} publish 异常: {}", self.FILL_EVENT, exc
+                )
+        return handler_ok
 
     # ── 撤单 ────────────────────────────────────────────────
     # 默认实现返回 not supported（gui_trader 默认能力）。CTP 覆盖。

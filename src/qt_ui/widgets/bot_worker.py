@@ -35,8 +35,17 @@ class BotWorker:
         """running 的别名：避免旧代码写成 is_running 时弹出报错并抢到 Python 黑框焦点。"""
         return self.running
 
-    def start(self, cfg: dict[str, Any], on_stopped: Callable[[], None] | None = None) -> None:
-        """启动常驻扫描。只读预览模式下直接拒绝，避免误连柜台下单。"""
+    def start(
+        self,
+        cfg: dict[str, Any],
+        on_stopped: Callable[[], None] | None = None,
+        *,
+        ui_events: Any = None,
+    ) -> None:
+        """启动常驻扫描。只读预览模式下直接拒绝，避免误连柜台下单。
+
+        ui_events：界面 EventBus；传入后把常驻成交/柜台更新转发过去，供账户分析刷新。
+        """
         from src.utils.view_only import enabled as view_only
 
         if view_only():
@@ -47,6 +56,9 @@ class BotWorker:
             return
         self._on_stopped = on_stopped
         self.bot = TradingBot(cfg)
+        attach = getattr(self.bot, "attach_ui_event_bus", None)
+        if callable(attach) and ui_events is not None:
+            attach(ui_events)
         self._alive = True
 
         def _run() -> None:
@@ -57,6 +69,12 @@ class BotWorker:
                 logger.exception("机器人线程异常: {}", e)
             finally:
                 self._alive = False
+                detach = getattr(self.bot, "attach_ui_event_bus", None)
+                if callable(detach):
+                    try:
+                        detach(None)
+                    except Exception:  # noqa: BLE001
+                        pass
                 if self._on_stopped:
                     self._on_stopped()
 

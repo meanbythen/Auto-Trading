@@ -111,10 +111,10 @@ def apply_broker_runtime(
         except (TypeError, ValueError):
             pass
     if risk is not None:
-        day = broker_day_pnl(snap)
-        if day is not None and abs(float(getattr(risk, "daily_pnl", 0) or 0) - day) >= 0.01:
-            # 盯市浮盈每轮都要对齐熔断数字，但不要每跳打「当日盈亏按账本校准」。
-            risk.set_daily_pnl(day, log=False)
+        # 华泰熔断只认柜台盯市；经 apply_fuse 写入，禁止旁路 set_daily_pnl。
+        from src.account.daily_pnl_authority import apply_fuse
+
+        apply_fuse(risk, broker_day_pnl(snap), log=False)
     return note
 
 

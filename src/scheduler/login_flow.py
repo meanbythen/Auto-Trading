@@ -11,6 +11,9 @@ from loguru import logger
 class LoginFlowMixin:
     """登录流程方法；共享运行状态仍保存在 TradingBot 实例上。"""
 
+    # 与 runner 一致：None 表示启动后还没做过周期对账
+    _last_reconcile_at: float | None
+
     _ctp_retry_at: datetime | None
 
     def _warn_gui_safety(self) -> None:

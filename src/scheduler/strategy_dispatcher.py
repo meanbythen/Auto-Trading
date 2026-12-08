@@ -311,28 +311,26 @@ class StrategyDispatcherMixin:
 
     def _update_daily_pnl_mtm(self) -> None:
         """
-        用 CTP tick + 本地持仓算实时当日盈亏，不等柜台 ReqQryAccount 轮询。
+        用 tick + 本地持仓估算「今日盯市」展示值，**不写日亏熔断**。
 
-        公式：daily_pnl = today_realized (账本) + unrealized (本地 MTM) - fees (账本)
-
-        每 30 秒节流一次（和 TICK_UPDATE 节流同步），避免无意义的小数抖动写风控。
+        华泰熔断只认柜台 broker_day_pnl（见 daily_pnl_authority / ctp_sync）。
+        这里只把本地 MTM 挂到 bot.local_mark_pnl，给界面兜底，避免 5 秒覆盖熔断。
         """
         now = time.monotonic()
         last = getattr(self, "_last_mtm_pnl_update", 0.0)
-        if now - last < 5.0:  # 5 秒节流，柜台轮询最慢也要 30s
+        if now - last < 5.0:
             return
         try:
             positions = getattr(self.strategy, "positions", {}) or {}
             if not positions:
                 return
-            # 1. 今日已实现盈亏 + 手续费（从本地账本）
-            from src.account.signal_book import load_book, today_realized_pnl
+            from src.account.daily_pnl_authority import realized_pnl
+            from src.account.signal_book import load_book
 
             book = load_book(self.root) if hasattr(self, "root") else None
             if book is None:
                 return
-            realized = today_realized_pnl(book)
-            # 2. 本地 MTM：遍历所有开仓，用最新价算浮动盈亏
+            realized = realized_pnl(book)
             unrealized = 0.0
             for sym, pos in positions.items():
                 side = str(getattr(pos, "side", "flat") or "flat")
@@ -354,16 +352,13 @@ class StrategyDispatcherMixin:
                     mult = float(self.sizer.multiplier_for(str(sym)) or 1.0)
                 except Exception:  # noqa: BLE001
                     mult = 1.0
-                # 多单: (current - entry) * vol * mult; 空单: (entry - current) * vol * mult
                 direction = 1.0 if side == "long" else -1.0
                 unrealized += round((current - entry) * volume * mult * direction, 2)
-            combined = round(realized + unrealized, 2)
-            current_pnl = float(getattr(self.risk, "daily_pnl", 0) or 0)
-            if abs(current_pnl - combined) >= 0.01:
-                self.risk.set_daily_pnl(combined, log=False)
+            # 仅展示：不调用 set_daily_pnl / apply_fuse。
+            self.local_mark_pnl = round(realized + unrealized, 2)
             self._last_mtm_pnl_update = now
         except Exception as exc:  # noqa: BLE001 - MTM 失败不影响主流程
-            logger.debug("本地 MTM 算当日盈亏失败（继续等柜台轮询）: {}", exc)
+            logger.debug("本地 MTM 展示盈亏失败（熔断仍跟柜台/账本）: {}", exc)
 
     def _on_bar_closed_handler(self, event) -> None:
         """
@@ -436,7 +431,8 @@ class StrategyDispatcherMixin:
             self._bar_closed_this_scan.add(bar_key)
             return
         try:
-            sent = bool(self._execute(decision))
+            # 下单成败不影响「本根已处理」标记，避免同一根 K 反复触发
+            self._execute(decision)
         except Exception as exc:  # noqa: BLE001
             logger.warning("BAR_CLOSED handler _execute 失败: {}", exc)
             self._bar_closed_this_scan.add(bar_key)

@@ -166,3 +166,38 @@ def test_base_default_implementations_are_noop() -> None:
     assert base_only.has_working_order() is False
     assert base_only.blocks_new_opens() is False
     assert base_only.reconcile() == (True, "no-op: executor 无需对账")
+
+
+def test_notify_fill_book_then_bus_calls_handler_even_with_subscribers() -> None:
+    """CTP 语义：有 EventBus 订阅者时 fill_handler 仍必须先被调用。"""
+    from src.kernel.events import EventBus
+
+    class _Empty(TraderBase):
+        @property
+        def capabilities(self) -> Capabilities:
+            return Capabilities()
+
+        def place_order(self, req: OrderRequest) -> OrderResult:
+            return OrderResult(ok=False, message="stub")
+
+    bus = EventBus()
+    seen: list[str] = []
+
+    def _on_bus(event) -> None:
+        seen.append(f"bus:{event.data.get('id')}")
+
+    def _on_handler(report: dict) -> bool:
+        seen.append(f"handler:{report.get('id')}")
+        return True
+
+    bus.subscribe("order_filled", _on_bus)
+    trader = _Empty()
+    trader.set_event_bus(bus)
+    trader.set_fill_handler(_on_handler)
+    assert trader.notify_fill_book_then_bus({"id": "1"}) is True
+    assert seen == ["handler:1", "bus:1"]
+
+    # 旁路语义：有总线时不调 handler（sim 防双记）
+    seen.clear()
+    trader._notify_fill({"id": "2"})
+    assert seen == ["bus:2"]

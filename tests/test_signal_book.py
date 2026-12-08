@@ -6,6 +6,7 @@ from src.account.signal_book import (
     balance_of,
     book_path,
     cashflow_records,
+    dedupe_identical_fills,
     describe,
     new_book,
     open_position_rows,
@@ -454,6 +455,206 @@ def test_today_realized_pnl_only_counts_pnl_and_commission():
     assert today_realized_pnl(book, "2026-11-01") == 397
     # 前一天自己那笔平仓的盈亏仍归前一天（(3500-3480) × 1 × 10 = 200）。
     assert today_realized_pnl(book, "2026-10-31") == 200
+
+
+def test_ctp_buy_sell_trades_pair_by_position_side():
+    """CTP 账记买/卖时，卖开+买平仍按空单配对，盈亏符号正确。"""
+    book = new_book(10000, version="61.6.1", started_at="2026-12-08 09:00:00")
+    assert append_trade(
+        book,
+        symbol="fu2703",
+        offset="开仓",
+        direction="卖",
+        price=3739,
+        volume=1,
+        multiplier=10,
+        commission=2,
+        when="2026-12-07 21:05:01",
+        fill_key="ctp:tid:night-open",
+    )
+    assert append_trade(
+        book,
+        symbol="fu2703",
+        offset="平仓",
+        direction="买",
+        price=3781,
+        volume=1,
+        multiplier=10,
+        commission=2,
+        when="2026-12-07 22:10:00",
+        fill_key="ctp:tid:night-close",
+    )
+    rows = trade_records(book)
+    assert [row["direction"] for row in rows] == ["卖", "买"]
+    assert rows[1]["pnl"] == -420.0
+
+
+def test_trade_records_sorted_by_time_ascending():
+    """交易记录按成交时间从早到晚；写入顺序乱了也能配上开平盈亏。"""
+    book = new_book(10000, version="1.9.0", started_at="2026-12-08 08:00:00")
+    # 故意先写较晚的平仓，再写较早的开仓（模拟柜台查询回放顺序）。
+    assert append_trade(
+        book,
+        symbol="lh2703",
+        offset="平仓",
+        direction="买",
+        price=9055,
+        volume=1,
+        multiplier=16,
+        when="2026-12-08 09:35:09",
+        fill_key="ctp:tid:c",
+    )
+    assert append_trade(
+        book,
+        symbol="fu2703",
+        offset="开仓",
+        direction="卖",
+        price=3709,
+        volume=1,
+        multiplier=10,
+        when="2026-12-08 11:17:41",
+        fill_key="ctp:tid:b",
+    )
+    assert append_trade(
+        book,
+        symbol="lh2703",
+        offset="开仓",
+        direction="卖",
+        price=8995,
+        volume=1,
+        multiplier=16,
+        when="2026-12-08 09:14:47",
+        fill_key="ctp:tid:a",
+    )
+    rows = trade_records(book)
+    assert [row["time"] for row in rows] == [
+        "2026-12-08 09:14:47",
+        "2026-12-08 09:35:09",
+        "2026-12-08 11:17:41",
+    ]
+    close_row = next(row for row in rows if row["offset"] == "平仓")
+    assert close_row["price"] == 9055
+    assert close_row["pnl"] == -960.0
+
+
+def test_append_trade_dedupes_tid_and_order_ref_keys():
+    """同一笔成交：先 tid 键再报单号键，只留一行。"""
+    book = new_book(10000, version="1.9.0", started_at="2026-12-08 08:00:00")
+    assert append_trade(
+        book,
+        symbol="fu2703",
+        offset="开仓",
+        direction="卖",
+        price=3709,
+        volume=1,
+        multiplier=10,
+        when="2026-12-08 11:17:41",
+        fill_key="ctp:tid:4965634",
+        commission=1.94,
+    )
+    assert not append_trade(
+        book,
+        symbol="fu2703",
+        offset="开仓",
+        direction="卖",
+        price=3709,
+        volume=1,
+        multiplier=10,
+        when="2026-12-08 11:17:41",
+        fill_key="ctp:20261208:14215:1",
+        commission=1.94,
+    )
+    assert len(book["trades"]) == 1
+    assert book["trades"][0]["fill_key"] == "ctp:tid:4965634"
+
+
+def test_append_trade_repairs_wrong_offset_from_ctp():
+    """错记成开仓时，柜台再推同一笔平仓：就地改开平，不算新成交。"""
+    book = new_book(10000, version="1.9.0", started_at="2026-12-08 08:00:00")
+    assert append_trade(
+        book,
+        symbol="lh2703",
+        offset="开仓",
+        direction="卖",
+        price=8995,
+        volume=1,
+        multiplier=16,
+        when="2026-12-08 09:14:47",
+        fill_key="ctp:tid:open",
+        commission=30.28,
+    )
+    assert append_trade(
+        book,
+        symbol="lh2703",
+        offset="开仓",  # 错记
+        direction="买",
+        price=9055,
+        volume=1,
+        multiplier=16,
+        when="2026-12-08 09:35:09",
+        fill_key="ctp:20261208:1:1",
+        commission=30.28,
+    )
+    assert not append_trade(
+        book,
+        symbol="lh2703",
+        offset="平仓",  # 柜台权威
+        direction="买",
+        price=9055,
+        volume=1,
+        multiplier=16,
+        when="2026-12-08 09:35:09",
+        fill_key="ctp:tid:103320103",
+        commission=30.28,
+    )
+    assert len(book["trades"]) == 2
+    close = book["trades"][1]
+    assert close["offset"] == "平仓"
+    assert close["fill_key"] == "ctp:tid:103320103"
+    assert book.get("_trades_dirty") is True
+    rows = trade_records(book)
+    close_row = next(row for row in rows if row["offset"] == "平仓")
+    assert close_row["pnl"] == -960.0
+    assert close_row["fee"] == 60.56
+    assert close_row["net_pnl"] == -1020.56
+
+
+def test_dedupe_identical_fills_keeps_tid_key():
+    """账本里已有两条内容相同的成交时，删掉报单号键那条，留下 tid。"""
+    book = new_book(10000, version="1.9.0", started_at="2026-12-08 08:00:00")
+    book["trades"] = [
+        {
+            "time": "2026-12-08 11:17:41",
+            "symbol": "fu2703",
+            "offset": "开仓",
+            "direction": "卖",
+            "price": 3709.0,
+            "volume": 1,
+            "multiplier": 10.0,
+            "commission": 1.94,
+            "fill_key": "ctp:20261208:14215:1",
+            "reason": "CTP成交回报",
+            "bar_id": "",
+            "stop_price": 0.0,
+        },
+        {
+            "time": "2026-12-08 11:17:41",
+            "symbol": "fu2703",
+            "offset": "开仓",
+            "direction": "卖",
+            "price": 3709.0,
+            "volume": 1,
+            "multiplier": 10.0,
+            "commission": 1.94,
+            "fill_key": "ctp:tid:4965634",
+            "reason": "CTP成交回报",
+            "bar_id": "",
+            "stop_price": 0.0,
+        },
+    ]
+    assert dedupe_identical_fills(book) == 1
+    assert len(book["trades"]) == 1
+    assert book["trades"][0]["fill_key"] == "ctp:tid:4965634"
 
 
 def test_trade_records_carry_actual_pnl_and_fee_on_close():

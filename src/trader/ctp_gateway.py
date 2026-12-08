@@ -311,6 +311,8 @@ class CtpGateway:
         self._margin_row: dict[str, Any] | None = None
         self._commission_row: dict[str, Any] | None = None
         self._trade_ids: set[str] = set()
+        # 已经累加进 TrackedOrder.traded 的成交键。查询回放同一笔时不再 apply_trade。
+        self._applied_trade_ids: set[str] = set()
         self._instrument: dict[str, Any] | None = None
         self._instrument_error = ""
         self._waiters: dict[str, threading.Event] = {}
@@ -995,6 +997,9 @@ class CtpGateway:
                     order.meta["_ctp_trade_date"] = str(extra.get("trade_date") or "")
                     order.meta["_ctp_time"] = str(extra.get("time") or "")
                     order.meta["_ctp_commission"] = float(extra.get("commission") or 0)
+                    if extra.get("trade_id"):
+                        order.meta["trade_id"] = str(extra.get("trade_id"))
+                        order.meta["_ctp_trade_id"] = str(extra.get("trade_id"))
                     self.table.add(order)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("创建外部终端成交记录失败：{}", exc)
@@ -1008,6 +1013,8 @@ class CtpGateway:
                         "old_symbol={} new_symbol={} price={} vol={}",
                         order_ref, order.symbol, ctp_symbol, price, volume,
                     )
+                    order.symbol = ctp_symbol
+                elif ctp_symbol and not order.symbol:
                     order.symbol = ctp_symbol
                 # 61.5.11：重启后 query_order_history 创建的 TrackedOrder 全设了 foreign=True，
                 # 即使其中一部分是程序自己之前发的单。CTP 回调进来说明这笔单已经是真实成交了，
@@ -1027,8 +1034,40 @@ class CtpGateway:
                     order.meta["_ctp_time"] = str(extra.get("time"))
                 if extra.get("commission"):
                     order.meta["_ctp_commission"] = float(extra.get("commission") or 0)
+                if extra.get("trade_id"):
+                    order.meta["trade_id"] = str(extra.get("trade_id"))
+                    order.meta["_ctp_trade_id"] = str(extra.get("trade_id"))
+            # 61.6.2：成交回报的买卖/开平是唯一权威。
+            # OrderRef 只在同一会话内唯一，查询/止损触发单常撞到旧 TrackedOrder（例如都是 "1"），
+            # 若沿用旧单的 offset=开仓，会把买平错记成买开。成交页用 trades 列表是对的，账本却错。
+            ctp_dir = str(extra.get("direction") or "").strip()
+            ctp_off = str(extra.get("offset") or "").strip()
+            if ctp_dir and order.direction != ctp_dir:
+                if order.direction:
+                    logger.warning(
+                        "CTP 成交 direction 覆盖 | ref={} old={} new={} symbol={}",
+                        order_ref, order.direction, ctp_dir, order.symbol,
+                    )
+                order.direction = ctp_dir
+            if ctp_off and order.offset != ctp_off:
+                if order.offset:
+                    logger.warning(
+                        "CTP 成交 offset 覆盖 | ref={} old={} new={} symbol={}",
+                        order_ref, order.offset, ctp_off, order.symbol,
+                    )
+                order.offset = ctp_off
             order.last_trade_received_at = received_at
-            apply_trade(order, price, volume)
+            # 61.6.5：同一笔成交（TradeID 或 报单号+价+量+时间）只累加一次手数。
+            # query_trade_history 会对 trades 里已有行再调 on_trade；若不挡，部分成交会被加两次。
+            apply_key = str(extra.get("trade_id") or "").strip() or (
+                f"{order_ref}|{float(price or 0)}|{int(volume or 0)}|{extra.get('time') or ''}"
+            )
+            if apply_key not in self._applied_trade_ids:
+                apply_trade(order, price, volume)
+                self._applied_trade_ids.add(apply_key)
+                if len(self._applied_trade_ids) > 5000:
+                    # 简单裁剪：丢掉任意一半，极端长跑才碰到。
+                    self._applied_trade_ids = set(list(self._applied_trade_ids)[2500:])
             logger.info(
                 "报单 {} {} 价 {} 手数 {}",
                 order_ref,
@@ -1038,11 +1077,15 @@ class CtpGateway:
             )
             report, waiter = self._finish_locked(order)
             if report is not None:
+                # 记账报告也强制带上本笔成交的买卖/开平，避免 to_dict 仍残留旧值。
                 report.update(
                     {
                         "trade_id": str(extra.get("trade_id") or ""),
                         "trade_time": str(extra.get("time") or ""),
+                        "trade_date": str(extra.get("trade_date") or ""),
                         "trade_received_at": received_at,
+                        "direction": ctp_dir or str(order.direction or ""),
+                        "offset": ctp_off or str(order.offset or ""),
                     }
                 )
             event = self._order_event_payload(
@@ -1087,6 +1130,10 @@ class CtpGateway:
         if key in self._trade_ids:
             return
         self._trade_ids.add(key)
+        from src.trader.ctp_logic import format_ctp_trade_datetime
+
+        trade_date = str(extra.get("trade_date") or "").strip()
+        trade_time = str(extra.get("time") or "").strip()
         self.trades.append(
             {
                 "order_ref": str(order_ref or "").strip(),
@@ -1096,7 +1143,10 @@ class CtpGateway:
                 "offset": str(extra.get("offset") or ""),
                 "price": float(price or 0),
                 "volume": int(volume or 0),
-                "time": str(extra.get("time") or ""),
+                # 柜台 TradeTime 只有时分秒；TradeDate 是交易日。两份都留着，界面拼「成交时间」。
+                "time": trade_time,
+                "trade_date": trade_date,
+                "trade_datetime": format_ctp_trade_datetime(trade_date, trade_time),
                 "exchange": str(extra.get("exchange") or ""),
                 "hedge": str(extra.get("hedge") or ""),
                 "order_sys_id": str(extra.get("order_sys_id") or "").strip(),
@@ -1491,13 +1541,11 @@ class CtpGateway:
     def _account_fill(self, report: dict[str, Any] | None) -> None:
         """在锁外记账。出错只记日志，下一轮回调或对账还会再补。
 
-        双轨并行（61.5.3 修复）：
-        ① fill_handler（记账主路，FillReconcileMixin._on_ctp_fill）—— 必须调，不然账本不更新
-        ② EventBus order_filled（旁路通知，runner reconcile + UI 刷新）—— 有订阅者就调
+        柜台语义（与 TraderBase.notify_fill_book_then_bus 同序）：
+        ① fill_handler 记账主路 —— 必须先调
+        ② EventBus order_filled 旁路通知对账/UI —— 再发
 
-        v61.5.2 及以前是 else if：EventBus 有订阅者时 fill_handler 被跳过 →
-        query_trade_history 拉回的 4 笔走 EventBus（reconcile 收到了），
-        但 fill_reconcile 记账方法从未被调用 → 账本不更新！
+        禁止改成「有总线就不调 handler」（61.5.2 曾因此漏记账）。
         """
         if not report or (self.fill_handler is None and self.event_bus is None):
             return

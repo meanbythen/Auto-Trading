@@ -17,9 +17,12 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from src.account.signal_book import (
+    _is_close_offset,
+    _is_open_offset,
     ctp_history_equity,
     equity_points,
     matched_closes,
+    position_side_of_trade,
     trade_records,
 )
 from src.domain.contracts import DEFAULT_MULTIPLIER, MARGIN_RATE
@@ -424,17 +427,23 @@ def _margin_peaks(
     按开平仓重放，记下这段时间里保证金最高占到多少。
 
     先开的先减。平仓减掉的是当时开仓算出来的保证金，不是按平仓价重算。
+    与 _margin_curve 同一套：时间序 + 买/卖开平持仓方向。
     """
     held: list[dict[str, Any]] = []
     total = 0.0
     per_symbol: dict[str, float] = {}
     peak = 0.0
     peak_symbol: dict[str, float] = {}
-    for row in book.get("trades") or []:
+    trades = list(book.get("trades") or [])
+    ordered = sorted(
+        trades,
+        key=lambda row: (str(row.get("time") or ""), str(row.get("symbol") or "")),
+    )
+    for row in ordered:
         moment = _as_datetime(row.get("time"))
         day = futures_trading_day(moment) if moment else None
         symbol = str(row.get("symbol") or "")
-        if row.get("offset") == "开仓":
+        if _is_open_offset(row.get("offset")):
             margin = lot_margin(
                 symbol,
                 float(row.get("price") or 0),
@@ -443,15 +452,23 @@ def _margin_peaks(
                 rate=margin_rate,
                 margin_rates=margin_rates,
             )
-            held.append({**row, "left": int(row.get("volume") or 0), "margin_left": margin})
+            held.append(
+                {
+                    **row,
+                    "left": int(row.get("volume") or 0),
+                    "margin_left": margin,
+                    "_side": position_side_of_trade(row.get("direction"), row.get("offset")),
+                }
+            )
             total = round(total + margin, 2)
             per_symbol[symbol] = round(per_symbol.get(symbol, 0.0) + margin, 2)
-        elif row.get("offset") == "平仓":
+        elif _is_close_offset(row.get("offset")):
             need = int(row.get("volume") or 0)
+            close_side = position_side_of_trade(row.get("direction"), row.get("offset"))
             for item in held:
                 if need <= 0:
                     break
-                if item.get("symbol") != symbol or item.get("direction") != row.get("direction"):
+                if item.get("symbol") != symbol or item.get("_side") != close_side:
                     continue
                 left = int(item.get("left") or 0)
                 if left <= 0:
@@ -616,16 +633,25 @@ def _margin_curve(
     margin_rate: float,
     margin_rates: dict[str, float] | None,
 ) -> list[tuple[datetime, float]]:
-    """按开平仓重放，给出每一笔成交之后的保证金占用。"""
+    """按开平仓重放，给出每一笔成交之后的保证金占用。
+
+    61.6.5：与交易记录配对一致——按成交时间走；开平认开仓/平仓/平今/平昨；
+    持仓方向用 position_side_of_trade（买开→多、卖平→多），不再要求 direction 字符串相同。
+    """
     held: list[dict[str, Any]] = []
     total = 0.0
     points: list[tuple[datetime, float]] = []
-    for row in book.get("trades") or []:
+    trades = list(book.get("trades") or [])
+    ordered = sorted(
+        trades,
+        key=lambda row: (str(row.get("time") or ""), str(row.get("symbol") or "")),
+    )
+    for row in ordered:
         moment = _as_datetime(row.get("time"))
         if moment is None:
             continue
         symbol = str(row.get("symbol") or "")
-        if row.get("offset") == "开仓":
+        if _is_open_offset(row.get("offset")):
             margin = lot_margin(
                 symbol,
                 float(row.get("price") or 0),
@@ -634,14 +660,22 @@ def _margin_curve(
                 rate=margin_rate,
                 margin_rates=margin_rates,
             )
-            held.append({**row, "left": int(row.get("volume") or 0), "margin_left": margin})
+            held.append(
+                {
+                    **row,
+                    "left": int(row.get("volume") or 0),
+                    "margin_left": margin,
+                    "_side": position_side_of_trade(row.get("direction"), row.get("offset")),
+                }
+            )
             total = round(total + margin, 2)
-        elif row.get("offset") == "平仓":
+        elif _is_close_offset(row.get("offset")):
             need = int(row.get("volume") or 0)
+            close_side = position_side_of_trade(row.get("direction"), row.get("offset"))
             for item in held:
                 if need <= 0:
                     break
-                if item.get("symbol") != symbol or item.get("direction") != row.get("direction"):
+                if item.get("symbol") != symbol or item.get("_side") != close_side:
                     continue
                 left = int(item.get("left") or 0)
                 if left <= 0:

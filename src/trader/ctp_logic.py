@@ -37,15 +37,38 @@ DIRECTION_SELL = "1"
 
 
 def direction_cn(code: str) -> str:
-    """柜台买卖方向：0 买，1 卖。"""
-    flag = str(code or "").strip()[:1]
-    return {"0": "买", "1": "卖"}.get(flag, str(code or ""))
+    """柜台买卖方向：0 买，1 卖。已是中文则原样返回。"""
+    text = str(code or "").strip()
+    if text in {"买", "卖"}:
+        return text
+    flag = text[:1]
+    return {"0": "买", "1": "卖"}.get(flag, text)
 
 
 def offset_cn(code: str) -> str:
-    """柜台开平：0 开仓，1 平仓，3 平今，4 平昨。"""
-    flag = str(code or "").strip()[:1]
-    return {"0": "开仓", "1": "平仓", "3": "平今", "4": "平昨"}.get(flag, str(code or ""))
+    """柜台开平：0 开仓，1 平仓，3 平今，4 平昨。已是中文则原样返回。"""
+    text = str(code or "").strip()
+    if text in {"开仓", "平仓", "平今", "平昨"}:
+        return text
+    flag = text[:1]
+    return {"0": "开仓", "1": "平仓", "3": "平今", "4": "平昨"}.get(flag, text)
+
+
+def format_ctp_trade_datetime(trade_date: object, trade_time: object) -> str:
+    """
+    把柜台 TradeDate + TradeTime 拼成「成交时间」。
+
+    TradeDate 是交易所交易日（夜盘已归到次日交易日），写成 YYYY-MM-DD HH:MM:SS。
+    缺日期时只返回时间，方便界面先显示出来。
+    """
+    td = str(trade_date or "").strip()
+    tm = str(trade_time or "").strip()
+    if len(td) == 8 and td.isdigit():
+        day = f"{td[:4]}-{td[4:6]}-{td[6:8]}"
+        return f"{day} {tm}".strip()
+    if td and tm:
+        return f"{td} {tm}".strip()
+    return tm or td
 
 # 需要单独报平今、平昨的品种。配置里可再追加；上期所、能源中心、大商所即使没写也会拆。
 # 用完整字母前缀比较，避免把沪铜 cu 当成玉米 c。
@@ -488,6 +511,7 @@ class TrackedOrder:
     remaining: int = 0
 
     def to_dict(self) -> dict[str, Any]:
+        meta = dict(self.meta or {})
         return {
             "order_ref": self.order_ref,
             "symbol": symbol_key(self.symbol),
@@ -503,7 +527,10 @@ class TrackedOrder:
             "stop_price": self.stop_price,
             "bar_id": self.bar_id,
             "trace_id": self.trace_id,
-            "meta": dict(self.meta or {}),
+            "meta": meta,
+            # 补记/收尾路径也要带上成交号与交易日，避免生成另一套 fill_key 重复入账。
+            "trade_id": str(meta.get("trade_id") or meta.get("_ctp_trade_id") or ""),
+            "trade_date": str(meta.get("_ctp_trade_date") or ""),
             "sent_at": self.sent_at,
             "last_report_received_at": self.last_report_received_at,
             "last_trade_received_at": self.last_trade_received_at,

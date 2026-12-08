@@ -98,20 +98,34 @@ def load_active_book(root: str | Path) -> dict[str, Any] | None:
 def ensure_changes(book: dict[str, Any]) -> None:
     """旧账没有逐笔变动时，按当时的本金、出入金、结算和已平仓盈亏补一张表。
 
-    不仅 changes 缺失时才重建；changes 存在但只有 initial 一条、或者内容稀疏
-    （没有任何 pnl/deposit/withdraw 记录）时也需要从 trades + cashflows 重建。
-    否则 equity_points 只能算出一个 initial 散点，收益走势和日收益率都会断档。
+    在这些情况下才重建，避免把已经记好的入金误删掉：
+    - changes 缺失或空；
+    - 有成交，但 changes 里除了本金什么都没有；
+    - 非华泰账：有平仓成交，却从未记过交易盈亏/手续费变动。
+
+    华泰账故意不把盈亏写进 changes（余额认柜台），不能按「缺 pnl」去重建。
     """
     existing = book.get("changes")
     need_rebuild = False
     if not isinstance(existing, list) or not existing:
         need_rebuild = True
     else:
-        # 检查 changes 是否只有 initial 或内容太少
-        real_rows = [r for r in existing if isinstance(r, dict) and str(r.get("kind")) != "initial"]
-        trades = book.get("trades") or []
-        if trades and len(real_rows) < max(3, len(trades) // 4):
-            # 有 trades 但 changes 里 pnl 条目稀疏 → 重建
+        real_rows = [
+            r for r in existing if isinstance(r, dict) and str(r.get("kind") or "") != "initial"
+        ]
+        trades = [t for t in (book.get("trades") or []) if isinstance(t, dict)]
+        kinds = {str(r.get("kind") or "") for r in real_rows}
+        has_trade_money = bool(kinds & {"pnl", "commission"})
+        closed = [
+            t
+            for t in trades
+            if str(t.get("offset") or "") in {"平仓", "平今", "平昨", "1", "3", "4"}
+        ]
+        is_ctp = str(book.get("funding") or "") == "ctp"
+        if trades and not real_rows:
+            need_rebuild = True
+        elif (not is_ctp) and closed and not has_trade_money:
+            # 同花顺等本地账：平过仓却没有盈亏行，多半是旧格式，从成交重算。
             need_rebuild = True
     if need_rebuild:
         book["changes"] = legacy_changes(book)
@@ -132,6 +146,9 @@ def legacy_changes(book: dict[str, Any]) -> list[dict[str, Any]]:
             "note": "开始记账",
         }
     ]
+    # 出入金优先认 cashflows；changes 里多出来的同名记录也要留下，
+    # 否则「只写在 changes、还没进 cashflows」的入金会在重建时消失。
+    seen_cash: set[tuple[str, str, float]] = set()
     for row in book.get("cashflows") or []:
         kind = str(row.get("kind") or "")
         amount = round(float(row.get("amount") or 0), 2)
@@ -143,9 +160,31 @@ def legacy_changes(book: dict[str, Any]) -> list[dict[str, Any]]:
             signed = amount
         else:
             continue
+        stamp = str(row.get("time") or "")
+        seen_cash.add((stamp, kind, signed))
         changes.append(
             {
-                "time": str(row.get("time") or ""),
+                "time": stamp,
+                "kind": kind,
+                "amount": signed,
+                "note": str(row.get("note") or ""),
+            }
+        )
+    for row in book.get("changes") or []:
+        if not isinstance(row, dict):
+            continue
+        kind = str(row.get("kind") or "")
+        if kind not in {"deposit", "withdraw", "settlement"}:
+            continue
+        signed = round(float(row.get("amount") or 0), 2)
+        stamp = str(row.get("time") or "")
+        key = (stamp, kind, signed)
+        if key in seen_cash:
+            continue
+        seen_cash.add(key)
+        changes.append(
+            {
+                "time": stamp,
                 "kind": kind,
                 "amount": signed,
                 "note": str(row.get("note") or ""),

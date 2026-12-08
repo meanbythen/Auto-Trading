@@ -202,11 +202,12 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
         if self._uses_ctp_broker_funds():
             self._apply_broker_equity()
         elif balance is not None:
-            from src.account.signal_book import load_book, today_realized_pnl
+            from src.account.daily_pnl_authority import apply_fuse, fuse_pnl
+            from src.account.signal_book import load_book
 
             book = load_book(self.root)
             if book is not None:
-                self.risk.set_daily_pnl(today_realized_pnl(book))
+                apply_fuse(self.risk, fuse_pnl(book))
 
         self._persist_state()
         self._record_event(

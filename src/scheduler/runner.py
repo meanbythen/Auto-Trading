@@ -494,6 +494,9 @@ class TradingBot(
         self.events.subscribe("order_filled", self._on_order_filled_for_reconcile)
         # 成交/委托变化（counter_update）也会触发 reconcile——覆盖柜台手动平仓、其他通道等场景
         self.events.subscribe("counter_update", self._on_order_filled_for_reconcile)
+        # 界面总线桥：AppContext.events 与常驻总线分离，启动后由 attach_ui_event_bus 挂上
+        self._ui_events: EventBus | None = None
+        self._ui_bridge_handlers: list[tuple[str, Any]] = []
         # ── 事件驱动对账状态 ─────────────────────────────────
         # 成交/柜台更新 → 置 True → 下一轮 scan 里立即 reconcile
         self._pending_reconcile: bool = False
@@ -1018,18 +1021,49 @@ class TradingBot(
         fday = futures_trading_day(dt)
         return f"{fday.isoformat()} {anchor.strftime('%H:%M')}"
 
+    def attach_ui_event_bus(self, bus: EventBus | None) -> None:
+        """把常驻 order_filled / counter_update 转发到界面 EventBus（薄桥，不合并总线）。"""
+        for name, handler in list(self._ui_bridge_handlers):
+            try:
+                self.events.unsubscribe(name, handler)
+            except Exception:  # noqa: BLE001
+                pass
+        self._ui_bridge_handlers.clear()
+        self._ui_events = bus
+        if bus is None:
+            return
+
+        def _forward(event: Any) -> None:
+            target = self._ui_events
+            if target is None:
+                return
+            try:
+                target.publish_safe(
+                    str(getattr(event, "name", "") or ""),
+                    dict(getattr(event, "data", None) or {}),
+                    suppress_log=True,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        for name in ("order_filled", "counter_update"):
+            self.events.subscribe(name, _forward)
+            self._ui_bridge_handlers.append((name, _forward))
+
     def _reconcile_books(self) -> None:
         """
-        启动时以信号账户为准对一次账。
+        启动时以信号账户为准对一次账（authority=book）。
 
         账本还没有成交记录（例如刚开新账期）时跳过，避免把磁盘里的真实持仓清掉。
+        运行中以柜台为准，见 _apply_reconcile（authority=broker）。
+        状态机说明：docs/系统评估升级/持仓权威状态机.md
         """
-        from src.account.signal_book import load_book, open_position_rows, today_realized_pnl
+        from src.account.signal_book import load_book, open_position_rows
         from src.strategy.types import PositionState
 
         book = load_book(self.root)
         if book is None or not (book.get("trades") or []):
-            logger.info("启动对账跳过：信号账户还没有成交记录")
+            logger.info("启动对账跳过：信号账户还没有成交记录 | authority=book")
             return
 
         derived = {row["symbol"]: row for row in open_position_rows(book)}
@@ -1049,7 +1083,7 @@ class TradingBot(
                     positions[sym] = PositionState(symbol=sym)
                     changed = True
                     logger.warning(
-                        "启动对账：账本已无 {} 持仓，清掉程序里的 {} {} 手",
+                        "启动对账：账本已无 {} 持仓，清掉程序里的 {} {} 手 | authority=book",
                         sym,
                         cur_side,
                         cur_vol,
@@ -1091,11 +1125,13 @@ class TradingBot(
         self._rebuild_risk_positions()
 
         old_daily = self.risk.daily_pnl
-        # 柜台账的盈亏变动不记进 changes，用账本加总会把日亏打成 0，熔断会短暂失效。
+        # 华泰熔断只认柜台；非华泰用账本已实现。统一走 DailyPnlAuthority。
+        from src.account.daily_pnl_authority import apply_fuse, fuse_pnl
+
         if str(book.get("funding") or "") == "ctp":
             logger.info("柜台账当日盈亏跟柜台，不对账本改日亏（当前 {:.2f}）", old_daily)
         else:
-            self.risk.set_daily_pnl(today_realized_pnl(book))
+            apply_fuse(self.risk, fuse_pnl(book), log=True)
         if changed:
             self._record_event(
                 "ledger_reconcile",
@@ -1305,10 +1341,11 @@ class TradingBot(
 
     def _apply_reconcile(self, report: Any, phase: str) -> None:
         """
-        按一次三方对账结果修复程序内存。
+        按一次三方对账结果修复程序内存（authority=broker）。
 
         phase: startup（启动/刚连上柜台）或 runtime（每轮扫描）。
         柜台没查成就只告警、不动内存；幽灵仓在 runtime 要连续两轮确认才补记平仓。
+        状态机说明：docs/系统评估升级/持仓权威状态机.md
         """
         if report is None:
             return
@@ -1324,6 +1361,7 @@ class TradingBot(
 
         state = report.to_dict()
         state["phase"] = phase
+        state["authority"] = "broker" if report.queried else "unavailable"
         self._reconcile_state = state
         if not report.queried:
             if phase != "startup" and bool(getattr(self, "logged_in", False)):
@@ -1331,7 +1369,10 @@ class TradingBot(
                 # 属于正常过程，只记日志，别在重启后留一条吓人的告警。
                 self._reconcile_alert("reconcile_unavailable", "柜台对账未完成，本轮不修复持仓")
             else:
-                logger.info("柜台对账暂不可用（{}），本轮不修复持仓", phase)
+                logger.info(
+                    "柜台对账暂不可用（{}），本轮不修复持仓 | authority=unavailable",
+                    phase,
+                )
             self._safe_event("reconcile_unavailable", phase=phase, diffs=list(report.diffs))
             return
 
@@ -2812,10 +2853,9 @@ class TradingBot(
             if not bar_id:
                 return
 
-            # 查缓存
+            # 查缓存；拆开 None 判断，方便类型收窄（同 bar 分支里 cache 必有值）
             cache = self._md_bar_cache.get(key)
-            new_bar = cache is None or cache.get("bar_id") != bar_id
-            if new_bar:
+            if cache is None or cache.get("bar_id") != bar_id:
                 # 新 bar 或第一次来
                 prev_bar_id = cache.get("bar_id") if cache else ""
                 self._md_bar_cache[key] = {

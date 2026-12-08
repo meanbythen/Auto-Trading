@@ -92,7 +92,7 @@ ORDER_HEADERS = [
     "编号",
 ]
 TRADE_HEADERS = [
-    "时间",
+    "成交时间",
     "合约",
     "买卖",
     "开平",
@@ -123,9 +123,9 @@ CONTRACT_HEADERS = [
 ]
 FUND_HEADERS = ["项目", "数值"]
 TRADE_RECORD_HEADERS = [
-    "时间",
+    "成交时间",
     "合约",
-    "方向",
+    "买卖",
     "开平",
     "手数",
     "成交价",
@@ -139,13 +139,14 @@ CASHFLOW_HEADERS = ["时间", "类型", "金额", "来源", "备注"]
 
 
 def _order_sort_key(row: dict[str, Any]) -> tuple[str, int]:
-    """委托/成交按时间从新到旧。同一秒再看编号，大的在上。"""
+    """委托/成交按时间从早到晚。同一秒再看编号，大的在后（最新在最下方）。"""
     ref = str(row.get("order_ref") or "").strip()
     try:
         number = int(ref)
     except ValueError:
         number = 0
-    return (str(row.get("time") or ""), number)
+    when = str(row.get("trade_datetime") or row.get("time") or "")
+    return (when, number)
 
 
 class AccountsPage(QWidget):
@@ -201,6 +202,11 @@ class AccountsPage(QWidget):
         self.tabs.addTab(self.stats_panel, "账户统计")
         self.counter_positions = self._table(COUNTER_POSITION_HEADERS)
         self.tabs.addTab(self.counter_positions, "柜台持仓")
+        self.counter_positions.setToolTip(
+            "期货公司查询结果。挂机运行中以此为准修程序内存；"
+            "与「程序持仓」短暂不一致时先看柜台。"
+            "细则：docs/系统评估升级/持仓权威状态机.md"
+        )
         self.tabs.addTab(self._build_orders_tab(), "委托")
         self.trades = self._table(TRADE_HEADERS)
         self.tabs.addTab(self.trades, "成交")
@@ -209,6 +215,11 @@ class AccountsPage(QWidget):
         self.tabs.addTab(self._build_contracts_tab(), "合约")
         self.positions = self._table(["合约", "方向", "手数", "成本价", "止损", "开仓时间"])
         self.tabs.addTab(self.positions, "程序持仓")
+        self.positions.setToolTip(
+            "信号账配对推出的净仓（及运行中策略内存）。"
+            "启动校准认账本；运行修复认柜台。"
+            "细则：docs/系统评估升级/持仓权威状态机.md"
+        )
         self.closes = self._table(["合约", "方向", "手数", "开仓价", "平仓价", "盈亏", "平仓时间"])
         self.tabs.addTab(self.closes, "已平仓")
         self.ledger_table = self._table(TRADE_RECORD_HEADERS, stretch=False)
@@ -256,9 +267,11 @@ class AccountsPage(QWidget):
         row = QHBoxLayout()
         row.setSpacing(26)
         self._metrics: dict[str, QLabel] = {}
+        # 今日盈亏拆两行：已实现=账本配对；盯市=柜台资金（含浮盈）。华泰两行都有；同花顺盯市与已实现同口径。
         for key, label in (
             ("balance", "当前余额"),
-            ("today", "今日已实现盈亏"),
+            ("today_realized", "今日已实现"),
+            ("today_mark", "今日盯市"),
             ("open", "未平仓"),
             ("closed", "已平仓"),
         ):
@@ -349,15 +362,21 @@ class AccountsPage(QWidget):
         self.reload()
         self._auto_timer.start()
         self._pull_counter(silent=True)
-        # 订阅柜台主动推送事件 → 收到立即刷新（比 10 秒定时器快很多）
+        # 订阅界面总线（常驻经 attach_ui_event_bus 转发）→ 成交/柜台更新立即刷新
+        self._ui_bus_handler = lambda _event: self.context.post_to_main(self._quick_pull)
+        self.context.events.subscribe("counter_update", self._ui_bus_handler)
+        self.context.events.subscribe("order_filled", self._ui_bus_handler)
+        # 兼容：若网关总线已挂上且与界面总线不是同一条，也订一份
         self._counter_handler = None
         self._counter_bus = None
         trader = self._trader()
         if trader is not None and hasattr(trader, "gateway"):
             bus = getattr(trader.gateway, "event_bus", None)
-            if bus is not None:
+            if bus is not None and bus is not self.context.events:
                 self._counter_bus = bus
-                self._counter_handler = lambda data: self.context.post_to_main(self._quick_pull)
+                self._counter_handler = lambda _event: self.context.post_to_main(
+                    self._quick_pull
+                )
                 bus.subscribe("counter_update", self._counter_handler)
 
     def _quick_pull(self) -> None:
@@ -368,12 +387,19 @@ class AccountsPage(QWidget):
 
     def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
         self._auto_timer.stop()
-        # 离开页面时取消订阅，避免无谓的事件处理
-        bus = getattr(self, "_counter_bus", None)
-        handler = getattr(self, "_counter_handler", None)
-        if bus is not None and handler is not None:
+        handler = getattr(self, "_ui_bus_handler", None)
+        if handler is not None:
             try:
-                bus.unsubscribe("counter_update", handler)
+                self.context.events.unsubscribe("counter_update", handler)
+                self.context.events.unsubscribe("order_filled", handler)
+            except Exception:  # noqa: BLE001
+                pass
+        # 离开页面时取消网关直订，避免无谓的事件处理
+        bus = getattr(self, "_counter_bus", None)
+        gw_handler = getattr(self, "_counter_handler", None)
+        if bus is not None and gw_handler is not None:
+            try:
+                bus.unsubscribe("counter_update", gw_handler)
             except Exception:  # noqa: BLE001
                 pass
         super().hideEvent(event)
@@ -511,6 +537,20 @@ class AccountsPage(QWidget):
         self._pulling = False
         error_text = str(payload.get("error") or "")
         silent = bool(payload.get("silent"))
+        # 正在看的账和柜台登录环境不一致（例如看同花顺账、连着华泰）：
+        # 后台仍可把资金写入正确的华泰账，但界面柜台四块表必须清空，避免上下两套数混看。
+        if payload.get("mismatch"):
+            self._render_counter_empty(
+                "正在看的账和柜台登录不是同一环境，已隐藏柜台持仓/委托/成交/资金"
+            )
+            self.reload()
+            if not silent:
+                warn(
+                    self,
+                    "柜台表已隐藏",
+                    "当前下拉看的账与常驻登录的柜台环境不一致，请切到对应华泰账再刷新。",
+                )
+            return
         if payload.get("ok"):
             self._render_counter(payload)
             self.reload()
@@ -527,13 +567,13 @@ class AccountsPage(QWidget):
         self._render_trades(list(payload.get("trades") or []))
         self._render_funds(dict(payload.get("account") or {}))
 
-    def _render_counter_empty(self) -> None:
+    def _render_counter_empty(self, message: str = "常驻未启动或还没查询") -> None:
         self.counter_positions.setRowCount(0)
         self.orders.setRowCount(0)
         self.trades.setRowCount(0)
         self.funds.setRowCount(1)
         self.funds.setItem(0, 0, QTableWidgetItem("资金"))
-        self.funds.setItem(0, 1, QTableWidgetItem("常驻未启动或还没查询"))
+        self.funds.setItem(0, 1, QTableWidgetItem(message))
 
     def _render_counter_positions(self, rows: list[dict[str, Any]], account: dict[str, Any]) -> None:
         multipliers = multiplier_map(self.context.cfg)
@@ -823,7 +863,7 @@ class AccountsPage(QWidget):
         self._pull_counter(silent=True)
 
     def _render_orders(self, rows: list[dict[str, Any]]) -> None:
-        rows = sorted(rows, key=_order_sort_key, reverse=True)
+        rows = sorted(rows, key=_order_sort_key, reverse=False)
         self.orders.setRowCount(len(rows))
         for index, row in enumerate(rows):
             status = str(row.get("status") or "")
@@ -846,13 +886,19 @@ class AccountsPage(QWidget):
                 self.orders.setItem(index, col, QTableWidgetItem(text))
 
     def _render_trades(self, rows: list[dict[str, Any]]) -> None:
-        rows = sorted(rows, key=_order_sort_key, reverse=True)
+        from src.trader.ctp_logic import format_ctp_trade_datetime
+
+        rows = sorted(rows, key=_order_sort_key, reverse=False)
         self.trades.setRowCount(len(rows))
         for index, row in enumerate(rows):
             close_pnl = float(row.get("close_profit") or 0)
             fee = float(row.get("commission") or 0)
+            # 优先用拼好的成交时间；旧缓存只有时分秒时再拼交易日。
+            when = str(row.get("trade_datetime") or "").strip()
+            if not when:
+                when = format_ctp_trade_datetime(row.get("trade_date"), row.get("time"))
             values = [
-                str(row.get("time") or ""),
+                when,
                 str(row.get("symbol") or ""),
                 direction_cn(str(row.get("direction") or "")),
                 offset_cn(str(row.get("offset") or "")),
@@ -1133,36 +1179,35 @@ class AccountsPage(QWidget):
             return
         self._render(book)
 
-    def _resolve_today_pnl(
-        self, book: dict[str, Any], multipliers: dict[str, float]
-    ) -> float:
+    def _resolve_today_mark_pnl(self, book: dict[str, Any]) -> float | None:
         """
-        今日已实现盈亏的统一入口。
+        今日盯市盈亏：柜台资金口径（平仓盈亏 + 浮盈 − 手续费，或权益相对昨结）。
 
-        - CTP 账：优先用柜台快照的今日盈亏（broker_day_pnl），柜台给的平仓盈亏 + 盯市浮盈
-          包含所有柜台成交（不仅是程序开平仓），runner.py 里风控日亏也是这一份。
-        - 非 CTP 账：用账本 trades 重算的 today_realized_pnl。
-        - CTP 快照字段不全时回退到账本口径（柜台还没登录或还没查询过资金）。
+        仅华泰账有快照时能算；没有快照返回 None，界面显示「—」。
+        风控日亏熔断仍用这一份（含浮盈，更保守）。
         """
-        if str(book.get("funding") or "") == "ctp":
-            snap_raw = book.get("ctp_snapshot")
-            snap = snap_raw if isinstance(snap_raw, dict) else {}
-            if snap:
-                try:
-                    from src.account.broker_pnl import broker_day_pnl
+        if str(book.get("funding") or "") != "ctp":
+            return None
+        snap_raw = book.get("ctp_snapshot")
+        snap = snap_raw if isinstance(snap_raw, dict) else {}
+        if not snap:
+            return None
+        try:
+            from src.account.broker_pnl import broker_day_pnl
 
-                    pnl = broker_day_pnl(snap)
-                    if pnl is not None:
-                        return round(float(pnl), 2)
-                except Exception:  # noqa: BLE001
-                    pass
-        return today_realized_pnl(book, multipliers)
+            pnl = broker_day_pnl(snap)
+            if pnl is None:
+                return None
+            return round(float(pnl), 2)
+        except Exception:  # noqa: BLE001
+            return None
 
     def _render(self, book: dict[str, Any] | None) -> None:
         multipliers = multiplier_map(self.context.cfg)
         if not isinstance(book, dict):
             self._metrics["balance"].setText("-")
-            self._metrics["today"].setText("-")
+            self._metrics["today_realized"].setText("-")
+            self._metrics["today_mark"].setText("-")
             self._metrics["open"].setText("-")
             self._metrics["closed"].setText("-")
             self.positions.setRowCount(0)
@@ -1176,10 +1221,19 @@ class AccountsPage(QWidget):
         # 只用 balance_of 会把「资金变动」的初始本金当成余额，常驻一停就退回开户时的数。
         self._metrics["balance"].setText(f"{shown_equity(book, multipliers):,.0f}")
         try:
-            today = self._resolve_today_pnl(book, multipliers)
+            realized = today_realized_pnl(book, multipliers)
         except Exception:  # noqa: BLE001
-            today = 0.0
-        self._metrics["today"].setText(f"{today:,.0f}")
+            realized = 0.0
+        self._metrics["today_realized"].setText(f"{realized:,.0f}")
+        mark = self._resolve_today_mark_pnl(book)
+        if mark is None:
+            # 同花顺账没有柜台盯市；与已实现同口径，避免空一格。
+            if str(book.get("funding") or "") != "ctp":
+                self._metrics["today_mark"].setText(f"{realized:,.0f}")
+            else:
+                self._metrics["today_mark"].setText("—")
+        else:
+            self._metrics["today_mark"].setText(f"{mark:,.0f}")
 
         opens = open_position_rows(book, multipliers)
         closed = matched_closes(book, multipliers)
@@ -1275,7 +1329,11 @@ class AccountsPage(QWidget):
                     )
                 if col == 2:
                     cell.setForeground(
-                        QColor(tokens.PNL_PROFIT if text == "多" else tokens.PNL_LOSS)
+                        QColor(
+                            tokens.PNL_PROFIT
+                            if text in {"买", "多"}
+                            else tokens.PNL_LOSS
+                        )
                     )
                 if col in (8, 9) and isinstance(pnl, (int, float)):
                     value = pnl if col == 8 else net

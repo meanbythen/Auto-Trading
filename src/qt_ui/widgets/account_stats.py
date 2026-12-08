@@ -415,6 +415,48 @@ def _value_range(values: list[float], *, include_zero: bool) -> tuple[float, flo
     return (low - pad, high + pad)
 
 
+def pie_slice_at(
+    px: float,
+    py: float,
+    *,
+    cx: float,
+    cy: float,
+    radius: float,
+    hole_r: float,
+    shares: list[float],
+) -> int | None:
+    """
+    判断鼠标落在环形图哪一块。
+
+    与绘制一致：从正上方（12 点）起顺时针扫。屏幕坐标 y 向下。
+    返回扇区下标；落在中空、环外或无数据时返回 None。
+    """
+    if not shares or radius <= 0:
+        return None
+    dx = px - cx
+    dy = py - cy
+    dist = math.hypot(dx, dy)
+    if dist < hole_r or dist > radius:
+        return None
+    # 标准极角：0° 在正右，逆时针为正。屏幕 y 向下，用 -dy 翻成数学坐标系。
+    angle = math.degrees(math.atan2(-dy, dx)) % 360.0
+    # 转成「从正上顺时针扫过了多少度」：正上=0，正右=90，正下=180，正左=270。
+    clockwise_from_top = (90.0 - angle) % 360.0
+    acc = 0.0
+    last = len(shares) - 1
+    for idx, share in enumerate(shares):
+        span = max(0.0, float(share)) * 360.0
+        next_acc = acc + span
+        # 最后一块吃掉 360° 浮点尾差，避免缝上点不中。
+        if idx == last:
+            if clockwise_from_top >= acc - 1e-9:
+                return idx
+        elif acc <= clockwise_from_top < next_acc:
+            return idx
+        acc = next_acc
+    return None
+
+
 class _TurnoverPie(QWidget):
     """品种结构：环形图，右侧列品种和占比；鼠标悬停显示精确浮窗。"""
 
@@ -434,13 +476,20 @@ class _TurnoverPie(QWidget):
         self._hover_index = None
         self.update()
 
+    def _pie_geometry(self) -> tuple[QRectF, float, float, float]:
+        """与 paintEvent 共用：矩形、圆心半径、内孔半径。"""
+        size = min(max(self.height() - 24, 80), max(int(self.width() * 0.46), 80), 190)
+        rect = QRectF(10, (self.height() - size) / 2, size, size)
+        radius = size / 2.0
+        hole_r = radius * 0.31
+        return rect, radius, hole_r, float(size)
+
     def mouseMoveEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
         pos = event.position()
         self._hover_point = pos
-        idx = self._hit_test(float(pos.x()), float(pos.y()))
-        if idx != self._hover_index:
-            self._hover_index = idx
-            self.update()
+        self._hover_index = self._hit_test(float(pos.x()), float(pos.y()))
+        # 同一块里移动也要重画，浮窗才能跟着鼠标走。
+        self.update()
 
     def leaveEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
         self._hover_index = None
@@ -452,31 +501,16 @@ class _TurnoverPie(QWidget):
         """返回命中的扇形下标；没命中返回 None。"""
         if not self._items:
             return None
-        size = min(max(self.height() - 24, 80), max(int(self.width() * 0.46), 80), 190)
-        rect = QRectF(10, (self.height() - size) / 2, size, size)
-        cx = rect.center().x()
-        cy = rect.center().y()
-        radius = size / 2
-        hole_r = radius * 0.31
-        dx = px - cx
-        dy = py - cy
-        dist = (dx * dx + dy * dy) ** 0.5
-        if dist < hole_r or dist > radius:
-            return None
-        angle = -math.degrees(math.atan2(dy, dx))  # 0°=右，逆时针为正；PySide6 QPointF 无 .angle()
-        # Qt pie 从 90°（上方）顺时针开始；我们存的 span 是顺时针负角度
-        start = 90.0
-        for idx, (_name, _amount, share) in enumerate(self._items):
-            span = share * 360.0
-            end = start + span
-            if start <= end:
-                if start <= angle <= end:
-                    return idx
-            else:  # 跨过 360/0
-                if angle >= start or angle <= end:
-                    return idx
-            start = end % 360.0
-        return None
+        rect, radius, hole_r, _size = self._pie_geometry()
+        return pie_slice_at(
+            px,
+            py,
+            cx=rect.center().x(),
+            cy=rect.center().y(),
+            radius=radius,
+            hole_r=hole_r,
+            shares=[share for _name, _amount, share in self._items],
+        )
 
     def paintEvent(self, _event: Any) -> None:  # noqa: N802 - Qt 命名
         painter = QPainter(self)
@@ -490,10 +524,10 @@ class _TurnoverPie(QWidget):
             painter.drawText(16, height // 2, "这段时间还没有成交")
             painter.end()
             return
-        size = min(max(height - 24, 80), max(int(width * 0.46), 80), 190)
-        rect = QRectF(10, (height - size) / 2, size, size)
+        rect, _radius, _hole_r, size = self._pie_geometry()
         start = 90 * 16
         for index, (_name, _amount, share) in enumerate(self._items):
+            # Qt：正角度逆时针；负 span = 从 start 顺时针画，与命中测试一致。
             span = int(round(-share * 360 * 16))
             painter.setPen(Qt.PenStyle.NoPen)
             color = QColor(PIE_COLORS[index % len(PIE_COLORS)])

@@ -140,14 +140,19 @@ _SYSTEM_HALT_KINDS = frozenset(
 
 
 def _guardian(intent: TradeIntent, risk: Any) -> GateResult | None:
-    """旧 RiskGuardian / RiskService 的单账号风控 gate（发单前第 4 道）。
+    """RiskGuardian / RiskService 兼容闸（发单前）。
 
-    Phase 6 优化：如果已接入 GlobalRiskManager（新风控），跳过 Layer 1 已覆盖的
-    检查（日亏/频率/次数/腿级熔断），只保留系统级熔断。否则全跑旧逻辑（回测等兼容）。
+    常驻已挂 GlobalRiskManager 时（risk.global_mgr 非空）：
+      - 本闸只拦系统级熔断（_SYSTEM_HALT_KINDS：意图写失败、心跳过期等）
+      - 日亏 / 回撤 / 冷却 / 连亏等交给后面的 _global_risk
+      - 回测未挂 GRM：仍走完整 evaluate/allow
+
+    Guardian 覆盖（有 GRM 时本闸不再重复）：
+      daily_loss, drawdown, cool_down, consecutive_loss（见 _LAYER1_HALT_KINDS）
     """
     has_mgr = getattr(risk, "global_mgr", None) is not None
 
-    # 1) 系统级熔断检查（Layer 1 管不了）
+    # 1) 系统级熔断（GRM 层 1 不管）——有无 GRM 都要拦开仓
     guardian = getattr(risk, "guardian", risk)
     halted = bool(getattr(guardian, "halted", False))
     halt_kind = str(getattr(guardian, "halt_kind", "") or "")
@@ -155,30 +160,28 @@ def _guardian(intent: TradeIntent, risk: Any) -> GateResult | None:
         reason = str(getattr(guardian, "halt_reason", "") or "系统熔断")
         return GateResult(False, "risk_block", reason)
 
-    # 2) 未接新风控 → 全跑旧逻辑
-    if not has_mgr:
-        evaluate = getattr(risk, "evaluate", None)
-        if callable(evaluate):
-            ok, reason = evaluate(intent)
-        else:
-            allow = getattr(risk, "allow", None)
-            if allow is None:
-                return None
-            kwargs: dict[str, Any] = {"symbol": intent.symbol}
-            try:
-                params = inspect.signature(allow).parameters
-                if "force" in params:
-                    kwargs["force"] = bool(intent.force)
-            except (TypeError, ValueError):
-                pass
-            ok, reason = allow(intent.side, int(intent.volume), **kwargs)
-        if not ok:
-            return GateResult(False, "risk_block", str(reason or "风控拒绝"))
+    # 2) 常驻已挂 GRM → 日亏/频率等交给 _global_risk，这里直接放行
+    if has_mgr:
         return None
 
-    # 3) 已接新风控 → 跳过 Layer 1 已覆盖的检查（日亏/频率/次数/腿级熔断），
-    #    但仍跑旧的净仓同步检查（RiskService.evaluate 里有柜台持仓核对）
-    #    实际拦截交给后面的 _global_risk gate 的 can_open 做。
+    # 3) 回测 / 旧路径：完整 Guardian
+    evaluate = getattr(risk, "evaluate", None)
+    if callable(evaluate):
+        ok, reason = evaluate(intent)
+    else:
+        allow = getattr(risk, "allow", None)
+        if allow is None:
+            return None
+        kwargs: dict[str, Any] = {"symbol": intent.symbol}
+        try:
+            params = inspect.signature(allow).parameters
+            if "force" in params:
+                kwargs["force"] = bool(intent.force)
+        except (TypeError, ValueError):
+            pass
+        ok, reason = allow(intent.side, int(intent.volume), **kwargs)
+    if not ok:
+        return GateResult(False, "risk_block", str(reason or "风控拒绝"))
     return None
 
 
@@ -194,14 +197,13 @@ def _portfolio(intent: TradeIntent, risk: Any) -> GateResult | None:
 
 
 def _global_risk(intent: TradeIntent, risk: Any) -> GateResult | None:
-    """三层组合风控（61.4 新体系）。Layer1→2→3 串联。
+    """常驻主风控：GlobalRiskManager 三层（腿日亏/热度/组合）。
 
-    放在旧 _portfolio 之后：旧风控跑过一遍，新风控再兜底。
-    平仓单跳过 Layer 1（腿级熔断不拦平仓），Layer 2/3 仍拦开仓。
+    排在 _guardian 之后。有 GRM 时开仓拦截以本闸为准；无 GRM（回测）则跳过。
     """
     mgr = getattr(risk, "global_mgr", None)
     if mgr is None:
-        return None  # 没挂 GlobalRiskManager → 跳过（旧版 runner 兼容）
+        return None
     leg_name = getattr(intent, "leg_name", "") or getattr(risk, "primary_leg", "")
     if not leg_name:
         # 旧 TradeIntent 没有 leg_name，先按 symbol 兜底，实际 runner 接入时会补

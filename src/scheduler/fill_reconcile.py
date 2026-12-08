@@ -17,11 +17,31 @@ from src.strategy import StrategyAction, StrategyDecision
 from src.trader.order_timeline import elapsed_ms, now_iso
 
 
-def ctp_fill_key(order_ref: object, filled_total: int) -> str:
-    """CTP 成交去重键：同一报单、同一累计成交量只入一次账。回调与补记共用。"""
+def ctp_fill_key(
+    order_ref: object,
+    filled_total: int,
+    *,
+    trade_id: object = "",
+    trade_date: object = "",
+    price: float = 0.0,
+    volume: int = 0,
+) -> str:
+    """
+    CTP 成交去重键。
+
+    优先用柜台 TradeID（全局唯一）。没有 TradeID 时带上交易日，避免报单号隔天复用
+    把夜盘新成交误判成「已经记过」。price/volume 仅保留参数兼容，不参与键。
+    """
+    del price, volume
+    tid = str(trade_id or "").strip()
+    if tid:
+        return f"ctp:tid:{tid}"
     ref = str(order_ref or "").strip()
     if not ref:
         return ""
+    td = str(trade_date or "").strip()
+    if td:
+        return f"ctp:{td}:{ref}:{int(filled_total)}"
     return f"ctp:{ref}:{int(filled_total)}"
 
 
@@ -32,6 +52,55 @@ class FillReconcileMixin:
     _RECENT_FILL_LIMIT = 5000
     # 锁内二级去重：本次运行已经入账的成交键。惰性初始化，避免可变类属性共享。
     _recent_fill_keys: OrderedDict[str, float] | None = None
+
+    def _sync_risk_after_fill(
+        self,
+        decision: StrategyDecision,
+        *,
+        symbol: str,
+        volume: int,
+        gross: float,
+        fee: float,
+    ) -> None:
+        """成交后更新风控：有 GlobalRiskManager 只走 on_fill；否则走旧 on_order_filled。"""
+        mgr = getattr(self, "global_risk", None)
+        if mgr is not None:
+            try:
+                leg_name = str(getattr(decision, "leg_name", "") or symbol)
+                mgr.on_fill(
+                    leg_name=leg_name,
+                    pnl=float(
+                        gross - fee if decision.action == StrategyAction.CLOSE else -fee
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[GlobalRiskManager] on_fill 失败（忽略）: {}", exc)
+            return
+        try:
+            self.risk.on_order_filled(decision.action.value, volume, symbol=symbol)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("风控净仓同步失败: {}", exc)
+            message = f"风控净仓同步失败，已停止开新仓，请人工核对：{exc}"
+            try:
+                self.risk.set_halt("risk_sync_failed", message)
+                save = getattr(self.risk, "save_state", None)
+                if callable(save):
+                    save()
+            except Exception:  # noqa: BLE001
+                pass
+            trader = getattr(self, "trader", None)
+            mark = getattr(trader, "mark_reconcile_unknown", None)
+            if callable(mark):
+                try:
+                    mark(f"risk sync failed: {exc}")
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                from src.ops.alerts import emit_alert
+
+                emit_alert("risk_sync_failed", message, level="error")
+            except Exception:  # noqa: BLE001
+                pass
 
     def _apply_fill_accounting(
         self,
@@ -54,15 +123,51 @@ class FillReconcileMixin:
             except TypeError:
                 note(symbol)
         # 同一份回报再来一次时，账本会跳过。这里也直接返回，避免把仓位再改一遍。
-        if fill_key and not self.cfg.get("dry_run", True):
-            from src.account.signal_book import load_book
+        # 61.6.3：除 fill_key 外，还按成交指纹识别「tid 键」与「报单号键」实为同一笔。
+        if not self.cfg.get("dry_run", True):
+            from src.account.signal_book import (
+                find_recorded_fill,
+                load_book,
+                merge_ctp_trade_fields,
+                save_book,
+            )
+            from src.trader.ctp_logic import direction_cn, format_ctp_trade_datetime, offset_cn
 
             book = load_book(self.root)
-            if book is not None and any(
-                str(row.get("fill_key") or "") == fill_key
-                for row in book.get("trades") or []
-            ):
-                logger.info("同一笔成交回报已记过，跳过 | {} {}", symbol, fill_key)
+            meta_now = decision.meta or {}
+            when_now = format_ctp_trade_datetime(
+                meta_now.get("_ctp_trade_date"),
+                meta_now.get("_ctp_time"),
+            )
+            dir_now = direction_cn(str(meta_now.get("_ctp_direction") or ""))
+            off_now = offset_cn(str(meta_now.get("_ctp_offset") or ""))
+            existing = find_recorded_fill(
+                book,
+                fill_key=fill_key,
+                symbol=symbol,
+                direction=dir_now or str(meta_now.get("_ctp_direction") or ""),
+                offset=off_now or str(meta_now.get("_ctp_offset") or ""),
+                price=fill_price,
+                volume=vol,
+                when=when_now,
+            )
+            if existing is not None:
+                changed = merge_ctp_trade_fields(
+                    existing,
+                    offset=off_now,
+                    direction=dir_now,
+                    when=when_now,
+                    fill_key=fill_key,
+                    commission=meta_now.get("_ctp_commission"),
+                )
+                if changed and book is not None:
+                    save_book(self.root, book)
+                logger.info(
+                    "同一笔成交回报已记过，跳过{} | {} {}",
+                    "（已按柜台字段修正）" if changed else "",
+                    symbol,
+                    fill_key or when_now,
+                )
                 self._record_event(
                     "ledger_skip",
                     symbol=symbol,
@@ -97,17 +202,25 @@ class FillReconcileMixin:
         contracts = (self.cfg.get("risk") or {}).get("contracts") or {}
         fee = 0.0
         gross = 0.0
-        if decision.action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
+        # 61.6.5：手续费优先用柜台回报 Commission；没有或为 0 时再退回品种表估算。
+        try:
+            ctp_fee = float((decision.meta or {}).get("_ctp_commission") or 0)
+        except (TypeError, ValueError):
+            ctp_fee = 0.0
+        if ctp_fee > 0.009:
+            fee = round(ctp_fee, 2)
+        elif decision.action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
             fee = fee_open(contracts, symbol, vol)
         elif decision.action == StrategyAction.CLOSE and entry_before > 0 and fill_price > 0:
+            opened_at = str(getattr(pos_before, "opened_at", "") or "") if pos_before else ""
+            today = is_close_today(opened_at, datetime.now())
+            fee = fee_close(contracts, symbol, vol, close_today=today)
+        if decision.action == StrategyAction.CLOSE and entry_before > 0 and fill_price > 0:
             mult = self._contract_multiplier(symbol)
             if side_before == "long":
                 gross = (fill_price - entry_before) * vol * mult
             elif side_before == "short":
                 gross = (entry_before - fill_price) * vol * mult
-            opened_at = str(getattr(pos_before, "opened_at", "") or "") if pos_before else ""
-            today = is_close_today(opened_at, datetime.now())
-            fee = fee_close(contracts, symbol, vol, close_today=today)
 
         # 1) 先写发件箱：成交事实先落库，账本写成功后再置 ready。
         # 这样程序在「柜台已成交、账本还没写」之间崩溃时，下次启动能补记。
@@ -284,52 +397,16 @@ class FillReconcileMixin:
                 symbol, str((decision.meta or {}).get("bar_id", "") or "")
             )
 
-        # ── 风控净仓同步 ──────────────────────────
-        # Phase 6：如果已接 GlobalRiskManager，跳过旧的 on_order_filled
-        # （净仓由 scan 里的 update_leg_positions 同步）。
-        # 系统级熔断（set_halt risk_sync_failed 等）只在旧 guardian 链里保留。
-        _global_mgr = getattr(self, "global_risk", None)
-        if _global_mgr is None:
-            try:
-                self.risk.on_order_filled(decision.action.value, vol, symbol=symbol)
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("风控净仓同步失败: {}", exc)
-                # 净仓同步失败后持仓视图不可信：停开新仓 + 告警，等人工核对。
-                # 不阻断后续成交记账与 POSITION_CHANGED 入队（事实仍需落库）。
-                message = f"风控净仓同步失败，已停止开新仓，请人工核对：{exc}"
-                try:
-                    self.risk.set_halt("risk_sync_failed", message)
-                    save = getattr(self.risk, "save_state", None)
-                    if callable(save):
-                        save()
-                except Exception:  # noqa: BLE001
-                    pass
-                trader = getattr(self, "trader", None)
-                mark = getattr(trader, "mark_reconcile_unknown", None)
-                if callable(mark):
-                    try:
-                        mark(f"risk sync failed: {exc}")
-                    except Exception:  # noqa: BLE001
-                        pass
-                try:
-                    from src.ops.alerts import emit_alert
-
-                    emit_alert("risk_sync_failed", message, level="error")
-                except Exception:  # noqa: BLE001
-                    pass
-        # 新风控在跑 → 跳过旧的 on_order_filled，由 scan 里的 update_leg_positions 同步
-
-        # ── 三层组合风控（61.4）成交回调 ──────────────────────
-        mgr = getattr(self, "global_risk", None)
-        if mgr is not None:
-            try:
-                leg_name = str(getattr(decision, "leg_name", "") or symbol)
-                mgr.on_fill(
-                    leg_name=leg_name,
-                    pnl=float(gross - fee if decision.action == StrategyAction.CLOSE else -fee),
-                )
-            except Exception as exc:  # noqa: BLE001 - 新风控异常不阻断主链路
-                logger.debug("[GlobalRiskManager] on_fill 失败（忽略）: {}", exc)
+        # ── 风控成交后更新（单一入口）──────────────────────
+        # 有 GRM：只走 on_fill；净仓由 scan 的 update_leg_positions 同步。
+        # 无 GRM（回测/旧路径）：走 RiskService.on_order_filled。
+        self._sync_risk_after_fill(
+            decision,
+            symbol=symbol,
+            volume=vol,
+            gross=gross,
+            fee=fee,
+        )
 
         if fill_event_id and direction:
             from src.account.outbox import POSITION_CHANGED, enqueue
@@ -397,11 +474,13 @@ class FillReconcileMixin:
         if self._uses_ctp_broker_funds():
             self._apply_broker_equity()
         elif balance is not None:
-            from src.account.signal_book import load_book, today_realized_pnl
+            from src.account.daily_pnl_authority import apply_fuse, fuse_pnl
+            from src.account.signal_book import load_book
 
             book = load_book(self.root)
             if book is not None:
-                self.risk.set_daily_pnl(today_realized_pnl(book))
+                # 非华泰：熔断跟已实现；华泰走上面 _apply_broker_equity，不在这里用账本盖。
+                apply_fuse(self.risk, fuse_pnl(book))
         elif decision.action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
             if fee > 0:
                 if _gm is None:
@@ -475,51 +554,45 @@ class FillReconcileMixin:
         """
         把这一笔写进信号账户，返回记完后的余额。
 
-        CTP 常驻模式下，offset/direction 统一从 CTP 原始码推断（唯一权威源）：
+        CTP 常驻模式下，买卖/开平直接用柜台原始字段（唯一权威源）：
           OffsetFlag:  "0"=开仓 "1"=平仓 "2"=平昨 "3"=平今 "4"=平今平昨
           DirectionFlag: "0"=买  "1"=卖
-          推断：开仓→offset="开仓" direction=买→"多"/卖→"空"
-                平仓→offset="平仓" direction=买→"空"/卖→"多"（平仓方向反推）
+        账本记「买/卖」+「开仓/平仓/平今/平昨」，与成交页一致，不再改成多/空。
 
         不再依赖 StrategyAction 中间层，也不再依赖策略内存态 side_before。
         只有 CTP 原始码缺失时才 fallback 到旧逻辑（极低概率）。
         """
+        from src.trader.ctp_logic import direction_cn, format_ctp_trade_datetime, offset_cn
+
         meta = decision.meta or {}
         ctp_off = str(meta.get("_ctp_offset") or "").strip()
         ctp_dir = str(meta.get("_ctp_direction") or "").strip()
 
         if ctp_off and ctp_dir in ("0", "1"):
-            # ── 主路径：从 CTP 原始码一次性推断 ──
-            if ctp_off == "0":
-                offset = "开仓"
-                direction = "多" if ctp_dir == "0" else "空"
-            elif ctp_off in ("1", "2", "3", "4"):
-                offset = "平仓"
-                # 平仓方向反推：买(0)→平空(空)，卖(1)→平多(多)
-                direction = "空" if ctp_dir == "0" else "多"
-            else:
-                offset, direction = "", ""
-            if not offset or not direction:
+            # ── 主路径：柜台原文直记 ──
+            offset = offset_cn(ctp_off)
+            direction = direction_cn(ctp_dir)
+            if offset not in {"开仓", "平仓", "平今", "平昨"} or direction not in {"买", "卖"}:
                 logger.error(
                     "CTP 原始码异常，无法推断账本字段 | symbol={} ctp_off={} ctp_dir={}",
                     symbol, ctp_off, ctp_dir,
                 )
                 return None
             logger.info(
-                "📐 CTP 原始码推断 → 账本({},{}) | symbol={} ctp_off={} ctp_dir={}",
+                "📐 CTP 原始码 → 账本({},{}) | symbol={} ctp_off={} ctp_dir={}",
                 offset, direction, symbol, ctp_off, ctp_dir,
             )
         else:
-            # ── Fallback：没有 CTP 原始码时才走旧逻辑（极低概率） ──
+            # ── Fallback：没有 CTP 原始码时才走旧逻辑（GUI/模拟或极低概率） ──
             logger.warning(
                 "CTP 原始码缺失，Fallback 到 StrategyAction 推断 | symbol={} ctp_off={} ctp_dir={}",
                 symbol, ctp_off, ctp_dir,
             )
             if decision.action == StrategyAction.CLOSE:
                 if side_before == "long":
-                    direction = "多"
+                    direction = "卖"  # 平多 = 卖平
                 elif side_before == "short":
-                    direction = "空"
+                    direction = "买"  # 平空 = 买平
                 else:
                     logger.error(
                         "Fallback 也无法推断方向（side_before=flat, ctp_off={}, ctp_dir={}）→ 拒记 | {}",
@@ -528,9 +601,9 @@ class FillReconcileMixin:
                     return None
                 offset = "平仓"
             elif decision.action == StrategyAction.BUY_OPEN:
-                direction, offset = "多", "开仓"
+                direction, offset = "买", "开仓"
             elif decision.action == StrategyAction.SELL_OPEN:
-                direction, offset = "空", "开仓"
+                direction, offset = "卖", "开仓"
             else:
                 logger.error(
                     "Fallback：不认识的 action={} → return None | {}",
@@ -546,14 +619,9 @@ class FillReconcileMixin:
             # ── 从 CTP meta 拿真实成交时间 ──────────────
             # detail 里有 trade_date(YYYYMMDD) + time(HH:mm:ss)，
             # 组合成 YYYY-MM-DD HH:MM:SS 格式传给账本，不要用 now_iso()。
-            when = ""
             td = str(meta_local.get("_ctp_trade_date") or "")
             tm = str(meta_local.get("_ctp_time") or "")
-            if td and tm:
-                if len(td) == 8:
-                    when = f"{td[:4]}-{td[4:6]}-{td[6:8]} {tm}"
-                else:
-                    when = f"{td} {tm}"
+            when = format_ctp_trade_datetime(td, tm)
             logger.info(
                 "📒 入账 | symbol={} offset={} direction={} price={} vol={} "
                 "fill_key={} ctp_time={} when={}",
@@ -665,9 +733,19 @@ class FillReconcileMixin:
         # side_before="flat"（foreign 成交、程序内存无持仓）时反推交易方向。
         meta["_ctp_direction"] = direction  # "0"=买 "1"=卖
         meta["_ctp_offset"] = offset        # "0"=开仓 "1"=平仓 "3"=平今 "4"=平昨
-        # 61.5.7 修复：CTP 原始成交时间/手续费。
-        # on_trade 里已经把 TrackedOrder.meta["_ctp_trade_date"] / ["_ctp_time"] / ["_ctp_commission"]
-        # 塞进了 report["meta"]，meta 是 report["meta"] 的 dict() 副本 → 直接从 meta 读就行。
+        # 61.5.7 / 61.6.5：CTP 原始成交时间/手续费。
+        # on_trade 已写入 meta；查询回放也可能把 commission 放在 report 顶层。
+        if not meta.get("_ctp_trade_date") and report.get("trade_date"):
+            meta["_ctp_trade_date"] = str(report.get("trade_date") or "")
+        if not meta.get("_ctp_time") and report.get("trade_time"):
+            meta["_ctp_time"] = str(report.get("trade_time") or "")
+        if not meta.get("_ctp_commission"):
+            try:
+                top_fee = float(report.get("commission") or 0)
+            except (TypeError, ValueError):
+                top_fee = 0.0
+            if top_fee > 0.009:
+                meta["_ctp_commission"] = top_fee
         # ❌ 之前错误地用了 extra.get(...)，但 extra 在本函数未定义 → NameError。
         decision = StrategyDecision(
             action=action,
@@ -678,7 +756,14 @@ class FillReconcileMixin:
             meta=meta,
         )
         ref = str(report.get("order_ref") or "").strip()
-        fill_key = ctp_fill_key(ref, filled_total)
+        fill_key = ctp_fill_key(
+            ref,
+            filled_total,
+            trade_id=str(report.get("trade_id") or meta.get("trade_id") or ""),
+            trade_date=str(meta.get("_ctp_trade_date") or report.get("trade_date") or ""),
+            price=price,
+            volume=volume,
+        )
         recent = getattr(self, "_recent_fill_keys", None)
         if fill_key and recent is not None and fill_key in recent:
             logger.info("同一笔成交回报已在本次运行入账，跳过 | {} {}", decision.symbol, fill_key)
@@ -764,7 +849,14 @@ class FillReconcileMixin:
                 delta,
                 price,
                 price,
-                fill_key=ctp_fill_key(ref, filled_row),
+                fill_key=ctp_fill_key(
+                    ref,
+                    filled_row,
+                    trade_id=str(row.get("trade_id") or ""),
+                    trade_date=str(row.get("trade_date") or ""),
+                    price=price,
+                    volume=delta,
+                ),
                 stop_price=decision.stop_price,
                 fill_evidence={
                     **row,
@@ -904,7 +996,14 @@ class FillReconcileMixin:
                         leftover,
                         fill_price,
                         fill_price,
-                        fill_key=ctp_fill_key(ref, filled),
+                        fill_key=ctp_fill_key(
+                            ref,
+                            filled,
+                            trade_id=str(raw.get("trade_id") or ""),
+                            trade_date=str(raw.get("trade_date") or ""),
+                            price=fill_price,
+                            volume=leftover,
+                        ),
                         stop_price=decision.stop_price,
                         fill_evidence={
                             **raw,

@@ -479,6 +479,256 @@ def settle_to(book: dict[str, Any], target: float, multipliers: dict[str, float]
     return delta
 
 
+def _norm_buy_sell(direction: object) -> str:
+    """把多/空/买卖/柜台码收成买或卖，方便指纹比较。"""
+    text = str(direction or "").strip()
+    if text in {"多", "买", "0"}:
+        return "买"
+    if text in {"空", "卖", "1"}:
+        return "卖"
+    return text
+
+
+def _norm_offset(offset: object) -> str:
+    """把柜台开平码收成中文开平。"""
+    text = str(offset or "").strip()
+    return {
+        "0": "开仓",
+        "1": "平仓",
+        "3": "平今",
+        "4": "平昨",
+    }.get(text, text)
+
+
+def trade_fill_fingerprint(
+    *,
+    symbol: Any,
+    direction: Any,
+    offset: Any,
+    price: Any,
+    volume: Any,
+    when: Any,
+    include_offset: bool = True,
+) -> str:
+    """
+    同一笔真实成交的内容指纹。
+
+    不同入账路径可能生成不同 fill_key（``ctp:tid:…`` 与 ``ctp:交易日:报单号:手数``）。
+    ``include_offset=False`` 时忽略开平，用于把「错记成开仓的平仓」纠正回来。
+    """
+    sym = str(symbol or "").strip().lower()
+    direction_cn = _norm_buy_sell(direction)
+    offset_cn = _norm_offset(offset) if include_offset else "*"
+    when_text = str(when or "").strip()
+    try:
+        px = f"{round(float(price or 0), 4):.4f}"
+    except (TypeError, ValueError):
+        px = "0.0000"
+    try:
+        vol = str(int(volume or 0))
+    except (TypeError, ValueError):
+        vol = "0"
+    return f"{sym}|{when_text}|{direction_cn}|{offset_cn}|{px}|{vol}"
+
+
+def _ctp_fill_keys_compatible(left: object, right: object) -> bool:
+    """
+    两个 fill_key 是否可能是同一笔 CTP 成交的两套写法。
+
+    - 任一为空：允许再用内容指纹比（补记/旧行）
+    - 完全相同：已是同一键
+    - 一个是 ``ctp:tid:…``、另一个是 ``ctp:交易日:报单号:…``：允许内容去重
+    - 两个都是普通非空键（如 close-a / close-b）：不能靠内容去重，否则同秒同价分笔平仓会被误删
+    """
+    a = str(left or "").strip()
+    b = str(right or "").strip()
+    if not a or not b or a == b:
+        return True
+    a_tid = a.startswith("ctp:tid:")
+    b_tid = b.startswith("ctp:tid:")
+    a_ref = a.startswith("ctp:") and not a_tid
+    b_ref = b.startswith("ctp:") and not b_tid
+    return (a_tid and b_ref) or (b_tid and a_ref)
+
+
+def find_recorded_fill(
+    book: dict[str, Any] | None,
+    *,
+    fill_key: object = "",
+    symbol: object = "",
+    direction: object = "",
+    offset: object = "",
+    price: object = 0,
+    volume: object = 0,
+    when: object = "",
+) -> dict[str, Any] | None:
+    """按 fill_key → 完整指纹 → 忽略开平的指纹 查找是否已有同一笔。"""
+    if not isinstance(book, dict):
+        return None
+    trades = book.get("trades") or []
+    if not isinstance(trades, list):
+        return None
+    mark = str(fill_key or "").strip()
+    if mark:
+        for row in trades:
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("fill_key") or "").strip() == mark:
+                return row
+    if not str(symbol or "").strip() or not str(when or "").strip():
+        return None
+
+    def _match(include_offset: bool) -> dict[str, Any] | None:
+        finger = trade_fill_fingerprint(
+            symbol=symbol,
+            direction=direction,
+            offset=offset,
+            price=price,
+            volume=volume,
+            when=when,
+            include_offset=include_offset,
+        )
+        for row in trades:
+            if not isinstance(row, dict):
+                continue
+            if not _ctp_fill_keys_compatible(mark, row.get("fill_key")):
+                continue
+            if trade_fill_fingerprint(
+                symbol=row.get("symbol"),
+                direction=row.get("direction"),
+                offset=row.get("offset"),
+                price=row.get("price"),
+                volume=row.get("volume"),
+                when=row.get("time"),
+                include_offset=include_offset,
+            ) == finger:
+                return row
+        return None
+
+    return _match(True) or _match(False)
+
+
+def merge_ctp_trade_fields(
+    row: dict[str, Any],
+    *,
+    offset: Any = "",
+    direction: Any = "",
+    when: Any = "",
+    fill_key: Any = "",
+    commission: Any = None,
+) -> bool:
+    """
+    用 CTP 权威字段修正已有成交行（不是按合约写死某一笔）。
+
+    典型：报单号撞车曾把平仓写成开仓；或先用报单号键入账、后又来 TradeID。
+    返回是否改过字段。
+    """
+    changed = False
+    new_off = str(offset or "").strip()
+    if new_off and str(row.get("offset") or "").strip() != new_off:
+        row["offset"] = new_off
+        changed = True
+    new_dir = str(direction or "").strip()
+    if new_dir and str(row.get("direction") or "").strip() != new_dir:
+        row["direction"] = new_dir
+        changed = True
+    new_when = str(when or "").strip()
+    if new_when and str(row.get("time") or "").strip() != new_when:
+        row["time"] = new_when
+        changed = True
+    new_key = str(fill_key or "").strip()
+    old_key = str(row.get("fill_key") or "").strip()
+    # TradeID 键优先于报单号键。
+    if new_key.startswith("ctp:tid:") and not old_key.startswith("ctp:tid:"):
+        row["fill_key"] = new_key
+        changed = True
+    elif new_key and not old_key:
+        row["fill_key"] = new_key
+        changed = True
+    if commission is not None:
+        try:
+            fee = round(max(0.0, float(commission)), 2)
+        except (TypeError, ValueError):
+            fee = None
+        if fee is not None and fee > 0 and abs(float(row.get("commission") or 0) - fee) > 0.009:
+            row["commission"] = fee
+            changed = True
+    return changed
+
+
+def dedupe_identical_fills(book: dict[str, Any]) -> int:
+    """
+    删掉内容完全相同的重复成交，保留更优先的那一行。
+
+    优先保留带 ``ctp:tid:`` 的行；同级保留先出现的。返回删除条数。
+    """
+    trades = book.get("trades")
+    if not isinstance(trades, list) or len(trades) < 2:
+        return 0
+    best_index: dict[str, int] = {}
+    remove: set[int] = set()
+    for index, row in enumerate(trades):
+        if not isinstance(row, dict):
+            continue
+        finger = trade_fill_fingerprint(
+            symbol=row.get("symbol"),
+            direction=row.get("direction"),
+            offset=row.get("offset"),
+            price=row.get("price"),
+            volume=row.get("volume"),
+            when=row.get("time"),
+        )
+        if not str(row.get("symbol") or "").strip() or not str(row.get("time") or "").strip():
+            continue
+        prev = best_index.get(finger)
+        if prev is None:
+            best_index[finger] = index
+            continue
+        prev_row = trades[prev]
+        prev_key = str(prev_row.get("fill_key") or "")
+        cur_key = str(row.get("fill_key") or "")
+        # 两个普通不同键（分笔平仓）不要合并。
+        if not _ctp_fill_keys_compatible(prev_key, cur_key):
+            # 当作另一笔：改用「指纹+当前键」占位，避免后续同指纹误并。
+            best_index[f"{finger}|{cur_key or index}"] = index
+            continue
+        prefer_current = cur_key.startswith("ctp:tid:") and not prev_key.startswith("ctp:tid:")
+        if prefer_current:
+            remove.add(prev)
+            best_index[finger] = index
+            # 把旧行上可能更好的字段并进保留行。
+            merge_ctp_trade_fields(
+                row,
+                offset=prev_row.get("offset"),
+                direction=prev_row.get("direction"),
+                when=prev_row.get("time"),
+                fill_key=prev_key,
+                commission=prev_row.get("commission"),
+            )
+            merge_ctp_trade_fields(
+                row,
+                offset=row.get("offset"),
+                direction=row.get("direction"),
+                when=row.get("time"),
+                fill_key=cur_key,
+                commission=row.get("commission"),
+            )
+        else:
+            remove.add(index)
+            merge_ctp_trade_fields(
+                prev_row,
+                offset=row.get("offset"),
+                direction=row.get("direction"),
+                when=row.get("time"),
+                fill_key=cur_key,
+                commission=row.get("commission"),
+            )
+    if not remove:
+        return 0
+    book["trades"] = [row for index, row in enumerate(trades) if index not in remove]
+    return len(remove)
+
+
 def append_trade(
     book: dict[str, Any],
     *,
@@ -498,16 +748,22 @@ def append_trade(
     """
     追加一条程序信号。
 
-    有 fill_key 时按报单号加累计成交量去重：同一份回报来两次只记一次，
-    同一根 K 线上的两笔部分成交因为累计量不同，仍会各记一笔。
-    没有 fill_key 时保持旧的 bar_id 去重。
+    去重顺序：fill_key 精确匹配 → 成交内容指纹（防 tid/报单号两套键）→ 旧 bar_id。
+    已存在同一笔时可用 CTP 字段就地修正开平/时间/键，不再新增行。
     commission 是这一侧（开或平）的手续费，记成负的资金变动。
-    返回 True 表示新记上了。
+    返回 True 表示新记上了；False 表示拒记或已存在（调用方勿当新成交改仓）。
     """
-    if offset not in {"开仓", "平仓"} or direction not in {"多", "空"}:
+    # CTP 账记「买/卖」+「开仓/平仓/平今/平昨」；旧 GUI 账仍可能是「多/空」。
+    if not _is_open_offset(offset) and not _is_close_offset(offset):
         logger.error(
-            "账本拒记：offset={!r} direction={!r}（必须是 开仓/平仓 + 多/空） | symbol={}",
-            offset, direction, symbol,
+            "账本拒记：offset={!r}（必须是 开仓/平仓/平今/平昨） | symbol={}",
+            offset, symbol,
+        )
+        return False
+    if str(direction or "") not in {"多", "空", "买", "卖"}:
+        logger.error(
+            "账本拒记：direction={!r}（必须是 买/卖 或旧口径 多/空） | symbol={}",
+            direction, symbol,
         )
         return False
     px = round(float(price), 4)
@@ -515,9 +771,37 @@ def append_trade(
     if px <= 0 or vol <= 0:
         return False
     mark = str(fill_key or "").strip()
+    moment = str(when or "").strip() or _now()
+    # 有 CTP fill_key 才走指纹/跨键去重；无键时仍只用 bar_id，避免同秒同价分笔平仓被误并。
     if mark:
-        if any(str(row.get("fill_key") or "") == mark for row in book.get("trades") or []):
-            logger.info("信号账户已有同一笔回报，跳过 | {} {}", symbol, mark)
+        existing = find_recorded_fill(
+            book,
+            fill_key=mark,
+            symbol=symbol,
+            direction=direction,
+            offset=offset,
+            price=px,
+            volume=vol,
+            when=moment,
+        )
+        if existing is not None:
+            changed = merge_ctp_trade_fields(
+                existing,
+                offset=offset,
+                direction=direction,
+                when=moment if when else "",
+                fill_key=mark,
+                commission=commission,
+            )
+            logger.info(
+                "信号账户已有同一笔成交，跳过新增{} | {} {} {}",
+                "（已按柜台字段修正）" if changed else "",
+                symbol,
+                mark,
+                "changed" if changed else "keep",
+            )
+            if changed:
+                book["_trades_dirty"] = True
             return False
     else:
         key = _trade_key(symbol, offset, direction, bar_id)
@@ -529,7 +813,7 @@ def append_trade(
     stop = round(float(stop_price or 0), 4)
     book.setdefault("trades", []).append(
         {
-            "time": when or _now(),
+            "time": moment,
             "symbol": str(symbol),
             "offset": offset,
             "direction": direction,
@@ -543,7 +827,6 @@ def append_trade(
             "stop_price": stop,
         }
     )
-    moment = when or _now()
     # 华泰账的余额只认柜台回报，程序成交只记交易记录，不改资金。
     if str(book.get("funding") or "") == "ctp":
         return True
@@ -557,7 +840,7 @@ def append_trade(
         )
     # 开仓只占着手数，余额只因手续费变化。平仓对上了，而且价差不是 0，才记一笔交易盈亏。
     # 盈亏变动的时间跟这笔平仓同一时刻，不能写成「现在」，否则按日期筛权益线会漏掉。
-    if offset == "平仓":
+    if _is_close_offset(offset):
         pnl, matched_lots = _pnl_of_last_close(book)
         if matched_lots > 0 and abs(pnl) >= 0.005:
             _append_change(
@@ -762,8 +1045,11 @@ def record_program_trade(
             fill_key=fill_key,
             stop_price=stop_price,
         )
-        # 价格、手数不对，或同一根 K 线已经记过，就不新建空账，也不改余额。
+        dirty = bool(book.pop("_trades_dirty", False))
+        # 价格、手数不对，或同一笔已存在：不改余额。字段就地修正时仍要存盘。
         if not wrote:
+            if dirty:
+                save_book(root, book)
             return None
         save_book(root, book)
         bal = balance_of(book)
@@ -960,6 +1246,37 @@ def _mirror_period(root: str | Path, book: dict[str, Any]) -> None:
         logger.warning("本账期存档没有写上: {}", exc)
 
 
+def _is_open_offset(offset: Any) -> bool:
+    """开仓（含旧口径「开仓」）。"""
+    text = str(offset or "").strip()
+    return text == "开仓" or text.startswith("开")
+
+
+def _is_close_offset(offset: Any) -> bool:
+    """平仓/平今/平昨都算平仓。"""
+    text = str(offset or "").strip()
+    return text in {"平仓", "平今", "平昨"} or text.startswith("平")
+
+
+def position_side_of_trade(direction: Any, offset: Any) -> str:
+    """
+    这笔成交对应的持仓方向：long / short。
+
+    - 旧账「多/空」：直接映射
+    - 新账「买/卖」：买开→多，卖开→空；买平→空（平空），卖平→多（平多）
+    """
+    d = str(direction or "").strip()
+    o = str(offset or "").strip()
+    if d in {"多", "空"}:
+        return "long" if d == "多" else "short"
+    if d in {"买", "卖"}:
+        if _is_open_offset(o):
+            return "long" if d == "买" else "short"
+        if _is_close_offset(o):
+            return "short" if d == "买" else "long"
+    return ""
+
+
 def _pair(
     book: dict[str, Any],
     multipliers: dict[str, float] | None = None,
@@ -967,7 +1284,7 @@ def _pair(
     """
     先开先平。
 
-    平仓只和同品种、同方向的开仓配对。多单平仓价高于开仓价赚钱，空单相反。
+    平仓只和同品种、同持仓方向的开仓配对。多单平仓价高于开仓价赚钱，空单相反。
     找不到开仓的平仓放进 unmatched，不编造盈亏。
     """
     _pnl, still, closed, unmatched, _rows = _walk_matches(book, multipliers)
@@ -1036,6 +1353,8 @@ def trade_records(
                 "note": str(row.get("reason") or row.get("note") or ""),
             }
         )
+    # 按成交时间从早到晚；同一秒再按合约名，最新一笔在表最下方。
+    rows.sort(key=lambda item: (str(item.get("time") or ""), str(item.get("symbol") or "")))
     return rows
 
 
@@ -1117,7 +1436,7 @@ def open_position_rows(
         if left <= 0:
             continue
         sym = str(row.get("symbol") or "")
-        side = "long" if str(row.get("direction") or "") == "多" else "short"
+        side = position_side_of_trade(row.get("direction"), row.get("offset")) or "short"
         slot = sides.get((sym, side))
         if slot is None:
             slot = {
@@ -1174,7 +1493,7 @@ def open_position_rows(
 
 def today_realized_pnl(
     book: dict[str, Any],
-    multipliers: dict[str, float] | None = None,
+    multipliers: dict[str, float] | date | str | None = None,
     day: date | str | None = None,
 ) -> float:
     """
@@ -1183,13 +1502,32 @@ def today_realized_pnl(
     从 trade_records 逐笔成交里重算：平仓行的 pnl + 所有行的 -commission。
     不传 day 时按期货交易日算：夜盘 21:00 起算下一个交易日。
     传了 day 就按那个自然日逐笔筛，给复盘和手工核对用。
+
+    第二参数兼容两种写法：`today_realized_pnl(book, multipliers)` 或
+    `today_realized_pnl(book, "2026-11-01")`；日期字符串/date 会当成 day。
     """
+    # 测试和旧调用常把日期放在第二位；界面则传乘数表。按类型分流，避免日期被当成乘数。
+    rate_map: dict[str, float] | None
+    if isinstance(multipliers, datetime):
+        if day is None:
+            day = multipliers.date()
+        rate_map = None
+    elif isinstance(multipliers, date) or (
+        isinstance(multipliers, str) and multipliers.strip()
+    ):
+        if day is None:
+            day = multipliers  # type: ignore[assignment]
+        rate_map = None
+    elif isinstance(multipliers, dict):
+        rate_map = multipliers
+    else:
+        rate_map = None
     target = _as_day(day)
     by_futures_day = target is None
     if target is None:
         target = futures_trading_day()
     total = 0.0
-    for item in trade_records(book, multipliers):
+    for item in trade_records(book, rate_map):
         moment = _change_moment(item.get("time"))
         if moment is None:
             continue
@@ -1237,40 +1575,52 @@ def _walk_matches(
     book: dict[str, Any],
     multipliers: dict[str, float] | None = None,
 ) -> tuple[float, list[dict[str, Any]], list[float], list[dict[str, Any]], list[dict[str, Any]]]:
-    """先开先平，并留下每一段配对的明细。"""
+    """先开先平，并留下每一段配对的明细。
+
+    按成交时间从早到晚走；时间相同再按账本里原来的先后。
+    柜台查询回放可能先写入较晚的成交，若按写入顺序会「先平后开」配不上。
+    exit_index / entry_index 仍是账本原下标，方便界面挂到那一行。
+    """
     opens: list[dict[str, Any]] = []
     closed: list[float] = []
     unmatched: list[dict[str, Any]] = []
     details: list[dict[str, Any]] = []
     pnl = 0.0
     table = multipliers or {}
-    for index, row in enumerate(book.get("trades") or []):
-        if row.get("offset") == "开仓":
+    trades = list(book.get("trades") or [])
+    ordered = sorted(
+        enumerate(trades),
+        key=lambda item: (str(item[1].get("time") or ""), item[0]),
+    )
+    for index, row in ordered:
+        if _is_open_offset(row.get("offset")):
             opens.append(
                 {
                     **row,
                     "trade_index": index,
                     "left": int(row.get("volume") or 0),
                     "fee_left": max(0.0, float(row.get("commission") or 0)),
+                    "_side": position_side_of_trade(row.get("direction"), row.get("offset")),
                 }
             )
             continue
-        if row.get("offset") != "平仓":
+        if not _is_close_offset(row.get("offset")):
             continue
         need = int(row.get("volume") or 0)
         close_fee_left = max(0.0, float(row.get("commission") or 0))
         price = float(row.get("price") or 0)
+        close_side = position_side_of_trade(row.get("direction"), row.get("offset"))
         for held in opens:
             if need <= 0:
                 break
-            if held.get("symbol") != row.get("symbol") or held.get("direction") != row.get("direction"):
+            if held.get("symbol") != row.get("symbol") or held.get("_side") != close_side:
                 continue
             if int(held.get("left") or 0) <= 0:
                 continue
             held_left = int(held["left"])
             take = min(held_left, need)
             diff = price - float(held.get("price") or 0)
-            if row.get("direction") == "空":
+            if close_side == "short":
                 diff = -diff
             mult = float(held.get("multiplier") or _lookup_multiplier(str(row.get("symbol") or ""), table))
             part = diff * take * mult
@@ -1351,31 +1701,38 @@ def _pnl_of_last_close(book: dict[str, Any]) -> tuple[float, int]:
     返回配对上的盈亏和手数。对不上开仓时手数是 0，调用方不记交易盈亏。
     """
     trades = list(book.get("trades") or [])
-    if not trades or trades[-1].get("offset") != "平仓":
+    if not trades or not _is_close_offset(trades[-1].get("offset")):
         return 0.0, 0
     opens: list[dict[str, Any]] = []
     last_pnl = 0.0
     last_lots = 0
     for row in trades:
-        if row.get("offset") == "开仓":
-            opens.append({**row, "left": int(row.get("volume") or 0)})
+        if _is_open_offset(row.get("offset")):
+            opens.append(
+                {
+                    **row,
+                    "left": int(row.get("volume") or 0),
+                    "_side": position_side_of_trade(row.get("direction"), row.get("offset")),
+                }
+            )
             continue
-        if row.get("offset") != "平仓":
+        if not _is_close_offset(row.get("offset")):
             continue
         need = int(row.get("volume") or 0)
         price = float(row.get("price") or 0)
+        close_side = position_side_of_trade(row.get("direction"), row.get("offset"))
         part_sum = 0.0
         matched = 0
         for held in opens:
             if need <= 0:
                 break
-            if held.get("symbol") != row.get("symbol") or held.get("direction") != row.get("direction"):
+            if held.get("symbol") != row.get("symbol") or held.get("_side") != close_side:
                 continue
             if int(held.get("left") or 0) <= 0:
                 continue
             take = min(int(held["left"]), need)
             diff = price - float(held.get("price") or 0)
-            if row.get("direction") == "空":
+            if close_side == "short":
                 diff = -diff
             mult = float(held.get("multiplier") or _lookup_multiplier(str(row.get("symbol") or ""), {}))
             part_sum += diff * take * mult

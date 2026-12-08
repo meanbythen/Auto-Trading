@@ -1,6 +1,6 @@
 # 交易通道契约（TraderBase）
 
-> 版本：60.22.24（2026-12-05）
+> 版本：62.1.0（2026-12-08；成交通知 C22a/C22b 收口）
 > 适用对象：`sim` / `gui` / `ctp` 以及以后新增的任何 `TraderBase` 实现
 > 自动校验：`python -m pytest tests/test_trader_contract.py -q`
 
@@ -62,7 +62,9 @@
 |------|------|----------|------|
 | C20 | `connect() -> (bool, str)` | `(True, "no-op")` | 柜台通道覆盖真实连接；sim/gui 返回就绪 |
 | C21 | `shutdown() -> None` | `pass` | 柜台通道覆盖断开 |
-| C22 | `set_fill_handler(handler) -> None` | 存一个 attr | 柜台通道在回报里回调；sim/gui 不触发 |
+| C22 | `set_fill_handler(handler) -> None` | 存一个 attr | 见下「成交通知两套语义」 |
+| C22a | CTP 成交通知 | gateway 内先 handler 再 bus | 与 `notify_fill_book_then_bus` 同序；有总线也必须记账 |
+| C22b | sim 成交通知 | `_notify_fill`：有 bus 则只发事件 | 入账在 `order_executor._send_and_book`，避免双记 |
 | C23 | `cancel_ref(order_ref)` / `cancel_all_working(symbol)` / `cancel_latest(symbol)` | `OrderResult(ok=False, message="not supported")` | 柜台通道覆盖真实撤单；sim 因为立即成交也返回 ok=True；gui 只能人工操作 |
 | C24 | `fetch_account_snapshot()` / `fetch_contracts(keyword)` / `fetch_contract_costs(symbol)` | `(False, "...")` 或 `(False, {})` | 柜台通道覆盖真实查询 |
 | C25 | `fetch_working_orders()` / `fetch_trades()` | `(False, "...")` | 柜台通道覆盖真实查询 |

@@ -93,7 +93,8 @@ def _install_exception_hooks() -> None:
     except AttributeError:
         pass  # Python 3.8 以下没有这个属性
 
-    _install_exception_hooks._prev_sys = sys.excepthook
+    # 用 setattr：函数对象上挂属性，mypy 不会认成 Callable 的固定字段
+    setattr(_install_exception_hooks, "_prev_sys", sys.excepthook)
     sys.excepthook = _sys_hook
 
 

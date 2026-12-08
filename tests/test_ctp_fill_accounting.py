@@ -190,6 +190,83 @@ def test_gateway_sets_waiter_before_accounting() -> None:
     assert seen["waiter_set"] is True
 
 
+def test_on_trade_overwrites_stale_order_offset() -> None:
+    """报单号撞车时，成交回报的开平必须盖掉旧 TrackedOrder，避免买平被记成买开。"""
+    settings = CtpSettings(
+        td_front="tcp://127.0.0.1:1234",
+        broker_id="0000",
+        user_id="10001",
+        password="secret",
+        app_id="client_AutoTrading_1.0",
+        auth_code="auth",
+        flow_dir="data/ctp_flow",
+        project_root="",
+    )
+    gateway = CtpGateway(settings)
+    # 旧会话残留：同一个 OrderRef「1」曾是开仓；止损触发后的买平也会报到「1」。
+    gateway.table.add(TrackedOrder("1", "lh2703", "0", "0", 1, 8995.0))
+    seen: dict[str, str] = {}
+
+    def handler(report: dict) -> None:
+        seen["offset"] = str(report.get("offset") or "")
+        seen["direction"] = str(report.get("direction") or "")
+        seen["symbol"] = str(report.get("symbol") or "")
+
+    gateway.fill_handler = handler
+    gateway.on_trade(
+        "1",
+        9055.0,
+        1,
+        {
+            "symbol": "lh2703",
+            "direction": "0",
+            "offset": "1",
+            "trade_id": "103320103",
+            "trade_date": "20261208",
+            "time": "09:35:09",
+        },
+    )
+
+    assert seen["offset"] == "1"
+    assert seen["direction"] == "0"
+    assert seen["symbol"] == "lh2703"
+    order = gateway.table.get("1")
+    assert order is not None
+    assert order.offset == "1"
+
+
+def test_on_trade_replay_does_not_double_count_partial_fill() -> None:
+    """查询回放同一笔部分成交时，traded 不能再加一次。"""
+    settings = CtpSettings(
+        td_front="tcp://127.0.0.1:1234",
+        broker_id="0000",
+        user_id="10001",
+        password="secret",
+        app_id="client_AutoTrading_1.0",
+        auth_code="auth",
+        flow_dir="data/ctp_flow",
+        project_root="",
+    )
+    gateway = CtpGateway(settings)
+    gateway.table.add(TrackedOrder("9", "fu2703", "1", "0", 2, 3700.0))
+    detail = {
+        "symbol": "fu2703",
+        "direction": "1",
+        "offset": "0",
+        "trade_id": "TID-PARTIAL-1",
+        "trade_date": "20261208",
+        "time": "11:17:41",
+        "commission": 1.94,
+    }
+    gateway.on_trade("9", 3709.0, 1, detail)
+    order = gateway.table.get("9")
+    assert order is not None
+    assert order.traded == 1
+    # 模拟 query_trade_history 再推同一笔
+    gateway.on_trade("9", 3709.0, 1, detail)
+    assert order.traded == 1
+
+
 def test_no_deadlock_when_main_thread_holds_trade_lock(tmp_path):
     """主线程持锁时，回调线程等到锁释放后仍能入账，不会把双方卡死。"""
     bot = TradingBot(_cfg(tmp_path))

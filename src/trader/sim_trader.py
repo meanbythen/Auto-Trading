@@ -50,7 +50,8 @@ class SimTrader(TraderBase):
         }
         self.orders.append(payload)
 
-        # 事件化（60.22.24）：双轨成交通知——EventBus 优先，旧 fill_handler fallback
+        # 旁路通知：常驻记账在 order_executor._send_and_book，这里只打 order_filled 供对账旗。
+        # 有总线订阅者时不调 fill_handler，避免与 executor 重复入账。
         self._notify_fill(payload)
 
         # 追加写入文件，方便你用记事本查看历史
