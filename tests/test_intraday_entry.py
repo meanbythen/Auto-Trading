@@ -13,9 +13,9 @@ from src.strategy.dual_donchian import DualDonchianStrategy
 from src.strategy.dual_ma import DualMaStrategy
 from src.strategy.kelly_break import KellyBreakStrategy
 from src.strategy.sar_trend import SarTrendStrategy
-from src.strategy.supertrend import SuperTrendStrategy
+from src.strategy.archive.supertrend import SuperTrendStrategy
 from src.strategy.swing_box import SwingBoxStrategy, form_box
-from src.strategy.trend_follow import TrendFollowStrategy
+from src.strategy.archive.trend_follow import TrendFollowStrategy
 from src.strategy.types import (
     StrategyAction,
     entry_touched,

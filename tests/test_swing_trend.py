@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 
-from src.strategy.swing_trend import SwingTrendStrategy
+from src.strategy.archive.swing_trend import SwingTrendStrategy
 from src.strategy.types import StrategyAction
 
 

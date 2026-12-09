@@ -526,9 +526,9 @@ def screen_symbols(
     某一个品种拉不到 K 线，记下来跳过，不影响后面的品种。
     """
     if runner is None:
-        from src.backtest.engine import run_backtest
+        from src.backtest.rollover import dispatch_backtest
 
-        runner = run_backtest
+        runner = dispatch_backtest
 
     # 偏少的合约整批不测。进度条的总数也只算真正会回测的那些。
     items, skipped_thin = _without_thin(list(universe or MAIN_UNIVERSE))

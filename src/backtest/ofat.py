@@ -798,29 +798,21 @@ def run_one_backtest(
     chain_capital: bool,
 ) -> Any:
     """与历史回测页同一套引擎入口（不含滑点压力，保证对照速度）。"""
-    from src.backtest.engine import run_backtest
     from src.backtest.evaluation import EvaluationThresholds, evaluate_backtest
-    from src.backtest.rollover import run_backtest_rollover
+    from src.backtest.rollover import dispatch_backtest
 
-    if use_rollover:
-        result = run_backtest_rollover(
-            cfg,
-            symbol=symbol,
-            start_date=start_date,
-            end_date=end_date,
-            engine=engine,
-            chain_capital=chain_capital,
-        )
-    else:
-        result = run_backtest(
-            cfg,
-            symbol=symbol,
-            start_date=start_date,
-            end_date=end_date,
-            engine=engine,
-            chain_capital=chain_capital,
-            source="backtest",
-        )
+    # 显式开关写入配置，统一走 dispatch（避免 OFAT 与换月入口各写一套）。
+    local = copy.deepcopy(cfg) if isinstance(cfg, dict) else {}
+    local.setdefault("backtest", {})["rollover_main"] = bool(use_rollover)
+    result = dispatch_backtest(
+        local,
+        symbol=symbol,
+        start_date=start_date,
+        end_date=end_date,
+        engine=engine,
+        chain_capital=chain_capital,
+        source="backtest",
+    )
     # 评估结论与历史页同一套门槛；不做压力重跑，避免一轮对照变成几十次压力测试
     th = EvaluationThresholds.from_cfg(cfg)
     if th.enabled:

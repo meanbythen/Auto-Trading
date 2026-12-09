@@ -16,13 +16,13 @@ from typing import Any, Callable
 
 from loguru import logger
 
-from src.backtest.engine import run_backtest
 from src.backtest.evaluation import (
     EvaluationReport,
     EvaluationThresholds,
     apply_stress,
     evaluate_backtest,
 )
+from src.backtest.rollover import dispatch_backtest
 
 Runner = Callable[..., Any]
 
@@ -86,7 +86,7 @@ def run_slippage_stress(
     local = copy.deepcopy(cfg)
     bt = local.setdefault("backtest", {})
     bt["slippage_ticks"] = stress
-    fn = runner or run_backtest
+    fn = runner or dispatch_backtest
     try:
         result = _runner_call(
             fn,
@@ -251,7 +251,7 @@ def run_perturbation(
     if not points:
         out["error"] = "没有可扰动的数值参数"
         return out
-    fn = runner or run_backtest
+    fn = runner or dispatch_backtest
     floor = max(th.perturbation_pf_min, th.perturbation_pf_ratio * float(base_pf or 0))
     cliff = False
     worst = float("inf")
@@ -403,7 +403,7 @@ def run_joint_perturbation(
     if not patches:
         out["error"] = "不足两个可扰动的数值参数"
         return out
-    fn = runner or run_backtest
+    fn = runner or dispatch_backtest
     floor = max(th.perturbation_pf_min, th.perturbation_pf_ratio * float(base_pf or 0))
     cliff = False
     worst = float("inf")
@@ -497,7 +497,7 @@ def evaluate_with_stress(
 
     if on_start is not None:
         on_start()
-    fn = runner or run_backtest
+    fn = runner or dispatch_backtest
     slip = run_slippage_stress(
         cfg,
         symbol=symbol,

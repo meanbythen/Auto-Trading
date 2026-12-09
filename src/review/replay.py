@@ -294,11 +294,11 @@ def _walk(
 
     modules = (
         "src.strategy.daily_body",
-        "src.strategy.trend_follow",
-        "src.strategy.supertrend",
+        "src.strategy.archive.trend_follow",
+        "src.strategy.archive.supertrend",
         "src.strategy.dual_ma",
         "src.strategy.ema_swing",
-        "src.strategy.swing_trend",
+        "src.strategy.archive.swing_trend",
         "src.strategy.swing_box",
         "src.strategy.dual_donchian",
         "src.strategy.dual_fractal",

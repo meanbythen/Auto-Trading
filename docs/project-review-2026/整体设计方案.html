@@ -142,10 +142,10 @@ footer .sources .src-url { display: block; margin-top: .15rem; font-size: .82rem
   <p class="lede">对一套面向国内期货的程序化交易桌面系统做全量审查：架构分层、交易链路、回测口径、数据管道、UI 线程与异常处理，并给出覆盖现有全部功能的蓝图与分阶段优化路线。</p>
   <div class="meta-row">
     <span class="chip">复核基线 49.23.1</span>
-    <span class="chip">363 个 Python 文件</span>
-    <span class="chip">150,882 行</span>
+    <span class="chip">370 个 Python 文件</span>
+    <span class="chip">153,028 行</span>
     <span class="chip">7 个主页签 + 研究子页</span>
-    <span class="chip">225 个测试文件</span>
+    <span class="chip">247 个测试文件</span>
     <span class="chip">复核日期 2026-11-21</span>
   </div>
 
@@ -178,7 +178,7 @@ footer .sources .src-url { display: block; margin-top: .15rem; font-size: .82rem
 </div>
 
 <div class="callout">
-  <p><strong>2026-11-21 复核（49.23.1）：</strong>本页正文保留 44.11.0 的审查现场，结论已按后续版本更新。4 项 P0 于 44.11.0 修复；Q1（热更新绕过档案取小）、Q2（界面改账本覆盖并发成交）于 49.20.3 修复；§7.2 账本/投影/一致性于 49.20.4 完成；§7.3 回测与实盘一致性于 49.21.0 修正或标注；§7.4 规范与文档于 49.22.0 完成；§7.5 的 `result_summary`、K 线内容哈希、`trace_events`/`metrics_snapshot`、启动目录刷新、参数 schema 校验于 49.23.0 完成。当前全量 `pytest`、`lint-imports`、`ruff`、`mypy` 均通过。详细问题清单与验收记录见 <a href="../项目全面审查报告-2026-11-21.md">项目全面审查报告</a>。</p>
+  <p><strong>2026-11-21 复核（49.23.1）：</strong>本页正文保留 44.11.0 的审查现场，结论已按后续版本更新。4 项 P0 于 44.11.0 修复；Q1（热更新绕过档案取小）、Q2（界面改账本覆盖并发成交）于 49.20.3 修复；§7.2 账本/投影/一致性于 49.20.4 完成；§7.3 回测与实盘一致性于 49.21.0 修正或标注；§7.4 规范与文档于 49.22.0 完成；§7.5 的 `result_summary`、K 线内容哈希、`trace_events`/`metrics_snapshot`、启动目录刷新、参数 schema 校验于 49.23.0 完成。当前全量 `pytest`、`lint-imports`、`ruff`、`mypy` 均通过。详细问题清单与现行结论见 <a href="../auto-trading-architecture/自动交易系统完整架构.html">自动交易系统完整架构</a>。</p>
 </div>
 
 <div class="callout">
@@ -547,11 +547,11 @@ stateDiagram-v2
 <!-- ============================================================ -->
 <h2 id="findings"><span class="num">06</span>审查发现</h2>
 
-<p>共 <strong>27</strong> 项：严重 4、重要 16、一般 7。每条给出结论、证据位置与建议修法；「证据」中的行号对应 44.11.0 审查时的工作区版本。<strong>下表是历史基线</strong>：4 项 P0 标「已修复（44.11.0）」；账本/投影、回测一致性、规范文档与 P3/P4 收尾已在 49.20.4～49.23.0 完成，最新状态见 <a href="../项目全面审查报告-2026-11-21.md">项目全面审查报告</a> 的 §0.2～§0.5。</p>
+<p>共 <strong>27</strong> 项：严重 4、重要 16、一般 7。每条给出结论、证据位置与建议修法；「证据」中的行号对应 44.11.0 审查时的工作区版本。<strong>下表是历史基线</strong>：4 项 P0 标「已修复（44.11.0）」；账本/投影、回测一致性、规范文档与 P3/P4 收尾已在 49.20.4～49.23.0 完成，最新状态见 <a href="../auto-trading-architecture/自动交易系统完整架构.html">自动交易系统完整架构</a>。</p>
 
 <h3>P0 · 严重（实盘资金安全，建议立即处理）</h3>
 
-<p>2026-11-15：4 项 P0 已按 <a href="../archive/project-review-2026/p0-fix/spec.md">修复规格</a> 与 <a href="../archive/project-review-2026/p0-fix/tasks.md">任务清单</a> 全部实现；<code>ruff check src tests</code> 全绿，<code>pytest tests/ -q</code> 1200+ 项全部通过。四次提交：P0-1 <code>0ee2d75</code>、P0-2 <code>481b613</code>、P0-3 <code>5e8db07</code>、P0-4 <code>21b4ba1</code>，随 44.11.0 发布。下表以「已修复（44.11.0）」标注。剩余两项需仿真/实盘账号的人工演练（T5.3、T5.4）列在 <a href="../TODO.md">TODO.md</a> 第一节。</p>
+<p>2026-11-15：4 项 P0 已按 <a href="../TODO.md">TODO.md</a> 与 <a href="../系统评估升级/人工演练清单.md">人工演练清单</a> 全部实现；<code>ruff check src tests</code> 全绿，<code>pytest tests/ -q</code> 1200+ 项全部通过。四次提交：P0-1 <code>0ee2d75</code>、P0-2 <code>481b613</code>、P0-3 <code>5e8db07</code>、P0-4 <code>21b4ba1</code>，随 44.11.0 发布。下表以「已修复（44.11.0）」标注。剩余两项需仿真/实盘账号的人工演练（T5.3、T5.4）列在 <a href="../TODO.md">TODO.md</a> 第一节。</p>
 
 <div class="table-wrap">
 <table>
@@ -801,9 +801,9 @@ flowchart LR
 
 <h2 id="docs"><span class="num">10</span>文档体系与后续待办</h2>
 
-<p>44.11.0 把散落的阶段性文档重新分层：介绍与日志进 README / CHANGELOG，操作细节进说明书，设计规划留在本页，<strong>没做完的事只保留一份清单</strong>。已完成的阶段文档移到 <code>docs/archive/</code>，与现行功能冲突的策略目录已删除。</p>
-<p>44.12.0 补齐批次 A 的四项硬门槛：节假日日历外置（<code>config/holidays.yaml</code>，实盘缺年份只禁开仓）、飞书告警外发（<code>runtime.alerts</code>，默认关）、<code>run_id</code> 贯穿事件/告警/状态、冷备守护（<code>tools/guardian.py</code>，默认关）。完整设计与验收标准见 <a href="../archive/project-review-2026/batch-a/spec.md">batch-a/spec.md</a>；A1 两项人工演练与华泰条件单确认仍待执行。</p>
-<p>49.20.3～49.23.1 按 2026-11-21 审查报告分批收口：49.20.3 修 Q1/Q2 两个 P0；49.20.4 完成账本/投影/一致性（§7.2）；49.21.0 修正或标注回测与实盘差异（§7.3）；49.22.0 统一规范与文档（§7.4）；49.23.0 完成 P3/P4 收尾（§7.5：统一 <code>result_summary</code>、研究运行补 K 线内容哈希、接通 <code>trace_events</code>/<code>metrics_snapshot</code>、启动刷新 K 线/tick 目录、保存前按 schema 校验参数）；49.23.1 精简数据管理与运行页说明文本。各批规格见 <code>docs/archive/project-review-2026/</code> 下的 <code>p0-fix</code>、<code>batch-a</code>、<code>batch-7.3</code>～<code>batch-7.5</code>。</p>
+<p>44.11.0 把散落的阶段性文档重新分层：介绍与日志进 README / CHANGELOG，操作细节进说明书，设计规划留在本页，<strong>没做完的事只保留一份清单</strong>。中间实施稿做完即删或并入现行说明书，不再维护常驻 archive/spec 树。</p>
+<p>44.12.0 补齐批次 A 的四项硬门槛：节假日日历外置（<code>config/holidays.yaml</code>，实盘缺年份只禁开仓）、飞书告警外发（<code>runtime.alerts</code>，默认关）、<code>run_id</code> 贯穿事件/告警/状态、冷备守护（<code>tools/guardian.py</code>，默认关）。人工步骤见 <a href="../系统评估升级/人工演练清单.md">人工演练清单</a>；A1 两项人工演练与华泰条件单确认仍待执行。</p>
+<p>49.20.3～49.23.1 按 2026-11-21 审查报告分批收口：49.20.3 修 Q1/Q2 两个 P0；49.20.4 完成账本/投影/一致性（§7.2）；49.21.0 修正或标注回测与实盘差异（§7.3）；49.22.0 统一规范与文档（§7.4）；49.23.0 完成 P3/P4 收尾（§7.5：统一 <code>result_summary</code>、研究运行补 K 线内容哈希、接通 <code>trace_events</code>/<code>metrics_snapshot</code>、启动刷新 K 线/tick 目录、保存前按 schema 校验参数）；49.23.1 精简数据管理与运行页说明文本。各批规格已清理；结论以 CHANGELOG 与架构页为准。</p>
 
 <div class="table-wrap">
 <table>
@@ -815,10 +815,10 @@ flowchart LR
 <tr><td><a href="../配置说明书.md">配置说明书.md</a></td><td>控件字典</td><td>七个主页签逐项编号说明；44.12.0 新增日历、告警外发、冷备守护配置（HD-14～HD-23）</td><td><span class="badge b-ok">现行</span></td></tr>
 <tr><td><a href="../策略编辑器使用说明.md">策略编辑器使用说明.md</a></td><td>DSL 手册</td><td>YAML 语法、指标库、五个内置模板、与 vnpy 原版对照</td><td><span class="badge b-ok">现行</span></td></tr>
 <tr><td><a href="../扩展能力规划.md">扩展能力规划.md</a></td><td>未来设计</td><td>重构方案第六条五项能力的详细设计，尚未实施</td><td><span class="badge b-ok">现行</span></td></tr>
-<tr><td><a href="../项目全面审查报告-2026-11-21.md">项目全面审查报告-2026-11-21.md</a></td><td>最新审查</td><td>49.20.1 基线；交易链路、回测一致性、账本投影、架构落地核对，§0.2～§0.5 为四批修复复核</td><td><span class="badge b-ok">现行</span></td></tr>
+<tr><td><a href="../auto-trading-architecture/自动交易系统完整架构.html">自动交易系统完整架构.html</a></td><td>现行架构</td><td>分层、链路、数据资产与审计结论</td><td><span class="badge b-ok">现行</span></td></tr>
 <tr><td><a href="../auto-trading-architecture/自动交易系统完整架构.html">auto-trading-architecture</a></td><td>架构图</td><td>五层架构、功能块职责、实盘/回测/模拟三条数据流与调用关系（50.1.0）</td><td><span class="badge b-ok">现行</span></td></tr>
 <tr><td><a href="../TODO.md">TODO.md</a></td><td>唯一待办</td><td>人工验收、CTP 上线、策略增强、评估缺口、运维与文档补齐（对应 50.1.0）</td><td><span class="badge b-ok">现行</span></td></tr>
-<tr><td><a href="../archive/">archive/</a></td><td>存档</td><td>系统蓝图、代码重构方案、策略基础逻辑、CTP 上线流程、旧操作说明书、specs 等</td><td><span class="badge">归档</span></td></tr>
+
 <tr><td>已删除</td><td>过时</td><td>4 套日内策略、多因子复合 CTA、凯利突破、以损定开、长线箱体突破等策略说明（有效内容已并入编辑器手册与 TODO）</td><td><span class="badge">删除</span></td></tr>
 </tbody>
 </table>

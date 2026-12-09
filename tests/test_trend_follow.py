@@ -4,7 +4,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from src.strategy.trend_follow import TrendFollowStrategy
+from src.strategy.archive.trend_follow import TrendFollowStrategy
 from src.strategy.types import StrategyAction
 
 

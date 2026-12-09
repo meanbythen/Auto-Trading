@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import threading
 from collections.abc import Callable
@@ -25,6 +26,76 @@ Handler = Callable[[IncomingMessage], None]
 # 飞书正文里常见的 @ 机器人标签，去掉后再认「遥控 …」
 _AT_TAG = re.compile(r"<at[^>]*>.*?</at>", re.IGNORECASE | re.DOTALL)
 _AT_USER = re.compile(r"@_user_\d+")
+
+# SDK 在正常关连接（code 1000）时仍会 logger.error；过滤掉这条，避免终端吓人。
+_LARK_BENIGN_CLOSE = re.compile(
+    r"receive message loop exit.*(?:1000\s*\(OK\)|ConnectionClosedOK|sent 1000)",
+    re.IGNORECASE,
+)
+
+
+def _is_benign_ws_close(exc: BaseException | None) -> bool:
+    """主动断线或双方 1000 正常关闭，不算故障。"""
+    if exc is None:
+        return False
+    if isinstance(exc, asyncio.CancelledError):
+        return True
+    name = type(exc).__name__
+    if name in {"ConnectionClosedOK", "ConnectionClosed"}:
+        return True
+    text = str(exc)
+    return "1000 (OK)" in text or "ConnectionClosedOK" in text
+
+
+def _retrieve_task_exception(task: asyncio.Task[Any]) -> None:
+    """取走已结束任务的异常，避免 asyncio 打印 Task exception was never retrieved。"""
+    if not task.done() or task.cancelled():
+        return
+    try:
+        exc = task.exception()
+    except (asyncio.CancelledError, asyncio.InvalidStateError):
+        return
+    if exc is not None and not _is_benign_ws_close(exc):
+        logger.debug("飞书 WS 任务结束异常: {}: {}", type(exc).__name__, exc)
+
+
+async def _drain_loop_tasks(*, current: asyncio.Task[Any] | None = None) -> None:
+    """取消未完成任务并取走所有异常，收干净关闭残留。"""
+    me = current or asyncio.current_task()
+    tasks = [t for t in asyncio.all_tasks() if t is not me]
+    for task in tasks:
+        if task.done():
+            _retrieve_task_exception(task)
+        else:
+            task.cancel()
+    pending = [t for t in tasks if not t.done()]
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    for task in tasks:
+        _retrieve_task_exception(task)
+
+
+class _LarkBenignCloseFilter(logging.Filter):
+    """丢掉飞书 SDK 对正常关闭（1000 OK）的 ERROR 行。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:  # noqa: BLE001
+            return True
+        if _LARK_BENIGN_CLOSE.search(msg):
+            return False
+        return True
+
+
+def _install_lark_benign_close_filter() -> None:
+    """给 Lark 标准日志装一次过滤器（可重复调用）。"""
+    lark_logger = logging.getLogger("Lark")
+    marker = "_at_benign_close_filter"
+    if getattr(lark_logger, marker, False):
+        return
+    lark_logger.addFilter(_LarkBenignCloseFilter())
+    setattr(lark_logger, marker, True)
 
 
 def lark_available() -> bool:
@@ -124,6 +195,7 @@ class FeishuRemoteTransport:
     def stop(self) -> None:
         """断开长连接并等待线程结束，避免飞书仍向旧连接推消息。"""
         self._stop.set()
+        _install_lark_benign_close_filter()
         loop = self._loop
         client = self._client
         if loop is not None and client is not None and loop.is_running():
@@ -146,7 +218,8 @@ class FeishuRemoteTransport:
         self._thread = None
 
     async def _async_shutdown(self, client: Any) -> None:
-        # 先关掉自动重连，再断 WS，避免 stop 过程中又连上形成双连接。
+        # 只断 WS、关重连；不要在这里 cancel 掉 start() 里的 _select，
+        # 否则 CancelledError 会冒出线程被当成「崩溃未捕获」。真正收尾在 _run finally。
         try:
             client._auto_reconnect = False
         except Exception:  # noqa: BLE001
@@ -157,12 +230,9 @@ class FeishuRemoteTransport:
                 await disconnect()
             except Exception:  # noqa: BLE001
                 pass
-        # 取消 ping/收包等残留任务，减少退出时「Task was destroyed」「Event loop is closed」噪音。
-        current = asyncio.current_task()
-        for task in asyncio.all_tasks():
-            if task is not current and not task.done():
-                task.cancel()
-        await asyncio.sleep(0)
+        # 给 SDK 的 _receive_message_loop 一点时间走完 except 并 raise，再取走异常。
+        await asyncio.sleep(0.05)
+        await _drain_loop_tasks()
 
     def reply(self, msg: IncomingMessage, text: str) -> None:
         """以应用身份往原会话回一句话。失败只记日志。"""
@@ -326,6 +396,24 @@ class FeishuRemoteTransport:
                 return self._inner._do_without_validation(payload)
 
         event_handler = _LoggingHandler(inner_handler)
+        _install_lark_benign_close_filter()
+
+        def _loop_exception_handler(_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+            # 主动关闭时，未取走的 ConnectionClosedOK 只记 debug，不刷默认堆栈。
+            exc = context.get("exception")
+            if isinstance(exc, BaseException) and self._stop.is_set() and _is_benign_ws_close(exc):
+                logger.debug("飞书 WS 关闭残留（已忽略）: {}", context.get("message") or exc)
+                return
+            if isinstance(exc, BaseException) and _is_benign_ws_close(exc):
+                logger.debug("飞书 WS 正常关闭: {}", context.get("message") or exc)
+                return
+            try:
+                asyncio.default_exception_handler(context)
+            except Exception:  # noqa: BLE001
+                msg = context.get("message") or "飞书事件循环异常"
+                logger.warning("{}: {}", msg, exc)
+
+        loop.set_exception_handler(_loop_exception_handler)
         client = lark.ws.Client(
             self.cfg.app_id,
             self.cfg.app_secret,
@@ -336,9 +424,15 @@ class FeishuRemoteTransport:
         logger.info("飞书遥控长连接线程已启动")
         try:
             client.start()
+        except asyncio.CancelledError:
+            # Python 3.8+ CancelledError 不是 Exception；主动 stop 时属正常。
+            if self._stop.is_set():
+                logger.info("飞书遥控长连接已断开（程序退出或保存配置时正常）")
+            else:
+                logger.warning("飞书遥控长连接任务被取消")
         except Exception as exc:  # noqa: BLE001
             # 主动 stop：断开 WS / loop.stop 会带出 ConnectionClosedOK 等，属正常退出。
-            if self._stop.is_set():
+            if self._stop.is_set() or _is_benign_ws_close(exc):
                 logger.info("飞书遥控长连接已断开（程序退出或保存配置时正常）")
             else:
                 logger.exception("飞书遥控长连接异常退出: {}", exc)
@@ -346,17 +440,22 @@ class FeishuRemoteTransport:
             self._client = None
             try:
                 if not loop.is_closed():
-                    for task in asyncio.all_tasks(loop):
-                        if not task.done():
-                            task.cancel()
-                    pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
-                    if pending:
-                        try:
-                            loop.run_until_complete(
-                                asyncio.gather(*pending, return_exceptions=True)
-                            )
-                        except Exception:  # noqa: BLE001
-                            pass
+                    try:
+                        loop.run_until_complete(_drain_loop_tasks())
+                    except Exception:  # noqa: BLE001
+                        for task in asyncio.all_tasks(loop):
+                            if task.done():
+                                _retrieve_task_exception(task)
+                            else:
+                                task.cancel()
+                        pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                        if pending:
+                            try:
+                                loop.run_until_complete(
+                                    asyncio.gather(*pending, return_exceptions=True)
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
                     loop.close()
             except Exception:  # noqa: BLE001
                 pass

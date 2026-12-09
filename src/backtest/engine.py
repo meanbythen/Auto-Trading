@@ -2014,15 +2014,15 @@ def run_backtest(
     # 回测循环里策略会狂打 info，先关掉这几个模块日志，结束再打开
     _quiet_backtest_logs = (
         "src.strategy.trend_base",
-        "src.strategy.trend_follow",
-        "src.strategy.supertrend",
+        "src.strategy.archive.trend_follow",
+        "src.strategy.archive.supertrend",
         "src.strategy.dual_ma",
         "src.strategy.ema_swing",
         "src.strategy.bollinger_break",
         "src.strategy.sar_trend",
         "src.strategy.multi_factor",
         "src.strategy.daily_body",
-        "src.strategy.swing_trend",
+        "src.strategy.archive.swing_trend",
         "src.strategy.swing_box",
         "src.strategy.dual_donchian",
         "src.strategy.dual_fractal",

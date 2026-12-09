@@ -16,12 +16,13 @@ from .factory import (
     param_section,
     sanitize_strategy_config,
 )
-from .supertrend import SuperTrendStrategy
+# 旧类实现已迁到 archive；工厂别名仍指向 turtle/keltner/multi_tf。
+from .archive.supertrend import SuperTrendStrategy
+from .archive.swing_trend import SwingTrendStrategy
+from .archive.trend_follow import TrendFollowStrategy
 from .dual_donchian import DualDonchianStrategy
 from .dual_fractal import DualFractalStrategy
 from .swing_box import SwingBoxStrategy
-from .swing_trend import SwingTrendStrategy
-from .trend_follow import TrendFollowStrategy
 from .types import PositionState, StrategyAction, StrategyDecision
 
 __all__ = [

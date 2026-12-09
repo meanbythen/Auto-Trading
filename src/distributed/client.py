@@ -30,7 +30,7 @@ def _run_backtest_task(task: dict[str, Any]) -> dict[str, Any]:
 
     返回扁平 dict（含 run_id + 关键绩效指标），避免 BacktestResult 太大难 pickle。
     """
-    from src.backtest.engine import run_backtest
+    from src.backtest.rollover import dispatch_backtest
 
     # 深拷贝 cfg 避免多个 worker 共享同一个 dict
     cfg_copy = copy.deepcopy(task["cfg"])
@@ -41,7 +41,8 @@ def _run_backtest_task(task: dict[str, Any]) -> dict[str, Any]:
     kwargs["run_id"] = run_id
 
     try:
-        result = run_backtest(**kwargs)
+        # 与本机研究入口一致：主力代号走换月，固定合约直跑。
+        result = dispatch_backtest(**kwargs)
         # 提取关键指标（BacktestResult 的绩效部分在 result.metrics 或 result.performance 里）
         perf = getattr(result, "metrics", None) or getattr(result, "performance", None) or {}
         record: dict[str, Any] = {"run_id": run_id, "status": "ok"}

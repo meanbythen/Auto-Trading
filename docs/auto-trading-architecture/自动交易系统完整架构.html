@@ -103,9 +103,9 @@
     <h1>自动交易系统完整架构<br>与三条数据流</h1>
     <p class="sub">单进程、多线程的期货自动交易系统。界面下发命令，调度线程串行完成扫描、风控、报单与记账；回测按「模拟核心 → 绩效 → 路径风险/稳健性 → 协议编排」分层。本文给出现行分层、实盘/回测/模拟链路，以及架构审计结论（第 9 节；高优先级项已在 <b>64.0.0</b> 落地）。</p>
     <div class="meta">
-      <span class="chip">版本 <b>64.3.0</b></span>
-      <span class="chip">规模 <b>363 个 Python 文件 · 150,882 行</b></span>
-      <span class="chip">测试 <b>243 个测试文件</b></span>
+      <span class="chip">版本 <b>64.7.3</b></span>
+      <span class="chip">规模 <b>370 个 Python 文件 · 153,028 行</b></span>
+      <span class="chip">测试 <b>247 个测试文件</b></span>
       <span class="chip">基线日期 <b>2026-12-09</b></span>
       <span class="chip">界面 <b>PySide6 · src/qt_ui</b></span>
       <span class="chip">运行形态 <b>单进程多线程</b></span>
@@ -209,7 +209,7 @@ flowchart TB
   CFG --> RISK
   DOMAIN -.契约.-> BIZ
         </pre>
-        <figcaption>图 1　系统五层架构（64.3.0）：界面 → 调度 → 业务 → 领域/内核 → 基础设施</figcaption>
+        <figcaption>图 1　系统五层架构（64.7.3）：界面 → 调度 → 业务 → 领域/内核 → 基础设施</figcaption>
       </figure>
 
       <div class="table-wrap">
@@ -573,7 +573,7 @@ flowchart TB
   </main>
 
   <footer class="foot">
-    依据当前仓库实现（版本 64.3.0）与 2026-12-09 架构审计及跟进修复。图中模块名与路径可在仓库检索。旧 CustomTkinter 界面已移除；入口为 <code>app_entry.py</code> / <code>src.qt_ui</code>。
+    依据当前仓库实现（版本 64.7.3）与 2026-12-09 架构审计及跟进修复。图中模块名与路径可在仓库检索。旧 CustomTkinter 界面已移除；入口为 <code>app_entry.py</code> / <code>src.qt_ui</code>。
   </footer>
 
 </div>

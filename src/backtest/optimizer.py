@@ -26,7 +26,8 @@ from typing import Any, Callable
 import pandas as pd
 from loguru import logger
 
-from src.backtest.engine import BacktestResult, filter_bars_by_range, run_backtest
+from src.backtest.engine import BacktestResult, filter_bars_by_range
+from src.backtest.rollover import dispatch_backtest
 from src.backtest.evaluation import (
     EvaluationReport,
     EvaluationThresholds,
@@ -388,15 +389,17 @@ def _rollover_timeline(
 
 
 def _rollover_runner(cfg: dict[str, Any]) -> Callable[..., BacktestResult]:
-    """按主力换月回测的 runner，参数和 run_backtest 对齐，供打分/检验/验收复用。"""
-    from src.backtest.rollover import run_backtest_rollover
-
+    """按主力换月回测的 runner，参数和 dispatch_backtest 对齐，供打分/检验/验收复用。"""
     chain_capital = bool((cfg.get("backtest") or {}).get("chain_capital", False))
 
     def _run(local_cfg: dict[str, Any], **call: Any) -> BacktestResult:
+        boxed = dict(local_cfg) if isinstance(local_cfg, dict) else {}
+        bt = dict(boxed.get("backtest") or {})
+        bt["rollover_main"] = True
+        boxed["backtest"] = bt
         if call.get("chain_capital") is None:
             call["chain_capital"] = chain_capital
-        return run_backtest_rollover(local_cfg, **call)
+        return dispatch_backtest(boxed, **call)
 
     return _run
 
@@ -423,8 +426,13 @@ def _run_train_slice(
             engine=engine_name,
             source=source,
         )
-    return run_backtest(
-        applied,
+    # 训练段已切片：强制不换月，统一走 dispatch（底层仍是 run_backtest）。
+    applied_bt = dict(applied)
+    box = dict(applied_bt.get("backtest") or {})
+    box["rollover_main"] = False
+    applied_bt["backtest"] = box
+    return dispatch_backtest(
+        applied_bt,
         symbol=symbol,
         bars_signal=train_signal,
         bars_trail=train_trail,
@@ -454,9 +462,12 @@ def _ga_evaluate_strategy_params(
     from src.backtest.metrics import calc_performance
 
     if rollover_enabled:
-        from src.backtest.rollover import run_backtest_rollover
         def _run(local_cfg, **call):
-            return run_backtest_rollover(local_cfg, **call)
+            boxed = dict(local_cfg) if isinstance(local_cfg, dict) else {}
+            bt = dict(boxed.get("backtest") or {})
+            bt["rollover_main"] = True
+            boxed["backtest"] = bt
+            return dispatch_backtest(boxed, **call)
     else:
         _run = None
 
@@ -1789,7 +1800,7 @@ def _evaluate_champion_full_range(
 ) -> tuple[EvaluationReport, dict[str, Any], dict[str, Any]]:
     """用冠军参数独立复跑完整请求区间，评估和两项压力共用这一套口径。"""
     eval_cfg = _apply_params(cfg, best_params, engine_name)
-    fn = runner or run_backtest
+    fn = runner or dispatch_backtest
     try:
         eval_result = fn(
             eval_cfg,
@@ -1932,8 +1943,12 @@ def _holdout_perf_for_params(
         hold_trades = list(full.trades)
     else:
         trail = _slice_trail(bars_trail, holdout_end_ts)
-        full = run_backtest(
-            _apply_params(cfg, params, engine_name),
+        applied = _apply_params(cfg, params, engine_name)
+        box = dict(applied.get("backtest") or {})
+        box["rollover_main"] = False
+        applied["backtest"] = box
+        full = dispatch_backtest(
+            applied,
             symbol=symbol,
             bars_signal=bars_signal,
             bars_trail=trail,
@@ -2045,8 +2060,12 @@ def validate_params_on_symbols(
             if bars_signal is None or len(bars_signal) < 30:
                 rows.append({"symbol": code, "error": "K线不足", "net_pnl": 0, "trades": 0})
                 continue
-            result = run_backtest(
-                cfg,
+            one = dict(cfg)
+            box = dict(one.get("backtest") or {})
+            box["rollover_main"] = False
+            one["backtest"] = box
+            result = dispatch_backtest(
+                one,
                 symbol=code,
                 bars_signal=bars_signal,
                 bars_trail=bars_trail,

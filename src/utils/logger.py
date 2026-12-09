@@ -65,11 +65,20 @@ def _install_exception_hooks() -> None:
         except Exception:  # noqa: BLE001
             return False
 
+    def _is_benign_cancel(exc_type) -> bool:
+        """协作式取消（如飞书遥控线程退出）：CancelledError 不是 Exception，易被线程钩子当成崩溃。"""
+        try:
+            import asyncio
+
+            return isinstance(exc_type, type) and issubclass(exc_type, asyncio.CancelledError)
+        except Exception:  # noqa: BLE001
+            return False
+
     def _log_crash(exc_type, exc_value, exc_tb, *, thread: str = "main") -> None:
         # 终端 Ctrl+C、关窗打断 Qt 回调时常见；记一行 info 即可，别当致命崩溃
-        if _is_exit_signal(exc_type):
+        if _is_exit_signal(exc_type) or _is_benign_cancel(exc_type):
             logger.info(
-                "[正常中断] thread={} exc={}（多半是 Ctrl+C 或正在退出，不是业务崩溃）",
+                "[正常中断] thread={} exc={}（多半是 Ctrl+C、任务取消或正在退出，不是业务崩溃）",
                 thread,
                 _format_exc_type(exc_type),
             )

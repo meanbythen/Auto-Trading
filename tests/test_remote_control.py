@@ -114,6 +114,57 @@ def test_extract_text_strips_feishu_at_tags() -> None:
     assert _extract_text('{"text":"@_user_1 遥控 启动常驻"}') == "遥控 启动常驻"
 
 
+def test_benign_ws_close_and_lark_filter() -> None:
+    """主动断线 / 1000 OK 视为正常；Lark ERROR 行可被过滤器丢掉。"""
+    import asyncio
+    import logging
+
+    from src.ops.feishu_remote import (
+        _LarkBenignCloseFilter,
+        _is_benign_ws_close,
+        _retrieve_task_exception,
+    )
+
+    assert _is_benign_ws_close(asyncio.CancelledError())
+    assert _is_benign_ws_close(Exception("sent 1000 (OK); then received 1000 (OK)"))
+    assert not _is_benign_ws_close(RuntimeError("boom"))
+
+    filt = _LarkBenignCloseFilter()
+    benign = logging.LogRecord(
+        name="Lark",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg="receive message loop exit, err: sent 1000 (OK); then received 1000 (OK) [conn_id=1]",
+        args=(),
+        exc_info=None,
+    )
+    real = logging.LogRecord(
+        name="Lark",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg="receive message loop exit, err: connection reset",
+        args=(),
+        exc_info=None,
+    )
+    assert filt.filter(benign) is False
+    assert filt.filter(real) is True
+
+    async def _boom() -> None:
+        raise ConnectionError("sent 1000 (OK); then received 1000 (OK)")
+
+    async def _run() -> None:
+        task = asyncio.create_task(_boom())
+        try:
+            await task
+        except ConnectionError:
+            pass
+        _retrieve_task_exception(task)
+
+    asyncio.run(_run())
+
+
 def test_bridge_posts_execute_and_reply() -> None:
     cfg = RemoteControlConfig(
         enabled=True,

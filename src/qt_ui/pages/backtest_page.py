@@ -936,32 +936,35 @@ class BacktestPanel(QWidget):
         on_start: Callable[[], None] | None = None,
     ) -> str:
         """跑回测、写报告、返回报告文本。阻塞调用，只在后台线程里用。"""
-        from src.backtest.engine import run_backtest, save_backtest_report
+        import copy
+
+        from src.backtest.engine import save_backtest_report
         from src.backtest.evaluation import EvaluationThresholds
         from src.backtest.report_text import backtest_summary_text
-        from src.backtest.rollover import run_backtest_rollover
+        from src.backtest.rollover import dispatch_backtest
         from src.backtest.stress import evaluate_with_stress
         from src.research.kernel import record_run
 
-        if use_rollover:
-            result = run_backtest_rollover(
-                cfg, symbol=symbol, start_date=start, end_date=end,
-                engine=engine, chain_capital=chain,
-            )
-        else:
-            result = run_backtest(
-                cfg, symbol=symbol, start_date=start, end_date=end,
-                engine=engine, chain_capital=chain, source="backtest",
-            )
+        run_cfg = copy.deepcopy(cfg) if isinstance(cfg, dict) else {}
+        run_cfg.setdefault("backtest", {})["rollover_main"] = bool(use_rollover)
+        result = dispatch_backtest(
+            run_cfg,
+            symbol=symbol,
+            start_date=start,
+            end_date=end,
+            engine=engine,
+            chain_capital=chain,
+            source="backtest",
+        )
         try:
             record_run(result.run, root=self.context.root_dir)
         except Exception:  # noqa: BLE001 - 研究记录失败不影响报告
             pass
 
         def _runner(local_cfg: dict[str, Any], **kwargs: Any) -> Any:
-            if use_rollover:
-                return run_backtest_rollover(local_cfg, **kwargs)
-            return run_backtest(local_cfg, **kwargs)
+            boxed = copy.deepcopy(local_cfg) if isinstance(local_cfg, dict) else {}
+            boxed.setdefault("backtest", {})["rollover_main"] = bool(use_rollover)
+            return dispatch_backtest(boxed, **kwargs)
 
         result.evaluation, _slip, _pert, stress_note = evaluate_with_stress(
             cfg,

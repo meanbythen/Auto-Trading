@@ -30,7 +30,7 @@ def run_slippage_scan(
     返回 {"rows": [{slip, trades, win_rate, net_pnl, profit_factor, max_drawdown}...],
           "bars": K线根数, "data_from": ..., "data_to": ...}。
     """
-    from src.backtest.engine import run_backtest
+    from src.backtest.rollover import dispatch_backtest
     from src.data.kline import KlineProvider
     from src.strategy import create_strategy
 
@@ -61,8 +61,11 @@ def run_slippage_scan(
     meta: dict[str, Any] = {"bars": 0, "data_from": "", "data_to": ""}
     for slip in slips:
         one = copy.deepcopy(cfg)
-        one.setdefault("backtest", {})["slippage_ticks"] = float(slip)
-        res = run_backtest(
+        bt = one.setdefault("backtest", {})
+        bt["slippage_ticks"] = float(slip)
+        # 已预拉 K 线：禁止再走换月分段，否则会丢掉本段 bars。
+        bt["rollover_main"] = False
+        res = dispatch_backtest(
             one,
             symbol=symbol,
             bars_signal=bars,

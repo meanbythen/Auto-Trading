@@ -177,6 +177,16 @@ def test_create_trend_follow() -> None:
     assert isinstance(strategy, TurtleStrategy)
 
 
+def test_aliases_supertrend_and_swing_trend_point_to_new_engines() -> None:
+    """归档后别名仍可用，且创建的是新引擎类。"""
+    from src.strategy.keltner import KeltnerStrategy
+    from src.strategy.multi_tf import MultiTimeframeStrategy
+
+    assert isinstance(create_strategy(_cfg("supertrend")), KeltnerStrategy)
+    assert isinstance(create_strategy(_cfg("st")), KeltnerStrategy)
+    assert isinstance(create_strategy(_cfg("swing_trend")), MultiTimeframeStrategy)
+
+
 def test_create_dual_ma() -> None:
     """双均线趋势是单独的一套。"""
     from src.strategy.dual_ma import DualMaStrategy

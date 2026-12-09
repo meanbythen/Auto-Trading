@@ -7,7 +7,7 @@ from datetime import datetime
 import pandas as pd
 
 from src.strategy.indicators import supertrend
-from src.strategy.supertrend import SuperTrendStrategy
+from src.strategy.archive.supertrend import SuperTrendStrategy
 from src.strategy.types import PositionState, StrategyAction
 
 

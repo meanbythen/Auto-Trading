@@ -6,7 +6,7 @@ import pandas as pd
 
 from src.domain.position import PositionState
 from src.strategy.leg_router import LegStrategyRouter
-from src.strategy.swing_trend import SwingTrendStrategy
+from src.strategy.archive.swing_trend import SwingTrendStrategy
 
 
 def _bars(n: int = 30, price: float = 100.0) -> pd.DataFrame:
