@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from loguru import logger
 
+from src.risk.entry_gates import entry_slip_blocked as entry_slip_blocked
 from src.strategy import StrategyAction, StrategyDecision
 from src.strategy.indicators import average_true_range
 from src.trader.order_timeline import now_iso
@@ -60,39 +61,6 @@ def ctp_opponent_limit(
     ) * quant
     out = float(rounded)
     return out if out > 0 else None
-
-
-def entry_slip_blocked(
-    entry_price: float,
-    live_price: float,
-    atr: float,
-    *,
-    is_long: bool,
-    limit_atr: float,
-    limit_points: float = 0.0,
-) -> tuple[bool, float, float]:
-    """
-    开仓滑点闸门：信号价和现价差太多就不追。
-
-    返回 (是否拦下, 反向偏移点数, 允许的上限点数)。
-    上限有两种算法，同时开着就取更严的那个：limit_atr×ATR，或直接写死的点数。
-    追价成本只算「不利于持仓方向」的那一边：做多现价更高、做空现价更低才算。
-    数据不全（价格取不到）时一律放行，宁可漏拦也不要卡死下单。
-
-    注意：做空后价格大涨、做多后价格大跌，这里不算「追价」，但会把止损打穿。
-    那种情况请用 entry_stop_already_hit 拦下。
-    """
-    if entry_price <= 0 or live_price <= 0:
-        return False, 0.0, 0.0
-    limit = 0.0
-    if limit_atr > 0 and atr > 0:
-        limit = float(limit_atr) * float(atr)
-    if limit_points > 0:
-        limit = min(limit, float(limit_points)) if limit > 0 else float(limit_points)
-    if limit <= 0:
-        return False, 0.0, 0.0
-    chase = (live_price - entry_price) if is_long else (entry_price - live_price)
-    return chase > limit, chase, limit
 
 
 def entry_stop_already_hit(

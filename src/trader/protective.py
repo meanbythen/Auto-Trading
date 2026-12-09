@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Protocol
 
 from loguru import logger
@@ -25,9 +26,69 @@ def _ctp_direction(td: Any, side: str) -> str:
     return getattr(td, "THOST_FTDC_D_Buy", "1")
 
 
-def _ctp_offset(td: Any) -> str:
-    """平仓统一用 CloseToday(3)。真实程序会按今昨仓拆分，这里保守只发一笔。"""
-    return getattr(td, "THOST_FTDC_OF_CloseToday", "3")
+def _ctp_offset(td: Any, trader: Any = None, symbol: str = "") -> str:
+    """
+    保护单开平标志：有今昨仓信息时拆分；否则用 Close，避免写死平今导致昨仓被拒。
+
+    上期所等对平今/平昨分开收费时，Close 通常由柜台按持仓自动拆；
+    能查到今仓/昨仓手数时优先发对应的 CloseToday / CloseYesterday。
+    """
+    close = getattr(td, "THOST_FTDC_OF_Close", "1")
+    close_today = getattr(td, "THOST_FTDC_OF_CloseToday", "3")
+    close_yd = getattr(td, "THOST_FTDC_OF_CloseYesterday", "4")
+    if trader is None or not symbol:
+        return close
+    try:
+        pos = None
+        getter = getattr(trader, "position_for", None) or getattr(trader, "get_position", None)
+        if callable(getter):
+            pos = getter(symbol)
+        if pos is None:
+            positions = getattr(trader, "positions", None)
+            if isinstance(positions, dict):
+                pos = positions.get(symbol) or positions.get(str(symbol).lower())
+        if pos is None:
+            return close
+        yd = int(getattr(pos, "yd_volume", None) or getattr(pos, "yesterday", 0) or 0)
+        td_vol = int(getattr(pos, "td_volume", None) or getattr(pos, "today", 0) or 0)
+        if yd > 0 and td_vol <= 0:
+            return close_yd
+        if td_vol > 0 and yd <= 0:
+            return close_today
+    except Exception:  # noqa: BLE001 — 查仓失败时退回 Close，不因保护单拦开仓
+        logger.debug("保护单查今昨仓失败，改用 Close", exc_info=True)
+    return close
+
+
+def _round_to_tick(price: float, tick: float) -> float:
+    """把价格收到合约最小变动价位的整数倍（四舍五入）。"""
+    step = float(tick or 0)
+    if step <= 0:
+        return float(price)
+    quant = Decimal(str(step))
+    raw = Decimal(str(price))
+    return float((raw / quant).to_integral_value(rounding=ROUND_HALF_UP) * quant)
+
+
+def _symbol_price_tick(trader: Any, symbol: str) -> float:
+    """优先用交易员记住的合约最小变动；没有就退回 1。"""
+    try:
+        fn = getattr(trader, "_instruction_tick", None)
+        if callable(fn):
+            tick = float(fn(symbol) or 0)
+            if tick > 0:
+                return tick
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        gateway = getattr(trader, "gateway", None)
+        settings = getattr(gateway, "settings", None)
+        tick = float(getattr(settings, "price_tick", 0) or 0)
+        if tick > 0:
+            return tick
+    except Exception:  # noqa: BLE001
+        pass
+    return 1.0
 
 
 class CtpNativeStopAdapter:
@@ -79,16 +140,28 @@ class CtpNativeStopAdapter:
             return False
 
         direction = _ctp_direction(td, side)
-        offset = _ctp_offset(td)
-        # ── 触发后挂价：往对手方挪 1 tick，确保能尽快成交 ──
+        offset = _ctp_offset(td, self.trader, symbol)
+        # 部分成交后再完全成交会挂第二次：先撤掉同方向旧单，再按最新手数重挂。
+        old_ref = self._stop_refs.pop((symbol, side), "")
+        if old_ref:
+            ok_cancel, msg = gateway.cancel(old_ref)
+            if not ok_cancel:
+                logger.warning(
+                    "重挂条件止损前撤旧单失败 symbol={} side={} ref={}：{}",
+                    symbol, side, old_ref, msg,
+                )
+        # ── 触发后挂价：往对手方挪 1 个最小变动，确保能尽快成交 ──
         # 关键：limit_price 必须是合约最小变动价的整数倍
         # 否则 CTP 条件单触发时实际发的限价单会被交易所拒！
         # 历史现场：fu2703 StopPrice=3783.94，limit=3782.95（非整数倍）
         # CTP 触发时发 OrderRef=14212 的限价单，SHFE 拒："价格非最小单位的倍数"
-        stop_price_clean = round(float(stop_price), 2)
-        limit_price = stop_price_clean - 1.0 if direction == getattr(td, "THOST_FTDC_D_Sell", "2") \
-            else stop_price_clean + 1.0
-        limit_price = round(limit_price)  # 取整到 1 元（fu/SHFE 大部分品种最小变动都是 1）
+        tick = _symbol_price_tick(self.trader, symbol)
+        stop_price_clean = _round_to_tick(float(stop_price), tick)
+        if direction == getattr(td, "THOST_FTDC_D_Sell", "2"):
+            limit_price = stop_price_clean - tick
+        else:
+            limit_price = stop_price_clean + tick
+        limit_price = _round_to_tick(limit_price, tick)
 
         try:
             order = gateway.submit(
@@ -97,7 +170,7 @@ class CtpNativeStopAdapter:
                 offset=offset,
                 volume=int(volume),
                 price=limit_price,
-                stop_price=float(stop_price),
+                stop_price=float(stop_price_clean),
                 trace_id=f"STP_{symbol}_{side}",
             )
         except Exception as exc:  # noqa: BLE001

@@ -1,6 +1,6 @@
 # 交易通道契约（TraderBase）
 
-> 版本：62.1.0（2026-12-08；成交通知 C22a/C22b 收口）
+> 版本：64.5.0（2026-12-09；重连/保护单/部分成交/条件止损能力声明）
 > 适用对象：`sim` / `gui` / `ctp` 以及以后新增的任何 `TraderBase` 实现
 > 自动校验：`python -m pytest tests/test_trader_contract.py -q`
 
@@ -20,6 +20,7 @@
 | C2 | `capabilities` 返回 `Capabilities`，同一实例多次调用结果一致 | 同上 |
 | C3 | 内置通道的 `capabilities` 必须与 `DEFAULT_CAPABILITIES[name]` 一致 | 同上 |
 | C4 | `Capabilities` 是只读对象，运行中不能被改写 | 同上 |
+| C4a | `supports_reconnect` / `supports_protective_stop` / `supports_partial_fills` / `supports_conditional_stop` 必须与通道真实能力一致 | 同上（DEFAULT_CAPABILITIES） |
 
 ### 2.2 生命周期（自动校验）
 
@@ -54,7 +55,9 @@
 | C14 | 通道不负责风控、仓位、资金校验 | 这些在 `src/kernel/risk_chain.py` 前置完成，通道不得绕过 |
 | C15 | 通道不得静默修改 `symbol` / `side` / `volume` / `price` | 有转换需求必须写进 `OrderResult.raw` 并留日志 |
 | C16 | 生产通道必须线程安全 | 调度线程与交易台可能共用同一实例；由实现自查与代码评审保证，契约测试不做并发压测 |
-| C17 | 断线重连、回报去重、对账属于增强能力 | 用 `capabilities` 声明 |
+| C17 | 断线重连、回报去重、对账、保护单、部分成交、条件止损属于增强能力 | 用 `capabilities` 字段声明；CTP 默认真；GUI 默认假 |
+| C17a | 登录超时 abandon 后必须作废旧连接回调，不得与柜台自动重连抢死连接 | 人工 + `CtpGateway._connect_epoch` / `client is None` 守卫 |
+| C17b | 对账不得长时间用过期持仓快照「修仓」；快照过期应重查或拒绝对账 | 人工 + `positions_age_sec` / reconcile 强制刷新 |
 
 ### 2.6 查询、撤单、回报、对账（2026-12-05 基类统一声明）
 
@@ -80,7 +83,7 @@
 |------|----------|----------|------|
 | `sim` | C1-C4、C5、C7-C8、C11-C12、C18-C19、C20-C28 全有默认实现 | C9-C10、C14-C16 | 纯内存 + JSONL 记录；connect/shutdown/has_working_order/blocks_new_opens/reconcile 返回 sim 专属值；撤单返回 ok=True 但提示无意义（立即成交） |
 | `gui` | C1-C4、C5、C7、C18-C19、C20-C28 全有默认实现 | C9-C10、C14-C16 | 构造不抢窗口；connect 返回 True（无需主动连同花顺）；撤单/查询全部返回 not supported |
-| `ctp` | C1-C6、C7、C18-C19、C20-C28 **全覆盖真实实现** | C9-C10、C13-C17 | 构造不加载动态库；所有新方法都是真实 CTP 查询/撤单/对账逻辑 |
+| `ctp` | C1-C6、C7、C18-C19、C20-C28 **全覆盖真实实现**；C4a 重连/保护单/部分成交/条件止损均为真 | C9-C10、C13-C17、C17a/C17b | 构造不加载动态库；所有新方法都是真实 CTP 查询/撤单/对账逻辑；条件止损经 protective 适配器 |
 
 ## 4. 新增通道怎么做
 

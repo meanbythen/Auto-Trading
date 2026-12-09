@@ -322,6 +322,10 @@ class CtpGateway:
         self._order_query_error = ""
         self._started = False
         self._querying_positions = False
+        # 登录超时 abandon 时加一，旧连接回调看到 epoch 对不上就丢弃，避免和自动重连抢同一条死连接。
+        self._connect_epoch = 0
+        # 最近一次持仓查询成功时刻；对账复用快照时若过期则强制重查或拒绝对账修复。
+        self._positions_refreshed_at = 0.0
         self.activity = OrderActivity(
             order_warn=self.settings.order_count_warn,
             cancel_warn=self.settings.cancel_count_warn,
@@ -375,6 +379,8 @@ class CtpGateway:
                 self.session.last_error = text
                 logger.error(text)
                 return False, text
+        # 本轮 connect 的世代号：超时 abandon 后旧回调全部作废。
+        epoch = int(self._connect_epoch)
         self._ready_event.clear()
         if not self._started:
             try:
@@ -392,6 +398,10 @@ class CtpGateway:
             # 超时后丢掉旧连接，否则再点「连接登录」只会干等同一条死连接。
             self._abandon_connect()
             return False, text
+        if epoch != int(self._connect_epoch):
+            # 等待期间已被 abandon（或别处释放），不要把半截会话当成登录成功。
+            text = self.session.last_error or "登录过程中连接已放弃，请再连一次"
+            return False, text
         if not self.session.ready or self.session.need_order_check:
             text = self.session.last_error or "认证、登录或结算单确认没有完成"
             self._abandon_connect()
@@ -400,9 +410,12 @@ class CtpGateway:
 
     def _abandon_connect(self) -> None:
         """连接、认证或登录没走完时释放接口，下次可以重新 RegisterFront。"""
+        self._connect_epoch = int(self._connect_epoch) + 1
         client = self.client
         self._started = False
         self.client = None
+        self.positions_ready = False
+        self._positions_refreshed_at = 0.0
         if self.session.phase != "ready":
             self.session.phase = "idle"
         if client is not None and hasattr(client, "release"):
@@ -550,10 +563,17 @@ class CtpGateway:
         else:
             logger.info(note)
         waiter.wait(self.settings.submit_wait_sec())
-        # 条件止损单（带 stop_price > 0）是柜台挂着等触发的，
+        # 条件止损单（平仓方向 + stop_price > 0）是柜台挂着等触发的，
         # 永远不会在 submit_wait_sec 内变成 terminal，所以不能 auto_cancel。
-        # 它的生命周期由 protective adapter 管理（开仓成交后挂，平仓时撤）。
-        is_protective = stop_price is not None and float(stop_price) > 0
+        # 开仓单即使请求里带着计划止损价，发到柜台仍是立即限价，超时必须撤，
+        # 否则挂着会挡住同合约新开仓。条件单生命周期由 protective 管。
+        offset_text = str(offset or "").strip()
+        is_open_offset = offset_text in {"", "0", "open", "Open"}
+        is_protective = (
+            (not is_open_offset)
+            and stop_price is not None
+            and float(stop_price) > 0
+        )
         if is_protective:
             if order.status not in {"submitted", "partial", "b", "c"}:
                 # 条件单非预期终态（rejected/cancelled/filled），记一条
@@ -699,7 +719,15 @@ class CtpGateway:
             return False
         if not self._account_event.wait(wait_sec):
             return False
+        if not self._account_query_error and self.positions_ready:
+            self._positions_refreshed_at = time.time()
         return not self._account_query_error
+
+    def positions_age_sec(self) -> float | None:
+        """持仓快照年龄（秒）。从未成功查过或已标记不可用时返回 None。"""
+        if not self.positions_ready or float(self._positions_refreshed_at or 0) <= 0:
+            return None
+        return max(0.0, time.time() - float(self._positions_refreshed_at))
 
     def close(self) -> None:
         """程序退出时释放接口。"""
@@ -714,6 +742,10 @@ class CtpGateway:
 
     def on_connected(self) -> None:
         """前置连上了。无论是第一次还是断线重连，都重新认证。"""
+        if self.client is None:
+            # 登录超时已经 abandon：旧连接的迟到回调直接丢掉，别和下一轮 connect 掐架。
+            logger.warning("收到交易前置连上回调，但本机已放弃连接，忽略（避免与自动重连抢死连接）")
+            return
         again = self.session.disconnects > 0
         action = self.session.on_connected()
         who = f"账号 {self.settings.user_id} AppID {self.settings.app_id}"
@@ -731,8 +763,13 @@ class CtpGateway:
 
     def on_disconnected(self, reason: str) -> None:
         """断线。接口会自己再连，连上后 on_connected 会重新登录并先查报单。"""
+        if self.client is None and not self._started:
+            # 本机已经 abandon：不要把迟到的断线回调当成「还要自动重连」。
+            logger.info("连接已放弃，忽略迟到的断线回调：{}", reason)
+            return
         action = self.session.on_disconnected(reason)
         self.positions_ready = False
+        self._positions_refreshed_at = 0.0
         logger.warning("交易前置连接断开：{}。下一步：{}", reason, action)
         self._ready_event.clear()
 
@@ -1303,6 +1340,7 @@ class CtpGateway:
                 self.positions = self._pending_positions
                 self._pending_positions = {}
                 self.positions_ready = True
+                self._positions_refreshed_at = time.time()
             self._querying_positions = False
             self._pos_event.set()
 

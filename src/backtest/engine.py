@@ -1870,6 +1870,9 @@ def _params_snapshot(setup: _BacktestSetup, run: _BacktestRun) -> dict[str, Any]
         "fill_note": fill.describe() + "\n" + run.liquidity.describe(),
         # 回测没有模拟的实盘环节，集中写清楚，避免拿回测净盈亏直接对上实盘。
         "live_gap_note": (
+            "硬差（很难对齐）：实盘可看形成中影线/Tick，回测主要看已收盘 K；"
+            "手数环境 回测起始权益 vs 柜台权益+保证金也不可能完全一样——"
+            "目标是说清差在哪，不是两根曲线重合。"
             "未模拟：组合敞口限额、行情健康/过期拒单、信号去重、账本/发单暂停、排队拒单、网络延迟、部分成交分布；"
             f"保证金按 {float(setup.margin_rate):.0%} 估算；"
             f"手数口径 {'随剩余权益' if limits.chain_capital else '固定起始资金'}；"

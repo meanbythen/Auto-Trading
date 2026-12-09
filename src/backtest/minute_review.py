@@ -104,10 +104,11 @@ def format_minute_review(report: MinuteReviewReport) -> str:
     """给回测页看的人话。"""
     level = "有1分钟" if report.evidence_level == EVIDENCE_MINUTE else "没有1分钟，沿用原结果"
     lines = [
-        "—— 1 分钟复核 ——",
+        "—— 1 分钟 / Tick 复核 ——",
         level,
         f"成交 {report.trades} 笔，其中更早碰到止损 {report.earlier_stops} 笔。",
-        "1 分钟只检查已经开出的仓，不会自己找开仓点。",
+        "只检查已经开出的仓会不会更早碰到止损，不会在 1 分钟或 Tick 上另找开仓点、也不改搜参。",
+        "有 Tick 合成 1 分钟时优先用它；没有再用行情源拉的 1 分钟。",
     ]
     lines.extend(report.notes)
     for item in report.items:

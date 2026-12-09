@@ -181,6 +181,17 @@ def _stat_line(values: list[float]) -> tuple[int, float, float, float]:
     return len(values), statistics.fmean(values), statistics.median(values), _percentile(values, 0.7)
 
 
+def _suggested_ticks(values: list[float]) -> float:
+    """回测建议跳数：对「不利跳数」取绝对值后的 70 分位，再向上取到 0.5。
+
+    有利成交（负滑点）不能把建议压成 0；回测滑点只表示成本，用绝对值更贴切。
+    """
+    if not values:
+        return 0.0
+    _, _, _, p70 = _stat_line([abs(float(v)) for v in values])
+    return math.ceil(max(p70, 0.0) * 2) / 2
+
+
 def summarize(
     root: Path | str,
     *,
@@ -191,7 +202,8 @@ def summarize(
     汇总滑点。默认只看真实成交（dry_run=0 且 executor=ctp 的行）；没有真实成交时退回全部记录。
 
     account 传 sim / live 时只统计这一本柜台的记录；旧记录没有 account 列，不会被算进任何一本。
-    返回 dict：rows 用到的记录数、overall=(n,均值,中位,p70)、suggested 建议滑点跳数（p70 向上取到 0.5）。
+    返回 dict：rows 用到的记录数、overall=(n,均值,中位,p70)、suggested 建议滑点跳数
+    （按不利方向绝对值的 p70 向上取到 0.5）。
     """
     rows = load_rows(root)
     if account is not None:
@@ -211,8 +223,8 @@ def summarize(
             real_slips.append(value)
     used = real_slips if (real_only and real_slips) else slips
     n, mean, median, p70 = _stat_line(used)
-    # 建议回测滑点：70 分位向上取到 0.5 跳，留一点余量。
-    suggested = math.ceil(max(p70, 0.0) * 2) / 2 if n else 0.0
+    # 建议回测滑点：不利跳数绝对值的 70 分位，向上取到 0.5 跳。
+    suggested = _suggested_ticks(used) if n else 0.0
     return {
         "rows": len(rows),
         "real_rows": len(real_slips),
@@ -268,7 +280,7 @@ def _group_stats(rows: list[dict[str, Any]], key_of, *, min_n: int = 3) -> list[
                 "n": n,
                 "median": median,
                 "p70": p70,
-                "suggested": math.ceil(max(p70, 0.0) * 2) / 2,
+                "suggested": _suggested_ticks(values),
                 "used_real": bool(real),
             }
         )
@@ -636,7 +648,7 @@ def summarize_by_symbol(
                 "n": n,
                 "median": median,
                 "p70": p70,
-                "suggested": math.ceil(max(p70, 0.0) * 2) / 2,
+                "suggested": _suggested_ticks(used),
                 "used_real": bool(real_values),
             }
         )
@@ -658,7 +670,8 @@ def summarize_text(root: Path | str) -> str:
     )
     if info["n"]:
         lines.append(
-            f"建议回测滑点：{info['suggested']:g} 跳（按 70 分位向上取 0.5）。"
+            f"建议回测滑点：{info['suggested']:g} 跳"
+            f"（按不利跳数绝对值的 70 分位向上取 0.5）。"
             "正数=成交价比理论价差，0 附近=基本按理论价成交。"
         )
     if not info["used_real"]:

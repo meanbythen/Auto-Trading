@@ -379,7 +379,10 @@ class BacktestPanel(QWidget):
         row.addWidget(hint_btn)
         row.addStretch(1)
         card.body().addLayout(row)
-        note = QLabel("从成交滑点记录算出建议跳数，点一下才填入，不会自动改配置。没有真实成交时不要用。")
+        note = QLabel(
+            "从成交滑点记录算出建议跳数（不利方向绝对值的 70 分位），点一下才填入，不会自动改配置。"
+            "没有真实成交时不要用。打开镜像闸门后，复盘页「生成复盘」报告里的「今日一致性」可做同日对照。"
+        )
         note.setObjectName("CardNote")
         note.setWordWrap(True)
         card.body().addWidget(note)
@@ -500,7 +503,7 @@ class BacktestPanel(QWidget):
 
         row1 = QHBoxLayout()
         for text, slot in (
-            ("1 分钟复核", self._minute_review),
+            ("1 分钟/Tick 复核", self._minute_review),
             ("滑点灵敏度", self._slippage_scan),
             ("导出本次历史回测", self._export_backtest),
             ("查看历史报告", self._browse_backtest_reports),
@@ -585,7 +588,8 @@ class BacktestPanel(QWidget):
         self.flatten.setChecked(bool(strategy.get("flatten_at_close", True)))
         self.chain.setChecked(bool(backtest.get("chain_capital", False)))
         self.fill_next_open.setChecked(bool(backtest.get("fill_on_next_open", True)))
-        self.mirror.setChecked(bool(backtest.get("mirror_live_gates", False)))
+        # 研究页默认打开镜像闸门（配置没写时勾上）；挂机配置显式写 false 仍会关掉。
+        self.mirror.setChecked(bool(backtest.get("mirror_live_gates", True)))
         self.slippage.setValue(_as_float(backtest.get("slippage_ticks"), 1.0))
 
         self.limits_on.setChecked(bool(risk.get("apply_limits", True)))
@@ -1150,12 +1154,35 @@ class BacktestPanel(QWidget):
             self,
             "填入回测滑点",
             "\n".join(ladder_lines(ladder))
-            + f"\n\n建议回测填 {suggested:g} 跳（{scope}）。\n\n只改本页数字，不自动保存配置文件。要填入吗？",
+            + f"\n\n建议回测填 {suggested:g} 跳（{scope}）。\n\n"
+            "「填入」只改本页数字；「填入并写校准」还会把建议写入 data/slippage_calibration.json"
+            "（仍不改交易配置文件）。要填入吗？",
             ok_text="填入",
         ):
             return
         self.slippage.setValue(suggested)
         self.context.emit_log(f"回测滑点已改成建议值 {suggested:g} 跳（未自动保存配置文件）")
+        if confirm(
+            self,
+            "写入滑点校准",
+            f"要把建议 {suggested:g} 跳写成校准记录吗？\n"
+            "以后打开「用实盘校准滑点」时回测可引用这份记录；不会改 config / strategy.toml。",
+            ok_text="写入校准",
+        ):
+            from src.account.slippage_log import save_slippage_calibration
+
+            try:
+                record = save_slippage_calibration(
+                    self.context.root_dir,
+                    cfg=self.context.cfg,
+                    backtest_assumed=float(suggested),
+                )
+                self.context.emit_log(
+                    f"滑点校准已写入：建议 {float(record.get('live_suggested') or suggested):g} 跳"
+                    f"（样本 {int(record.get('sample_n') or 0)}）"
+                )
+            except Exception as exc:  # noqa: BLE001
+                error(self, "写入校准失败", str(exc))
 
     def _minute_review(self) -> None:
         from src.backtest.minute_review import (

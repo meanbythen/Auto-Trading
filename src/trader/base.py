@@ -38,6 +38,14 @@ class Capabilities:
     supports_cancel: bool = False
     # 靠桌面窗口点击下单：需要打开软件、登录、标定坐标、改价格方式。
     window_driven: bool = False
+    # 断线后由柜台/通道自行重连，并在恢复后先查未完成报单再允许新开。
+    supports_reconnect: bool = False
+    # 开仓成交后能挂柜台保护单（条件止损平仓）；调度层据此决定要不要依赖通道侧兜底。
+    supports_protective_stop: bool = False
+    # 同一报单可分多笔成交回报入账，且有去重键（TradeID / 报单号+累计手）。
+    supports_partial_fills: bool = False
+    # 能发带 StopPrice 的条件止损单（与「保护单适配器」同一能力的声明口）。
+    supports_conditional_stop: bool = False
 
     @property
     def orders_via_broker(self) -> bool:
@@ -51,6 +59,7 @@ DEFAULT_CAPABILITIES: dict[str, Capabilities] = {
         confirms_fill=True,
         supports_symbol_switch=True,
         supports_price_mode=True,
+        supports_partial_fills=True,
     ),
     "gui": Capabilities(
         supports_symbol_switch=True,
@@ -64,6 +73,10 @@ DEFAULT_CAPABILITIES: dict[str, Capabilities] = {
         supports_symbol_switch=True,
         supports_price_mode=True,
         supports_cancel=True,
+        supports_reconnect=True,
+        supports_protective_stop=True,
+        supports_partial_fills=True,
+        supports_conditional_stop=True,
     ),
 }
 

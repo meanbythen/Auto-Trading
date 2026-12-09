@@ -654,7 +654,8 @@ backtest:
   allowed_slip_ticks: 2.0
   # 主力换月：品种在「主力合约表」里时按各期主力分段；关掉或表里没有该品种则固定单合约。
   rollover_main: true
-  # 打开后回测开仓再套挂机的过期K和追价上限。默认关，不改原来的回测成绩。
+  # 打开后回测开仓再套挂机的过期K和追价上限。
+  # 历史回测/策略优化研究页：配置没写时界面默认勾上；挂机配置可显式写 false。
   mirror_live_gates: false
   # 涨跌停/部分成交/挂单超时（默认开启，会改变回测成绩；要复现旧成绩就改成 false/0）：
   #   block_limit_locked: 成交这根最高=最低（一字板）时不开仓，平仓顺延到下一根。
@@ -934,6 +935,18 @@ runtime:
       kind: "feishu"
       url: ""                 # 飞书群机器人 webhook，只存本地，日志里不会打印
       timeout_sec: 5
+  # 飞书遥控收指令（默认关，与上面告警外发独立）。
+  # 群 Webhook 只能外发；收指令需企业自建应用 + 事件订阅「长连接」+ 可选依赖 lark-oapi。
+  # 本机界面必须常开；发「遥控 停止常驻 / 启动常驻 / 状态」。密钥走环境变量。
+  remote_control:
+    enabled: false
+    provider: feishu
+    app_id: ""
+    app_secret_env: "FEISHU_APP_SECRET"
+    allow_open_ids: []          # 空=拒绝所有人；填你的 open_id
+    command_prefix: "遥控"
+    allowed_chats: ["p2p"]      # 先只许私聊
+    rate_limit_per_minute: 6
   # 冷备守护（默认关）：主进程被结束后，另一个进程在交易时段内平掉持仓。
   # 需要单独启动 tools/guardian.py；整机断电/断网时守护进程同样不在，救不了。
   guardian:

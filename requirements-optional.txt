@@ -7,3 +7,5 @@ lightgbm==4.6.0
 statsmodels==0.14.4
 vnpy==4.5.0
 vnpy_sqlite==1.1.3
+# 飞书遥控收指令（长连接）：不装则配置页可填，但不会连飞书收消息。
+lark-oapi>=1.4.0

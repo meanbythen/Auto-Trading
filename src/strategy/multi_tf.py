@@ -156,16 +156,30 @@ class MultiTimeframeStrategy(StrategyBase):
         price: float,
         volume: int,
         initial_stop: float | None = None,
+        **kwargs: Any,
     ) -> None:
-        from src.strategy.fill_accounting import apply_open_lots
+        # 与其它引擎同一套开仓记账；无计划止损时 stop_in=0，不把成交价写成止损。
+        from src.strategy.fills_accounting import atr_from_bars, book_open_fill
 
         pos = self.positions.setdefault(symbol, PositionState(symbol=symbol))
         pending = self._pending.pop(symbol, None) or {}
         if action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
             side = "long" if action == StrategyAction.BUY_OPEN else "short"
-            apply_open_lots(pos, side, float(price or 0.0), int(volume or 0))
-            pos.trail_stop = float(price or 0.0)
-            pos.trail_armed = False  # VnPy 原版无止损
+            stop_in = float(
+                initial_stop if initial_stop is not None else pending.get("stop") or 0.0
+            )
+            atr_v = atr_from_bars(kwargs.get("bars"), 14)
+            book_open_fill(
+                pos,
+                side=side,
+                price=float(price or 0.0),
+                volume=int(volume or 0),
+                stop_in=stop_in,
+                atr=atr_v,
+                atr_mult=2.0,
+                pct_fallback=0.005,
+                log_ctx=f"symbol={symbol} engine=multi_tf",
+            )
             when = pending.get("time") or datetime.now()
             pos.opened_at = when.isoformat(timespec="seconds")
             self._last_entry_bar[symbol] = str(pending.get("bar_id") or "")

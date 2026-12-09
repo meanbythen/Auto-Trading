@@ -255,7 +255,11 @@ class ReviewPage(QWidget):
         equity_btn.clicked.connect(self.show_backtest_equity)
         card.body().addWidget(equity_btn)
 
-        self.status = QLabel("选好日期和品种后点「生成复盘」。")
+        self.status = QLabel(
+            "选好日期和品种后点「生成复盘」。"
+            "报告里的「今日一致性」就是同日对照：回测镜像放弃 / 1 分钟复核 / 实盘闸门拦下，"
+            "同一天并排看差异原因（追价、过期K、风控等）。要对照先开历史回测的「实盘镜像闸门」。"
+        )
         self.status.setObjectName("CardNote")
         self.status.setWordWrap(True)
         card.body().addWidget(self.status)

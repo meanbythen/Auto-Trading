@@ -169,11 +169,19 @@ class CtpTrader(TraderBase):
         if not self.gateway.session.ready:
             return _unavailable("还没登录成功，先停止开新仓")
         now = time.time()
-        if now - self._last_query >= self.settings.query_interval_sec:
+        # 复用上次查询结果时，快照不能太旧：过期持仓不能拿去「修仓」。
+        max_age = max(float(self.settings.query_interval_sec or 0) * 2.0, 120.0)
+        age = self.gateway.positions_age_sec()
+        need_refresh = (now - self._last_query) >= self.settings.query_interval_sec
+        if not need_refresh and (age is None or age > max_age or not self.gateway.positions_ready):
+            need_refresh = True
+        if need_refresh:
             ok = self.gateway.refresh(timeout=gateway_timeout)
             self._last_query = now
             if not ok:
                 return _unavailable("查询柜台持仓或资金失败，先停止开新仓")
+        elif not self.gateway.positions_ready:
+            return _unavailable("柜台持仓快照未就绪，先停止开新仓")
         self._capture_broker_equity()
         extra_text = self._sync_signal_book()
         available = self.gateway.available
@@ -617,9 +625,10 @@ class CtpTrader(TraderBase):
         except Exception as exc:  # noqa: BLE001
             logger.warning("CTP 通道结果时间线写失败: {}", exc)
         # ── 开仓成交后挂 CTP 原生条件止损平仓单 ──
+        # 部分成交也挂：按已成交手数保护，避免超时撤单后仓位裸奔。
         if (
             req.side != "close"                    # 开仓（买开/卖开）
-            and all_filled                         # 完全成交
+            and filled_volume > 0
             and req.stop_price is not None
             and float(req.stop_price) > 0          # 有止损价
         ):

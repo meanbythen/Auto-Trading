@@ -233,6 +233,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(right, 1)
 
         self._register_pages()
+        self._bind_remote_control()
         self._build_status_bar()
         self._build_log_window()
 
@@ -315,6 +316,45 @@ class MainWindow(QMainWindow):
         _add("test_order", lambda: OrderSimulatorPage(self.context), "点击下单自检")
         _add("test_full", lambda: FullSelfTestPage(self.context), "完整自检")
         _add("test_go_live", lambda: GoLivePage(self.context), "上线检查")
+
+    def _bind_remote_control(self) -> None:
+        """把飞书遥控三指令接到运行页启停；必须在页面建好后调用。"""
+        from src.ops.remote_control import CMD_START, CMD_STATUS, CMD_STOP, status_text
+
+        run_page = self._pages.get("run")
+
+        def execute(command: str) -> str:
+            code = str(command or "").strip()
+            if code == CMD_STATUS:
+                dry = bool((self.context.cfg or {}).get("dry_run", True))
+                paused = False
+                try:
+                    paused = bool(self.context.worker.orders_paused())
+                except Exception:  # noqa: BLE001
+                    paused = False
+                return status_text(
+                    running=bool(self.context.running),
+                    dry_run=dry,
+                    orders_paused=paused,
+                )
+            if code == CMD_STOP:
+                if not self.context.running:
+                    return "常驻本来就已停止"
+                if run_page is not None and hasattr(run_page, "stop"):
+                    run_page.stop()
+                else:
+                    self.context.stop_bot(wait=False)
+                return "已请求停止常驻"
+            if code == CMD_START:
+                if self.context.running:
+                    return "常驻已在运行"
+                if run_page is None or not hasattr(run_page, "start"):
+                    return "运行页未就绪，无法远程启动"
+                run_page.start(auto=True)
+                return "按自动启动口径已请求启动常驻（跳过弹窗确认）"
+            return f"未知指令 {code}"
+
+        self.context.set_remote_execute(execute)
 
     def _build_status_bar(self) -> None:
         bar = self.statusBar()
@@ -877,6 +917,12 @@ class MainWindow(QMainWindow):
             shutdown_owned_counter(self.context)
         except Exception as exc:  # noqa: BLE001 - 柜台回收失败不能拦住关窗
             logger.exception("回收仿真柜台进程失败: {}", exc)
+        try:
+            from src.ops.remote_control import shutdown_remote_control
+
+            shutdown_remote_control()
+        except Exception as exc:  # noqa: BLE001 - 遥控收尾失败不能拦住关窗
+            logger.exception("关闭飞书遥控失败: {}", exc)
         if self._tray is not None:
             self._tray.hide()
         self.context.detach_log_sink()

@@ -70,6 +70,8 @@ class AppContext:
         self.prep_busy = False
         self.closing = False
         self.thread_pool: Any = None
+        # 飞书遥控：由主窗口注入「执行指令」回调；保存配置或启停时刷新长连接。
+        self._remote_execute: Callable[[str], str] | None = None
         self.bridge.call_requested.connect(self._run_callable)
 
     def _attach_log_sink(self) -> None:
@@ -194,7 +196,37 @@ class AppContext:
         path = save_config(target, self.config_path)
         self.cfg = target
         self.emit_log(f"配置已保存: {path}", CHANNEL_SYSTEM)
+        self.refresh_remote_control()
         return path
+
+    def set_remote_execute(self, fn: Callable[[str], str] | None) -> None:
+        """主窗口注入遥控执行函数后立刻按当前配置启停长连接。"""
+        self._remote_execute = fn
+        self.refresh_remote_control()
+
+    def refresh_remote_control(self) -> None:
+        """按 runtime.remote_control 启停飞书长连接；失败只记日志。"""
+        try:
+            from src.ops.remote_control import configure_remote_control, shutdown_remote_control
+
+            if self._remote_execute is None:
+                shutdown_remote_control()
+                return
+            parsed = configure_remote_control(
+                self.cfg,
+                execute=self._remote_execute,
+                post_to_main=self.post_to_main,
+            )
+            if parsed.problem:
+                self.emit_log(f"飞书遥控：{parsed.problem}", CHANNEL_SYSTEM)
+            elif parsed.enabled:
+                self.emit_log(
+                    f"飞书遥控已开启（前缀「{parsed.command_prefix}」，白名单 {len(parsed.allow_open_ids)} 人）",
+                    CHANNEL_SYSTEM,
+                )
+            # 关闭时不刷窗口，避免每次保存配置都冒一句。
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("刷新飞书遥控失败: {}", exc)
 
     def start_bot(self, cfg: dict[str, Any], on_stopped: Callable[[], None] | None = None) -> None:
         # 把常驻成交/柜台更新桥到界面总线，账户分析无需只靠 10 秒轮询。

@@ -607,7 +607,8 @@ class OptimizePanel(QWidget):
         self.flatten.setChecked(bool(strategy.get("flatten_at_close", True)))
         self.chain.setChecked(bool(backtest.get("chain_capital", False)))
         self.fill_next_open.setChecked(bool(backtest.get("fill_on_next_open", True)))
-        self.mirror.setChecked(bool(backtest.get("mirror_live_gates", False)))
+        # 研究页默认打开镜像闸门（配置没写时勾上）；挂机配置显式写 false 仍会关掉。
+        self.mirror.setChecked(bool(backtest.get("mirror_live_gates", True)))
         self.slippage.setValue(self._as_float(backtest.get("slippage_ticks"), 1.0))
 
         self.limits_on.setChecked(bool(risk.get("apply_limits", True)))

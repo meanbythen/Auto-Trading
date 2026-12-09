@@ -50,8 +50,27 @@ class FillReconcileMixin:
 
     FILL_LOCK_TIMEOUT = 10.0
     _RECENT_FILL_LIMIT = 5000
+    # 长跑时旧键可以挤掉，但最近 30 分钟的键永远保留，避免「删半」把刚记过的 TradeID 挤掉后双记。
+    _RECENT_FILL_TTL_SEC = 6 * 3600
+    _RECENT_FILL_KEEP_SEC = 30 * 60
     # 锁内二级去重：本次运行已经入账的成交键。惰性初始化，避免可变类属性共享。
     _recent_fill_keys: OrderedDict[str, float] | None = None
+
+    def _trim_recent_fill_keys(self, recent: OrderedDict[str, float]) -> None:
+        """按时间淘汰去重键：先丢超过 TTL 的，再在超限时只挤掉足够老的。"""
+        now = time.monotonic()
+        ttl = float(self._RECENT_FILL_TTL_SEC)
+        keep = float(self._RECENT_FILL_KEEP_SEC)
+        limit = int(self._RECENT_FILL_LIMIT)
+        expired = [key for key, stamp in list(recent.items()) if now - float(stamp) > ttl]
+        for key in expired:
+            recent.pop(key, None)
+        while len(recent) > limit:
+            oldest_key, oldest_at = next(iter(recent.items()))
+            if now - float(oldest_at) < keep:
+                # 最近窗口内的键宁可超限，也不为腾位子误删。
+                break
+            recent.popitem(last=False)
 
     def _sync_risk_after_fill(
         self,
@@ -804,9 +823,18 @@ class FillReconcileMixin:
             if recent is None:
                 recent = OrderedDict()
                 self._recent_fill_keys = recent
-            recent[fill_key] = time.monotonic()
-            while len(recent) > int(self._RECENT_FILL_LIMIT):
-                recent.popitem(last=False)
+            now_m = time.monotonic()
+            recent[fill_key] = now_m
+            # 同一笔既可能用 TradeID 键，也可能用「报单号+累计手数」键；
+            # 两种都记上，回调与补记交叉时不会重复入账。
+            alias = ctp_fill_key(
+                ref,
+                filled_total,
+                trade_date=str(meta.get("_ctp_trade_date") or report.get("trade_date") or ""),
+            )
+            if alias and alias != fill_key:
+                recent[alias] = now_m
+            self._trim_recent_fill_keys(recent)
         self._record_event(
             "order",
             symbol=decision.symbol,

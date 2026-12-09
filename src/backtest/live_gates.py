@@ -14,34 +14,8 @@ from datetime import datetime
 from typing import Any
 
 from src.data.periods import stale_after_minutes
+from src.risk.entry_gates import entry_slip_blocked as entry_slip_blocked
 from src.strategy.types import config_flag
-
-
-def entry_slip_blocked(
-    entry_price: float,
-    live_price: float,
-    atr: float,
-    *,
-    is_long: bool,
-    limit_atr: float,
-    limit_points: float = 0.0,
-) -> tuple[bool, float, float]:
-    """
-    与挂机同一道追价门：只拦不利于持仓方向的偏移。
-
-    做多现价更高、做空现价更低才算。数据不全时放行。
-    """
-    if entry_price <= 0 or live_price <= 0:
-        return False, 0.0, 0.0
-    limit = 0.0
-    if limit_atr > 0 and atr > 0:
-        limit = float(limit_atr) * float(atr)
-    if limit_points > 0:
-        limit = min(limit, float(limit_points)) if limit > 0 else float(limit_points)
-    if limit <= 0:
-        return False, 0.0, 0.0
-    chase = (live_price - entry_price) if is_long else (entry_price - live_price)
-    return chase > limit, chase, limit
 
 
 def mirror_live_gates_enabled(cfg: dict[str, Any] | None) -> bool:

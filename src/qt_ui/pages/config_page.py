@@ -209,6 +209,7 @@ class ConfigPage(QWidget):
         layout.addWidget(self._build_entry_card())
         layout.addWidget(self._build_stop_card())
         layout.addWidget(self._build_alert_card())
+        layout.addWidget(self._build_remote_control_card())
         layout.addStretch(1)
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
@@ -696,6 +697,71 @@ class ConfigPage(QWidget):
 
         return card
 
+    def _build_remote_control_card(self) -> Card:
+        """飞书遥控收指令：与外发 Webhook 独立；默认关。"""
+        card = Card(
+            "飞书遥控（收指令）",
+            "本机界面常开时，可用飞书自建应用长连接远程「停止/启动常驻、查状态」。"
+            "群自定义机器人 Webhook 只能外发，收指令必须另建企业自建应用。"
+            "App Secret 请放环境变量，不要写进日志。",
+        )
+        form = FormGrid()
+
+        self.remote_enabled = QCheckBox("开启飞书遥控")
+        self.remote_enabled.toggled.connect(lambda *_: self.mark_dirty())
+        form.add("开关", self.remote_enabled, "关掉后不收任何指令；保存配置后生效")
+
+        self.remote_app_id = QLineEdit()
+        self.remote_app_id.setPlaceholderText("cli_xxxxxxxx")
+        self.remote_app_id.textEdited.connect(lambda *_: self.mark_dirty())
+        form.add("App ID", self.remote_app_id, "飞书开放平台 → 自建应用 → 凭证与基础信息")
+
+        self.remote_secret_env = QLineEdit()
+        self.remote_secret_env.setPlaceholderText("FEISHU_APP_SECRET")
+        self.remote_secret_env.textEdited.connect(lambda *_: self.mark_dirty())
+        form.add("密钥环境变量名", self.remote_secret_env, "本机设置该变量为 App Secret；界面不存密钥正文")
+
+        self.remote_allow_ids = QLineEdit()
+        self.remote_allow_ids.setPlaceholderText("ou_xxx, ou_yyy")
+        self.remote_allow_ids.textEdited.connect(lambda *_: self.mark_dirty())
+        form.add("白名单 open_id", self.remote_allow_ids, "空=拒绝所有人；多个用逗号分隔")
+
+        self.remote_prefix = QLineEdit()
+        self.remote_prefix.setPlaceholderText("遥控")
+        self.remote_prefix.textEdited.connect(lambda *_: self.mark_dirty())
+        form.add("指令前缀", self.remote_prefix, "必须发「前缀 + 空格 + 停止常驻/启动常驻/状态」")
+
+        self.remote_rate = QSpinBox()
+        self.remote_rate.setRange(0, 120)
+        self.remote_rate.setValue(6)
+        self.remote_rate.setSuffix(" 次/分钟")
+        self.remote_rate.setSpecialValueText("不限")
+        self.remote_rate.valueChanged.connect(lambda *_: self.mark_dirty())
+        form.add("每分钟限流", self.remote_rate, "同一用户超过后本分钟不再执行")
+
+        card.body().addWidget(form)
+
+        tip = QLabel(
+            "步骤：建自建应用 → 开「机器人」→ 权限必须含 "
+            "im:message.p2p_msg:readonly 与 im:message:send_as_bot → "
+            "本机先连上长连接，再在后台选「长连接」并订阅 im.message.receive_v1 → "
+            "每次改权限/事件都要发布版本 → 白名单可先填 ou_pending，连上后新发「遥控 状态」抄回执里的 ou_。"
+            "可选依赖：pip install lark-oapi"
+        )
+        tip.setObjectName("CardNote")
+        tip.setWordWrap(True)
+        card.body().addWidget(tip)
+
+        row = QHBoxLayout()
+        test_btn = QPushButton("测试解析")
+        test_btn.setObjectName("Ghost")
+        test_btn.setToolTip("用本页前缀试解析「停止常驻」，不启停常驻、不连飞书")
+        test_btn.clicked.connect(self._on_remote_parse_test)
+        row.addWidget(test_btn)
+        row.addStretch(1)
+        card.body().addLayout(row)
+        return card
+
     def _on_stop_kind_changed(self, *_args: object) -> None:
         kind = str(self._combo_widgets["generic_stop_kind"].currentData() or "off")  # type: ignore[attr-defined]
         if kind not in self._stop_panels:
@@ -791,6 +857,7 @@ class ConfigPage(QWidget):
         self._combo_widgets["generic_sar_max"].setValue(float(values["generic_sar_max"]))  # type: ignore[attr-defined]
         self._combo_widgets["generic_be_atr_mult"].setValue(float(values["generic_be_atr_mult"]))  # type: ignore[attr-defined]
         self._fill_alert(values)
+        self._fill_remote_control()
         self._on_stop_kind_changed()
 
     def _combo_values(self) -> dict[str, Any]:
@@ -845,7 +912,62 @@ class ConfigPage(QWidget):
                 runtime["alerts"] = alert_cfg
             elif "alerts" in runtime:
                 del runtime["alerts"]
+        runtime["remote_control"] = self._collect_remote_control_from_ui()
         return cfg
+
+    # ---------- 飞书遥控：UI ↔ 配置 ----------
+    def _fill_remote_control(self) -> None:
+        runtime = self.context.cfg.get("runtime") or {}
+        box = runtime.get("remote_control") or {}
+        if not isinstance(box, dict):
+            box = {}
+        enabled = box.get("enabled", False)
+        if isinstance(enabled, str):
+            on = enabled.strip().lower() in {"1", "true", "yes", "on"}
+        else:
+            on = bool(enabled)
+        self.remote_enabled.setChecked(on)
+        self.remote_app_id.setText(str(box.get("app_id") or ""))
+        self.remote_secret_env.setText(str(box.get("app_secret_env") or "FEISHU_APP_SECRET"))
+        ids = box.get("allow_open_ids") or []
+        if isinstance(ids, list):
+            self.remote_allow_ids.setText(", ".join(str(x).strip() for x in ids if str(x).strip()))
+        else:
+            self.remote_allow_ids.setText(str(ids or ""))
+        self.remote_prefix.setText(str(box.get("command_prefix") or "遥控"))
+        try:
+            self.remote_rate.setValue(int(box.get("rate_limit_per_minute", 6)))
+        except (TypeError, ValueError):
+            self.remote_rate.setValue(6)
+
+    def _collect_remote_control_from_ui(self) -> dict[str, Any]:
+        ids = [
+            part.strip()
+            for part in self.remote_allow_ids.text().replace("，", ",").split(",")
+            if part.strip()
+        ]
+        return {
+            "enabled": bool(self.remote_enabled.isChecked()),
+            "provider": "feishu",
+            "app_id": self.remote_app_id.text().strip(),
+            "app_secret_env": self.remote_secret_env.text().strip() or "FEISHU_APP_SECRET",
+            "allow_open_ids": ids,
+            "command_prefix": self.remote_prefix.text().strip() or "遥控",
+            "allowed_chats": ["p2p"],
+            "rate_limit_per_minute": int(self.remote_rate.value()),
+        }
+
+    @wrap_slot
+    def _on_remote_parse_test(self) -> None:
+        from src.ops.remote_control import parse_command
+
+        prefix = self.remote_prefix.text().strip() or "遥控"
+        sample = f"{prefix} 停止常驻"
+        code = parse_command(sample, prefix=prefix)
+        if code:
+            info(self, "解析成功", f"示例「{sample}」→ 指令码 {code}\n不会启停常驻，也不会连接飞书。")
+        else:
+            warn(self, "解析失败", f"示例「{sample}」无法识别。请检查前缀是否正确。")
 
     # ---------- 通知通道：UI ↔ 配置 ----------
     def _fill_alert(self, _values: dict[str, Any]) -> None:
