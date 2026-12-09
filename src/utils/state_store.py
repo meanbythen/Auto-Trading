@@ -401,12 +401,14 @@ def manual_close_without_bot(
     multiplier: float,
     initial_capital: float,
     reason: str = "按实际成交价平账",
+    when: str | None = None,
 ) -> tuple[dict[str, Any] | None, float | None]:
     """
     常驻没在跑时，按人工填写的成交价平账。
 
     改磁盘上的持仓状态，把这一笔写进信号账户，再把当日盈亏对齐到账本。
     返回 (被平掉的这一笔, 新余额)。账上没有这个仓时返回 (None, None)。
+    when: 可选成交时间；不传则用当前时刻。
     """
     path = default_state_path(root)
     moment = datetime.now().strftime("%Y%m%d%H%M%S%f")
@@ -415,8 +417,36 @@ def manual_close_without_bot(
 
     def _apply(state: dict[str, Any]) -> tuple[dict[str, Any] | None, float | None]:
         closed = mark_position_closed(state.setdefault("positions", {}), symbol)
+        # 磁盘仓已被清掉、账本还有开仓时：按账本净仓补记平仓。
         if closed is None:
-            return None, None
+            book_probe = load_book(root)
+            if book_probe is None:
+                return None, None
+            from src.account.signal_book import open_position_rows
+
+            key = str(symbol or "").strip().lower()
+            opens = open_position_rows(book_probe, {})
+            hit = next(
+                (
+                    row
+                    for row in opens
+                    if str(row.get("symbol") or "").strip().lower() == key
+                ),
+                None,
+            )
+            if hit is None:
+                return None, None
+            side = str(hit.get("side") or "")
+            if side not in ("long", "short"):
+                return None, None
+            closed = {
+                "symbol": str(hit.get("symbol") or symbol),
+                "side": side,
+                "volume": int(hit.get("volume") or 0),
+                "entry_price": float(hit.get("entry_price") or 0),
+            }
+            if int(closed["volume"]) <= 0:
+                return None, None
         direction = "多" if closed["side"] == "long" else "空"
         balance = record_program_trade(
             root,
@@ -430,6 +460,7 @@ def manual_close_without_bot(
             reason=reason,
             bar_id=f"manual-{moment}",
             fill_key=f"manual-{moment}",
+            when=when or None,
         )
         book = load_book(root)
         if book is not None:

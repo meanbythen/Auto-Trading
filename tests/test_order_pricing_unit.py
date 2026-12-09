@@ -10,6 +10,7 @@ from src.scheduler.order_pricing import (
     ctp_opponent_limit,
     entry_bias_blocked,
     entry_slip_blocked,
+    entry_stop_already_hit,
 )
 from src.strategy import StrategyAction, StrategyDecision
 
@@ -142,6 +143,20 @@ def test_entry_slip_blocked_boundaries(
     assert blocked is expected[0]
     assert chase == pytest.approx(expected[1])
     assert limit == pytest.approx(expected[2])
+
+
+def test_entry_stop_already_hit_blocks_gap_through_stop() -> None:
+    """夜盘跳空：做空现价已在止损上方 / 做多现价已在止损下方 → 拒开。"""
+    # 今晚燃油：信号开空止损 3749.8，现价 3860 → 必须拦
+    assert entry_stop_already_hit(3860.0, 3749.8, is_long=False) is True
+    # 现价仍在止损下方，开空仍有效
+    assert entry_stop_already_hit(3710.0, 3749.8, is_long=False) is False
+    # 做多：现价跌破止损
+    assert entry_stop_already_hit(3700.0, 3749.8, is_long=True) is True
+    assert entry_stop_already_hit(3800.0, 3749.8, is_long=True) is False
+    # 价格不全放行
+    assert entry_stop_already_hit(0.0, 3749.8, is_long=False) is False
+    assert entry_stop_already_hit(3860.0, 0.0, is_long=False) is False
 
 
 @pytest.mark.parametrize(

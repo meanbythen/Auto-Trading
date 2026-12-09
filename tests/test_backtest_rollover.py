@@ -229,7 +229,7 @@ def test_rollover_chain_capital_links_equity(tmp_path, monkeypatch) -> None:
     assert "资金连续" in rollover.format_rollover_lines(result.params_snapshot)
     assert result.bars == 15
     snap = result.params_snapshot
-    assert snap["rollover"] is True
+    assert snap["rollover"]["enabled"] is True
     assert [row["symbol"] for row in snap["rollover_segments"]] == ["rb2605", "rb2610", "rb2701"]
     assert snap["skipped_opens"] == {"止损过宽，手数不够": 3}
 
@@ -364,7 +364,7 @@ def test_rollover_falls_back_when_product_missing(tmp_path, monkeypatch) -> None
     )
 
     assert calls == ["bu2612"]
-    assert result.params_snapshot["rollover"] is False
+    assert result.params_snapshot["rollover"]["enabled"] is False
     assert "没有 bu 的时段" in result.params_snapshot["rollover_note"]
 
 
@@ -416,7 +416,7 @@ def test_rollover_falls_back_when_every_segment_fails(tmp_path, monkeypatch) -> 
     )
 
     assert calls[-1] == "rb2610"
-    assert result.params_snapshot["rollover"] is False
+    assert result.params_snapshot["rollover"]["enabled"] is False
     assert "按原合约" in result.params_snapshot["rollover_note"]
 
 

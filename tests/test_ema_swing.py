@@ -4,6 +4,7 @@ from datetime import datetime
 from unittest.mock import patch
 
 import pandas as pd
+from loguru import logger
 
 import src.strategy.ema_swing as ema_mod
 from src.strategy.ema_swing import (
@@ -816,3 +817,46 @@ def test_optimizer_accepts_free_ema_numbers() -> None:
     assert (s.sig_a, s.sig_b, s.sig_c) == (8, 21, 55)
     assert s.side_ema == 60
     assert s.use_sar is False
+
+
+def test_blocked_short_does_not_warn_stop_conflict() -> None:
+    """死叉还在、价格站错边时：观望没错，但不要报「开空止损方向冲突」。
+
+    燃油 2026-12-08 夜盘：60/120 仍空，价格在分界线上方。旧日志每 5 秒刷
+    一次开空止损冲突，看起来像已经认定要开空。开仓门槛没变，只是被拦住时
+    不再把假设止损当成告警喊出来。
+    """
+    down = [400 - i * 1.2 for i in range(240)]
+    px = down[-1]
+    rally = [px + 3.0 * (i + 1) for i in range(50)]
+    closes = down + rally
+    found = None
+    for i in range(160, len(closes)):
+        s = EmaSwingStrategy(
+            _cfg(
+                use_sar=False,
+                price_stop="sar",
+                stop_ema=60,
+                side_ema=120,
+                sig_ema_triple="5/10/20",
+                dir_ema_pair="60/120",
+                use_sig_filter=True,
+                use_dir_filter=True,
+                use_slope_filter=False,
+            )
+        )
+        warnings: list[str] = []
+        sink = logger.add(lambda msg: warnings.append(str(msg)), level="WARNING")
+        try:
+            bars = _frame(closes[: i + 1])
+            decision = s.evaluate("fu2703", bars, now=bars.index[-1].to_pydatetime())
+        finally:
+            logger.remove(sink)
+        if decision.action != StrategyAction.HOLD:
+            continue
+        if "站错边" in decision.reason and "开空" in decision.reason:
+            assert not any("止损方向冲突" in item for item in warnings)
+            assert decision.meta.get("block_stage") == "dir_filter"
+            found = decision
+            break
+    assert found is not None

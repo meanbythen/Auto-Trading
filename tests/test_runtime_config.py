@@ -44,7 +44,8 @@ def test_apply_runtime_config_updates_running_parameters() -> None:
     assert bot.scan_interval == 12
     assert bot.cfg["schedule"]["trading_sessions"] == ["09:00-10:15"]
     assert bot.cfg["risk"]["contracts"] == {"fu": {"multiplier": 10}}
-    assert calls == ["refresh", ("limit", 800.0, None, None)]
+    # sync_risk_limits(日亏, 开仓间隔秒, 每天次数)；缺省键时端口读成 0。
+    assert calls == ["refresh", ("limit", 800.0, 0, 0)]
     assert bot._trade_lock.entered == 1  # type: ignore[attr-defined]
 
 

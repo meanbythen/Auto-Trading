@@ -41,17 +41,20 @@ from src.strategy.generic_stop import GENERIC_STOP_LABELS
 from src.strategy.leg_config import (
     LEG_PARAMS_VERSION,
     derive_from_legs,
+    leg_is_enabled,
     normalize_strategy_legs,
     parse_legs,
     prune_leg_modules,
     snapshot_leg_params,
 )
 
+# 按钮/确认框用短名；右侧标题用更完整的 _FIELD_TITLES。
 _FIELD_LABELS = {"risk": "仓位覆盖", "stop": "止损", "flatten": "清仓时刻"}
 _FIELD_TITLES = {"risk": "仓位覆盖", "stop": "策略外止损", "flatten": "清仓时刻"}
 
-# 列表列宽：表头和每一行共用，保证纵向对齐。
-_COL_SYMBOL = 84
+# 列表列宽：表头和每一行共用，保证纵向对齐（顺序必须与 LegRow / 表头一致）。
+_COL_ENABLE = 44
+_COL_SYMBOL = 112  # 含下拉箭头；大写合约如 SH2703 在 84 宽时左侧会被裁掉
 _COL_ENGINE = 140
 _COL_PARAM = 76
 _COL_PERIOD = 84
@@ -59,6 +62,19 @@ _COL_RISK = 84
 _COL_STOP = 90
 _COL_FLATTEN = 104
 _COL_OPS = 60
+
+# 表头文案与列宽；和下面每一行控件一一对应。
+_HEADER_COLS: tuple[tuple[str, int], ...] = (
+    ("启用", _COL_ENABLE),
+    ("合约", _COL_SYMBOL),
+    ("策略", _COL_ENGINE),
+    ("策略参数", _COL_PARAM),
+    ("周期", _COL_PERIOD),
+    ("仓位覆盖", _COL_RISK),
+    ("止损", _COL_STOP),
+    ("清仓", _COL_FLATTEN),
+    ("操作", _COL_OPS),
+)
 
 
 def _double(value: Any, default: float, *, decimals: int = 4) -> QDoubleSpinBox:
@@ -336,12 +352,33 @@ class LegRow(QFrame):
         row.setSpacing(6)
 
         cfg = getattr(getattr(self.page, "context", None), "cfg", None)
+        # 行首「启用」：勾选才进常驻扫行情/开仓/止损；不勾仍可历史回测。
+        # 外包一层固定宽容器并居中，才能和表头「启用」竖着对齐。
+        self.enabled = QCheckBox()
+        self.enabled.setChecked(leg_is_enabled(leg))
+        self.enabled.setToolTip(
+            "勾选：启动常驻后拉取行情、算开仓信号、监控止损。\n"
+            "不勾：不进实盘交易；历史回测、交叉测试仍可用这条腿的参数。"
+        )
+        self.enabled.toggled.connect(self._on_changed)
+        enable_host = QWidget()
+        enable_host.setFixedWidth(_COL_ENABLE)
+        enable_lay = QHBoxLayout(enable_host)
+        enable_lay.setContentsMargins(0, 0, 0, 0)
+        enable_lay.setSpacing(0)
+        enable_lay.addWidget(self.enabled, 0, Qt.AlignCenter)
+        row.addWidget(enable_host)
+
         self.symbol = _symbol_combo(
             str(leg.get("symbol") or ""),
             cfg,
             extra=[item.symbol_text() for item in getattr(self.page, "rows", [])],
             width=_COL_SYMBOL,
         )
+        # 可编辑下拉在窄宽度时，左侧大写字母容易被边框裁掉；给输入框多留一点左边距。
+        symbol_line = self.symbol.lineEdit()
+        if symbol_line is not None:
+            symbol_line.setTextMargins(6, 0, 2, 0)
         row.addWidget(self.symbol)
 
         self.engine = QComboBox()
@@ -439,9 +476,10 @@ class LegRow(QFrame):
 
     def _refresh_buttons(self) -> None:
         """未添加的字段显示「＋ xxx」，添加后直接显示这条腿自己的取值。"""
-        empty = {"risk": "＋ 风控", "stop": "＋ 止损", "flatten": "＋ 清仓"}
+        # 空状态短名要和表头一致：「仓位覆盖」不是组合风控页的日亏/间隔。
+        empty = {"risk": "＋ 仓位", "stop": "＋ 止损", "flatten": "＋ 清仓"}
         tips = {
-            "risk": "点一下添加这条腿的独立风控；已添加时显示当前风控",
+            "risk": "点一下添加这条腿的仓位覆盖（手数算法）；已添加时显示当前取值",
             "stop": "点一下添加这条腿的策略外止损；已添加时显示止损周期",
             "flatten": "点一下添加这条腿的清仓时刻；已添加时显示当前取值",
         }
@@ -532,6 +570,7 @@ class LegRow(QFrame):
             "engine": self.engine_code(),
             "timeframe": timeframe,
             "trail_timeframe": trail,
+            "enabled": bool(self.enabled.isChecked()),
             "params": copy.deepcopy(self.params),
             "params_version": LEG_PARAMS_VERSION,
             "modules": modules,
@@ -569,6 +608,10 @@ class StrategyLegsPage(QWidget):
         bar = QHBoxLayout()
         self.status = QLabel("1 条腿=单品种，2 条及以上自动多品种；改完点保存，切页也会自动保存")
         self.status.setObjectName("CardNote")
+        self.status = QLabel(
+            "行首勾选=实盘启用；1 条启用腿=单品种，2 条及以上自动多品种；改完点保存，切页也会自动保存"
+        )
+        self.status.setObjectName("CardNote")
         bar.addWidget(self.status, 1)
         reload_btn = QPushButton("重新载入")
         reload_btn.setObjectName("Ghost")
@@ -594,21 +637,14 @@ class StrategyLegsPage(QWidget):
 
         head = QWidget()
         head_row = QHBoxLayout(head)
+        # 与 LegRow 同一套左右边距和列间距，表头才能和下面的勾选/输入框竖着对齐。
         head_row.setContentsMargins(10, 0, 10, 4)
         head_row.setSpacing(6)
-        for text, width in (
-            ("合约", _COL_SYMBOL),
-            ("策略", _COL_ENGINE),
-            ("策略参数", _COL_PARAM),
-            ("周期", _COL_PERIOD),
-            ("仓位覆盖", _COL_RISK),
-            ("止损", _COL_STOP),
-            ("清仓", _COL_FLATTEN),
-            ("操作", _COL_OPS),
-        ):
+        for text, width in _HEADER_COLS:
             label = QLabel(text)
             label.setObjectName("CardNote")
             label.setFixedWidth(width)
+            label.setAlignment(Qt.AlignCenter)
             head_row.addWidget(label)
         left_layout.addWidget(head)
 
@@ -626,8 +662,8 @@ class StrategyLegsPage(QWidget):
         add_row.addStretch(1)
         left_layout.addLayout(add_row)
         note = QLabel(
-            "一条腿最少要填合约、策略、周期。点「＋ 风控 / ＋ 止损 / ＋ 清仓」即添加该字段，再点一次回到右侧编辑。\n"
-            "「操作」只负责删除整条腿；以后新增可添加字段时，会在这一行里继续多出一列。\n"
+            "一条腿最少要填合约、策略、周期。行首「启用」勾上才进常驻实盘；不勾只做历史回测等研究。\n"
+            "「仓位覆盖」只改本腿怎么算手数（不是风控页的日亏/间隔）；点「＋ 仓位 / ＋ 止损 / ＋ 清仓」添加，再点回到右侧编辑。「操作」删除整条腿。\n"
             "同一合约只能有一条腿；腿里的合约保存时会写进「品种与合约.xlsx」的启用列。"
         )
         note.setObjectName("CardNote")
@@ -830,6 +866,7 @@ class StrategyLegsPage(QWidget):
             "engine": engine or "daily_body",
             "timeframe": timeframe or "15",
             "trail_timeframe": timeframe or "15",
+            "enabled": True,
             "params": snapshot_leg_params(strategy),
             "params_version": LEG_PARAMS_VERSION,
             "modules": {},
@@ -870,21 +907,54 @@ class StrategyLegsPage(QWidget):
         self.select(row, "params")
 
     # ---------- 数据 ----------
+    def _selection_key(self) -> tuple[str, str, int]:
+        """记下当前编辑的是哪条腿：优先合约，其次行号，方便保存后重建仍停在原处。"""
+        row = self.active_row
+        section = str(self.active_section or "params")
+        if row is None:
+            return "", section, -1
+        try:
+            index = self.rows.index(row)
+        except ValueError:
+            index = -1
+        return row.symbol_text(), section, index
+
+    def _restore_selection(self, key: tuple[str, str, int]) -> None:
+        """按保存前记下的合约/行号恢复选中；找不到再退回第一条。"""
+        if not self.rows:
+            self.select(None)
+            return
+        symbol, section, index = key
+        target: LegRow | None = None
+        if symbol:
+            for row in self.rows:
+                if row.symbol_text() == symbol:
+                    target = row
+                    break
+        if target is None and 0 <= index < len(self.rows):
+            target = self.rows[index]
+        if target is None:
+            target = self.rows[0]
+        want = section if section in (*_FIELD_LABELS, "params") else "params"
+        if want in _FIELD_LABELS and want not in target.modules:
+            want = "params"
+        self.select(target, want)
+
     @wrap_slot
     def reload(self) -> None:
+        keep = self._selection_key()
         self.context.reload()
         self._dirty = False
         self._splitter_dirty = False
-        self.status.setText("1 条腿=单品种，2 条及以上自动多品种；改完点保存，切页也会自动保存")
+        self.status.setText(
+            "行首勾选=实盘启用；1 条启用腿=单品种，2 条及以上自动多品种；改完点保存，切页也会自动保存"
+        )
         self.status.setStyleSheet("")
         self._clear_rows()
         legs = parse_legs(self.context.cfg)
         for leg in legs:
             self._append_row(leg)
-        if self.rows:
-            self.select(self.rows[0], "params")
-        else:
-            self.select(None)
+        self._restore_selection(keep)
         self._apply_splitter_sizes()
 
     def _clear_rows(self) -> None:
@@ -945,14 +1015,18 @@ class StrategyLegsPage(QWidget):
         self._splitter_dirty = False
         if auto:
             self.status.setText("离开页面已自动保存到 config/config.yaml")
-        else:
-            suffix = "；常驻运行中，停止后重新启动才会用新策略腿" if self.context.running else ""
-            self.status.setText(f"已保存到 config/config.yaml{suffix}")
+            self.status.setStyleSheet("color: #30D158;")
+            return
+        # 手动保存会 reload 重建列表：先记下当前腿，reload 后再选回来，避免跳到第一条。
+        keep = self._selection_key()
+        suffix = "；常驻运行中，停止后重新启动才会用新策略腿" if self.context.running else ""
+        self.reload()
+        self._restore_selection(keep)
+        self.status.setText(f"已保存到 config/config.yaml{suffix}")
         self.status.setStyleSheet("color: #30D158;")
-        if not auto:
-            self.reload()
 
     def save_if_dirty(self) -> None:
+        """切走页面时：有未保存改动才写回，避免空保存。"""
         if self._dirty or self._splitter_dirty:
             self.save(auto=True)
 

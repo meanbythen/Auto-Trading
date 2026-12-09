@@ -184,6 +184,38 @@ def _analyze_diagnosis(result: dict[str, Any]) -> list[dict[str, Any]]:
             "suggestion": "品种相关性高 → 组合没分散效果，考虑换无相关性品种（如化工 + 农产品 + 黑色系）",
         })
 
+    # Part 4: 因子挖掘白话诊断
+    fm = result.get("factor_mining") or {}
+    if fm:
+        tradable = int(fm.get("tradable") or 0)
+        observe = int(fm.get("observe") or 0)
+        total = int(fm.get("total_found") or 0)
+        note = str(fm.get("note") or "")
+        if total <= 0:
+            diagnosis.append({
+                "item": "因子挖掘",
+                "current": "0 条过关",
+                "threshold": "至少 1 条 FDR + 样本外可交易",
+                "severity": "warn",
+                "suggestion": note or "加长历史、换周期，或先只用价量因子再扫",
+            })
+        elif tradable <= 0:
+            diagnosis.append({
+                "item": "因子挖掘",
+                "current": f"FDR 通过 {total} 条，可交易 0 / 观察 {observe}",
+                "threshold": "样本外硬门至少 1 条 tradable",
+                "severity": "warn",
+                "suggestion": note or "历史上相关但后段未延续，不要急着写成实盘腿",
+            })
+        else:
+            diagnosis.append({
+                "item": "因子挖掘",
+                "current": f"可交易 {tradable} / 观察 {observe}",
+                "threshold": "≥1 条可交易候选",
+                "severity": "info",
+                "suggestion": note or "到因子挖掘页勾选后生成草稿或做组合回测；不自动改实盘",
+            })
+
     if not diagnosis:
         diagnosis.append({
             "item": "全流程",
@@ -385,29 +417,103 @@ class OptimizationPipeline:
             self._emit(3, "blocked", error=str(exc))
 
     def step_4_factor_mining(self) -> None:
-        """因子挖掘：简单调用 CLI 入口或跳过（EMA 策略不靠因子）。"""
+        """因子挖掘：多品种一次扫，写入候选池，并用白话说明为何没合格。"""
         self._emit(4, "running")
         if self.cfg.skip_factor_mining:
             self._emit(4, "skipped", output={"reason": "skip_factor_mining=True"})
             return
         try:
-            # 因子挖掘需要 KlineProvider 拉数据 + 扫目录因子库
-            # 简单起见，这里只跑一次具体合约的因子扫描
+            from pathlib import Path
+
             from src.data.kline import KlineProvider
+            from src.research.pool import save_pool
             from src.research.scan import scan_regularities
+            from src.research.styles import STYLE_LABELS, advise_styles
 
             provider = KlineProvider(self.cfg_dict)
-            all_factors: list[dict[str, Any]] = []
+            bars_by_symbol: dict[str, Any] = {}
+            bar_counts: dict[str, int] = {}
+            skipped: list[str] = []
             for sym in self.cfg.symbols:
                 bars = provider.fetch(sym, period=self.cfg.timeframe, max_bars=5000)
                 if bars is None or len(bars) < 200:
+                    skipped.append(f"{sym}（根数不足或拉不到）")
                     continue
-                found = scan_regularities(bars, symbol=sym)
-                all_factors.extend(found)
+                bars_by_symbol[str(sym)] = bars
+                bar_counts[str(sym)] = int(len(bars))
+
+            if not bars_by_symbol:
+                self.results["factor_mining"] = {
+                    "total_found": 0,
+                    "tradable": 0,
+                    "observe": 0,
+                    "symbols_scanned": [],
+                    "skipped": skipped,
+                    "note": "没有足够的 K 线，因子挖掘无法开始。请先在数据管理页补齐。",
+                }
+                self._emit(4, "blocked", error="没有足够的 K 线做因子挖掘", output=self.results["factor_mining"])
+                return
+
+            diagnostics: dict[str, Any] = {}
+            found = scan_regularities(
+                bars_by_symbol,
+                require_cross_symbol=len(bars_by_symbol) >= 2,
+                cfg=self.cfg_dict,
+                period=str(self.cfg.timeframe),
+                record=True,
+                diagnostics=diagnostics,
+            )
+            tradable = [item for item in found if getattr(item, "verdict", "") == "tradable"]
+            observe = [item for item in found if getattr(item, "verdict", "") != "tradable"]
+            advice_obj = advise_styles(found) if found else None
+            advice = {
+                "primary": getattr(advice_obj, "primary", ""),
+                "summary": getattr(advice_obj, "summary", ""),
+                "scores": dict(getattr(advice_obj, "scores", {}) or {}),
+            } if advice_obj is not None else {}
+            root = Path(str((self.cfg_dict or {}).get("_project_root") or ".")).resolve()
+            save_pool(
+                root,
+                found,
+                extra={"style_advice": advice} if advice else None,
+            )
+
+            why: list[str] = []
+            if not found:
+                why.append(
+                    f"FDR 后 0 条（门2两半显著曾有 {diagnostics.get('gate2', 0)} 条）。"
+                    "可加长历史、换周期，或暂时放宽研究门槛后再扫。"
+                )
+            elif not tradable:
+                why.append(
+                    f"有 {len(found)} 条过 FDR，但样本外硬门全未过（观察 {len(observe)} 条）。"
+                    "说明历史上相关，未必能在后段延续——不要急着写成实盘腿。"
+                )
+            else:
+                why.append(
+                    f"可交易候选 {len(tradable)} 条，观察 {len(observe)} 条。"
+                    "请到因子挖掘页勾选后，用「一键生成 expr_rule 草稿」或组合回测继续验收；"
+                    "本步不会自动改实盘配置。"
+                )
+            # 回归风格只提示，不推荐新引擎
+            primary = str(advice.get("primary") or "")
+            primary_label = STYLE_LABELS.get(primary, primary) if primary else ""
+            if "回归" in primary_label or "震荡" in primary_label:
+                why.append("风格偏回归/震荡：只作过滤提醒，本程序不加震荡专用引擎。")
+
             self.results["factor_mining"] = {
-                "total_found": len(all_factors),
-                "symbols_scanned": self.cfg.symbols,
-                "note": "EMA 均线策略主要靠价格形态而非独立因子。本步产出作为辅助参考。",
+                "total_found": len(found),
+                "tradable": len(tradable),
+                "observe": len(observe),
+                "fdr_pass": int(diagnostics.get("fdr_pass") or len(found)),
+                "gate2": int(diagnostics.get("gate2") or 0),
+                "symbols_scanned": list(bars_by_symbol.keys()),
+                "bar_counts": bar_counts,
+                "skipped": skipped,
+                "diagnostics": diagnostics,
+                "style_advice": advice,
+                "note": " ".join(why),
+                "pool_written": True,
             }
             self._emit(4, "done", output=self.results["factor_mining"])
         except Exception as exc:  # noqa: BLE001

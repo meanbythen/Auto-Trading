@@ -17,6 +17,8 @@ from loguru import logger
 SCAN = "scan"
 FLATTEN = "flatten"
 STOP = "stop"
+# 策略决策排队：行情/事件线程只投递，调度线程再 _execute，避免 CTP MD 回调里直接下单。
+EXECUTE = "execute"
 
 
 @dataclass(frozen=True)

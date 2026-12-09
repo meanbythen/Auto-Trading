@@ -288,6 +288,14 @@ class FactorMiningPage(QWidget):
         )
         form.add("自定义因子（可选）", self.expr_edit, "追加到目录里的硬编码因子之后，过门控才进池")
 
+        self.include_alpha = QCheckBox("并入 Alpha101/158 时序子集")
+        self.include_alpha.setChecked(False)
+        self.include_alpha.setToolTip(
+            "把本仓库已实现的 Alpha101/158 单合约因子一并送进扫描；"
+            "仍走同一套 FDR + 样本外硬门。回归风格只提示，不加震荡引擎。"
+        )
+        form.add("Alpha 批量", self.include_alpha)
+
         card.body().addWidget(form)
         return card
 
@@ -312,6 +320,23 @@ class FactorMiningPage(QWidget):
         save_btn.clicked.connect(self._on_save_research_picks)
         card.body().addWidget(save_btn)
         self.save_picks_btn = save_btn
+
+        draft_row = QHBoxLayout()
+        gen_btn = QPushButton("一键生成 expr_rule 草稿")
+        gen_btn.setObjectName("Ghost")
+        gen_btn.setToolTip(
+            "把勾选且带表达式的条目生成 [strategy.expr_rule] 文本。"
+            "只写研究报告区，不自动改实盘 strategy.toml。"
+        )
+        gen_btn.clicked.connect(self._on_generate_expr_draft)
+        draft_row.addWidget(gen_btn)
+        tear_btn = QPushButton("评估表达式 TearSheet")
+        tear_btn.setObjectName("Ghost")
+        tear_btn.setToolTip("用上方自定义因子框第一行有效表达式，对当前品种画 IC/分层 TearSheet。")
+        tear_btn.clicked.connect(self._on_tearsheet_expr)
+        draft_row.addWidget(tear_btn)
+        draft_row.addStretch(1)
+        card.body().addLayout(draft_row)
         return card
 
     def _build_actions(self) -> QWidget:
@@ -584,11 +609,128 @@ class FactorMiningPage(QWidget):
             key = str(item.get("id") or "")
             if not key:
                 continue
-            box = QCheckBox(f"{item.get('title') or key} · 往后{item.get('horizon')}根")
+            verdict = str(item.get("verdict") or "")
+            if verdict == "tradable":
+                tag = "可交易"
+            elif verdict == "observe":
+                tag = "观察"
+            else:
+                tag = "候选"
+            box = QCheckBox(
+                f"[{tag}] {item.get('title') or key} · 往后{item.get('horizon')}根"
+            )
             box.setChecked(bool(item.get("selected")))
             self.picks_layout.addWidget(box)
             self.pick_boxes[key] = box
         self.picks_layout.addStretch(1)
+
+    @wrap_slot
+    def _on_generate_expr_draft(self) -> None:
+        """勾选条目 → expr_rule 草稿文本；不写实盘配置。"""
+        from src.research.expr_generator import generate_ini_bundle
+        from src.research.pool import load_pool
+        from src.research.scan import Regularity
+
+        pool = load_pool(self.context.root_dir)
+        selected_ids = {
+            key for key, box in getattr(self, "pick_boxes", {}).items() if box.isChecked()
+        }
+        if not selected_ids:
+            # 若勾选尚未保存，以当前勾选为准；否则提示
+            warn(self, "还没勾选", "请先勾选带表达式的过关条目，再生成草稿。")
+            return
+        regs: list[Regularity] = []
+        skipped: list[str] = []
+        for raw in pool.get("items") or []:
+            if str(raw.get("id") or "") not in selected_ids:
+                continue
+            details = dict(raw.get("details") or {})
+            expr = str(details.get("expr") or raw.get("expr") or "")
+            if not expr or expr.startswith("__alpha__:"):
+                skipped.append(str(raw.get("title") or raw.get("id") or ""))
+                continue
+            regs.append(
+                Regularity(
+                    id=str(raw.get("id") or ""),
+                    title=str(raw.get("title") or ""),
+                    logic=str(raw.get("logic") or ""),
+                    kind="表达式",
+                    horizon=int(raw.get("horizon") or 6),
+                    evidence=str(raw.get("evidence") or ""),
+                    symbols=list(raw.get("symbols") or []),
+                    selected=True,
+                    details=details,
+                    group=str(raw.get("group") or "expr"),
+                    verdict=str(raw.get("verdict") or "candidate"),
+                )
+            )
+        if not regs:
+            warn(
+                self,
+                "没有可生成的表达式",
+                "勾选里没有用户表达式（Alpha 批量子集请到组合回测页用等权验收）。\n"
+                + ("已跳过：" + "、".join(skipped) if skipped else ""),
+            )
+            return
+        text = generate_ini_bundle(regs)
+        header = (
+            "# 草稿：请人工检查后粘贴到 strategy.toml；程序不会自动改实盘配置。\n"
+            "# 合格口径仍需走策略优化/冻结样本外闸门。\n\n"
+        )
+        if skipped:
+            header += "# 已跳过（无表达式或 Alpha 批量）：" + "、".join(skipped) + "\n\n"
+        if hasattr(self, "output"):
+            self.output.setPlainText(header + text)
+        info(self, "已生成草稿", "草稿写在右侧研究报告区。不会自动改实盘配置。")
+
+    @wrap_slot
+    def _on_tearsheet_expr(self) -> None:
+        """评估自定义因子框第一条表达式，保存 TearSheet 到 data/research。"""
+        from src.data.kline import KlineProvider
+        from src.data.periods import drop_forming_bar
+        from src.factor.lab import analyze_factor, pretty_print_perf
+        from src.research.expressions import parse_expr_text
+
+        raw = self.expr_edit.toPlainText() if hasattr(self, "expr_edit") else ""
+        extra = parse_expr_text(raw)
+        if not extra:
+            warn(self, "没有表达式", "请在「自定义因子」里写至少一行：标题 | 逻辑 | 表达式")
+            return
+        spec = next(iter(extra.values()))[1]
+        symbol = self.symbol.currentText().strip()
+        if not symbol:
+            warn(self, "没选品种", "请先选一个品种。")
+            return
+        period = read_period(self.period)
+        try:
+            provider = KlineProvider(self.context.cfg)
+            bars = provider.fetch(symbol, period, keep_history=True)
+            bars = drop_forming_bar(bars)
+        except Exception as exc:  # noqa: BLE001
+            error(self, "拉 K 线失败", str(exc))
+            return
+        if bars is None or len(bars) < 100:
+            warn(self, "K 线太少", "至少需要约 100 根已收盘 K 线。")
+            return
+        out_dir = Path(self.context.root_dir) / "data" / "research"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        save_path = out_dir / f"tearsheet_{symbol}_{period}_{spec.id}.png"
+        try:
+            perf = analyze_factor(
+                bars,
+                spec.expr,
+                horizon=6,
+                save_tear_sheet=save_path,
+            )
+            text = (
+                f"表达式：{spec.expr}\n品种：{symbol}  周期：{period}\n图：{save_path}\n\n"
+                + pretty_print_perf(spec.title or spec.id, perf)
+            )
+            if hasattr(self, "output"):
+                self.output.setPlainText(text)
+            info(self, "TearSheet 已生成", f"图已保存到\n{save_path}")
+        except Exception as exc:  # noqa: BLE001
+            error(self, "评估失败", str(exc))
 
     def _on_save_research_picks(self) -> None:
         """只把勾选写回候选池，不启动扫描，也不下单。"""
@@ -717,6 +859,17 @@ class FactorMiningPage(QWidget):
                 if goal != GOAL_REGIME:
                     previous = load_pool(self.context.root_dir).get("items") or []
                     extra_factors = _parse_expr_text(self.expr_edit.toPlainText()) if hasattr(self, "expr_edit") else None
+                    if hasattr(self, "include_alpha") and self.include_alpha.isChecked():
+                        from src.research.alpha_batch import build_alpha_extra_factors
+
+                        alpha_extra = build_alpha_extra_factors()
+                        if extra_factors:
+                            # 用户表达式优先；同名 Alpha 不覆盖
+                            merged = dict(alpha_extra)
+                            merged.update(extra_factors)
+                            extra_factors = merged
+                        else:
+                            extra_factors = alpha_extra
                     items = scan_regularities(
                         bars_by_symbol,
                         require_cross_symbol=require_cross,

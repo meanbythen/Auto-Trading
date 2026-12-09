@@ -15,6 +15,7 @@ from typing import Any
 from loguru import logger
 
 from src.strategy.params import DEFAULT_ENGINE
+from src.strategy.types import config_flag
 
 # 腿参数结构版本；以后要迁移时看这个号。
 LEG_PARAMS_VERSION = 1
@@ -229,6 +230,18 @@ def _resolve_engine(value: Any, fallback: str) -> str:
     return fallback or DEFAULT_ENGINE
 
 
+def leg_is_enabled(leg: dict[str, Any] | None) -> bool:
+    """这条腿是否参与常驻实盘。没写 enabled 视为启用（旧配置不改行为）。"""
+    if not isinstance(leg, dict):
+        return True
+    return config_flag(leg.get("enabled"), default=True)
+
+
+def live_legs(cfg: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """常驻扫描用的腿：只含勾选启用的；历史回测仍用 parse_legs 全量。"""
+    return [leg for leg in parse_legs(cfg) if leg_is_enabled(leg)]
+
+
 def _add_leg(
     out: list[dict[str, Any]],
     seen: set[str],
@@ -241,6 +254,7 @@ def _add_leg(
     base_tf: str,
     base_trail: str,
     modules: Any = None,
+    enabled: Any = True,
 ) -> None:
     text = str(symbol or "").strip()
     if not text:
@@ -269,6 +283,8 @@ def _add_leg(
             "params": prune_leg_params(_box(params)),
             "params_version": LEG_PARAMS_VERSION,
             "modules": prune_leg_modules(_box(modules)),
+            # 实盘启用开关；缺省 True，旧 yaml 不写也能跑
+            "enabled": config_flag(enabled, default=True),
         }
     )
 
@@ -302,11 +318,23 @@ def parse_legs(cfg: dict[str, Any] | None) -> list[dict[str, Any]]:
                 base_tf,
                 base_trail,
                 box.get("modules"),
+                box.get("enabled", True),
             )
     if not out:
         for symbol in st.get("symbols") or []:
             _add_leg(
-                out, seen, symbol, base_engine, base_tf, base_trail, {}, base_engine, base_tf, base_trail, {}
+                out,
+                seen,
+                symbol,
+                base_engine,
+                base_tf,
+                base_trail,
+                {},
+                base_engine,
+                base_tf,
+                base_trail,
+                {},
+                True,
             )
     return out
 
@@ -402,6 +430,7 @@ def normalize_strategy_legs(cfg: dict[str, Any]) -> list[dict[str, Any]]:
                 "params": copy.deepcopy(template),
                 "params_version": LEG_PARAMS_VERSION,
                 "modules": {},
+                "enabled": True,
             }
             for symbol in symbols
         ]
@@ -427,6 +456,7 @@ def normalize_strategy_legs(cfg: dict[str, Any]) -> list[dict[str, Any]]:
             box["params"] = prune_leg_params(box["params"])
             box["params_version"] = LEG_PARAMS_VERSION
             box["modules"] = prune_leg_modules(box.get("modules"))
+            box["enabled"] = config_flag(box.get("enabled"), default=True)
             fixed.append(box)
         st["legs"] = fixed
     return derive_from_legs(cfg)

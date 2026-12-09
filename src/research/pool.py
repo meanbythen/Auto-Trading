@@ -51,7 +51,15 @@ def _normalize_item(item: dict[str, Any]) -> dict[str, Any]:
     """旧条目补默认字段，id 和 selected 原样保留。"""
     row = dict(item)
     row.setdefault("group", "")
-    row.setdefault("verdict", "candidate")
+    # 有 oos_pass 证据时补齐 verdict，避免旧池全是 candidate
+    if "verdict" not in row or not row.get("verdict"):
+        details = row.get("details") if isinstance(row.get("details"), dict) else {}
+        if details.get("oos_pass") is True:
+            row["verdict"] = "tradable"
+        elif details.get("oos_pass") is False:
+            row["verdict"] = "observe"
+        else:
+            row["verdict"] = "candidate"
     row.setdefault("selected", False)
     return row
 

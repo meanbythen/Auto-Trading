@@ -271,3 +271,53 @@ def test_manual_close_without_bot_aligns_daily_pnl_with_book(tmp_path) -> None:
         for row in book["trades"]
         if row.get("offset") == "平仓"
     )
+
+
+def test_manual_close_without_bot_from_ledger_when_state_flat(tmp_path) -> None:
+    """内存/磁盘仓已空、账本还有开仓时，仍可按账本补记平仓（其它终端已平）。"""
+    from src.account.signal_book import load_book, open_position_rows, record_program_trade
+    from src.utils.state_store import default_state_path, manual_close_without_bot, save_state
+
+    root = tmp_path
+    record_program_trade(
+        root,
+        initial_capital=10000,
+        symbol="fu2703",
+        offset="开仓",
+        direction="空",
+        price=3861,
+        volume=1,
+        multiplier=10,
+        fill_key="seed-open-fu",
+    )
+    save_state(
+        default_state_path(root),
+        {
+            "trading_day": str(futures_trading_day()),
+            "daily_pnl": 0,
+            "positions": {},
+        },
+    )
+    assert open_position_rows(load_book(root))
+
+    # 成交时间必须晚于开仓时间，账本按时间配对才会把仓平掉。
+    closed, balance = manual_close_without_bot(
+        root,
+        symbol="fu2703",
+        exit_price=3710,
+        multiplier=10,
+        initial_capital=10000,
+        reason="手工平仓（程序有仓、柜台已空）",
+        when="2099-12-08 14:55:00",
+    )
+    assert closed is not None
+    assert closed["side"] == "short"
+    assert closed["volume"] == 1
+    assert isinstance(balance, float)
+
+    book = load_book(root)
+    assert open_position_rows(book) == []
+    closes = [row for row in book["trades"] if row.get("offset") == "平仓"]
+    assert len(closes) == 1
+    assert float(closes[0].get("price") or 0) == 3710
+    assert str(closes[0].get("time") or "").startswith("2099-12-08 14:55")

@@ -1,4 +1,4 @@
-﻿"""运行页：启停常驻、暂停发单与运行状态卡。
+"""运行页：启停常驻、暂停发单与运行状态卡。
 
 单次扫描（旧版「试跑一轮」）已移到左侧「测试工具 → 试跑一轮信号」。
 """
@@ -287,12 +287,23 @@ class RunPage(QWidget):
 
     # ---------- 数据 ----------
     def on_show(self) -> None:
+        # 切回本页立刻刷一次；真正启停计时器交给 showEvent/hideEvent，
+        # 避免只走了 hide、没再走 navigate/on_show 时状态卡永久冻住。
         self.refresh()
-        self._timer.start()
+        self._ensure_timer_running()
+
+    def showEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        super().showEvent(event)
+        self._ensure_timer_running()
 
     def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
         self._timer.stop()
         super().hideEvent(event)
+
+    def _ensure_timer_running(self) -> None:
+        """本页可见时保证 1 秒刷新在转；主窗口也会巡检补启。"""
+        if self.isVisible() and not self._timer.isActive():
+            self._timer.start()
 
     @wrap_slot
     def refresh(self) -> None:
@@ -314,7 +325,10 @@ class RunPage(QWidget):
             return {}
         try:
             return dict(self.context.worker.status_snapshot())
-        except Exception:  # noqa: BLE001 - 运行中快照偶发失败不打断界面
+        except Exception as exc:  # noqa: BLE001 - 运行中快照偶发失败不打断界面
+            from loguru import logger
+
+            logger.warning("运行状态快照失败（界面暂用空状态）: {}", exc)
             return {}
 
     def _refresh_controls(self, cfg: dict[str, Any], running: bool) -> None:
@@ -403,6 +417,7 @@ class RunPage(QWidget):
         # 已连接时柜台账号由「当前账户」卡负责，这里不再重复；错误/连接中仍保留说明。
         detail.setText("" if "已连接" in headline else " · ".join(lines[1:]))
 
+        # 行情源只认 market_health，不用「最近扫描」等旁路信号冒充连接正常。
         data_text, data_color, data_tip = self._data_health(cfg, status, running)
         self.channel_data_label.setText(data_text)
         self.channel_data_label.setStyleSheet(f"font-size: 14pt; color: {data_color};")
@@ -419,12 +434,20 @@ class RunPage(QWidget):
         rows = [
             row
             for row in (status.get("market_health") or {}).values()
-            if isinstance(row, dict)
+            if isinstance(row, dict) and row
         ]
         if not rows:
             return f"{prefix} 检测中", tokens.TEXT_SECONDARY, "首轮扫描后显示行情状态"
+        # 只有明确标成 error 才算异常；status=ok 时 error 空串不能误判。
         errors = [
-            row for row in rows if str(row.get("status")) == "error" or row.get("error")
+            row
+            for row in rows
+            if str(row.get("status") or "").strip().lower() == "error"
+            or (
+                str(row.get("error") or "").strip()
+                and str(row.get("status") or "").strip().lower()
+                not in {"ok", "slow", "cache", "stale", "fallback"}
+            )
         ]
         if errors:
             first = errors[0]
@@ -963,6 +986,15 @@ class RunPage(QWidget):
         cfg["dry_run"] = self.dry_run_check.isChecked()
         if not self._has_legs(cfg):
             self._notify(auto, "无法启动", "配置里至少需要一条策略腿。请先在交易配置页填写合约与策略。")
+            return
+        from src.strategy.leg_config import live_legs
+
+        if not live_legs(cfg):
+            self._notify(
+                auto,
+                "无法启动",
+                "没有启用的策略腿。请到「策略腿」页勾选至少一条「启用」后再启动常驻。",
+            )
             return
         # 旧版同样限制：交易台自己登着柜台时启动常驻，会是同一账号两条连接。
         block = self.context.desk_login_block_reason()

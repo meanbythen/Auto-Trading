@@ -345,7 +345,7 @@ def test_runner_skips_catch_up_when_already_long(tmp_path) -> None:
 
 
 class _FakeProbe:
-    """只实现 evaluate，用来验证 _probe_open 的传参和动作过滤。"""
+    """实现 dispatch_evaluate（与 StrategyBase 统一入口），用来验证 _probe_open。"""
 
     def __init__(self, decision: StrategyDecision, *, uses_trend: bool = False, reject_now: bool = False):
         self.decision = decision
@@ -358,6 +358,10 @@ class _FakeProbe:
         if self.reject_now and "now" in kwargs:
             raise TypeError("unexpected keyword argument 'now'")
         return self.decision
+
+    def dispatch_evaluate(self, symbol: str, bars: pd.DataFrame, **kwargs: object) -> StrategyDecision:
+        # 生产路径已不再对 TypeError 做二次降级调用；这里只转发。
+        return self.evaluate(symbol, bars, **kwargs)
 
 
 def test_truncate_by_end_keeps_signal_side_and_returns_original_on_bad_index() -> None:
@@ -420,7 +424,7 @@ def test_probe_open_only_returns_open_actions(monkeypatch) -> None:
     got = _probe_open({}, "fu2701", _bars(bar_time, n=20), None, None, bar_time)
     assert got is decision
     assert probe.calls[0]["now"] == bar_time
-    assert "trend_bars" not in probe.calls[0]
+    assert probe.calls[0].get("trend_bars") is None
 
     holding = _FakeProbe(StrategyDecision(StrategyAction.HOLD, "fu2701", "观望"))
     monkeypatch.setattr(catch_up_module, "create_strategy", lambda cfg: holding)
@@ -433,7 +437,7 @@ def test_probe_open_uses_trend_bars_and_falls_back_on_old_signature(monkeypatch)
     decision = StrategyDecision(
         StrategyAction.SELL_OPEN, "fu2701", "旧签名", entry_price=100.0, stop_price=105.0
     )
-    probe = _FakeProbe(decision, uses_trend=True, reject_now=True)
+    probe = _FakeProbe(decision, uses_trend=True)
     seen_cfg = []
 
     def _create(cfg):
@@ -447,8 +451,7 @@ def test_probe_open_uses_trend_bars_and_falls_back_on_old_signature(monkeypatch)
     assert got is decision
     assert seen_cfg == [{"b": 2}]  # 单独传的策略配置优先于整份配置
     assert probe.calls[0]["trend_bars"] is trend
-    assert "now" in probe.calls[0]  # 先按新签名调一次
-    assert set(probe.calls[1]) == {"trail_bars"}  # TypeError 后退回最小参数
+    assert "now" in probe.calls[0]
 
 
 def test_find_catch_up_disabled_or_empty_returns_none() -> None:

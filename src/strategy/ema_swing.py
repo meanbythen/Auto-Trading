@@ -763,28 +763,36 @@ class EmaSwingStrategy(StrategyBase):
                     c_now = float(ema_c.iloc[-1])
                     spread_atr_now = (max(a_now, b_now, c_now) - min(a_now, b_now, c_now)) / atr_now
 
-        def entry_stop(side: str) -> float:
-            """固定价格止损：开仓时定死，之后不移动。ATR / SAR / EMA 三选一。
+        def entry_stop(side: str, *, announce: bool = False) -> float:
+            """如果这一侧真的开仓，固定止损放在哪。ATR / SAR / EMA 三选一。
 
-            方向安全规则：
-              - ATR 止损：长=close - mult，短=close + mult（方向天然正确）
-              - SAR 止损：SAR 本身已按 side 方向定好（开多用 sar 支撑线）
-              - EMA 止损：e_stop（EMA60 等均线）是趋势线，天然就是支撑/压力，
-                但必须 close 站在正确一侧——开多 close ≥ e_stop，开空 close ≤ e_stop。
-                如果信号到成交之间跳空导致方向反转（如开多但成交价 < e_stop），
-                就用 ATR 公式重新算一个安全止损。
+            announce=True 只给马上要下的那一单。
+            观望、三线没排好、分界线站错边时，也会算一个数放进记录，方便事后看。
+            那不是下单，不能打「开空止损方向冲突」——否则每扫一次都像已经认定要开空。
+
+            方向安全规则（只在真的下单时才说出来）：
+              - ATR 止损：做多=收盘价减倍数，做空=收盘价加倍数，方向天然正确
+              - SAR 止损：点要在仓位的保护一侧（多在下方，空在上方）
+              - 止损均线：做多收盘价要在均线上方，做空收盘价要在均线下方。
+                信号价到成交价之间若跳空穿过去，就改用 ATR 重新算一个安全止损。
             """
             atr_v = atr_now if atr_now is not None else latest_atr(
                 bars, pd.to_numeric(bars["close"], errors="coerce"), self.bias_atr_period
             )
-            # ── 方向安全兜底函数：side + close + 方向冲突 → 用 ATR 重算 ──
+
             def _fallback_atr(side_needed: str) -> float:
+                """均线或 SAR 站错边时，用 ATR 算出一个方向正确的止损价。"""
                 if atr_v and atr_v > 0:
                     mult = self.stop_atr_mult * atr_v
                     return close - mult if side_needed == "long" else close + mult
-                # 连 ATR 都没有，用 1% 固定比例兜底
+                # 连 ATR 都没有，用一个小比例兜底，避免止损贴在成交价上。
                 pct = max(0.001, float(self.stop_atr_mult or 1.0) * 0.01)
                 return close * (1 - pct if side_needed == "long" else 1 + pct)
+
+            def _warn(text: str, *args: object) -> None:
+                """只有真的要下单才警告。被信号或过滤器拦住时保持安静。"""
+                if announce:
+                    logger.warning(text, *args)
 
             if self.price_stop == "atr":
                 if atr_v > 0:
@@ -801,30 +809,31 @@ class EmaSwingStrategy(StrategyBase):
                 if side == "short" and close < sar_v:
                     return sar_v  # SAR 压力线，close 在下方
                 # SAR 方向冲突——信号到成交之间跳空了，用 ATR 兜底
-                logger.warning(
+                _warn(
                     "SAR 止损方向冲突: side={} close={} sar={}，改用 ATR 兜底 close={}",
                     side, close, sar_v, _fallback_atr(side),
                 )
                 return _fallback_atr(side)
 
-            # EMA 均线止损：e_stop 是 EMA60 当前值
+            # SAR 没开、又没选 ATR 时，退回止损均线（配置里的 stop_ema，常见是 60）。
             e_stop_v = float(e_stop)
+            stop_name = f"EMA{self.stop_ema}"
             if side == "long":
                 if close >= e_stop_v:
-                    return e_stop_v  # close 在 EMA60 上方，EMA60 自然是下方支撑
-                # 方向冲突！信号到成交之间跳空低开，close 跌破 EMA60
-                logger.warning(
-                    "EMA60 止损方向冲突: 开多 close={} < e_stop={}，改用 ATR 兜底 close={}",
-                    close, e_stop_v, _fallback_atr("long"),
+                    return e_stop_v  # close 在止损均线上方，均线自然是下方支撑
+                # 真要开多，但价格已经在止损均线下面，这条线不能当止损。
+                _warn(
+                    "{} 止损方向冲突: 开多 close={} < e_stop={}，改用 ATR 兜底 close={}",
+                    stop_name, close, e_stop_v, _fallback_atr("long"),
                 )
                 return _fallback_atr("long")
             if side == "short":
                 if close <= e_stop_v:
-                    return e_stop_v  # close 在 EMA60 下方，EMA60 自然是上方压力
-                # 方向冲突
-                logger.warning(
-                    "EMA60 止损方向冲突: 开空 close={} > e_stop={}，改用 ATR 兜底 close={}",
-                    close, e_stop_v, _fallback_atr("short"),
+                    return e_stop_v  # close 在止损均线下方，均线自然是上方压力
+                # 真要开空，但价格还在止损均线上面，这条线在价格下方，空单止损无效。
+                _warn(
+                    "{} 止损方向冲突: 开空 close={} > e_stop={}，改用 ATR 兜底 close={}",
+                    stop_name, close, e_stop_v, _fallback_atr("short"),
                 )
                 return _fallback_atr("short")
             return _fallback_atr(side)  # should-not-happen
@@ -883,7 +892,7 @@ class EmaSwingStrategy(StrategyBase):
                     bar_id,
                     close,
                     wait_side,
-                    entry_stop(wait_side),
+                    entry_stop(wait_side, announce=True),
                     va,
                     vb,
                     vc,
@@ -913,6 +922,10 @@ class EmaSwingStrategy(StrategyBase):
             return StrategyDecision(StrategyAction.HOLD, symbol, side_msg)
         wait = "空" if side == "short" else "多"
 
+        # 开仓门槛仍是「方向 + 三线 +（可选）SAR + 过滤器」全部过才开。
+        # 检查顺序保持旧版：先分界线，再三线，再 SAR……不改哪根 K 线会开仓。
+        # 被拦住时仍可能算一笔假设止损写入 meta，但 announce=False，
+        # 不再刷「开空止损方向冲突」——那不是已经下的单。
         if self.use_dir_filter and _broke_stop_ma(side, close, e_side):
             if side == "short":
                 msg = (
@@ -931,10 +944,16 @@ class EmaSwingStrategy(StrategyBase):
                 symbol, bar_id, "dir_filter", msg, side, close, entry_stop(side), atr=atr_v,
             )
         if self.use_sig_filter and not _fast_stacked(side, va, vb, vc):
+            need = "多头" if side == "long" else "空头"
+            if va > vb > vc:
+                arranged = "多头排列"
+            elif va < vb < vc:
+                arranged = "空头排列"
+            else:
+                arranged = "还没排好"
             msg = (
                 f"大方向{wait}，等 EMA{self.sig_a}/{self.sig_b}/{self.sig_c} "
-                f"{'多头' if side == 'long' else '空头'}排列"
-                f"（现在 {va:.2f}/{vb:.2f}/{vc:.2f}）"
+                f"{need}排列（现在 {va:.2f}/{vb:.2f}/{vc:.2f} 是{arranged}）"
             )
             atr_v = self._ensure_atr(bars, atr_now)
             return self._hold_filter_block(
@@ -1006,7 +1025,7 @@ class EmaSwingStrategy(StrategyBase):
             slope_deg=slope_deg, adx_now=adx_now, spread_atr=spread_atr_now,
         )
         return self._open(
-            symbol, now, bar_id, close, side, entry_stop(side), va, vb, vc,
+            symbol, now, bar_id, close, side, entry_stop(side, announce=True), va, vb, vc,
             factor_snapshot=snap,
         )
 

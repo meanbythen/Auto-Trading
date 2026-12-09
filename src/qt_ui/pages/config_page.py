@@ -253,6 +253,33 @@ class ConfigPage(QWidget):
             "直接写死多少点；0=不用。和上一行同时开，取更严的那个",
         )
 
+        self._combo_widgets["skip_open_gap_atr_mult"] = gap_mult = _double(2.0, 2.0, decimals=2)
+        gap_mult.setSingleStep(0.1)
+        gap_mult.setRange(0.0, 100.0)
+        gap_mult.setToolTip(
+            "开盘相对上一段收盘跳空超过「倍数×开盘前ATR」时，"
+            "暂停到开盘后第一根信号K收完；用新K把跳空价算进指标后再判。"
+            "没那么大跳空则照常按信号开仓（含隔夜信号）。0=关闭。"
+        )
+        form.add(
+            "开盘跳空上限(×ATR)",
+            gap_mult,
+            "跳空严重才暂停一根信号K再重算；连续行情不耽误；默认2.0，0=关",
+        )
+
+        self._combo_widgets["open_wait_signal_bars"] = wait_bars = QSpinBox()
+        wait_bars.setRange(0, 20)
+        wait_bars.setValue(0)
+        wait_bars.setToolTip(
+            "硬性规定：开盘后必须先等这么多根已收盘信号K才许新开。"
+            "按「跳空才暂停一根」的用法请保持 0；一般不用开。"
+        )
+        form.add(
+            "开盘后硬性等K(根)",
+            wait_bars,
+            "一般填0；只有想无论跳空都晚N根时才改",
+        )
+
         self._combo_widgets["session_scope"] = scope = QComboBox()
         for code, label in SCOPE_LABELS.items():
             scope.addItem(label, code)
@@ -731,6 +758,8 @@ class ConfigPage(QWidget):
 
         self._combo_widgets["max_entry_slip_atr"].setValue(float(values["max_entry_slip_atr"]))  # type: ignore[attr-defined]
         self._combo_widgets["max_entry_slip_points"].setValue(float(values["max_entry_slip_points"]))  # type: ignore[attr-defined]
+        self._combo_widgets["open_wait_signal_bars"].setValue(int(values.get("open_wait_signal_bars", 0) or 0))  # type: ignore[attr-defined]
+        self._combo_widgets["skip_open_gap_atr_mult"].setValue(float(values.get("skip_open_gap_atr_mult", 2.0) or 0))  # type: ignore[attr-defined]
         self._combo_widgets["trade_volume"].setValue(int(values["trade_volume"]))  # type: ignore[attr-defined]
         table = str(values.get("universe_table") or "").strip()
         if not table:
@@ -801,6 +830,8 @@ class ConfigPage(QWidget):
             "generic_be_atr_mult": float(self._combo_widgets["generic_be_atr_mult"].value()),  # type: ignore[attr-defined]
             "max_entry_slip_atr": float(self._combo_widgets["max_entry_slip_atr"].value()),  # type: ignore[attr-defined]
             "max_entry_slip_points": float(self._combo_widgets["max_entry_slip_points"].value()),  # type: ignore[attr-defined]
+            "open_wait_signal_bars": int(self._combo_widgets["open_wait_signal_bars"].value()),  # type: ignore[attr-defined]
+            "skip_open_gap_atr_mult": float(self._combo_widgets["skip_open_gap_atr_mult"].value()),  # type: ignore[attr-defined]
         }
 
     def _collect_cfg(self) -> dict[str, Any]:

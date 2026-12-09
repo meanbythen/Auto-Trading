@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import time
+from typing import Any
 
-from src.kernel.commands import Command, CommandBus, FLATTEN, SCAN, STOP
+from src.kernel.commands import Command, CommandBus, EXECUTE, FLATTEN, SCAN, STOP
 from src.kernel.events import SIGNAL
 from src.scheduler.runner import TradingBot
 from src.strategy import StrategyAction, StrategyDecision
@@ -71,6 +72,32 @@ def test_handle_command_stop_and_flatten() -> None:
     TradingBot._handle_command(bot, Command(FLATTEN))
     assert bot._flatten_pending is True
     assert seen == [True]
+
+
+def test_queue_execute_posts_and_handle_runs_on_scheduler() -> None:
+    """事件线程只入队；调度线程拿到 EXECUTE 才调用 _execute。"""
+    bot = object.__new__(TradingBot)
+    bot.commands = CommandBus()
+    executed: list[Any] = []
+    bot._execute = lambda decision: executed.append(decision)  # type: ignore[method-assign]
+
+    decision = StrategyDecision(
+        action=StrategyAction.CLOSE,
+        symbol="fu2701",
+        reason="盘中止损",
+        entry_price=0.0,
+        stop_price=4000.0,
+        meta={"bar_id": "2026-12-09 10:00:00"},
+    )
+    assert TradingBot._queue_execute(bot, decision, reason="intraday_stop:fu2701")
+    command = bot.commands.get(timeout=0)
+    assert command is not None
+    assert command.name == EXECUTE
+    assert command.data["decision"] is decision
+    assert executed == []
+
+    TradingBot._handle_command(bot, command)
+    assert executed == [decision]
 
 
 def test_journal_signal_publishes_signal_event(tmp_path, monkeypatch) -> None:

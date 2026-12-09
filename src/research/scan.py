@@ -69,9 +69,20 @@ class SymbolHit:
     lock: dict[str, Any] = field(default_factory=dict)
 
 
+# 样本外硬门默认：WFA 折同向比例、Lock IC 最小绝对值（与训练段同号）
+DEFAULT_OOS_WFA_CONSISTENCY = 0.50
+DEFAULT_OOS_LOCK_ABS_IC = 0.02
+
+
 @dataclass
 class Regularity:
-    """一条过关的规律说明书。selected 只表示人勾过，不表示已经拿去交易。"""
+    """一条过关的规律说明书。selected 只表示人勾过，不表示已经拿去交易。
+
+    verdict:
+      - tradable：FDR + 样本外硬门都过，可进可交易候选
+      - observe：只过了两半/FDR，样本外未过或被去同质降级，只观察
+      - candidate：未跑硬门时的旧默认
+    """
 
     id: str
     title: str
@@ -83,6 +94,7 @@ class Regularity:
     selected: bool = False
     details: dict[str, Any] = field(default_factory=dict)
     group: str = ""
+    verdict: str = "candidate"
 
     def to_dict(self) -> dict[str, Any]:
         """写成候选池 JSON 里的一项。"""
@@ -96,8 +108,53 @@ class Regularity:
             "evidence": self.evidence,
             "symbols": list(self.symbols),
             "selected": bool(self.selected),
+            "verdict": str(self.verdict or "candidate"),
             "details": dict(self.details),
         }
+
+
+def oos_gate_pass(
+    details: dict[str, Any],
+    *,
+    require_oos: bool = True,
+    min_wfa_consistency: float = DEFAULT_OOS_WFA_CONSISTENCY,
+    min_lock_abs_ic: float = DEFAULT_OOS_LOCK_ABS_IC,
+) -> tuple[bool, str]:
+    """样本外硬门：WFA 同向比例 + Lock IC 与训练方向同号且非噪声。
+
+    require_oos=False 时直接通过（兼容旧行为）。
+    WFA/Lock 算不出来时：硬门开启则不通过（缺证据不能当可交易）。
+    """
+    if not require_oos:
+        return True, "未启用样本外硬门"
+
+    wfa_c = details.get("wfa_consistency")
+    lock_value = details.get("lock_ic")
+    lock_n = details.get("lock_n")
+    t_first = float(details.get("t_first") or 0.0)
+    t_second = float(details.get("t_second") or 0.0)
+    train_sign = 1.0 if (t_first + t_second) >= 0 else -1.0
+
+    if wfa_c is None or (isinstance(wfa_c, float) and pd.isna(wfa_c)):
+        return False, "缺少 WFA 同向比例，不能当可交易候选"
+    try:
+        wfa_c_f = float(wfa_c)
+    except (TypeError, ValueError):
+        return False, "WFA 同向比例无法解读"
+    if wfa_c_f + 1e-12 < float(min_wfa_consistency):
+        return False, f"WFA 同向 {wfa_c_f:.0%} < 门槛 {float(min_wfa_consistency):.0%}"
+
+    if lock_value is None or lock_n is None:
+        return False, "缺少 Lock 段 IC，不能当可交易候选"
+    try:
+        lock_f = float(lock_value)
+    except (TypeError, ValueError):
+        return False, "Lock IC 无法解读"
+    if abs(lock_f) + 1e-12 < float(min_lock_abs_ic):
+        return False, f"|Lock IC|={abs(lock_f):.3f} 太弱（门槛 {float(min_lock_abs_ic):.3f}）"
+    if lock_f * train_sign < 0:
+        return False, f"Lock IC {lock_f:+.3f} 与训练段方向相反"
+    return True, f"WFA 同向 {wfa_c_f:.0%}，Lock IC {lock_f:+.3f}（n={int(lock_n)}）"
 
 
 def forward_return(close: pd.Series, horizon: int) -> pd.Series:
@@ -498,11 +555,36 @@ def scan_regularities(
         item.details["adj_p"] = float(adj) if pd.notna(adj) else 1.0
         if fdr_pass(item.details["adj_p"], alpha):
             kept.append(item)
+    # 样本外硬门：默认开。过关 → tradable；不过关仍保留但标 observe（观察池）。
+    research_cfg = (cfg or {}).get("research") if isinstance(cfg, dict) else None
+    research_cfg = research_cfg if isinstance(research_cfg, dict) else {}
+    require_oos = bool(research_cfg.get("factor_oos_hard_gate", True))
+    min_wfa = float(research_cfg.get("factor_oos_min_wfa_consistency", DEFAULT_OOS_WFA_CONSISTENCY))
+    min_lock = float(research_cfg.get("factor_oos_min_lock_abs_ic", DEFAULT_OOS_LOCK_ABS_IC))
+    tradable_n = 0
+    observe_n = 0
+    for item in kept:
+        ok, reason = oos_gate_pass(
+            item.details,
+            require_oos=require_oos,
+            min_wfa_consistency=min_wfa,
+            min_lock_abs_ic=min_lock,
+        )
+        item.details["oos_pass"] = bool(ok)
+        item.details["oos_reason"] = reason
+        item.verdict = "tradable" if ok else "observe"
+        if ok:
+            tradable_n += 1
+        else:
+            observe_n += 1
     if diagnostics is not None:
         diagnostics.update(
             {
                 "gate2": len(out),
                 "fdr_pass": len(kept),
+                "oos_tradable": tradable_n,
+                "oos_observe": observe_n,
+                "require_oos": require_oos,
                 "alpha": float(alpha),
             }
         )
@@ -548,6 +630,14 @@ def format_scan_report(
         f"过关  {len(items)} 条（两段样本都显著；多品种时尽量要求至少两个合约）",
     ]
     if diagnostics:
+        tradable = int(diagnostics.get("oos_tradable") or 0)
+        observe = int(diagnostics.get("oos_observe") or 0)
+        fdr_n = int(diagnostics.get("fdr_pass") or len(items))
+        lines.append(
+            f"分层  FDR通过 {fdr_n} 条 → 可交易候选 {tradable} 条 / 仅观察 {observe} 条"
+            + ("（已开样本外硬门）" if diagnostics.get("require_oos", True) else "（样本外硬门关闭）")
+        )
+    if diagnostics:
         gate2 = int(diagnostics.get("gate2", 0) or 0)
         passed = int(diagnostics.get("fdr_pass", 0) or 0)
         level = float(diagnostics.get("alpha", 0.05) or 0.05)
@@ -579,9 +669,18 @@ def format_scan_report(
         return "\n".join(lines)
     for i, item in enumerate(items, start=1):
         mark = "已勾选" if item.selected else "未勾选"
-        lines.append(f"{i}. [{item.kind}] {item.title}（往后 {item.horizon} 根）  {mark}")
+        verdict = str(getattr(item, "verdict", "") or "")
+        if verdict == "tradable" or item.details.get("oos_pass") is True:
+            tag = "可交易候选"
+        elif verdict == "observe" or item.details.get("oos_pass") is False:
+            tag = "仅观察"
+        else:
+            tag = "候选"
+        lines.append(f"{i}. [{item.kind}/{tag}] {item.title}（往后 {item.horizon} 根）  {mark}")
         lines.append(f"   逻辑：{item.logic}")
         lines.append(f"   证据：{item.evidence}")
+        if item.details.get("oos_reason"):
+            lines.append(f"   样本外：{item.details.get('oos_reason')}")
         details = item.details
         if "ic_mean" in details:
             lines.append(

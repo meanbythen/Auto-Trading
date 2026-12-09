@@ -346,7 +346,41 @@ class CtpMdClient:
             self.ready = True
             self._error = ""
             logger.info("{}登录成功 {}", self._md_name(), self.front)
+            # 断线重连后 CTP 行情订阅经常丢失；登录成功立刻把之前要盯的合约再订一遍。
+            # 第一次 start()→login 时尚无 wanted_symbols，这里是空操作，随后 subscribe_many 再订。
+            self._resubscribe_wanted()
         self._login_event.set()
+
+    def _resubscribe_wanted(self) -> None:
+        """登录成功后重新 SubscribeMarketData。
+
+        原理：行情前置断开再连上时，柜台侧订阅状态通常清空；本地 wanted_symbols 仍保留，
+        若不在登录成功后重订，tick 止损与 BAR_CLOSED 会静默停，只能等轮询扫 K。
+        """
+        if not self.ready or self._api is None:
+            return
+        codes = sorted(self.wanted_symbols)
+        if not codes:
+            return
+        try:
+            result = self._subscribe(codes)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("{}重连后重新订阅失败: {}", self._md_name(), exc)
+            return
+        if int(result or 0) != 0:
+            logger.warning(
+                "{}重连后重新订阅返回码 {}，合约: {}",
+                self._md_name(),
+                result,
+                ", ".join(codes),
+            )
+            return
+        logger.info(
+            "{}重连后已重新订阅 {} 个合约: {}",
+            self._md_name(),
+            len(codes),
+            ", ".join(codes),
+        )
 
     def on_tick(self, row: dict[str, Any]) -> None:
         applied = self.apply_tick(row)

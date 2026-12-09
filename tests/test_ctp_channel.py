@@ -1184,7 +1184,8 @@ def test_unknown_order_status_with_contract_is_still_foreign() -> None:
 
     order = gateway.table.get("888")
     assert order is not None
-    assert order.foreign is True
+    # 61.5.11：成交回报进来后 foreign 改成 False，按程序管理仓处理止损。
+    assert order.foreign is False
     # 同一个 order 的 on_order_status + on_trade 只触发一次 foreign_report
     assert gateway.foreign_reports == 1
     # fill_handler 应该收到了成交 report（foreign 也会走记账链路）
@@ -1192,7 +1193,7 @@ def test_unknown_order_status_with_contract_is_still_foreign() -> None:
 
 
 def test_query_discovered_order_fill_is_booked_to_match_broker() -> None:
-    """重启后查询到的外部终端报单（foreign=True），成交也会入账以保持柜台一致。"""
+    """重启后查询到的外部终端报单，成交也会入账；成交后按非 foreign 管理。"""
     client = FakeClient()
 
     def query(_settings):
@@ -1211,7 +1212,7 @@ def test_query_discovered_order_fill_is_booked_to_match_broker() -> None:
     assert len(booked) >= 1
     order = gateway.table.get("77")
     assert order is not None
-    assert order.foreign is True
+    assert order.foreign is False
 
 
 def test_price_band_comes_from_the_instrument_query() -> None:

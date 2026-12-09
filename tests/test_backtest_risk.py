@@ -141,7 +141,10 @@ def test_fixed_volume_caps_risk_sized_lots() -> None:
 
     assert result.volume == 2
     assert "固定手数上限2手" in result.reason
-    assert sizer.calc_open("bu2612", 4000.0, None).volume == 0
+    # 62.5.5：固定手数模式允许无止损按上限开；风险%模式仍拒绝。
+    no_stop = sizer.calc_open("bu2612", 4000.0, None)
+    assert no_stop.volume == 2
+    assert "无止损价" in no_stop.reason
 
 
 def test_allow_open_uses_guardian_interval() -> None:

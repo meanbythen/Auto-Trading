@@ -584,6 +584,23 @@ class RiskOrchestratorMixin:
         """界面在后台线程未退出时强制关窗，记一条关键事件供复盘。"""
         self._record_event("force_close")
 
+    def _market_health_for_ui(self) -> dict[str, dict[str, Any]]:
+        """
+        给运行页的行情源状态：只复印扫描线程写入的 `_market_health`。
+
+        list() 先拍键值快照，避免扫描线程正在写入时迭代报错，
+        把整份 status_snapshot 打空、界面误显示成「检测中」。
+        """
+        out: dict[str, dict[str, Any]] = {}
+        try:
+            raw = getattr(self, "_market_health", None) or {}
+            for key, value in list(raw.items()):
+                if isinstance(value, dict) and value:
+                    out[str(key)] = dict(value)
+        except Exception:  # noqa: BLE001 - 界面兜底，不能因健康表坏掉
+            return {}
+        return out
+
     def status_snapshot(self) -> dict[str, Any]:
         """给界面看的健康快照。"""
         return {
@@ -610,13 +627,12 @@ class RiskOrchestratorMixin:
             "legs": self.strategy.leg_summary() if hasattr(self.strategy, "leg_summary") else [],
             "scan_symbols": list(getattr(self, "scan_symbols", None) or []),
             "last_alert": _safe_last_alert(
-                self.risk.max_daily_loss, root=self.root, run_id=self.run_id
+                getattr(self.risk, "max_daily_loss", None),
+                root=self.root,
+                run_id=self.run_id,
             ),
             "health": getattr(self, "_health_report", None),
-            "market_health": {
-                key: dict(value)
-                for key, value in (getattr(self, "_market_health", {}) or {}).items()
-            },
+            "market_health": self._market_health_for_ui(),
             "dynamic": self._dynamic_status_text(),
             "reconcile": dict(self._reconcile_state or {}),
             "frozen_symbols": sorted(self._frozen_symbols),

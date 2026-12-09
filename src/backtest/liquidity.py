@@ -22,9 +22,30 @@ from typing import Any
 from src.strategy.types import config_flag
 
 
+def _as_bar_row(bar: Any) -> Any:
+    """
+    收成「当前这一根」再取值。
+
+    平仓时有时会把整段信号窗口 DataFrame 传进来。窗口第一根可能是很早以前的
+    一字板，不能拿它判断现在能不能成交；当前根永远是最后一行。
+    """
+    if bar is None:
+        return None
+    # DataFrame：ndim=2。Series（单根）保持原样。
+    if getattr(bar, "ndim", 1) == 2 and hasattr(bar, "iloc"):
+        try:
+            if len(bar) <= 0:
+                return None
+        except TypeError:
+            return None
+        return bar.iloc[-1]
+    return bar
+
+
 def _field(bar: Any, key: str) -> Any:
     """取一根K线的字段；重名列会返回 Series，取第一列就够用。"""
-    value = bar[key]
+    row = _as_bar_row(bar)
+    value = row[key]
     if hasattr(value, "iloc"):
         return value.iloc[0]
     return value
@@ -57,7 +78,12 @@ class LiquidityModel:
         )
 
     def locked(self, bar: Any) -> bool:
-        """这根K线的最高=最低，按涨跌停一字板处理，不能成交。"""
+        """
+        成交那根的最高=最低，按涨跌停一字板处理，不能成交。
+
+        注意：这是回测近似，不是去查交易所涨跌停价。只有这根完全没有高低波动
+        才拦；把整段 K 线窗口传进来时只看最后一根（当前根）。
+        """
         if not self.block_limit_locked or bar is None:
             return False
         try:

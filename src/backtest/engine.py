@@ -1108,7 +1108,7 @@ def _open_position(run: _BacktestRun, ctx: _BarContext) -> bool | None:
     elif run.liquidity.locked(exec_bar):
         run.note_reject(
             "涨跌停",
-            "成交这根没有价格波动，开仓不成交",
+            "成交这根最高=最低（一字板近似，不是查涨跌停价），开仓不成交",
             "多" if want == "long" else "空",
             at=now,
             price=px,
@@ -1239,6 +1239,48 @@ def _open_position(run: _BacktestRun, ctx: _BarContext) -> bool | None:
         entry_ref = px
         entry_ts = run.bars_signal.index[ctx.i]
     moving = bool(meta.get("rollover_carry") or (run.carry and want == run.carry.get("side")))
+    if not moving:
+        from src.scheduler.session_open_gates import (
+            format_open_gate_reject,
+            inspect_session_open_gates,
+        )
+
+        # 按「真正成交时刻」判开盘闸门：收盘确认 + 下一根开盘成交时，
+        # 不能用信号那根的昨天收盘去判今天开盘后有没有等够 K 线。
+        gate_now = _ts_to_dt(entry_ts)
+        fill_i = exec_idx if exec_idx is not None else _fill_bar_index(ctx)
+        if fill_i is None:
+            fill_i = ctx.i
+        try:
+            # 成交那根若按开盘成交、当时尚未收盘：只把更早的已收盘 K 算进去。
+            hist_end = int(fill_i) if run.fill.on_next_open else int(fill_i) + 1
+            hist = run.bars_signal.iloc[: max(0, hist_end)]
+        except Exception:  # noqa: BLE001
+            hist = run.bars_signal.iloc[: int(ctx.i) + 1]
+        open_hit = inspect_session_open_gates(
+            cfg=run.cfg,
+            symbol=str(symbol),
+            period=str(
+                getattr(run.strategy, "timeframe", "")
+                or (run.cfg.get("strategy") or {}).get("timeframe")
+                or "15"
+            ),
+            now=gate_now,
+            closed_bars=hist,
+            open_price_hint=float(entry_ref or 0) or None,
+        )
+        if open_hit is not None:
+            tip = format_open_gate_reject(open_hit)
+            run.note_reject(
+                "开盘闸门",
+                tip,
+                "多" if want == "long" else "空",
+                at=gate_now,
+                price=float(entry_ref or 0),
+                stop=decision.stop_price,
+                key=str(open_hit.get("kind") or "session_open"),
+            )
+            return None
     if run.fill.mirror_live_gates and not moving:
         from src.backtest.live_gates import inspect_live_open_gate, live_gate_settings
 
@@ -1492,13 +1534,21 @@ def _close_position(run: _BacktestRun, ctx: _BarContext) -> bool:
     # 交割月换月必须当根收盘走，不能拖到夜盘开盘（那根已经算交割月）；
     # 收盘清仓同样当根收盘走。
     exit_next_open = None if (meta.get("delivery_flatten") or flatten_close) else next_open
-    # 涨跌停一字板：这根没有可成交价，平仓顺延到下一根继续试。
-    exit_bar = _execution_bar(run, ctx) if exit_next_open is not None else fill_bar
+    # 一字板近似：成交那根最高=最低才顺延。收盘清仓用当根，其它用下一根开盘那根。
+    # 必须传「单根」或窗口的最后一根；整段窗口若误看第一根，会把很早的一字板当成现在锁死。
+    if exit_next_open is not None:
+        exit_bar = _execution_bar(run, ctx)
+    elif ctx.gs_bar is not None:
+        exit_bar = ctx.gs_bar
+    elif signal_df is not None and len(signal_df):
+        exit_bar = signal_df.iloc[-1]
+    else:
+        exit_bar = fill_bar
     if run.liquidity.locked(exit_bar):
         run.pending_exit = decision
         run.note_reject(
             "涨跌停",
-            "成交这根没有价格波动，平仓顺延到下一根",
+            "成交这根最高=最低（一字板近似，不是查涨跌停价），平仓顺延到下一根",
             "多" if side == "long" else "空",
             at=now,
             price=px,

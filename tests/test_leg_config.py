@@ -143,8 +143,30 @@ def test_parse_legs_falls_back_to_symbols_without_params() -> None:
     legs = parse_legs(cfg)
     assert [item["symbol"] for item in legs] == ["fu2701", "lh2701"]
     assert all(item["params"] == {} for item in legs)
+    assert all(item["enabled"] is True for item in legs)
     assert legs_for_symbol(cfg, "lh2701")["timeframe"] == "60"
     assert legs_for_symbol(cfg, "xx0000") is None
+
+
+def test_live_legs_skips_disabled() -> None:
+    from src.strategy.leg_config import leg_is_enabled, live_legs
+
+    cfg = {
+        "strategy": {
+            "engine": "ema_swing",
+            "timeframe": "15",
+            "legs": [
+                {"symbol": "fu2701", "engine": "ema_swing", "timeframe": "15", "enabled": True},
+                {"symbol": "lh2701", "engine": "ema_swing", "timeframe": "15", "enabled": False},
+                {"symbol": "ru2705", "engine": "multi_vote", "timeframe": "60"},
+            ],
+        }
+    }
+    all_legs = parse_legs(cfg)
+    assert len(all_legs) == 3
+    assert not leg_is_enabled(all_legs[1])
+    active = live_legs(cfg)
+    assert [item["symbol"] for item in active] == ["fu2701", "ru2705"]
 
 
 def test_normalize_migrates_old_config_and_is_idempotent() -> None:

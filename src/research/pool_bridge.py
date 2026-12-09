@@ -97,33 +97,52 @@ def build_factor_frame_from_pool_items(
         if not cid or cid in computed:
             continue
         typed = classify_pool_item(cid)
-        if typed is None:
-            # 用户自定义表达式因子，没有 compute 函数可调用
-            logger.debug("桥接跳过 {}: 目录里找不到对应 compute 函数", cid)
-            continue
-        kind, canonical = typed
         try:
-            if kind == "factor":
-                spec = FACTOR_BY_ID[canonical]
-                series = spec.compute(bars)
-            elif kind == "pair":
-                pair = PAIR_BY_ID[canonical]
-                left = frame[pair.left] if pair.left in frame.columns else None
-                right = frame[pair.right] if pair.right in frame.columns else None
-                if left is None or right is None:
+            series = None
+            already_shifted = False
+            if typed is None:
+                # 表达式因子：从条目 details.expr / expr 字段取公式
+                expr = _expr_from_item(item)
+                if not expr:
+                    logger.debug("桥接跳过 {}: 目录里找不到，也没有表达式", cid)
                     continue
-                series = _interaction(left, right)
+                from src.factor.expression import eval_factor_expr
+
+                # eval_factor_expr 默认 shift_protection=True，已防前视，不再二次 shift
+                series = eval_factor_expr(expr, bars, shift_protection=True)
+                already_shifted = True
             else:
-                continue
+                kind, canonical = typed
+                if kind == "factor":
+                    spec = FACTOR_BY_ID[canonical]
+                    series = spec.compute(bars)
+                elif kind == "pair":
+                    pair = PAIR_BY_ID[canonical]
+                    left = frame[pair.left] if pair.left in frame.columns else None
+                    right = frame[pair.right] if pair.right in frame.columns else None
+                    if left is None or right is None:
+                        continue
+                    series = _interaction(left, right)
+                else:
+                    continue
             if series is None or len(series) == 0:
                 continue
-            shifted = series.copy()
-            # 防前视偏差：因子值用当根收盘及以前算，信号在下一根 bar 开盘生效
-            result[cid] = shifted.shift(1)
+            shifted = series if already_shifted else series.shift(1)
+            # 防前视偏差：硬编码因子仍手动 shift(1)；表达式引擎已自带保护
+            result[cid] = shifted
             computed.add(cid)
             logger.debug("桥接因子 {} ok  (n={}, na_ratio={:.1%})",
-                         cid, len(series), shifted.isna().mean())
+                         cid, len(series), pd.Series(shifted).isna().mean())
         except Exception as exc:  # noqa: BLE001
             logger.warning("桥接因子 {} 失败: {}", cid, exc)
 
     return result
+
+
+def _expr_from_item(item: dict[str, Any]) -> str:
+    """从候选池条目里取出表达式字符串。"""
+    expr = str(item.get("expr") or "").strip()
+    if expr:
+        return expr
+    details = item.get("details") if isinstance(item.get("details"), dict) else {}
+    return str(details.get("expr") or "").strip()

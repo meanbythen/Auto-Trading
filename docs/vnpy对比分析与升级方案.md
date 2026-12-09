@@ -20,7 +20,7 @@ VnPy 是一个基于 Python 的开源量化交易框架，采用**事件驱动�
 | **Data Object** | 核心数据结构 | dataclass、vt_symbol 统一标识 |
 | **AlphaLab** | Alpha 因子实验室 | Polars + TA-Lib、时间序列算子、截面算子、ML模型 |
 | **Optimization** | 参数优化 | 穷举法 + DEAP遗传算法、多进程并行 |
-| **RPC** | 分布式通信 | ZeroMQ REQ/SUB 模式 |
+| **RPC** | 分布式通信（本项目不对齐） | VnPy 用 ZeroMQ；本项目研究并行是本机 `multiprocessing.Pool`，见基座对比文档，不引入 ZMQ |
 
 **VnPy 核心技术栈**: Polars (高性能DataFrame)、TA-Lib (技术指标)、Scipy (统计)、SKLearn/LightGBM (机器学习)、Plotly (可视化)、DEAP (遗传算法)、ZeroMQ (RPC)
 
@@ -457,21 +457,21 @@ class DistributedBacktestClient:
 
 ---
 
-## 七、执行状态（2026-12-04，版本 60.21.11）
+## 七、执行状态（2026-12-09，版本 63.1.0）
 
-第一至第三阶段已全部落地，第四阶段（价差 + 分布式）已实现基础版本；另有超出原计划的一轮 VnPy 示例策略原版复刻。
+第一至第三阶段库层早已落地；**63.1.0** 补的是「找得到合格成果」的发现闭环，而不是再抄 VnPy 股票截面 AlphaLab。
 
 | 计划项 | 状态 | 落地位置 |
 |--------|------|----------|
 | 3.1.1 技术指标补全 | ✅ | `src/indicators/` 7 子包 ~70 函数 |
 | 3.1.2 因子研究框架 | ✅ | `src/factor/` + `datasets/` + `models/` |
-| 3.2.1 ML 模型集成 | ✅ | LassoCV / LightGBM / MLP（`src/factor/models/ml.py`） |
-| 3.2.2 因子驱动策略 | ✅ | `ExprRuleStrategy` + `src/research/expr_generator.py` |
-| 3.3.1 风险平价/相关性约束 | ✅ | `src/risk/correlation.py` / `risk_parity.py` |
-| 3.3.2 因子中性化风控 | ✅ | `src/risk/factor_neutral.py` |
-| 3.3.3 高级风险度量 | ✅ | `src/risk/advanced_metrics.py` |
-| 3.4.1 价差交易模块 | ✅ 基础版 | `SpreadEngine` + `SpreadRuleStrategy`（双品种待接） |
-| 3.4.2 分布式回测 | ✅ 基础版 | `src/distributed/client.py`（无 GUI 入口） |
-| （新增）VnPy 示例策略复刻 | ✅ | `keltner` / `turtle` / `multi_tf` / `multi_vote` / `dual_thrust` / `atr_rsi` |
+| 3.2.1 ML 模型集成 | ✅ | LassoCV / LightGBM / MLP + **低 r² 强制等权** |
+| 3.2.2 因子驱动策略 | ✅ | `ExprRuleStrategy` + `expr_generator` **UI 一键草稿** |
+| 发现闭环（本轮） | ✅ | 全流程 step4 修复、OOS 硬门、去同质、表达式桥接、TearSheet/Alpha 批量入口 |
+| 3.3.* 风险增强 | ✅ | 既有模块保留 |
+| 3.4.1 价差交易 | ✅ 基础版 | 双品种 GUI 仍待接 |
+| 3.4.2 分布式 | ✅ 本机 Pool | **不是** ZeroMQ；不引入 RPC |
 
-**尚未完成**：SpreadRuleStrategy 双品种价差、DistributedBacktestClient 的 GUI 入口、Alpha101/158 批量与 tear_sheet 的 GUI 入口、`datasets/custom.py`。详见 `docs/路线图升级最终总结报告.md` 第 9 节与第 11 节。
+**明确不做**：VnPy EventEngine 独立线程、ZeroMQ 统一报盘、股票截面选股引擎、震荡专用策略。
+
+基座复核见 [vnpy基座能力对比与改进建议.md](vnpy基座能力对比与改进建议.md) 第 10 节。

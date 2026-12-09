@@ -27,6 +27,7 @@ import pandas as pd
 from loguru import logger
 
 from src.data.periods import canonical_period
+from src.kernel.commands import EXECUTE
 from src.kernel.events import INTRADAY_STOP
 from src.strategy import StrategyAction, StrategyDecision
 from src.strategy.types import (
@@ -225,6 +226,17 @@ class StrategyDispatcherMixin:
 
     # ── 事件驱动 handler ─────────────────────────────────
 
+    def _queue_execute(self, decision: Any, *, reason: str = "") -> bool:
+        """把策略决策丢进命令队列，由调度线程再 _execute。
+
+        原理：CTP 行情回调线程里若直接下单，会与扫描线程抢共享状态；
+        评估仍可在旁路同步做，真正报单只走 CommandBus，与回测「收盘后下一拍」对齐。
+        """
+        ok = bool(self.commands.post(EXECUTE, {"decision": decision, "reason": reason}))
+        if not ok:
+            logger.warning("命令队列已满，丢弃待执行决策（{}）", reason or "未注明")
+        return ok
+
     def _on_tick_update_handler(self, event) -> None:
         """
         TICK_UPDATE handler：forming K 线实时止损 + 实时盯市更新当日盈亏。
@@ -271,8 +283,8 @@ class StrategyDispatcherMixin:
             except Exception as _exc:  # noqa: BLE001 - 钩子异常不影响硬编码止损
                 logger.debug("TICK_UPDATE on_tick_update 钩子异常（继续硬编码止损）: {}", _exc)
             if _hook_decision is not None:
-                # 钩子自己发信号，走完整风控链执行
-                self._execute(_hook_decision)
+                # 钩子自己发信号：排队到调度线程再走完整风控链
+                self._queue_execute(_hook_decision, reason=f"tick_hook:{symbol}")
                 return  # 钩子已处理，不走下面的硬编码止损兜底
             # ── 兜底：硬编码 forming 触线止损（不覆盖策略钩子返回） ──
             decision = _intraday_stop_decision(
@@ -292,8 +304,8 @@ class StrategyDispatcherMixin:
         )
         if too_soon:
             return
-        # 执行平仓（用 _execute，不是直接发单，走完整风控链）
-        self._execute(decision)
+        # 平仓决策排队；真正报单在调度线程（禁止 MD 回调线程直接 _execute）
+        self._queue_execute(decision, reason=f"intraday_stop:{symbol}")
         self._record_event(
             "intraday_stop_event",
             symbol=symbol,
@@ -430,16 +442,21 @@ class StrategyDispatcherMixin:
         if getattr(decision, "action", None) in (StrategyAction.HOLD, StrategyAction.FLATTEN):
             self._bar_closed_this_scan.add(bar_key)
             return
-        try:
-            # 下单成败不影响「本根已处理」标记，避免同一根 K 反复触发
-            self._execute(decision)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("BAR_CLOSED handler _execute 失败: {}", exc)
-            self._bar_closed_this_scan.add(bar_key)
-            return
+        # 先标记防重，再排队发单：避免扫描线程与调度线程对同一根重复开仓。
         self._bar_closed_this_scan.add(bar_key)
+        queued = self._queue_execute(
+            decision,
+            reason=f"bar_closed:{symbol}:{bar_label}",
+        )
+        if not queued:
+            logger.warning(
+                "BAR_CLOSED | {} [{}] 决策未能入队，本根已标记防重",
+                symbol,
+                bar_label,
+            )
+            return
         logger.info(
-            "BAR_CLOSED | {} [{}] → {} | 来源={} | bar={}",
+            "BAR_CLOSED | {} [{}] → {} | 来源={} | bar={} | 已排队待调度线程执行",
             symbol,
             bar_label,
             decision.action.value if hasattr(decision.action, "value") else decision.action,

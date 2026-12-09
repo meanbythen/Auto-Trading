@@ -558,6 +558,14 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     assert run_page._cards["risk"][0].text() == "待命"
     assert tokens.TEXT_MUTED in run_page._cards["risk"][0].styleSheet()
 
+    # 没有 market_health 时必须仍是「检测中」：不能用最近扫描时间冒充行情源正常。
+    run_page._refresh_channel_card(
+        {"trade": {"executor": "ctp"}, "data": {"source": "tq"}},
+        {"last_scan_at": "2026-12-09T09:00:00"},
+        True,
+    )
+    assert run_page.channel_data_label.text() == "行情数据源 天勤 检测中"
+
     run_page._refresh_channel_card(
         {"trade": {"executor": "ctp"}, "data": {"source": "tq"}},
         {"market_health": {"fu2701|15": {"status": "ok", "source": "tq"}}},

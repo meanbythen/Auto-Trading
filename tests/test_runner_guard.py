@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pytest
 
 from src.scheduler.order_executor import OrderIntentWriteError
-from src.scheduler.runner import TradingBot, entry_slip_blocked
+from src.scheduler.runner import TradingBot, entry_slip_blocked, entry_stop_already_hit
 from src.strategy.base import StrategyBase
 from src.strategy.types import StrategyAction, StrategyDecision
 from src.trader.base import DEFAULT_CAPABILITIES
@@ -32,6 +32,12 @@ def test_entry_slip_gate_blocks_chasing_and_leaves_the_other_side_alone() -> Non
     assert entry_slip_blocked(4359.0, 4393.0, 19.4, is_long=True, limit_atr=0)[0] is False
     assert entry_slip_blocked(0.0, 4393.0, 19.4, is_long=True, limit_atr=0.5)[0] is False
     assert entry_slip_blocked(4359.0, 4393.0, 0.0, is_long=True, limit_atr=0.5)[0] is False
+
+
+def test_entry_stop_already_hit_for_short_gap_up() -> None:
+    """做空信号后价格跳空上穿止损：滑点闸门放行，止损击穿闸门必须拦。"""
+    assert entry_slip_blocked(3710.0, 3860.0, 20.0, is_long=False, limit_atr=0.5)[0] is False
+    assert entry_stop_already_hit(3860.0, 3749.8, is_long=False) is True
 
 
 def test_entry_slip_point_cap_and_atr_cap_take_the_stricter_one() -> None:

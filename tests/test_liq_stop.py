@@ -112,7 +112,8 @@ def test_no_sweep_of_zone_holds() -> None:
 
 def test_adx_floor_blocks_entry() -> None:
     bars = _bars(_flat_long_prefix() + [(103.5, 105, 95, 104)])
-    s = LiquidityStopStrategy(_cfg(adx_min=100.0))
+    # 门槛用「严格小于」；本段数据 ADX 正好算到 100，要拦必须设更高。
+    s = LiquidityStopStrategy(_cfg(adx_min=100.1))
     d = s.evaluate(SYMBOL, bars, now=NOW)
     assert d.action == StrategyAction.HOLD
 

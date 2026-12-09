@@ -27,7 +27,7 @@ from src.data.periods import (
     period_label,
     stale_after_minutes,
 )
-from src.kernel.commands import Command, CommandBus, FLATTEN, SCAN, STOP
+from src.kernel.commands import Command, CommandBus, EXECUTE, FLATTEN, SCAN, STOP
 from src.kernel.events import (
     BAR_CLOSED,
     EventBus,
@@ -46,6 +46,11 @@ from src.scheduler.session import SessionMixin
 from src.scheduler.strategy_dispatcher import StrategyDispatcherMixin
 from src.scheduler.risk_orchestrator import RiskOrchestratorMixin
 from src.scheduler.order_pricing import entry_slip_blocked as entry_slip_blocked
+from src.scheduler.order_pricing import entry_stop_already_hit as entry_stop_already_hit
+from src.scheduler.session_open_gates import (
+    format_open_gate_reject,
+    inspect_session_open_gates,
+)
 from src.strategy import StrategyAction, StrategyDecision, create_strategy
 from src.strategy.decision_guard import (
     apply_delivery_gate,
@@ -325,9 +330,14 @@ class TradingBot(
         self.sizer = PositionSizer(cfg)
         self.trader = create_trader(cfg)
         self.kline = KlineProvider(cfg)
-        from src.strategy.leg_config import cfg_for_leg, parse_legs
+        from src.strategy.leg_config import cfg_for_leg, live_legs, parse_legs
 
+        # 全量腿：建策略/手数实例（未启用腿若仍有持仓，扫清单里仍可能带上以平仓/止损）
         legs = parse_legs(cfg)
+        # 启用腿：常驻拉行情、开仓信号、多品种白名单只认这些
+        active_legs = live_legs(cfg)
+        if not active_legs:
+            raise ValueError("没有启用的策略腿：请到「策略腿」页勾选至少一条后再启动常驻")
         # ── 三层组合风控（61.4 新体系）──────────────────────────
         self.global_risk = GlobalRiskManager.from_config(cfg)
         for leg in legs:
@@ -342,12 +352,17 @@ class TradingBot(
         # 挂到旧 RiskService 上，让 risk_chain._global_risk gate 能取到
         self.risk.global_mgr = self.global_risk
         self.risk.primary_leg = next(
-            (str(leg.get("symbol") or "") for leg in legs if str(leg.get("symbol") or "").strip()),
+            (
+                str(leg.get("symbol") or "")
+                for leg in active_legs
+                if str(leg.get("symbol") or "").strip()
+            ),
             "",
         )
         logger.info(
-            "[GlobalRiskManager] 已初始化，注册腿: {}",
+            "[GlobalRiskManager] 已初始化，注册腿: {}；实盘启用: {}",
             list(self.global_risk._legs.keys()),
+            [str(leg.get("symbol") or "") for leg in active_legs],
         )
         from src.risk.gate import RiskGate
 
@@ -356,8 +371,12 @@ class TradingBot(
         trade = cfg.get("trade", {}) or {}
         primary_symbol = str(trade.get("symbol", "") or "").strip().lower()
         primary = next(
-            (leg for leg in legs if str(leg.get("symbol") or "").lower() == primary_symbol),
-            legs[0] if legs else None,
+            (
+                leg
+                for leg in active_legs
+                if str(leg.get("symbol") or "").lower() == primary_symbol
+            ),
+            active_legs[0] if active_legs else None,
         )
         # 单腿也按这条腿的策略/周期/参数建实例；没有腿才退回全局模板。
         strategy_cfg = cfg_for_leg(cfg, primary) if primary else cfg
@@ -385,32 +404,32 @@ class TradingBot(
         self.sizer = self._sizer_for(primary_name) or PositionSizer(cfg)
         self.generic_stop = self._generic_stop_for(primary_name) or GenericStopOverlay(cfg)
 
-        self.default_symbol = str(trade.get("symbol", "bu2505"))
+        self.default_symbol = primary_name or str(trade.get("symbol", "bu2505"))
         self.volume = int(trade.get("volume", 1))  # 固定手数模式 / 缺止损价时的后备
-        self.symbols = [str(leg["symbol"]) for leg in legs] or list(self.strategy.symbols)
+        self.symbols = [str(leg["symbol"]) for leg in active_legs] or list(self.strategy.symbols)
         # 真实账户退回单品种时，其余腿不进扫描，但接管旧仓仍要能按合约取到持仓对象。
         positions = getattr(self.strategy, "positions", None)
         if isinstance(positions, dict):
             from src.strategy.types import PositionState
 
-            for sym in self.symbols:
+            for sym in {str(leg["symbol"]) for leg in legs}:
                 positions.setdefault(sym, PositionState(symbol=sym))
-        # 多品种按腿数自动判定：1 条腿=单品种，≥2 条腿=多品种。
+        # 开仓白名单按「启用腿」；策略路由在配置≥2 条腿时仍建立，便于未启用腿上的旧仓按本腿策略离场。
         self._multi_cfg = self._read_multi_cfg()
-        enabled = len(legs) >= 2
-        if enabled and self.trader_capabilities.window_driven:
+        build_router = len(legs) >= 2 and not self.trader_capabilities.window_driven
+        if len(legs) >= 2 and self.trader_capabilities.window_driven:
             logger.warning("GUI 通道不支持多品种开仓，live.multi_symbol.enabled 已忽略")
-            enabled = False
-        if enabled and self._is_live_account() and not bool(self._multi_cfg.get("allow_live", False)):
+        if build_router and self._is_live_account() and not bool(self._multi_cfg.get("allow_live", False)):
             # 方案门 3/4：真实账户必须单独放行；仿真阶段先跑通再谈实盘。
             logger.warning(
                 "真实账户未放行多品种（live.multi_symbol.allow_live=false），已按单品种运行"
             )
-            enabled = False
-        self._multi_enabled = enabled
-        self._multi_symbols = [str(leg["symbol"]) for leg in legs] if legs else []
-        if self._multi_enabled:
-            self._validate_multi_symbol_config()
+            build_router = False
+        self._multi_enabled = build_router and len(active_legs) >= 2
+        self._multi_symbols = [str(leg["symbol"]) for leg in active_legs] if active_legs else []
+        if build_router:
+            if self._multi_enabled:
+                self._validate_multi_symbol_config()
             from src.strategy.leg_router import create_leg_router
 
             self.strategy = create_leg_router(cfg, self.strategy)
@@ -1354,7 +1373,8 @@ class TradingBot(
         按一次三方对账结果修复程序内存（authority=broker）。
 
         phase: startup（启动/刚连上柜台）或 runtime（每轮扫描）。
-        柜台没查成就只告警、不动内存；幽灵仓在 runtime 要连续两轮确认才补记平仓。
+        柜台没查成就只告警、不动内存；幽灵仓在 runtime 要连续两轮确认才补记平仓；
+        启动阶段一出即纠。补记优先用 CTP 成交价，避免永久停开新仓。
         状态机说明：docs/系统评估升级/持仓权威状态机.md
         """
         if report is None:
@@ -1454,16 +1474,22 @@ class TradingBot(
             except Exception as exc:  # noqa: BLE001
                 logger.debug("对账恢复记录写入失败: {}", exc)
 
-        # 幽灵仓：柜台查询是权威来源，一出即纠，不再等两轮（避免 10+ 分钟延迟）。
+        # 幽灵仓确认：启动阶段一出即纠；运行中连续两轮才补记，避免柜台查询抖动误平。
         # 启动阶段(phase=startup)查询未完成时不进入这里。
         phantom_now = {str(name).strip().lower() for name in real_phantom}
         for name in list(self._phantom_rounds):
             if name not in phantom_now:
                 self._phantom_rounds.pop(name, None)
-        # 所有 real_phantom 都是 confirmed：柜台 0 手、账本有 = 真实 phantom，立即补记平仓。
-        confirmed = set(phantom_now)
-        if confirmed:
-            self._phantom_rounds.update({name: 2 for name in confirmed})
+        confirmed: set[str] = set()
+        for name in phantom_now:
+            if phase == "startup":
+                self._phantom_rounds[name] = 2
+                confirmed.add(name)
+                continue
+            rounds = int(self._phantom_rounds.get(name, 0) or 0) + 1
+            self._phantom_rounds[name] = rounds
+            if rounds >= 2:
+                confirmed.add(name)
 
         if not self._reconcile_repair_enabled():
             self._persist_state()
@@ -1477,6 +1503,7 @@ class TradingBot(
 
         positions = getattr(self.strategy, "positions", None)
         manual = getattr(self, "_manual_holdings", None) or {}
+        repaired_phantoms: list[str] = []
         for key in sorted(set(broker) | set(ledger) | set(memory)):
             if key in manual:
                 # 不接管的仓只记账：不安装策略仓、不自动补平，等用户自己处理。
@@ -1511,25 +1538,59 @@ class TradingBot(
                 self._install_position(key, at_broker, self._reconcile_price(key, at_broker), "broker")
                 self._frozen_symbols.add(key)
             elif at_broker == 0 and at_ledger != 0 and key in confirmed:
-                # 账本有、柜台没有：柜台那边已经空了，程序要跟着停手。
-                # 但**不要自己写账本补记平仓** —— 账本成交只允许来自 CTP 柜台回报
-                # （OnRtnTrade 回调、或启动时 _pull_trade_history 拉历史）。
-                # 这里只清策略内存仓位，防止策略继续对一个已关闭的位置发单。
-                logger.warning(
-                    "{} 幽灵仓: 账本有 {} 手、柜台空；清策略内存，"
-                    "等待 CTP 成交回报补账",
-                    key, at_ledger,
-                )
-                if positions is not None:
-                    booked = self._position_key(key)
-                    positions[booked] = PositionState(symbol=booked)
-                self._frozen_symbols.discard(key)
-                self._phantom_rounds.pop(key, None)
-                self._safe_event(
-                    "reconcile_phantom_wait_ctp",
-                    symbol=key, ledger=at_ledger,
-                    note="不再自补账本，等待 CTP 成交回报",
-                )
+                # 账本有、柜台没有：柜台为空才是真相。优先吃 CTP 成交回报；
+                # 回报迟迟不来时必须自愈——补记平仓对齐账本，否则会永久停开新仓。
+                # 价格优先级在 _book_external_close：CTP 成交价 → 行情 → 开仓价。
+                if at_memory == 0:
+                    row = rows.get(key) or {}
+                    side = str(row.get("side") or ("long" if at_ledger > 0 else "short"))
+                    volume = int(row.get("volume") or abs(at_ledger))
+                    net = volume if side == "long" else -volume
+                    price = float(row.get("entry_price") or 0) or self._reconcile_price(key, net)
+                    if price > 0 and net != 0:
+                        self._install_position(
+                            key,
+                            net,
+                            price,
+                            "ledger",
+                            stop_price=float(row.get("stop_price") or 0),
+                        )
+                book_close = getattr(self, "_book_external_close", None)
+                booked_ok = False
+                if callable(book_close):
+                    try:
+                        booked_ok = bool(
+                            book_close(key, "对账确认柜台无持仓，补记平仓")
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("{} 幽灵仓补记平仓失败: {}", key, exc)
+                        booked_ok = False
+                if booked_ok:
+                    logger.warning(
+                        "{} 幽灵仓已自愈：账本曾有 {} 手、柜台空，已补记平仓并对齐",
+                        key,
+                        at_ledger,
+                    )
+                    repaired_phantoms.append(key)
+                    self._frozen_symbols.discard(key)
+                    self._phantom_rounds.pop(key, None)
+                    self._safe_event(
+                        "reconcile_phantom_booked",
+                        symbol=key,
+                        ledger=at_ledger,
+                        note="柜台空仓，已补记平仓",
+                    )
+                else:
+                    logger.warning(
+                        "{} 幽灵仓: 账本有 {} 手、柜台空；暂无平仓价，本轮不改账本",
+                        key,
+                        at_ledger,
+                    )
+                    self._safe_event(
+                        "reconcile_phantom_no_price",
+                        symbol=key,
+                        ledger=at_ledger,
+                    )
             elif at_broker != 0 and at_ledger != 0 and at_broker != at_ledger:
                 # 柜台和账本各说各话：内存对齐柜台，不冻结（等人工核对账本）。
                 self._install_position(key, at_broker, self._reconcile_price(key, at_broker), "broker")
@@ -1551,6 +1612,40 @@ class TradingBot(
 
         self._rebuild_risk_positions()
         self._persist_state()
+        # 幽灵仓补记成功后，本轮 reconcile() 里记下的「持仓对不上」要立刻放开，
+        # 否则同一轮扫描仍会 blocks_new_opens，要等到下一轮对账才恢复。
+        remaining_phantom = {
+            name for name in phantom_now if name not in repaired_phantoms
+        }
+        if repaired_phantoms and not real_unclaimed and not remaining_phantom:
+            trader = getattr(self, "trader", None)
+            if trader is not None and hasattr(trader, "_books_match"):
+                trader._books_match = True
+                trader._last_note = (
+                    "持仓一致（幽灵仓已补记平仓："
+                    + "、".join(repaired_phantoms)
+                    + "）"
+                )
+            state["ok"] = True
+            state["phantom"] = []
+            state["diffs"] = [
+                item
+                for item in (state.get("diffs") or [])
+                if not any(token in str(item).lower() for token in repaired_phantoms)
+            ]
+            self._reconcile_state = state
+            if getattr(self, "_reconcile_alerted", False):
+                self._reconcile_alerted = False
+                try:
+                    from src.ops.alerts import emit_recovery
+
+                    emit_recovery(
+                        "reconcile_ok",
+                        "柜台对账已恢复：幽灵仓已补记平仓",
+                        root=self.root,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("对账恢复记录写入失败: {}", exc)
         self._safe_event("reconcile_applied", phase=phase, ok=bool(report.ok))
 
     def _reconcile_broker_at_startup(self) -> None:
@@ -1564,10 +1659,11 @@ class TradingBot(
             self._startup_reconcile_pending = True
             logger.info("柜台还没登录，启动对账推迟到登录完成后再做")
             return
-        self._apply_reconcile(self._call_reconcile(), phase="startup")
-        # 补拉今天所有成交（OnRtnTrade 只推本 session 之后的，登录前外部终端的单不会自动推）
-        # 同步拉一次 + 异步延迟再拉一次（CTP 有时需要几秒才能把全部回调收齐）
+        # 先拉今天成交（含夜盘、登录前外部终端单），真实回报优先入账；
+        # 再对账。仍有幽灵仓时才补记平仓，避免虚构成交盖住真实平仓价。
         self._pull_trade_history()
+        self._apply_reconcile(self._call_reconcile(), phase="startup")
+        # CTP 有时要几秒才把回调收齐：延迟再拉一次，并再对一次账自愈。
         self._schedule_delayed_trade_pull(delay=8.0)
         self._startup_reconcile_pending = False
 
@@ -1581,6 +1677,13 @@ class TradingBot(
                     import time
                     time.sleep(delay)
                     self._pull_trade_history()
+                    # 延迟拉成交后再对一次：真实回报已入账的幽灵仓会消失；
+                    # 仍对不上的走补记平仓自愈，放开停开新仓。
+                    if hasattr(self, "_call_reconcile") and hasattr(self, "_apply_reconcile"):
+                        self._apply_reconcile(
+                            self._call_reconcile(gateway_timeout=5.0),
+                            phase="startup",
+                        )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("延迟拉成交历史异常: {}", exc)
 
@@ -1688,13 +1791,14 @@ class TradingBot(
         old_pnl = float(self.risk.daily_pnl or 0)
         self.trading_day = today
 
-        # ── 三层风控（61.4）日切优先 ────────────────────────────
+        # ── 三层风控（61.4）日切 ────────────────────────────
+        # GRM 清腿计数 / VaR；bot.risk（RiskService/Guardian）仍要清零。
+        # 以前有 GRM 就跳过 bot.risk，结果日切日志写了「已清零」，
+        # 界面和落盘里的 daily_pnl 还留着昨天的数，第二天一开盘像已亏过。
         mgr = getattr(self, "global_risk", None)
         if mgr is not None:
             try:
-                # Layer 1: 清零所有腿的日计数 + 自动解除 daily_loss 熔断
                 mgr.reset_daily()
-                # Layer 3: 把昨日净盈亏加进 VaR 历史样本
                 mgr.record_daily_pnl(str(old)[:10], old_pnl)
                 logger.info(
                     "[GlobalRiskManager] 日切完成，昨日盈亏 {:+.2f} 已计入 VaR 样本",
@@ -1702,16 +1806,13 @@ class TradingBot(
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[GlobalRiskManager] 日切失败（不阻断）: {}", exc)
-            # 新风控在跑 → 跳过旧 guardian 清零（Layer 1 reset_daily 已做）
-        else:
-            # 旧风控链路（回测/无新风控时）
-            self.risk.daily_pnl = 0.0
-            self.risk.orders_today = 0
-            self.risk.open_orders_today = 0
-            # 只解除「日亏」熔断；崩溃、遗留委托、对账不符必须人工核对。
-            self.risk.clear_halt("daily_loss")
-            self.risk.last_order_ts = 0.0
-            self.risk.last_open_ts = 0.0
+        self.risk.daily_pnl = 0.0
+        self.risk.orders_today = 0
+        self.risk.open_orders_today = 0
+        # 只解除「日亏」熔断；崩溃、遗留委托、对账不符必须人工核对。
+        self.risk.clear_halt("daily_loss")
+        self.risk.last_order_ts = 0.0
+        self.risk.last_open_ts = 0.0
         # 隔夜持仓不归零，只把切换时的仓位留一份记录，方便第二天对账。
         carried = snapshot_positions(self.strategy)
         held_text = format_position_text(carried)
@@ -1815,8 +1916,15 @@ class TradingBot(
             health.update({"status": "error", "error": str(error), "stale": True})
         return health
 
-    def _store_market_health(self, health: dict[str, Any]) -> None:
-        """逐轮写延迟证据；异常写关键事件和告警，但同一种异常最多 10 分钟一次。"""
+    def _store_market_health(
+        self, health: dict[str, Any], *, persist: bool = True
+    ) -> None:
+        """
+        更新内存里的行情健康表；默认再写 jsonl，异常时节流记事件/告警。
+
+        persist=False：只给界面立刻看到状态（拉到 K 线后马上调），
+        等评估结束再 persist=True 写完整证据，避免同一轮重复告警。
+        """
         symbol = str(health.get("symbol") or "")
         period = str(health.get("period") or "")
         key = f"{symbol.strip().lower()}|{period}"
@@ -1825,6 +1933,8 @@ class TradingBot(
             rows = {}
             self._market_health = rows
         rows[key] = dict(health)
+        if not persist:
+            return
         try:
             path = getattr(self, "market_health_log", None)
             if path is None:
@@ -2009,6 +2119,9 @@ class TradingBot(
             self._store_market_health(health)
             raise
         health = self._capture_market_health(symbol, str(signal_tf), bars)
+        # 一拉到 K 线就先更新内存健康表，界面立刻能读到真实状态；
+        # 评估结束再 persist 写 jsonl / 告警，避免同一轮重复刷异常。
+        self._store_market_health(health, persist=False)
         # 只去掉「墙上时钟还没到结束时刻」的最后一根。
         # 午休后第一根已收盘若被盲删，会一直以为最新还是上午那根，止损会晚好几分钟。
         closed = drop_forming_bar(bars, period=str(signal_tf))
@@ -2463,6 +2576,59 @@ class TradingBot(
             )
             return
 
+        # 开盘公共闸门：等 N 根信号 K 收线；跳空过大只拦开盘后第一根信号K收完前。
+        # 止损/平仓不受影响。补历史信号也要过（避免 09:00 拿昨收信号立刻开）。
+        if decision.action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
+            gap_hint = _last_close(forming)
+            if gap_hint <= 0:
+                gap_hint = self.kline.latest_price(symbol)
+            if gap_hint <= 0:
+                gap_hint = float(decision.entry_price or 0)
+            gate_now = _eval_now(eval_bars, closed, catch_up=catch_up_used) or datetime.now()
+            open_hit = inspect_session_open_gates(
+                cfg=self.cfg,
+                symbol=symbol,
+                period=str(signal_tf),
+                now=gate_now,
+                closed_bars=closed,
+                open_price_hint=gap_hint if gap_hint > 0 else None,
+            )
+            if open_hit is not None:
+                tip = format_open_gate_reject(open_hit)
+                logger.warning("{} {}，放弃开仓 | {}", symbol, tip, decision.reason)
+                self._record_event(
+                    "session_open_block_open",
+                    symbol=symbol,
+                    reason=decision.reason,
+                    gate=str(open_hit.get("kind") or ""),
+                    message=tip,
+                    bar_id=health.get("bar_id", ""),
+                )
+                journal.record_audit(
+                    "signal_blocked",
+                    trace_id=str((decision.meta or {}).get("trace_id") or ""),
+                    symbol=symbol,
+                    message=str(decision.reason or ""),
+                    payload={
+                        "gate": str(open_hit.get("kind") or "session_open"),
+                        "bar_time": signal_bar_time,
+                        **{
+                            key: open_hit[key]
+                            for key in (
+                                "ready_bars",
+                                "need_bars",
+                                "gap",
+                                "atr",
+                                "limit",
+                                "open_at",
+                            )
+                            if key in open_hit
+                        },
+                    },
+                    root=self.cfg.get("_project_root"),
+                )
+                return
+
         # 滑点闸门：信号价是那根 K 的收盘，真正点出去还要几秒。
         # 急拉急跌时现价已经跑远，追进去等于买在最高点，宁可放弃这一根等下一根。
         if (
@@ -2485,6 +2651,39 @@ class TradingBot(
                 "latest_price_at": now_iso(),
                 "latest_price_source": latest_price_source if live_price > 0 else "unavailable",
             }
+            is_long_open = decision.action == StrategyAction.BUY_OPEN
+            # 夜盘跳空等：现价已越过计划止损，信号作废。滑点闸门拦不住「做空后大涨」。
+            stop_px = float(decision.stop_price or 0)
+            if entry_stop_already_hit(live_price, stop_px, is_long=is_long_open):
+                logger.warning(
+                    "{} 现价已越过计划止损，放弃开仓 | 方向 {} 现价 {:.2f} 止损 {:.2f} | {}",
+                    symbol,
+                    "多" if is_long_open else "空",
+                    live_price,
+                    stop_px,
+                    decision.reason,
+                )
+                self._record_event(
+                    "stop_past_block_open",
+                    symbol=symbol,
+                    reason=decision.reason,
+                    live_price=live_price,
+                    stop_price=stop_px,
+                )
+                journal.record_audit(
+                    "signal_blocked",
+                    trace_id=str((decision.meta or {}).get("trace_id") or ""),
+                    symbol=symbol,
+                    message=str(decision.reason or ""),
+                    payload={
+                        "gate": "stop_past",
+                        "bar_time": signal_bar_time,
+                        "live_price": live_price,
+                        "stop_price": stop_px,
+                    },
+                    root=self.cfg.get("_project_root"),
+                )
+                return
             atr = _latest_atr(closed, leg)
             limit_atr = float((self.cfg.get("trade") or {}).get("max_entry_slip_atr", 0.5) or 0)
             limit_points = float((self.cfg.get("trade") or {}).get("max_entry_slip_points", 0) or 0)
@@ -2492,7 +2691,7 @@ class TradingBot(
                 float(decision.entry_price or 0),
                 live_price,
                 atr,
-                is_long=decision.action == StrategyAction.BUY_OPEN,
+                is_long=is_long_open,
                 limit_atr=limit_atr,
                 limit_points=limit_points,
             )
@@ -2993,6 +3192,18 @@ class TradingBot(
             # 主循环拿到 SCAN 会把下一拍提前到立即执行，这里不重复扫描。
             logger.info("收到立即扫描命令")
             return
+        if command.name == EXECUTE:
+            # 行情/事件线程只排队；真正报单只在调度线程走风控链。
+            decision = command.data.get("decision")
+            reason = str(command.data.get("reason") or "")
+            if decision is None:
+                logger.warning("EXECUTE 命令缺少 decision，已忽略（{}）", reason)
+                return
+            try:
+                self._execute(decision)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("EXECUTE 命令执行失败（{}）: {}", reason or "未注明", exc)
+            return
         logger.warning("未知命令 {}，已忽略", command.name)
 
     def wait_stopped(self, timeout: float = 15.0) -> bool:
@@ -3013,10 +3224,12 @@ class TradingBot(
             from src.utils.workspace_paths import HousekeepingPort, WorkspacePaths
 
             paths = getattr(self, "paths", None) or WorkspacePaths.from_root(Path(self.root))
-            # 若配置改过日志目录，与常驻 logs_dir 对齐
-            logs = Path(self.logs_dir)
-            if logs != paths.logs:
-                paths = paths.with_logs(logs)
+            # 兼容旧字段 logs_dir；重构后统一走 WorkspacePaths.logs
+            custom_logs = getattr(self, "logs_dir", None)
+            if custom_logs:
+                logs = Path(custom_logs)
+                if logs != paths.logs:
+                    paths = paths.with_logs(logs)
             HousekeepingPort(paths).run(
                 keep_symbols=list(getattr(self, "symbols", None) or []),
             )

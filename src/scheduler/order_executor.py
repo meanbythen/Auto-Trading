@@ -111,11 +111,14 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
         exit_price: float,
         *,
         reason: str = "按实际成交价平账",
+        when: str | None = None,
     ) -> tuple[dict[str, Any] | None, float | None]:
-        """手工平账；与后台扫描共用交易锁。"""
+        """手工平账；与后台扫描共用交易锁。when 为成交时间（可选）。"""
         lock = getattr(self, "_trade_lock", None)
         with (lock if lock is not None else nullcontext()):
-            return self._manual_close_locked(symbol, exit_price, reason=reason)
+            return self._manual_close_locked(
+                symbol, exit_price, reason=reason, when=when
+            )
 
     def _manual_close_locked(
         self,
@@ -123,11 +126,13 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
         exit_price: float,
         *,
         reason: str = "按实际成交价平账",
+        when: str | None = None,
     ) -> tuple[dict[str, Any] | None, float | None]:
         """
         按人工填写的成交价平账，并同时更新策略、风控、bot_state 和信号账户。
 
         返回 (被平掉的这一笔, 新余额)。账上没有仓或价格无效时返回 (None, None)。
+        when: 可选成交时间，写入账本；不传则用当前时刻。
         """
         from src.risk.commission import fee_close, is_close_today
         from src.utils.state_store import flatten_strategy_position
@@ -136,11 +141,35 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             return None, None
 
         pos = self._position_for(symbol)
-        if pos is None:
-            return None, None
-        side = str(getattr(pos, "side", "flat") or "flat")
-        volume = int(getattr(pos, "volume", 0) or 0)
-        if side not in ("long", "short") or volume <= 0:
+        side = str(getattr(pos, "side", "flat") or "flat") if pos is not None else "flat"
+        volume = int(getattr(pos, "volume", 0) or 0) if pos is not None else 0
+        # 幽灵仓清过内存后策略已空、账本还有：先按账本行装回再平，否则找不到仓。
+        if pos is None or side not in ("long", "short") or volume <= 0:
+            rows = getattr(self, "_ledger_rows", None)
+            row: dict[str, Any] = {}
+            if callable(rows):
+                try:
+                    row = (rows() or {}).get(str(symbol or "").strip().lower()) or {}
+                except Exception:  # noqa: BLE001
+                    row = {}
+            side = str(row.get("side") or "")
+            volume = int(row.get("volume") or 0)
+            entry = float(row.get("entry_price") or 0)
+            if side in ("long", "short") and volume > 0 and entry > 0:
+                net = volume if side == "long" else -volume
+                install = getattr(self, "_install_position", None)
+                if callable(install):
+                    install(
+                        symbol,
+                        net,
+                        entry,
+                        "ledger",
+                        stop_price=float(row.get("stop_price") or 0),
+                    )
+                pos = self._position_for(symbol)
+                side = str(getattr(pos, "side", "flat") or "flat") if pos is not None else "flat"
+                volume = int(getattr(pos, "volume", 0) or 0) if pos is not None else 0
+        if pos is None or side not in ("long", "short") or volume <= 0:
             return None, None
         opened_at = str(getattr(pos, "opened_at", "") or "")
 
@@ -157,11 +186,15 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             volume,
             close_today=is_close_today(opened_at, datetime.now()),
         )
+        meta: dict[str, Any] = {}
+        if when:
+            meta["_manual_when"] = str(when).strip()
         decision = StrategyDecision(
             StrategyAction.CLOSE,
             booked_symbol,
             reason,
             entry_price=float(exit_price),
+            meta=meta,
         )
         # 先记账；账本没记上就不能改内存，否则出现「程序空仓、实际还有仓」。
         balance = self._record_signal_account(
@@ -217,8 +250,72 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             volume=volume,
             price=float(exit_price),
             balance=balance,
+            when=str(when or ""),
         )
         return closed, balance
+
+    def manual_close_mismatch(
+        self,
+        symbol: str,
+        exit_price: float,
+        *,
+        when: str | None = None,
+        reason: str = "手工平仓（程序有仓、柜台已空）",
+    ) -> tuple[bool, str]:
+        """
+        程序账有仓、柜台已空时的手工平账。
+
+        写交易记录、清策略仓，并放开对账停开新仓（清幽灵仓告警）。
+        """
+        lock = getattr(self, "_trade_lock", None)
+        with (lock if lock is not None else nullcontext()):
+            closed, balance = self._manual_close_locked(
+                symbol, exit_price, reason=reason, when=when
+            )
+            if closed is None:
+                return False, "平账没成功，请核对程序持仓与价格"
+            key = str(symbol or "").strip().lower()
+            frozen = getattr(self, "_frozen_symbols", None)
+            if isinstance(frozen, set):
+                frozen.discard(key)
+            rounds = getattr(self, "_phantom_rounds", None)
+            if isinstance(rounds, dict):
+                rounds.pop(key, None)
+            state = getattr(self, "_reconcile_state", None)
+            if isinstance(state, dict):
+                phantoms = [
+                    name
+                    for name in (state.get("phantom") or [])
+                    if str(name).strip().lower() != key
+                ]
+                state["phantom"] = phantoms
+                state["diffs"] = [
+                    item
+                    for item in (state.get("diffs") or [])
+                    if key not in str(item).lower()
+                ]
+                if not phantoms and not state.get("unclaimed") and not state.get("diffs"):
+                    state["ok"] = True
+            trader = getattr(self, "trader", None)
+            if trader is not None and hasattr(trader, "_books_match"):
+                trader._books_match = True
+                trader._last_note = f"持仓一致（手工平仓 {key}）"
+            if getattr(self, "_reconcile_alerted", False):
+                self._reconcile_alerted = False
+                try:
+                    from src.ops.alerts import emit_recovery
+
+                    emit_recovery(
+                        "reconcile_ok",
+                        f"柜台对账已恢复：已手工平仓 {symbol}",
+                        root=getattr(self, "root", None),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("手工平仓恢复告警写入失败: {}", exc)
+            self._persist_state()
+            price = float(exit_price)
+            bal_text = f"，余额 {balance:.2f}" if balance is not None else ""
+            return True, f"已按 {price:g} 手工平仓{bal_text}"
 
     def manual_open(
         self,
@@ -1172,6 +1269,15 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
         if decision.action == StrategyAction.HOLD:
             logger.debug("{}: {}", decision.symbol, decision.reason)
             return False
+        # 策略腿未启用：不允许新开仓；已有持仓仍可平仓/止损（扫描清单可能因持仓带上该合约）。
+        if decision.action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
+            from src.strategy.leg_config import leg_is_enabled, legs_for_symbol
+
+            leg = legs_for_symbol(getattr(self, "cfg", None) or {}, decision.symbol)
+            if leg is not None and not leg_is_enabled(leg):
+                logger.info("{} 策略腿未启用实盘，跳过开仓信号", decision.symbol)
+                self._release_signal_mark(decision)
+                return False
         # GUI 通道只交易「当前选中」品种：扫描清单里的其它合约（旧仓）只允许平仓，不在这里开新仓。
         if (
             decision.action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN)
@@ -1226,19 +1332,16 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             and self.trader_capabilities.orders_via_broker
             and self._broker_net_for(decision.symbol) == 0
         ):
-            # 柜台已经空了，不再报平仓。也不 self._book_external_close 自记账本 ——
-            # 账本成交只认 CTP 柜台回报，等 OnRtnTrade 推送或下次启动拉历史。
-            # 这里只清策略内存，让别再对这个已关闭的位置发单。
+            # 柜台已经空了，不再向柜台报平仓；补记程序账，避免幽灵仓永久停开新仓。
+            # 价格优先用 CTP 成交价，没有再退回行情/开仓价。
             logger.warning(
-                "{} 柜台已经空仓，不再报平仓，等待 CTP 成交回报",
+                "{} 柜台已经空仓，不再报平仓，改为补记程序账",
                 decision.symbol,
             )
-            from src.strategy.types import PositionState
-            key = str(decision.symbol or "")
-            positions = getattr(self.strategy, "positions", None)
-            if positions is not None and key in positions:
-                positions[key] = PositionState(symbol=key)
-            return True
+            return self._book_external_close(
+                decision.symbol,
+                "柜台已无持仓（可能已在别处平掉），补记平仓",
+            )
         if decision.action == StrategyAction.CLOSE:
             key = str(decision.symbol or "").strip().lower()
             last_try = float((getattr(self, "_close_attempt_at", {}) or {}).get(key) or 0)
@@ -1821,21 +1924,22 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
         except (TypeError, ValueError):
             return None
 
-    def _last_broker_close_price(self, symbol: str) -> float:
+    def _last_broker_close_fill(self, symbol: str) -> dict[str, Any]:
         """
-        从 CTP gateway 的 trades 列表里找该品种最近的一笔平仓成交价。
+        从 CTP gateway.trades 找该品种最近一笔平仓。
 
-        柜台推送或查询回来的成交会进入 gateway.trades，CTP offset != "0" 就是平仓。
-        找不到（gateway 还没连上或 trades 里没有该品种平仓）返回 0。
+        返回 price / when（YYYY-MM-DD HH:MM:SS）。找不到时 price=0。
+        补记平仓必须带上 when：夜盘 21:00 起算下一交易日，
+        若写成补记当下的钟点，日盘平仓会被算进今晚「今日已实现」。
         """
-        from src.trader.ctp_logic import symbol_key
+        from src.trader.ctp_logic import format_ctp_trade_datetime, symbol_key
 
+        empty: dict[str, Any] = {"price": 0.0, "when": ""}
         gateway = getattr(getattr(self, "trader", None), "gateway", None)
         trades = getattr(gateway, "trades", None) if gateway is not None else None
         if not isinstance(trades, list) or not trades:
-            return 0.0
+            return empty
         key = str(symbol_key(symbol) or "").lower()
-        # trades 是 append-only，最新的在末尾，倒序找第一笔平仓。
         for row in reversed(trades):
             if not isinstance(row, dict):
                 continue
@@ -1843,33 +1947,53 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             if row_sym and row_sym != key:
                 continue
             offset = str(row.get("offset") or "")
-            if offset and offset != "0":  # "1"=平今 "2"=平昨 "3"=平今再平昨
-                px = float(row.get("price") or 0)
-                if px > 0:
-                    return px
-        return 0.0
+            if not offset or offset == "0":  # "0"=开仓；其余为平仓/平今/平昨
+                continue
+            px = float(row.get("price") or 0)
+            if px <= 0:
+                continue
+            when = str(row.get("trade_datetime") or "").strip()
+            if not when:
+                when = format_ctp_trade_datetime(row.get("trade_date"), row.get("time"))
+            return {"price": px, "when": str(when or "").strip()}
+        return empty
+
+    def _last_broker_close_price(self, symbol: str) -> float:
+        """该品种最近一笔柜台平仓价；没有则 0。"""
+        return float(self._last_broker_close_fill(symbol).get("price") or 0.0)
 
     def _book_external_close(self, symbol: str, reason: str) -> bool:
         """柜台已经空了，只补记程序账，不再向柜台报平仓。"""
         pos = self._position_for(symbol)
         if pos is None or str(getattr(pos, "side", "flat") or "flat") == "flat":
             return False
-        # 价格优先级：CTP 最近成交（柜台真实成交价） → 最新行情 → 内存开仓价
-        price = self._last_broker_close_price(symbol)
+        # 价格与时间：优先 CTP 最近平仓；没有价再退行情/开仓价。没有时间就不要瞎填现在。
+        fill = self._last_broker_close_fill(symbol)
+        price = float(fill.get("price") or 0)
+        when = str(fill.get("when") or "").strip() or None
+        source = "CTP成交"
         if price <= 0:
+            source = "行情"
             try:
                 price = float(self.kline.latest_price(symbol) or 0)
             except Exception:  # noqa: BLE001
                 price = 0.0
         if price <= 0:
+            source = "开仓价"
             price = float(getattr(pos, "entry_price", 0) or 0)
         if price <= 0:
             logger.warning("柜台已空但没有平仓价，无法补记 {}", symbol)
             return False
-        logger.info("补记外部平仓成交价来源: {} | {} @{}",
-                    "CTP成交" if self._last_broker_close_price(symbol) > 0 else ("行情" if not price else "开仓价"),
-                    symbol, price)
-        closed, _balance = self._manual_close_locked(symbol, price, reason=reason)
+        logger.info(
+            "补记外部平仓 | 来源={} {} @{} when={}",
+            source,
+            symbol,
+            price,
+            when or "(无柜台时间，入账用当前时刻)",
+        )
+        closed, _balance = self._manual_close_locked(
+            symbol, price, reason=reason, when=when
+        )
         if closed is None:
             return False
         frozen = getattr(self, "_frozen_symbols", None)

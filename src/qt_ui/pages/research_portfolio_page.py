@@ -1123,7 +1123,12 @@ class FactorComboTab(QWidget):
         # 第二行
         pl.addWidget(QLabel("权重模式"), 1, 0)
         self.weight_mode = QComboBox()
+        # 默认等权：弱因子上 LightGBM importance 不可信（train_r2 常≈0）
         self.weight_mode.addItems(["等权 1/3", "LightGBM importance"])
+        self.weight_mode.setCurrentIndex(0)
+        self.weight_mode.setToolTip(
+            "默认等权。选 LightGBM 时若 train_r2 过低会自动改回等权并提示。"
+        )
         pl.addWidget(self.weight_mode, 1, 1)
 
         pl.addWidget(QLabel("训练集比例"), 1, 2)
@@ -1315,10 +1320,28 @@ class FactorComboTab(QWidget):
             cov_report = "  ".join(f"{c}={factor_frame[c].notna().mean()*100:.0f}%" for c in factor_frame.columns)
             self._emit(f"  ✓ 覆盖率: {cov_report}")
 
+            # ── 去同质：|corr| 过高只留更稳的一条 ──
+            from src.research.decorrelate import decorrelate_factor_frame
+
+            before_cols = list(factor_frame.columns)
+            factor_frame, dropped_corr = decorrelate_factor_frame(factor_frame, corr_max=0.70)
+            if dropped_corr:
+                self._emit("\n[2.5/6] 去同质（|corr|≥0.70）:")
+                for row in dropped_corr:
+                    self._emit(
+                        f"  丢掉 {row['dropped']}（与 {row['kept']} corr={row['corr']:.2f}）"
+                    )
+            elif len(before_cols) > 1:
+                self._emit("\n[2.5/6] 去同质：无需踢出")
+
             # ── 权重 ──
             self._emit(f"\n[3/6] 计算权重 ({wmode})...")
             names = factor_frame.columns.tolist()
+            if not names:
+                self._emit("  ❌ 去同质后没有剩余因子")
+                return
             if "LightGBM" in wmode:
+                from src.factor.models import ml_weights_trusted
                 from src.factor.performance import forward_return
                 train_mask = bars.index.isin(bars.index[:train_end_idx])
                 features = factor_frame.loc[train_mask].copy()
@@ -1333,13 +1356,21 @@ class FactorComboTab(QWidget):
                     ml = MLStrategySignal()
                     try:
                         result = ml.train_lightgbm(X, y, valid_ratio=0.2, n_estimators=300, max_depth=4)
-                        imp = result.feature_importance
-                        total = float(imp.sum()) if imp is not None else 0
-                        if total > 0:
-                            weights = {nm: float(imp.get(nm, 0)) / total for nm in names}
-                        else:
+                        self._emit(
+                            f"  LightGBM train_r2={result.train_r2:.4f}  valid_r2={result.valid_r2:.4f}"
+                        )
+                        trusted, reason = ml_weights_trusted(result.train_r2, result.valid_r2)
+                        if not trusted:
+                            self._emit(f"  ⚠️ {reason}")
                             weights = {nm: 1.0 / len(names) for nm in names}
-                        self._emit(f"  LightGBM train_r2={result.train_r2:.4f}  valid_r2={result.valid_r2:.4f}")
+                        else:
+                            imp = result.feature_importance
+                            total = float(imp.sum()) if imp is not None else 0
+                            if total > 0:
+                                weights = {nm: float(imp.get(nm, 0)) / total for nm in names}
+                            else:
+                                weights = {nm: 1.0 / len(names) for nm in names}
+                            self._emit(f"  {reason}")
                     except Exception as exc:
                         self._emit(f"  ⚠️ LightGBM 训练失败: {exc}，回退等权")
                         weights = {nm: 1.0 / len(names) for nm in names}

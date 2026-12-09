@@ -102,7 +102,11 @@ def test_manual_close_books_balance_and_daily_pnl(monkeypatch, tmp_path: Path) -
     )
     monkeypatch.setattr("src.account.signal_book.write_capital_to_config", lambda *a, **k: None)
     monkeypatch.setattr("src.account.signal_book.load_book", lambda root: {"trades": []})
-    monkeypatch.setattr("src.account.signal_book.today_realized_pnl", lambda book: 12.5)
+    # 熔断日亏走 daily_pnl_authority.fuse_pnl → 本模块里的 today_realized_pnl，
+    # 只补丁 signal_book 那个名字拦不住。
+    monkeypatch.setattr(
+        "src.account.daily_pnl_authority.today_realized_pnl", lambda book, *a, **k: 12.5
+    )
 
     row, balance = host.manual_close("bu2612", 110.0)
 
@@ -164,6 +168,48 @@ def test_close_broker_position_books_ghost_position() -> None:
     assert host.strategy.positions["bu2612"].side == "flat"
     assert host.event_names() == ["manual_close", "position_broker_closed"]
     assert host.persisted == 2
+
+
+def test_manual_close_mismatch_clears_reconcile_block(monkeypatch, tmp_path: Path) -> None:
+    """程序有仓、柜台已空：手工平仓后放开对账停开新仓。"""
+    host = LightHost({"dry_run": False}, root=tmp_path)
+    host.strategy.positions["fu2703"] = make_position(
+        side="short", volume=1, entry_price=3861.0
+    )
+    host._frozen_symbols.add("fu2703")
+    host._phantom_rounds = {"fu2703": 2}
+    host._reconcile_state = {
+        "ok": False,
+        "phantom": ["fu2703"],
+        "diffs": ["fu2703 程序净持仓 -1 手，柜台 0 手"],
+        "unclaimed": [],
+    }
+    host._reconcile_alerted = True
+    host.trader._books_match = False
+    host.trader._last_note = "持仓对不上"
+    monkeypatch.setattr(
+        "src.account.signal_book.record_program_trade", lambda *a, **k: 100000.0
+    )
+    monkeypatch.setattr("src.account.signal_book.write_capital_to_config", lambda *a, **k: None)
+    monkeypatch.setattr("src.account.signal_book.load_book", lambda root: {"trades": []})
+    monkeypatch.setattr(
+        "src.account.daily_pnl_authority.today_realized_pnl", lambda book, *a, **k: 0.0
+    )
+    monkeypatch.setattr("src.ops.alerts.emit_recovery", lambda *a, **k: None)
+
+    ok, message = host.manual_close_mismatch(
+        "fu2703", 3710.0, when="2026-12-08 14:55:00"
+    )
+
+    assert ok is True
+    assert "3710" in message
+    assert host.strategy.positions["fu2703"].side == "flat"
+    assert "fu2703" not in host._frozen_symbols
+    assert host._phantom_rounds == {}
+    assert host._reconcile_state.get("ok") is True
+    assert host._reconcile_state.get("phantom") == []
+    assert host.trader._books_match is True
+    assert host._reconcile_alerted is False
 
 
 def test_close_broker_position_rejects_missing_position_or_price() -> None:
@@ -477,6 +523,39 @@ def test_book_external_close_handles_missing_position_and_price() -> None:
     host.kline = FakeKline(latest=103.0)
     assert host._book_external_close("bu2612", "柜台已空") is True
     assert host.strategy.positions["bu2612"].side == "flat"
+
+
+def test_book_external_close_uses_ctp_trade_time() -> None:
+    """补记平仓要写柜台成交时间，不能写成晚上补记的钟点。"""
+    host = LightHost()
+    host.strategy.positions["fu2703"] = make_position(
+        side="short", volume=1, entry_price=3720.0
+    )
+    gateway = FakeGateway(positions={})
+    gateway.trades = [
+        {
+            "symbol": "fu2703",
+            "offset": "1",
+            "price": 3710.0,
+            "trade_date": "20261208",
+            "time": "14:57:30",
+            "trade_datetime": "2026-12-08 14:57:30",
+        }
+    ]
+    host.trader = FakeTrader(caps="ctp", gateway=gateway)
+    captured: dict[str, object] = {}
+
+    def _fake_close(symbol: str, price: float, *, reason: str = "", when: str | None = None):
+        captured["symbol"] = symbol
+        captured["price"] = price
+        captured["when"] = when
+        host.strategy.positions[symbol] = make_position(side="flat", volume=0)
+        return {"symbol": symbol}, 1.0
+
+    host._manual_close_locked = _fake_close  # type: ignore[method-assign]
+    assert host._book_external_close("fu2703", "对账确认柜台无持仓，补记平仓") is True
+    assert captured["price"] == 3710.0
+    assert captured["when"] == "2026-12-08 14:57:30"
 
 
 @pytest.mark.parametrize(

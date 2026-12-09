@@ -137,6 +137,7 @@ TRADE_RECORD_HEADERS = [
     "备注",
 ]
 CASHFLOW_HEADERS = ["时间", "类型", "金额", "来源", "备注"]
+PROGRAM_POSITION_HEADERS = ["合约", "方向", "手数", "成本价", "止损", "开仓时间", "操作"]
 
 
 def _order_sort_key(row: dict[str, Any]) -> tuple[str, int]:
@@ -160,6 +161,9 @@ class AccountsPage(QWidget):
         self._pulling = False
         self._follow_active = True
         self._contracts_cache: list[dict[str, Any]] = []
+        # 最近一次柜台持仓净仓（多正空负）；有成功查询后才用来判断「程序仓 vs CTP」是否不一致。
+        self._last_broker_nets: dict[str, int] = {}
+        self._broker_nets_known = False
         self._build_ui()
         self._render_counter_empty()
         self.reload()
@@ -222,11 +226,12 @@ class AccountsPage(QWidget):
         self.funds = self._table(FUND_HEADERS)
         self.tabs.addTab(self.funds, "资金")
         self.tabs.addTab(self._build_contracts_tab(), "合约")
-        self.positions = self._table(["合约", "方向", "手数", "成本价", "止损", "开仓时间"])
+        self.positions = self._table(PROGRAM_POSITION_HEADERS)
         self.tabs.addTab(self.positions, "程序持仓")
         self.positions.setToolTip(
             "信号账配对推出的净仓（及运行中策略内存）。"
             "启动校准认账本；运行修复认柜台。"
+            "与 CTP 不一致时，末列「手工平仓」可补记平仓并解除开仓限制。"
             "细则：docs/系统评估升级/持仓权威状态机.md"
         )
         self.closes = self._table(["合约", "方向", "手数", "开仓价", "平仓价", "盈亏", "平仓时间"])
@@ -583,8 +588,23 @@ class AccountsPage(QWidget):
         self.funds.setRowCount(1)
         self.funds.setItem(0, 0, QTableWidgetItem("资金"))
         self.funds.setItem(0, 1, QTableWidgetItem(message))
+        self._last_broker_nets = {}
+        self._broker_nets_known = False
 
     def _render_counter_positions(self, rows: list[dict[str, Any]], account: dict[str, Any]) -> None:
+        # 记下柜台净仓，供「程序持仓」判断哪一行可以点「手工平仓」。
+        nets: dict[str, int] = {}
+        for row in rows:
+            key = symbol_key(str(row.get("symbol") or "")).lower()
+            if not key:
+                continue
+            long_qty = int(row.get("long_today") or 0) + int(row.get("long_yesterday") or 0)
+            short_qty = int(row.get("short_today") or 0) + int(row.get("short_yesterday") or 0)
+            net = long_qty - short_qty
+            if net != 0:
+                nets[key] = int(nets.get(key, 0)) + net
+        self._last_broker_nets = nets
+        self._broker_nets_known = True
         multipliers = multiplier_map(self.context.cfg)
         try:
             balance = float(account.get("balance") or 0)
@@ -868,6 +888,206 @@ class AccountsPage(QWidget):
         self.context.emit_log(f"{action}持仓 {symbol}：{'成功' if ok else '失败'} {message}", CHANNEL_ACTION)
         if not ok:
             error(self, f"{action}持仓失败", message or "常驻没有返回原因")
+        self.reload()
+        self._pull_counter(silent=True)
+
+    # ---------- 程序持仓：手工平仓（程序有仓、柜台已空） ----------
+    def _reconcile_phantom_keys(self) -> set[str]:
+        """常驻对账里标成幽灵仓（账本有、柜台无）的品种。"""
+        snapshot = self._bot_snapshot()
+        reconcile = snapshot.get("reconcile") if isinstance(snapshot.get("reconcile"), dict) else {}
+        keys: set[str] = set()
+        for name in list(reconcile.get("phantom") or []) + list(reconcile.get("extra") or []):
+            key = symbol_key(str(name)).lower()
+            if key:
+                keys.add(key)
+        for name in snapshot.get("frozen_symbols") or []:
+            key = symbol_key(str(name)).lower()
+            if key:
+                keys.add(key)
+        return keys
+
+    def _program_mismatch_keys(self, opens: list[dict[str, Any]]) -> set[str]:
+        """
+        哪些程序持仓跟 CTP 对不上，可以点「手工平仓」。
+
+        来源：1) 常驻对账幽灵仓/冻结；2) 最近一次柜台查询净仓与程序净仓不一致。
+        还没查过柜台、也对账没报时，按钮保持灰掉，避免误点。
+        """
+        keys = set(self._reconcile_phantom_keys())
+        if self._broker_nets_known:
+            broker = dict(self._last_broker_nets)
+            for row in opens:
+                symbol = str(row.get("symbol") or "")
+                key = symbol_key(symbol).lower()
+                if not key:
+                    continue
+                side = str(row.get("side") or "")
+                try:
+                    volume = int(row.get("volume") or 0)
+                except (TypeError, ValueError):
+                    volume = 0
+                if side not in {"long", "short"} or volume <= 0:
+                    continue
+                program_net = volume if side == "long" else -volume
+                if int(broker.get(key, 0) or 0) != program_net:
+                    keys.add(key)
+        return keys
+
+    def _program_close_action_widget(
+        self, symbol: str, row: dict[str, Any], enabled: bool
+    ) -> QPushButton:
+        button = QPushButton("手工平仓")
+        button.setMinimumWidth(76)
+        button.setEnabled(bool(enabled))
+        if enabled:
+            button.setToolTip("柜台已无此仓或手数对不上：补记平仓、清程序仓，并解除开仓限制")
+        else:
+            button.setToolTip("与 CTP 一致时不可点；先刷新柜台或等对账标出不一致后再用")
+        button.clicked.connect(
+            lambda _checked=False, name=symbol, item=dict(row): self._on_manual_close_program(
+                name, item
+            )
+        )
+        return button
+
+    @wrap_slot
+    def _on_manual_close_program(self, symbol: str, row: dict[str, Any]) -> None:
+        side = str(row.get("side") or "")
+        side_cn = "多" if side == "long" else "空"
+        try:
+            volume = int(row.get("volume") or 0)
+        except (TypeError, ValueError):
+            volume = 0
+        try:
+            default_price = float(row.get("entry_price") or 0)
+        except (TypeError, ValueError):
+            default_price = 0.0
+        values = self._ask_manual_close(
+            symbol,
+            side_cn=side_cn,
+            volume=volume,
+            default_price=default_price,
+            opened_at=str(row.get("opened_at") or ""),
+        )
+        if values is None:
+            return
+        exit_price, when = values
+        bot = getattr(self.context.worker, "bot", None) if self.context.running else None
+        threading.Thread(
+            target=self._manual_close_program_worker,
+            args=(bot, symbol, exit_price, when),
+            daemon=True,
+        ).start()
+
+    def _ask_manual_close(
+        self,
+        symbol: str,
+        *,
+        side_cn: str,
+        volume: int,
+        default_price: float,
+        opened_at: str = "",
+    ) -> tuple[float, str] | None:
+        """弹出手工平仓对话框：品种只读，可选时间与成交价。"""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("手工平仓")
+        form = QFormLayout(dialog)
+        form.addRow("合约", QLabel(str(symbol)))
+        form.addRow("方向 / 手数", QLabel(f"{side_cn} {volume} 手"))
+        when = QDateTimeEdit(QDateTime.currentDateTime())
+        when.setCalendarPopup(True)
+        when.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
+        # 成交时间早于开仓时，账本按时间配不上，仓会仍显示未平。
+        open_dt = QDateTime.fromString(str(opened_at or "").strip()[:19], "yyyy-MM-dd HH:mm:ss")
+        if open_dt.isValid() and when.dateTime() < open_dt:
+            when.setDateTime(open_dt.addSecs(60))
+        price = QDoubleSpinBox()
+        price.setRange(0.01, 1_000_000_000.0)
+        price.setDecimals(4)
+        price.setValue(float(default_price) if default_price > 0 else 0.01)
+        form.addRow("成交时间", when)
+        form.addRow("成交价格", price)
+        hint = QLabel(
+            "确认后只改程序账与持仓，不会向柜台报单。"
+            "请填真实平仓价；时间须晚于开仓时间，否则账本配不平。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {tokens.TEXT_MUTED}; font-size: 8pt;")
+        form.addRow(hint)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("确认")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        chosen = when.dateTime()
+        if open_dt.isValid() and chosen <= open_dt:
+            warn(self, "手工平仓", "成交时间必须晚于开仓时间，请改时间后再确认。")
+            return None
+        return (
+            float(price.value()),
+            chosen.toString("yyyy-MM-dd HH:mm:ss"),
+        )
+
+    def _manual_close_program_worker(
+        self, bot: Any, symbol: str, exit_price: float, when: str
+    ) -> None:
+        reason = "手工平仓（程序有仓、柜台已空或其他终端已平）"
+        try:
+            if bot is not None and callable(getattr(bot, "manual_close_mismatch", None)):
+                ok, message = bot.manual_close_mismatch(
+                    symbol, float(exit_price), when=when or None, reason=reason
+                )
+            else:
+                from src.domain.contracts import DEFAULT_MULTIPLIER
+                from src.utils.state_store import manual_close_without_bot
+
+                multipliers = multiplier_map(self.context.cfg)
+                mult = float(multipliers.get(symbol) or DEFAULT_MULTIPLIER)
+                book = (
+                    load_named_book(self.workspace.root, self._current_id)
+                    if self._current_id
+                    else None
+                )
+                capital = (
+                    float(shown_equity(book, multipliers))
+                    if isinstance(book, dict)
+                    else 0.0
+                )
+                closed, balance = manual_close_without_bot(
+                    self.workspace.root,
+                    symbol=symbol,
+                    exit_price=float(exit_price),
+                    multiplier=mult,
+                    initial_capital=capital,
+                    reason=reason,
+                    when=when or None,
+                )
+                if closed is None:
+                    ok, message = False, "平账没成功，请核对程序持仓与价格"
+                else:
+                    bal_text = f"，余额 {balance:.2f}" if balance is not None else ""
+                    ok, message = True, f"已按 {float(exit_price):g} 手工平仓{bal_text}"
+        except Exception as exc:  # noqa: BLE001 - 后台异常回主线程提示
+            ok, message = False, f"手工平仓异常：{exc}"
+        self.context.post_to_main(
+            lambda: self._after_manual_close_program(symbol, ok, message)
+        )
+
+    def _after_manual_close_program(self, symbol: str, ok: bool, message: str) -> None:
+        self.context.emit_log(
+            f"手工平仓 {symbol}：{'成功' if ok else '失败'} {message}",
+            CHANNEL_ACTION,
+        )
+        if ok:
+            info(self, "手工平仓", message or "已平掉程序持仓")
+        else:
+            error(self, "手工平仓失败", message or "没有返回原因")
         self.reload()
         self._pull_counter(silent=True)
 
@@ -1273,18 +1493,28 @@ class AccountsPage(QWidget):
         self._metrics["open"].setText(str(sum(int(row.get("volume") or 0) for row in opens)))
         self._metrics["closed"].setText(str(len(closed)))
 
+        mismatch = self._program_mismatch_keys(opens)
+        action_col = len(PROGRAM_POSITION_HEADERS) - 1
         self.positions.setRowCount(len(opens))
         for index, item in enumerate(opens):
+            symbol = str(item.get("symbol") or "")
             values = [
-                str(item.get("symbol") or ""),
+                symbol,
                 "多" if str(item.get("side") or "") == "long" else "空",
                 str(item.get("volume") or 0),
                 f"{float(item.get('entry_price') or 0):.2f}",
                 f"{float(item.get('stop_price') or 0):.2f}",
                 str(item.get("opened_at") or "")[:16],
+                "",
             ]
-            for col, text in enumerate(values):
+            for col, text in enumerate(values[:-1]):
                 self.positions.setItem(index, col, QTableWidgetItem(text))
+            enabled = symbol_key(symbol).lower() in mismatch
+            self.positions.setCellWidget(
+                index,
+                action_col,
+                self._program_close_action_widget(symbol, item, enabled),
+            )
 
         recent = list(reversed(closed))[:300]
         self.closes.setRowCount(len(recent))

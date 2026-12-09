@@ -369,16 +369,34 @@ class PositionSizer:
             risk_pct = min(plan.risk_pct, self.risk_pct)
             kelly_note = plan.reason + "；"
 
-        if (
-            entry_price is None
-            or stop_price is None
-            or float(entry_price) <= 0
-            or float(stop_price) == 0
-        ):
-            # 按风险算仓必须有止损价（0 也视为没设），fixed 上限模式也一样。
-            return 0, "缺少有效的入场价/止损价，按风险算仓不开无止损仓", 0.0, 0.0, 0.0
+        if entry_price is None or float(entry_price) <= 0:
+            return 0, "缺少有效的入场价，无法算仓", 0.0, 0.0, 0.0
 
-        stop_dist = abs(float(entry_price) - float(stop_price))
+        # 无止损策略（如 multi_vote / multi_tf 原版）：按每笔风险%算不出手数。
+        # 固定手数模式允许按上限开；风险%模式仍拒绝，避免无止损裸仓按「无限风险」误开。
+        no_stop = stop_price is None or float(stop_price) == 0
+        if no_stop:
+            if self.mode == "fixed":
+                cap = max(0, int(self.fixed_volume))
+                if cap <= 0:
+                    return 0, "无止损价且固定手数为0，跳过开仓", 0.0, 0.0, 0.0
+                return (
+                    cap,
+                    f"无止损价，固定手数模式按上限{cap}手开仓（不按每笔风险%缩量）",
+                    0.0,
+                    0.0,
+                    0.0,
+                )
+            return (
+                0,
+                "缺少有效的止损价，按风险%算仓不开无止损仓（可改固定手数，或给策略挂通用止损）",
+                0.0,
+                0.0,
+                0.0,
+            )
+
+        # no_stop 已返回：这里 stop_price 必为有效正数
+        stop_dist = abs(float(entry_price) - float(stop_price or 0))
         if stop_dist <= 0:
             return 0, "止损距离为0，无法按风险算仓，跳过开仓", 0.0, 0.0, 0.0
 

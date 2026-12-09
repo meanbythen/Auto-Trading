@@ -307,7 +307,38 @@ class MLStrategySignal:
         return imp.copy()
 
 
+# 训练集 R² 低于此值时，importance 权重近似噪声（见 60.23.x 诊断 train_r2≈0.003）
+MIN_USABLE_TRAIN_R2 = 0.02
+
+
+def ml_weights_trusted(
+    train_r2: float | None,
+    valid_r2: float | None = None,
+    *,
+    min_train_r2: float = MIN_USABLE_TRAIN_R2,
+) -> tuple[bool, str]:
+    """判断 LightGBM/Lasso importance 是否可信。
+
+    返回 (可用, 白话原因)。不可用时应强制等权。
+    """
+    if train_r2 is None or (isinstance(train_r2, float) and not np.isfinite(train_r2)):
+        return False, "没有 train_r2，不能用模型权重"
+    if float(train_r2) + 1e-12 < float(min_train_r2):
+        return (
+            False,
+            f"train_r2={float(train_r2):.4f} < {float(min_train_r2):.2f}，模型几乎没学到结构，权重不可信，已改用等权",
+        )
+    if valid_r2 is not None and np.isfinite(valid_r2) and float(valid_r2) < 0:
+        return (
+            False,
+            f"valid_r2={float(valid_r2):.4f} 为负，样本外更差，已改用等权",
+        )
+    return True, f"train_r2={float(train_r2):.4f}，可用模型权重（仍建议与等权对照）"
+
+
 __all__ = [
     "MLStrategySignal",
     "ModelTrainResult",
+    "MIN_USABLE_TRAIN_R2",
+    "ml_weights_trusted",
 ]

@@ -62,6 +62,9 @@ def read_combo(cfg: dict[str, Any]) -> dict[str, Any]:
         "auto_shutdown": bool(runtime.get("auto_shutdown_after_close")),
         "max_entry_slip_atr": _as_float(trade.get("max_entry_slip_atr"), 0.5),
         "max_entry_slip_points": _as_float(trade.get("max_entry_slip_points"), 0.0),
+        # 开盘闸门：默认不等硬性K、跳空 2 倍开盘前 ATR；0=关掉对应项。
+        "open_wait_signal_bars": int(trade.get("open_wait_signal_bars", 0) or 0),
+        "skip_open_gap_atr_mult": _as_float(trade.get("skip_open_gap_atr_mult"), 2.0),
     }
 
 
@@ -143,6 +146,17 @@ def apply_combo(cfg: dict[str, Any], values: dict[str, Any]) -> None:
         trade["option_live_enabled"] = bool(values.get("option_live_enabled"))
         trade["max_entry_slip_atr"] = _as_float(values.get("max_entry_slip_atr"), 0.5)
         trade["max_entry_slip_points"] = _as_float(values.get("max_entry_slip_points"), 0.0)
+        if "open_wait_signal_bars" in values:
+            try:
+                trade["open_wait_signal_bars"] = max(
+                    0, int(values.get("open_wait_signal_bars") or 0)
+                )
+            except (TypeError, ValueError):
+                trade["open_wait_signal_bars"] = 0
+        if "skip_open_gap_atr_mult" in values:
+            trade["skip_open_gap_atr_mult"] = max(
+                0.0, _as_float(values.get("skip_open_gap_atr_mult"), 2.0)
+            )
 
 
 def validate_legs(legs: list[dict[str, Any]]) -> str:

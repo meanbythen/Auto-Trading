@@ -637,3 +637,20 @@ def test_leg_quota_recovery_written_once(tmp_path) -> None:
         OrderExecutorMixin._sync_leg_quota(host, {"fu2701": 3898.0})
     text = alerts_path(tmp_path).read_text(encoding="utf-8")
     assert text.count('"code": "leg_alloc_ok"') == 1
+
+
+def test_fixed_mode_allows_open_without_stop() -> None:
+    """无止损策略（如 multi_vote）：固定手数模式应按上限开仓，不能整段 0 笔。"""
+    cfg = _cfg(17, mode="fixed", capital=50_000)
+    disable_margin_cap(cfg)
+    sized = PositionSizer(cfg).calc_open("bu2612", 4585, None)
+    assert sized.volume == 2
+    assert "无止损" in sized.reason
+    assert "固定手数" in sized.reason
+
+
+def test_risk_pct_still_rejects_without_stop() -> None:
+    """按风险%时仍拒绝无止损开仓，避免把「无限风险」当成可算。"""
+    sized = PositionSizer(_cfg(17)).calc_open("bu2612", 4585, None)
+    assert sized.volume == 0
+    assert "止损" in sized.reason

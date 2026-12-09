@@ -88,8 +88,9 @@ strategy:
   # 关注列表。第一项是当前合约，例如 bu2612。界面上选中的会排到第一项，启动时只盯第一项
   symbols:
     - "bu2612"
-  # 策略腿：唯一品种来源。1 条=单品种，2 条及以上=多品种（自动判定）。
+  # 策略腿：唯一品种来源。启用腿 1 条=单品种，启用 ≥2 条=多品种（自动判定）。
   # 在「策略腿」页里逐条编辑，也可直接手工改本段。
+  # enabled: true=进常驻实盘；false=不进实盘，历史回测仍可用。不写视为 true。
   # 每条腿独立设置合约、策略、信号周期、止损周期，以及该策略自己的 params 快照。
   # 不写或留空时，按下面的 symbols 各生成一条腿，共用 engine / timeframe，
   # 参数取全局策略小节的快照。
@@ -98,6 +99,7 @@ strategy:
   legs: []
   # - symbol: "lh2701"
   #   engine: multi_factor
+  #   enabled: true
   #   timeframe: "15"
   #   trail_timeframe: "15"
   #   params_version: 1
@@ -719,6 +721,13 @@ trade:
   max_entry_slip_atr: 0.5
   # 再叠一个绝对点数上限，和上面同时开就取更严的；0=不用
   max_entry_slip_points: 0
+  # 跳空超过「倍数×开盘前ATR」时，只暂停开盘后第一根信号K；收完后重算再判。
+  # 没有极端跳空则按策略信号连续做（含隔夜信号）。0=关。默认 2.0。
+  skip_open_gap_atr_mult: 2.0
+  # 跳空尺子用的 ATR 周期；一般不用改。
+  open_gap_atr_period: 14
+  # 硬性等K：无论跳空都晚N根才许新开。按上面「跳空才暂停」请保持 0。
+  open_wait_signal_bars: 0
   # 期权实盘开关：关=真实账号只平不开期权，仿真账号不受影响；账户开通期权权限后再打开。
   option_live_enabled: false
   ctp:

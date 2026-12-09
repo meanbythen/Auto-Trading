@@ -644,6 +644,13 @@ class MainWindow(QMainWindow):
         self.status_threads.setText(f"线程 {self.context.thread_count()}")
         self.status_memory.setText(self.context.memory_text())
         self.status_clock.setText(QDateTime.currentDateTime().toString("yyyy-MM-dd HH:mm:ss"))
+        # 运行页自己的 1 秒计时器若被 hideEvent 停掉、又没再走 on_show，
+        # 行情源会永久停在「检测中」。主窗口在本页可见时补启计时器。
+        page = self._pages.get("run")
+        if page is not None and self.stack.currentWidget() is page:
+            ensure = getattr(page, "_ensure_timer_running", None)
+            if callable(ensure):
+                ensure()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt 命名
         from PySide6.QtWidgets import QMessageBox

@@ -78,6 +78,9 @@ def entry_slip_blocked(
     上限有两种算法，同时开着就取更严的那个：limit_atr×ATR，或直接写死的点数。
     追价成本只算「不利于持仓方向」的那一边：做多现价更高、做空现价更低才算。
     数据不全（价格取不到）时一律放行，宁可漏拦也不要卡死下单。
+
+    注意：做空后价格大涨、做多后价格大跌，这里不算「追价」，但会把止损打穿。
+    那种情况请用 entry_stop_already_hit 拦下。
     """
     if entry_price <= 0 or live_price <= 0:
         return False, 0.0, 0.0
@@ -90,6 +93,26 @@ def entry_slip_blocked(
         return False, 0.0, 0.0
     chase = (live_price - entry_price) if is_long else (entry_price - live_price)
     return chase > limit, chase, limit
+
+
+def entry_stop_already_hit(
+    live_price: float,
+    stop_price: float,
+    *,
+    is_long: bool,
+) -> bool:
+    """
+    现价已经越过计划止损：信号作废，不开这根。
+
+    典型场景：白天收盘给出开空+止损在均线上方；夜盘跳空高开后现价已在止损之上，
+    若仍按旧信号开空，一开就穿止损。滑点闸门拦不住（做空时涨价不算追价）。
+    价格不全时放行，避免卡死下单。
+    """
+    if float(live_price or 0) <= 0 or float(stop_price or 0) <= 0:
+        return False
+    if is_long:
+        return float(live_price) <= float(stop_price)
+    return float(live_price) >= float(stop_price)
 
 
 def bars_atr(bars, period: int = 20) -> float:

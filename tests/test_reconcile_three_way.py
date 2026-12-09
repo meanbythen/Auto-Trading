@@ -154,7 +154,7 @@ def test_broker_ledger_mismatch_blocks_and_aligns_memory(tmp_path, monkeypatch) 
         positions={"BU2612": PositionView(short_today=2, short_open_cost=70000.0)},
         available=5000.0,
         account={},
-        refresh=lambda: True,
+        refresh=lambda timeout=None: True,
         table=SimpleNamespace(orders={}),
         unknown_working=False,
     )

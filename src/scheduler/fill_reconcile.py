@@ -624,7 +624,11 @@ class FillReconcileMixin:
             # 组合成 YYYY-MM-DD HH:MM:SS 格式传给账本，不要用 now_iso()。
             td = str(meta_local.get("_ctp_trade_date") or "")
             tm = str(meta_local.get("_ctp_time") or "")
-            when = format_ctp_trade_datetime(td, tm)
+            when: str | None = format_ctp_trade_datetime(td, tm)
+            # 手工平仓对话框可填成交时间；没有 CTP 时间时用人工填写的。
+            if not when:
+                manual_when = str(meta_local.get("_manual_when") or "").strip()
+                when = manual_when or None
             logger.info(
                 "📒 入账 | symbol={} offset={} direction={} price={} vol={} "
                 "fill_key={} ctp_time={} when={}",
@@ -897,20 +901,19 @@ class FillReconcileMixin:
             already_flat = "没有可平仓位" in message or "平仓量超过持仓量" in message
             if decision.action == StrategyAction.CLOSE and already_flat:
                 # 柜台那边已经空了（可能用户在外部终端已平）。
-                # 不再自记账本补记平仓 —— 账本成交只认 CTP 柜台回报。
-                # 如果 CTP OnRtnTrade 已经推过来，账本会有那条平仓记录；
-                # 如果还没推，就等推送或下次 reconcile。这里只清策略内存。
+                # 若 CTP 成交回报已入账，_book_external_close 会因内存无仓而跳过；
+                # 若回报还没来，这里补记平仓，避免账本幽灵仓永久停开新仓。
                 logger.warning(
-                    "{} 柜台拒绝平仓（已无仓: {}），"
-                    "不再补记账本，等待 CTP 成交回报",
-                    decision.symbol, message,
+                    "{} 柜台拒绝平仓（已无仓: {}），改为补记程序账",
+                    decision.symbol,
+                    message,
                 )
-                # 清策略内存，让策略别再反复想对这个位置平仓
-                from src.strategy.types import PositionState
-                pos_key = str(decision.symbol or "")
-                positions = getattr(self.strategy, "positions", None)
-                if positions is not None and pos_key in positions:
-                    positions[pos_key] = PositionState(symbol=pos_key)
+                book_close = getattr(self, "_book_external_close", None)
+                if callable(book_close):
+                    book_close(
+                        decision.symbol,
+                        "柜台拒绝平仓（已无仓），补记平仓",
+                    )
                 return
             if decision.action == StrategyAction.CLOSE and "未成交" in message:
                 key = str(decision.symbol or "").strip().lower()

@@ -370,3 +370,32 @@ python tools/check_doc_versions.py
 | 长稳采样 | [perf_soak.py](file:///d:/Auto-Trading/tools/perf_soak.py#L1-L30) |
 | 并行寻优 | [picker.py](file:///d:/Auto-Trading/src/screen/picker.py#L1469-L1490) |
 | 回测逐根推进 | [engine.py](file:///d:/Auto-Trading/src/backtest/engine.py#L1021-L1232) |
+
+---
+
+## 10. 63.x 复核（因子发现闭环配套基座）
+
+> 复核日期：2026-12-09。对照对象仍为 `vnpy-master`；本项目版本见根目录 `VERSION`。
+
+### 10.1 六块基座再对一遍
+
+| VnPy 组件 | 本项目现状（63.x） | 结论 |
+|-----------|-------------------|------|
+| EventEngine | 有界 `CommandBus` + 同步旁路 `EventBus`；主路径仍是串行扫描 | **不照搬**独立事件线程 |
+| MainEngine | `TradingBot` 总控 | **不照搬**多 App 热插拔 |
+| OmsEngine | 文件账本权威 + 柜台报单表 + 三方对账 | **不照搬**无界内存 OMS |
+| Gateway | `TraderBase` + 契约文档/测试 | 本轮补了行情重连与发单线程边界 |
+| Data Object | 小写合约代码（如 `lh2701`），无 `vt_symbol` | **不引入**全球 `vt_symbol` |
+| RPC ZeroMQ | [`src/distributed/client.py`](../src/distributed/client.py) 是本机 `multiprocessing.Pool`，文件头写明**故意不引 ZeroMQ** | **不引入** ZMQ 统一报盘 |
+
+### 10.2 本轮实际修了什么
+
+1. **行情重连后重新订阅**：`CtpMdClient.on_login` 成功后对 `wanted_symbols` 再 `SubscribeMarketData`，避免断线后 tick 止损/收盘事件静默停。
+2. **禁止行情回调线程直接下单**：`BAR_CLOSED` / 盘中止损评估可在旁路做，真正 `_execute` 改走 `EXECUTE` 命令，由调度线程执行。
+
+### 10.3 仍然明确不做
+
+- ZeroMQ RPC / 跨机统一报盘
+- 独立 EventEngine 分发线程、无界事件队列
+- 股票截面 AlphaLab 选股引擎、`cs_*` 默认预处理
+- 震荡/均值回归新策略引擎（见工作区规则）

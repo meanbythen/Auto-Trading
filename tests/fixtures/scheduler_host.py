@@ -346,7 +346,9 @@ class FakeRisk:
         self.daily_pnl += float(pnl)
         self.calls.append(("update_pnl", (pnl,), {}))
 
-    def set_daily_pnl(self, pnl: float) -> None:
+    def set_daily_pnl(self, pnl: float, *, log: bool = True) -> None:
+        # 与 RiskGuardian / RiskService 同签名；apply_fuse 会传 log=。
+        _ = log
         self.daily_pnl = float(pnl)
         self.calls.append(("set_daily_pnl", (pnl,), {}))
 

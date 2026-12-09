@@ -151,6 +151,35 @@ def test_single_subscribe_still_replaces_the_set() -> None:
     assert client.latest_for("bu2612") is None
 
 
+def test_login_success_resubscribes_wanted_symbols() -> None:
+    """断线重连登录成功后，要把之前盯着的合约再 Subscribe 一遍。"""
+    client = CtpMdClient(_settings())
+    client.ready = False
+    api = _MdApi()
+    client._api = api
+    client.wanted_symbols = {"fu2701", "lh2701"}
+    client.wanted = "fu2701"
+    # 模拟：断开后 ready=False，再登录成功
+    client.on_login(True, "")
+    assert client.ready is True
+    assert len(api.calls) == 1
+    codes, count = api.calls[0]
+    assert count == 2
+    # _subscribe 可能传 bytes；统一成大写字符串比对
+    normalized = {str(c).replace("b'", "").replace("'", "").upper() for c in codes}
+    assert normalized == {"FU2701", "LH2701"}
+
+
+def test_login_success_without_wanted_does_not_subscribe() -> None:
+    """首次登录时尚无订阅集合时，不要空调 Subscribe。"""
+    client = CtpMdClient(_settings())
+    api = _MdApi()
+    client._api = api
+    client.on_login(True, "")
+    assert client.ready is True
+    assert api.calls == []
+
+
 class _settings:
     td_front = "tcp://59.36.3.115:27226"
     md_front = ""

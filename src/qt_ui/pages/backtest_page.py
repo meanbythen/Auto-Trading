@@ -337,7 +337,9 @@ class BacktestPanel(QWidget):
         form.add(
             "仓位模式",
             self.sizing,
-            "fixed=最多开固定手数，仍先按每笔风险%算，算不出 1 手就不开",
+            "有止损时：fixed=最多开固定手数，仍先按每笔风险%算再取小。"
+            "无止损策略（如多因子投票）：选固定手数才能开仓；选风险%会因算不出手数而不开。"
+            "交叉测试默认按固定手数对照，和本页「风险%」口径不同。",
         )
         self.capital = QDoubleSpinBox()
         self.capital.setRange(0.0, 1e9)

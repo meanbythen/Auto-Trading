@@ -48,6 +48,34 @@ def test_limit_locked_detects_one_price_bar() -> None:
     assert model.locked(None) is False
 
 
+def test_limit_locked_uses_last_row_of_window() -> None:
+    """
+    整段信号窗口传进 locked 时，只看最后一根（当前根）。
+
+    以前误看第一根：窗口开头若是历史一字板，收盘清仓会永远「平仓顺延」，
+    仓位拖到回测结束才强平——和真有没有涨跌停无关。
+    """
+    model = LiquidityModel.from_cfg(
+        {"backtest": {"liquidity": {"block_limit_locked": True}}}
+    )
+    window = pd.DataFrame(
+        [
+            {"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "volume": 0.0},
+            {"open": 101.0, "high": 103.0, "low": 99.0, "close": 102.0, "volume": 50.0},
+        ]
+    )
+    assert model.locked(window) is False
+    assert model.locked(window.iloc[-1]) is False
+    # 当前根才是一字板时才该拦。
+    locked_now = pd.DataFrame(
+        [
+            {"open": 101.0, "high": 103.0, "low": 99.0, "close": 102.0, "volume": 50.0},
+            {"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "volume": 0.0},
+        ]
+    )
+    assert model.locked(locked_now) is True
+
+
 def test_volume_cap_uses_bar_volume() -> None:
     model = LiquidityModel.from_cfg(
         {"backtest": {"liquidity": {"max_volume_pct": 0.1}}}
