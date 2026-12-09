@@ -237,14 +237,21 @@ class EmaSwingStrategy(StrategyBase):
 
     @property
     def required_bars(self) -> int:
-        """均线最长根数 + 几根缓冲，少了算不热；斜率门/ADX 门开着时还要留出回看。"""
+        """均线最长根数 + 几根缓冲，少了算不热；斜率门/ADX 门开着时还要留出回看。
+
+        指数均线对「从哪根开始算」很敏感。预热只刚够慢线根数（例如 120+一点）时，
+        EMA60/120 的金叉/死叉会比同花顺、通达信（用更长历史）晚好几根，
+        短区间回测就会出现「图上已金叉、程序还在等开空」的错位。
+        至少再留 3 倍慢线根数（120→360），贴近实盘默认扫描约 600 根的量级。
+        """
         base = max(self.slow_ma, self.stop_ema, self.side_ema, self.sig_c)
         extra = 2
         if self.slope_gate_on:
             extra += max(2, self.slope_lookback)
         if self.adx_gate_on:
             extra += max(2, self.adx_period)
-        return base + extra + 3
+        need = base + extra + 3
+        return max(need, int(self.slow_ma) * 3)
 
     def bind_history(
         self,
@@ -919,7 +926,26 @@ class EmaSwingStrategy(StrategyBase):
             last_cross, va, vb, vc, sar_bull, e_fast=e_fast, e_slow=e_slow
         )
         if not side:
-            return StrategyDecision(StrategyAction.HOLD, symbol, side_msg)
+            # 以前这里只 HOLD、不带 blocked，回测「没开成」列表完全看不到。
+            # 典型情况：上次死叉仍记空，但 EMA60 已重新站上 EMA120（金叉尚未
+            # 被粘性状态吃进 / 或缠绕门判不可信）——图上像多，程序却静默。
+            atr_v = self._ensure_atr(bars, atr_now)
+            if e_fast > e_slow:
+                tip_side = "long"
+            elif e_fast < e_slow:
+                tip_side = "short"
+            else:
+                tip_side = last_cross if last_cross in {"long", "short"} else "long"
+            return self._hold_filter_block(
+                symbol,
+                bar_id,
+                "dir_filter",
+                side_msg or f"EMA{self.fast_ma}/{self.slow_ma} 方向未定，暂不开仓",
+                tip_side,
+                close,
+                entry_stop(tip_side),
+                atr=atr_v,
+            )
         wait = "空" if side == "short" else "多"
 
         # 开仓门槛仍是「方向 + 三线 +（可选）SAR + 过滤器」全部过才开。

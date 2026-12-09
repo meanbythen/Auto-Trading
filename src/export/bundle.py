@@ -21,11 +21,13 @@ from src.backtest.param_excel import collect_export_versions, merged_param_frame
 from src.backtest.param_history import strategy_display_name
 from src.export.book import (
     SHEET_BACKTEST,
+    SHEET_BACKTEST_REPORT,
     SHEET_BACKTEST_SIGNALS,
     SHEET_BACKTEST_TRADES,
     SHEET_CHANGES,
     SHEET_CROSS,
     SHEET_FILLS,
+    SHEET_OFAT,
     SHEET_OPTIMIZE,
     SHEET_PARAMS,
     SHEET_REVIEWS,
@@ -67,6 +69,9 @@ BACKTEST_SUMMARY_COLUMNS = [
     "K线根数",
     "成交笔数",
     "胜率",
+    "平均R",
+    "累计R",
+    "平均持仓分钟",
     "平均盈利",
     "平均亏损",
     "盈亏比",
@@ -74,12 +79,44 @@ BACKTEST_SUMMARY_COLUMNS = [
     "净盈亏",
     "盈利因子",
     "最大回撤",
+    "最大回撤%",
     "盈利覆盖",
     "每笔收益",
     "开始时间",
     "结束时间",
     "天数",
     "日均",
+    "评估结论",
+    "没开成条数",
+]
+BACKTEST_REPORT_COLUMNS = [
+    "回测时间",
+    "品种",
+    "策略",
+    "报告全文",
+]
+OFAT_COLUMNS = [
+    "对照时间",
+    "品种",
+    "策略",
+    "因素",
+    "取值",
+    "是否基线",
+    "成交笔数",
+    "胜率",
+    "净盈亏",
+    "盈利因子",
+    "收益期望",
+    "平均R",
+    "累计R",
+    "盈亏比",
+    "最大回撤",
+    "最大回撤%",
+    "盈利覆盖",
+    "没开成",
+    "评估结论",
+    "建议取值",
+    "原因摘要",
 ]
 # 回测成交：方向统一成「多/空」，方便在 Excel 里筛选。
 BACKTEST_TRADE_COLUMNS = [
@@ -194,17 +231,10 @@ OPTIMIZE_COLUMNS = [
 
 def export_backtest(root: Path | str, excel_path: Path | str | None = None) -> tuple[Path, int, int, int, int]:
     """
-    把最近一次回测追加进统一 Excel 的两张表。
+    把最近一次回测追加进统一 Excel。
 
-    「回测摘要」每次多一行总成绩，「回测成交」把这一次的每一笔接在已有记录后面。
-    两张表的第一列都是「回测时间」，同一次回测共用这个时间，用来分清前后几次导出。
-    表里已经有的行留着。回测时间和其他列都相同的行不重复写。
-    以前导出、还没有回测时间、但内容和这次完全一样的行，会补上这次的时间，不另起一行。
-    「回测信号」也按同样口径追加，把没做成的信号和原因留在文件里。
-    只改这两张回测表和信号表，优化参数、账户成交等其他表保持原样。
-
+    「回测摘要」「回测成交」「回测信号」「回测报告全文」一并追加。
     返回 (文件路径, 摘要新增行数, 成交新增行数, 摘要总行数, 成交总行数)。
-    还没跑过回测时抛出 ValueError，避免把「还没有」写进正式文件。
     """
     root_path = Path(root)
     path = Path(excel_path) if excel_path else default_workbook_path(root_path)
@@ -218,10 +248,12 @@ def export_backtest(root: Path | str, excel_path: Path | str | None = None) -> t
     signals_all, _signals_added = _append_backtest_sheet(
         path, SHEET_BACKTEST_SIGNALS, signals, list(signals.columns)
     )
-    # 原文件被 Excel 占用时，第一次会改写到带时间的另一份；后面两张必须跟过去。
+    report = _backtest_report_frame(root_path)
+    report_all, _ = _append_backtest_sheet(path, SHEET_BACKTEST_REPORT, report, list(report.columns))
     path = write_sheet(path, SHEET_BACKTEST, summary_all)
     path = write_sheet(path, SHEET_BACKTEST_TRADES, trades_all)
     path = write_sheet(path, SHEET_BACKTEST_SIGNALS, signals_all)
+    path = write_sheet(path, SHEET_BACKTEST_REPORT, report_all)
     try:
         from src.export.cta_decay import write_decay_from_backtest
 
@@ -229,6 +261,114 @@ def export_backtest(root: Path | str, excel_path: Path | str | None = None) -> t
     except Exception as exc:  # noqa: BLE001
         logger.warning("多因子衰减表没有写上: {}", exc)
     return path, summary_added, trades_added, int(len(summary_all)), int(len(trades_all))
+
+
+def export_ofat(root: Path | str, excel_path: Path | str | None = None) -> Path:
+    """把最近一次控制变量对照写入「控制变量对照」表（追加，不冲掉旧行）。"""
+    root_path = Path(root)
+    path = Path(excel_path) if excel_path else default_workbook_path(root_path)
+    payload = _read_json(root_path / "data" / "ofat_last.json")
+    if not payload:
+        raise ValueError("还没有控制变量对照结果。请先在历史回测页跑「控制变量对照」。")
+    frame = _ofat_frame(payload)
+    all_rows, _added = _append_backtest_sheet(path, SHEET_OFAT, frame, list(frame.columns))
+    return write_sheet(path, SHEET_OFAT, all_rows)
+
+
+def _backtest_report_frame(root: Path) -> pd.DataFrame:
+    """界面完整报告文本；优先读 backtest_last.txt，没有则提示去重跑/再导出。"""
+    report_path = root / "data" / "backtest_last.json"
+    payload = _read_json(report_path)
+    if not payload:
+        return _empty(BACKTEST_REPORT_COLUMNS, "还没有历史回测结果。")
+    ran_at = _backtest_ran_at(payload, report_path)
+    engine = str((payload.get("params_snapshot") or {}).get("engine") or payload.get("engine") or "")
+    text_path = root / "data" / "backtest_last.txt"
+    text = ""
+    if text_path.exists():
+        try:
+            text = text_path.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+    if not text:
+        text = (
+            "（未找到 data/backtest_last.txt。重新跑一次历史回测后导出，"
+            "即可写入与界面相同的完整报告。）"
+        )
+    return pd.DataFrame(
+        [
+            {
+                "回测时间": ran_at,
+                "品种": payload.get("symbol"),
+                "策略": strategy_display_name(engine) if engine else "",
+                "报告全文": text,
+            }
+        ],
+        columns=BACKTEST_REPORT_COLUMNS,
+    )
+
+
+def _appended_named_frame(
+    root: Path,
+    path: Path,
+    sheet: str,
+    builder: Any,
+) -> pd.DataFrame:
+    """把「最近一次」结果接到 Excel 里该表的旧行后面。"""
+    fresh = builder(root)
+    if not isinstance(fresh, pd.DataFrame) or fresh.empty:
+        try:
+            old = read_sheet(path, sheet) if path.exists() else None
+        except Exception:  # noqa: BLE001
+            old = None
+        if old is not None and not old.empty:
+            return old
+        return fresh
+    merged, _ = _append_backtest_sheet(path, sheet, fresh, list(fresh.columns))
+    return merged
+
+
+def _ofat_frame(payload: dict[str, Any]) -> pd.DataFrame:
+    """控制变量对照：每一档一行，并带上该因素的建议与原因。"""
+    if not payload or not payload.get("runs"):
+        return _empty(OFAT_COLUMNS, "还没有控制变量对照。到「历史回测」页跑一次后再导出。")
+    ran_at = str(payload.get("ran_at") or "")
+    symbol = payload.get("symbol")
+    engine = str(payload.get("engine") or "")
+    by_factor = payload.get("by_factor") or {}
+    rows: list[dict[str, Any]] = []
+    for item in payload.get("runs") or []:
+        fid = str(item.get("factor_id") or "")
+        box = by_factor.get(fid) or {}
+        best = box.get("best") or {}
+        rows.append(
+            {
+                "对照时间": ran_at,
+                "品种": symbol,
+                "策略": strategy_display_name(engine) if engine else engine,
+                "因素": item.get("factor_label"),
+                "取值": item.get("value"),
+                "是否基线": "是" if item.get("is_baseline") else "",
+                "成交笔数": item.get("trades"),
+                "胜率": item.get("win_rate"),
+                "净盈亏": item.get("net_pnl"),
+                "盈利因子": item.get("profit_factor"),
+                "收益期望": item.get("expectancy"),
+                "平均R": item.get("avg_r"),
+                "累计R": item.get("total_r"),
+                "盈亏比": item.get("payoff"),
+                "最大回撤": item.get("max_drawdown"),
+                "最大回撤%": item.get("max_drawdown_pct"),
+                "盈利覆盖": item.get("profit_cover"),
+                "没开成": item.get("rejected"),
+                "评估结论": item.get("conclusion"),
+                "建议取值": best.get("value") if isinstance(best, dict) else "",
+                "原因摘要": box.get("narrative") or "",
+            }
+        )
+    if not rows:
+        return _empty(OFAT_COLUMNS, "对照结果为空。")
+    return pd.DataFrame(rows, columns=OFAT_COLUMNS)
 
 
 def export_all(root: Path | str, excel_path: Path | str | None = None) -> tuple[Path, dict[str, int]]:
@@ -250,6 +390,8 @@ def export_all(root: Path | str, excel_path: Path | str | None = None) -> tuple[
     reviews = _reviews_frame(root_path)
     summary, trades = _appended_backtest_frames(root_path, path)
     signals = _appended_backtest_signals(root_path, path)
+    report = _appended_named_frame(root_path, path, SHEET_BACKTEST_REPORT, _backtest_report_frame)
+    ofat = _appended_named_frame(root_path, path, SHEET_OFAT, lambda r: _ofat_frame(_read_json(r / "data" / "ofat_last.json") or {}))
     cross = _appended_cross_frame(root_path, path)
     optimize = _appended_optimize_frame(root_path, path)
     sheets = {
@@ -260,6 +402,8 @@ def export_all(root: Path | str, excel_path: Path | str | None = None) -> tuple[
         SHEET_BACKTEST: summary,
         SHEET_BACKTEST_TRADES: trades,
         SHEET_BACKTEST_SIGNALS: signals,
+        SHEET_BACKTEST_REPORT: report,
+        SHEET_OFAT: ofat,
         SHEET_CROSS: cross,
         SHEET_OPTIMIZE: optimize,
     }
@@ -275,6 +419,8 @@ def _export_schema_outdated(path: Path) -> bool:
         return False
     checks = {
         SHEET_BACKTEST: BACKTEST_SUMMARY_COLUMNS,
+        SHEET_BACKTEST_REPORT: BACKTEST_REPORT_COLUMNS,
+        SHEET_OFAT: OFAT_COLUMNS,
         SHEET_CROSS: CROSS_COLUMNS,
         SHEET_OPTIMIZE: OPTIMIZE_COLUMNS,
     }
@@ -330,6 +476,9 @@ def rebuild_workbook(root: Path | str, excel_path: Path | str | None = None) -> 
     reviews = _reviews_frame(root_path)
     summary, trades = _backtest_frames(root_path)
     signals = _backtest_signal_frame(root_path)
+    report = _backtest_report_frame(root_path)
+    ofat_payload = _read_json(root_path / "data" / "ofat_last.json") or {}
+    ofat = _ofat_frame(ofat_payload)
     cross = _cross_frame(root_path)
     optimize = _optimize_frame(root_path)
     sheets = {
@@ -340,6 +489,8 @@ def rebuild_workbook(root: Path | str, excel_path: Path | str | None = None) -> 
         SHEET_BACKTEST: summary,
         SHEET_BACKTEST_TRADES: trades,
         SHEET_BACKTEST_SIGNALS: signals,
+        SHEET_BACKTEST_REPORT: report,
+        SHEET_OFAT: ofat,
         SHEET_CROSS: cross,
         SHEET_OPTIMIZE: optimize,
     }
@@ -885,6 +1036,7 @@ def _backtest_frames(root: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
         flatten_text = "否"
     else:
         flatten_text = ""
+    from src.research.kernel import result_summary
     from src.screen.picker import cover_export_cells
 
     cover = cover_export_cells(
@@ -894,6 +1046,19 @@ def _backtest_frames(root: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
         str(snap.get("data_from") or ""),
         str(snap.get("data_to") or ""),
     )
+    # 平均R / 累计R 与界面报告同一口径（需带 performance + trades 的结果形态）
+    try:
+        from types import SimpleNamespace
+
+        stats = result_summary(
+            SimpleNamespace(performance=perf, trades=payload.get("trades") or [])
+        )
+    except Exception:  # noqa: BLE001
+        stats = {}
+    evaluation = payload.get("evaluation") or {}
+    conclusion = ""
+    if isinstance(evaluation, dict):
+        conclusion = str(evaluation.get("conclusion_text") or evaluation.get("conclusion") or "")
     summary = pd.DataFrame(
         [
             {
@@ -907,6 +1072,9 @@ def _backtest_frames(root: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
                 "K线根数": payload.get("bars"),
                 "成交笔数": perf.get("trades"),
                 "胜率": perf.get("win_rate"),
+                "平均R": stats.get("avg_r", ""),
+                "累计R": stats.get("total_r", ""),
+                "平均持仓分钟": stats.get("avg_hold_min", ""),
                 "平均盈利": perf.get("avg_win"),
                 "平均亏损": perf.get("avg_loss"),
                 "盈亏比": perf.get("payoff"),
@@ -914,7 +1082,10 @@ def _backtest_frames(root: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
                 "净盈亏": perf.get("net_pnl"),
                 "盈利因子": perf.get("profit_factor"),
                 "最大回撤": perf.get("max_drawdown"),
+                "最大回撤%": perf.get("max_drawdown_pct"),
                 **cover,
+                "评估结论": conclusion,
+                "没开成条数": len(payload.get("rejected") or []),
             }
         ],
         columns=BACKTEST_SUMMARY_COLUMNS,

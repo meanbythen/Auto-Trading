@@ -1,0 +1,798 @@
+"""
+控制变量对照（OFAT / 单因素实验）
+
+功能：在历史回测同一条实盘链路下，一次只改一个条件、其余全部固定，
+      连跑多轮，对比完整回测指标，并给出该因素下更优取值与原因摘要。
+原理：基线 = 当前回测页配置（含腿参数）；每个因素按离散档位各跑一遍
+      run_backtest / run_backtest_rollover；不做网格交叉，避免和「交叉测试」混淆。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+from loguru import logger
+
+# 进度回调：(已完成轮次, 总轮次, 当前说明)
+ProgressFn = Callable[[int, int, str], None]
+
+
+@dataclass(frozen=True)
+class OfatFactor:
+    """一个可对照的变量：一次实验只动它。"""
+
+    id: str
+    label: str
+    group: str
+    # 写入路径：相对 cfg 根，例如 ("strategy","ema_swing","use_slope_filter")
+    path: tuple[str, ...]
+    levels: tuple[Any, ...]
+    kind: str = "enum"  # bool / enum / number
+    note: str = ""
+
+
+# 均线波段常用开关与阈值（离散档，便于 OFAT；不是穷举优化）
+EMA_SWING_FACTORS: tuple[OfatFactor, ...] = (
+    OfatFactor(
+        "use_slope_filter",
+        "斜率门开关",
+        "过滤器",
+        ("strategy", "ema_swing", "use_slope_filter"),
+        (False, True),
+        "bool",
+        "倾角不够当震荡不开",
+    ),
+    OfatFactor(
+        "slope_min_deg",
+        "斜率最小倾角°",
+        "过滤器",
+        ("strategy", "ema_swing", "slope_min_deg"),
+        (3.0, 5.0, 8.0),
+        "number",
+        "仅当斜率门打开时有意义",
+    ),
+    OfatFactor(
+        "use_dir_gap_filter",
+        "方向均线缠绕开关",
+        "过滤器",
+        ("strategy", "ema_swing", "use_dir_gap_filter"),
+        (False, True),
+        "bool",
+        "EMA60/120 贴太近不开（不是三线缠绕）",
+    ),
+    OfatFactor(
+        "dir_gap_min_pct",
+        "方向缠绕最小差距%",
+        "过滤器",
+        ("strategy", "ema_swing", "dir_gap_min_pct"),
+        (0.05, 0.10, 0.20),
+        "number",
+        "仅当方向缠绕打开时有意义",
+    ),
+    OfatFactor(
+        "use_sar",
+        "SAR 确认开关",
+        "开仓条件",
+        ("strategy", "ema_swing", "use_sar"),
+        (False, True),
+        "bool",
+    ),
+    OfatFactor(
+        "use_bias_filter",
+        "乖离过滤开关",
+        "过滤器",
+        ("strategy", "ema_swing", "use_bias_filter"),
+        (False, True),
+        "bool",
+        "离止损均线太远不追",
+    ),
+    OfatFactor(
+        "max_entry_bias_atr",
+        "乖离上限×ATR",
+        "过滤器",
+        ("strategy", "ema_swing", "max_entry_bias_atr"),
+        (0.0, 2.5, 3.5, 5.0),
+        "number",
+        "0=等价关闭乖离距离限制",
+    ),
+    OfatFactor(
+        "use_adx_filter",
+        "ADX 过滤开关",
+        "过滤器",
+        ("strategy", "ema_swing", "use_adx_filter"),
+        (False, True),
+        "bool",
+    ),
+    OfatFactor(
+        "adx_flat",
+        "ADX 震荡阈值",
+        "过滤器",
+        ("strategy", "ema_swing", "adx_flat"),
+        (20.0, 25.0, 30.0),
+        "number",
+    ),
+    OfatFactor(
+        "use_ema_spread_filter",
+        "信号三线缠绕开关",
+        "过滤器",
+        ("strategy", "ema_swing", "use_ema_spread_filter"),
+        (False, True),
+        "bool",
+        "5/10/20 挤一起不开",
+    ),
+    OfatFactor(
+        "sig_ema_triple",
+        "信号三线组合",
+        "开仓条件",
+        ("strategy", "ema_swing", "sig_ema_triple"),
+        ("5/10/20", "5/10/30"),
+        "enum",
+    ),
+    OfatFactor(
+        "stop_style",
+        "止损风格",
+        "止损",
+        ("strategy", "ema_swing", "stop_style"),
+        ("fixed", "trail"),
+        "enum",
+        "fixed=开仓快照；trail=移动均线",
+    ),
+    OfatFactor(
+        "price_stop",
+        "价格止损口径",
+        "止损",
+        ("strategy", "ema_swing", "price_stop"),
+        ("atr", "sar"),
+        "enum",
+    ),
+    OfatFactor(
+        "stop_atr_mult",
+        "止损 ATR 倍数",
+        "止损",
+        ("strategy", "ema_swing", "stop_atr_mult"),
+        (2.0, 2.5, 3.0),
+        "number",
+    ),
+    OfatFactor(
+        "exit_on_sig",
+        "三线破坏就平仓",
+        "止损",
+        ("strategy", "ema_swing", "exit_on_sig"),
+        (False, True),
+        "bool",
+    ),
+    OfatFactor(
+        "flatten_at_close",
+        "收盘清仓",
+        "风控",
+        ("strategy", "flatten_at_close"),
+        (False, True),
+        "bool",
+        "到点强平；打开后很难真正隔夜",
+    ),
+    OfatFactor(
+        "no_open_before_close_min",
+        "尾盘不开仓分钟",
+        "风控",
+        ("strategy", "ema_swing", "no_open_before_close_min"),
+        (0, 15, 30),
+        "number",
+        "0=关闭尾盘限制",
+    ),
+    OfatFactor(
+        "timeframe",
+        "信号周期(分)",
+        "周期",
+        ("strategy", "timeframe"),
+        ("5", "15", "30"),
+        "enum",
+        "会同时改止损周期为同一档",
+    ),
+    OfatFactor(
+        "slippage_ticks",
+        "滑点跳数",
+        "成交",
+        ("backtest", "slippage_ticks"),
+        (0.0, 1.0, 2.0),
+        "number",
+        "只改成交成本，不改开平信号",
+    ),
+)
+
+
+def list_factors(*, engine: str | None = None) -> list[OfatFactor]:
+    """列出可对照因素。目前目录以均线波段为主；其它引擎仍可用通用项。"""
+    eng = str(engine or "").strip().lower()
+    if eng in {"", "ema_swing", "macd_swing"}:
+        return list(EMA_SWING_FACTORS)
+    # 非均线波段：只留成交与收盘清仓等通用项
+    common_ids = {"flatten_at_close", "timeframe", "slippage_ticks"}
+    return [f for f in EMA_SWING_FACTORS if f.id in common_ids]
+
+
+def _set_path(cfg: dict[str, Any], path: tuple[str, ...], value: Any) -> None:
+    """按路径写入；中间缺字典就建空字典。"""
+    cur: dict[str, Any] = cfg
+    for key in path[:-1]:
+        box = cur.get(key)
+        if not isinstance(box, dict):
+            box = {}
+            cur[key] = box
+        cur = box
+    cur[path[-1]] = copy.deepcopy(value)
+
+
+def _get_path(cfg: dict[str, Any], path: tuple[str, ...], default: Any = None) -> Any:
+    cur: Any = cfg
+    for key in path:
+        if not isinstance(cur, dict):
+            return default
+        cur = cur.get(key)
+    return default if cur is None else cur
+
+
+def apply_factor(cfg: dict[str, Any], factor: OfatFactor, value: Any) -> dict[str, Any]:
+    """深拷贝配置并写入该因素取值；特殊键做连带处理。"""
+    out = copy.deepcopy(cfg)
+    _set_path(out, factor.path, value)
+    if factor.id == "flatten_at_close":
+        st = out.setdefault("strategy", {})
+        if isinstance(st, dict):
+            st["flatten_at_close"] = bool(value)
+            st["_flatten_from_leg"] = True
+        # 同步腿模块习惯，避免别处又读 modules
+        box = st.setdefault("ema_swing", {}) if isinstance(st, dict) else {}
+        if isinstance(box, dict):
+            box["flatten_at_close"] = bool(value)
+    if factor.id == "timeframe":
+        st = out.setdefault("strategy", {})
+        if isinstance(st, dict):
+            text = str(value)
+            st["timeframe"] = text
+            st["trail_timeframe"] = text
+    if factor.id == "sig_ema_triple":
+        # 三线字符串与 a/b/c 保持一致，避免解析读到旧键
+        parts = str(value).replace("-", "/").split("/")
+        box = (out.get("strategy") or {}).get("ema_swing")
+        if isinstance(box, dict) and len(parts) >= 3:
+            try:
+                box["sig_ema_a"] = int(parts[0])
+                box["sig_ema_b"] = int(parts[1])
+                box["sig_ema_c"] = int(parts[2])
+            except ValueError:
+                pass
+    if factor.id == "max_entry_bias_atr":
+        # 设正数时自动打开乖离开关，否则距离限制不生效
+        box = (out.get("strategy") or {}).get("ema_swing")
+        if isinstance(box, dict):
+            try:
+                box["use_bias_filter"] = float(value) > 0
+            except (TypeError, ValueError):
+                pass
+    if factor.id == "use_bias_filter" and value is True:
+        box = (out.get("strategy") or {}).get("ema_swing")
+        if isinstance(box, dict):
+            try:
+                if float(box.get("max_entry_bias_atr") or 0) <= 0:
+                    box["max_entry_bias_atr"] = 2.5
+            except (TypeError, ValueError):
+                box["max_entry_bias_atr"] = 2.5
+    return out
+
+
+def _values_equal(a: Any, b: Any) -> bool:
+    try:
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            return abs(float(a) - float(b)) < 1e-9
+    except (TypeError, ValueError):
+        pass
+    return str(a) == str(b)
+
+
+def baseline_value(cfg: dict[str, Any], factor: OfatFactor) -> Any:
+    """当前配置里该因素的取值。"""
+    raw = _get_path(cfg, factor.path)
+    if factor.id == "flatten_at_close" and raw is None:
+        return bool((cfg.get("strategy") or {}).get("flatten_at_close", False))
+    if factor.kind == "bool":
+        return bool(raw)
+    if factor.kind == "number" and raw is not None:
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return raw
+    return raw if raw is not None else factor.levels[0]
+
+
+@dataclass
+class OfatRunMetrics:
+    """一轮回测抽出的对照指标（与历史回测报告同一口径）。"""
+
+    factor_id: str
+    factor_label: str
+    value: Any
+    is_baseline: bool
+    trades: int = 0
+    win_rate: float = 0.0
+    net_pnl: float = 0.0
+    profit_factor: float = 0.0
+    expectancy: float | None = None
+    avg_r: float = 0.0
+    total_r: float = 0.0
+    payoff: float = 0.0
+    max_drawdown: float = 0.0
+    max_drawdown_pct: float = 0.0
+    profit_cover: float = 0.0
+    avg_hold_min: float = 0.0
+    rejected: int = 0
+    conclusion: str = ""
+    calmar: float | None = None
+    max_consec_losses: int | None = None
+    filter_stages: dict[str, int] = field(default_factory=dict)
+    exit_mix: dict[str, int] = field(default_factory=dict)
+    report_text: str = ""
+    ran_at: str = ""
+    error: str = ""
+
+
+def _exit_bucket(reason: str) -> str:
+    text = str(reason or "")
+    if "收盘清仓" in text:
+        return "收盘清仓"
+    if "止损" in text:
+        return "价格止损"
+    if "金叉" in text or "死叉" in text or "排列" in text or "SAR" in text:
+        return "逻辑止损"
+    if "换月" in text:
+        return "换月"
+    if "回测结束" in text:
+        return "回测结束强平"
+    return "其他"
+
+
+def extract_metrics(
+    result: Any,
+    *,
+    factor: OfatFactor,
+    value: Any,
+    is_baseline: bool,
+    report_text: str = "",
+) -> OfatRunMetrics:
+    """从 BacktestResult 抽出对照行。"""
+    from src.research.kernel import result_summary
+
+    summary = result_summary(result)
+    net = float(summary.get("net_pnl") or 0.0)
+    dd = float(summary.get("max_drawdown") or 0.0)
+    stages: Counter[str] = Counter()
+    for row in getattr(result, "filter_blocks", None) or []:
+        if isinstance(row, dict):
+            stages[str(row.get("stage") or "?")] += 1
+    exits: Counter[str] = Counter()
+    for trade in getattr(result, "trades", None) or []:
+        reason = getattr(trade, "reason_exit", None) or (trade.get("reason_exit") if isinstance(trade, dict) else "")
+        exits[_exit_bucket(str(reason))] += 1
+    evaluation = getattr(result, "evaluation", None)
+    conclusion = ""
+    calmar = None
+    max_cl = None
+    if evaluation is not None:
+        conclusion = str(getattr(evaluation, "conclusion", "") or "")
+        # checks 里找卡尔玛、连亏
+        for check in getattr(evaluation, "checks", None) or []:
+            key = str(getattr(check, "key", "") or "")
+            if key == "calmar":
+                try:
+                    calmar = float(getattr(check, "value"))
+                except (TypeError, ValueError):
+                    calmar = None
+            if key in {"max_consecutive_losses", "consecutive_losses"}:
+                try:
+                    max_cl = int(getattr(check, "value"))
+                except (TypeError, ValueError):
+                    max_cl = None
+    expect = summary.get("expectancy")
+    try:
+        expect_f = float(expect) if expect is not None else None
+    except (TypeError, ValueError):
+        expect_f = None
+    return OfatRunMetrics(
+        factor_id=factor.id,
+        factor_label=factor.label,
+        value=value,
+        is_baseline=is_baseline,
+        trades=int(summary.get("trades") or 0),
+        win_rate=float(summary.get("win_rate") or 0.0),
+        net_pnl=net,
+        profit_factor=float(summary.get("profit_factor") or 0.0),
+        expectancy=expect_f,
+        avg_r=float(summary.get("avg_r") or 0.0),
+        total_r=float(summary.get("total_r") or 0.0),
+        payoff=float(summary.get("payoff") or 0.0),
+        max_drawdown=dd,
+        max_drawdown_pct=float(summary.get("max_drawdown_pct") or 0.0),
+        profit_cover=net - dd,
+        avg_hold_min=float(summary.get("avg_hold_min") or 0.0),
+        rejected=len(getattr(result, "rejected", None) or []),
+        conclusion=conclusion,
+        calmar=calmar,
+        max_consec_losses=max_cl,
+        filter_stages=dict(stages),
+        exit_mix=dict(exits),
+        report_text=report_text,
+        ran_at=str(getattr(result, "ran_at", "") or ""),
+    )
+
+
+def _score(row: OfatRunMetrics) -> float:
+    """给档位打分：优先能用、覆盖为正，再看 PF/期望/回撤。"""
+    if row.error:
+        return -1e18
+    conc = {"pass": 3.0, "通过": 3.0, "watch": 1.0, "观察": 1.0, "reject": -2.0, "淘汰": -2.0}
+    s = conc.get(str(row.conclusion).lower(), 0.0) * 1000.0
+    s += float(row.profit_cover) / 100.0
+    s += float(row.profit_factor) * 50.0
+    if row.expectancy is not None:
+        s += float(row.expectancy) * 80.0
+    s -= float(row.max_drawdown_pct) * 200.0
+    if row.calmar is not None:
+        s += float(row.calmar) * 30.0
+    # 样本太少降权
+    if row.trades < 30:
+        s -= 80.0
+    return s
+
+
+def pick_best(rows: list[OfatRunMetrics]) -> OfatRunMetrics | None:
+    """同一因素下得分最高的档位。"""
+    usable = [r for r in rows if not r.error]
+    if not usable:
+        return None
+    return max(usable, key=_score)
+
+
+def explain_factor(
+    baseline: OfatRunMetrics,
+    variants: list[OfatRunMetrics],
+    best: OfatRunMetrics | None,
+) -> str:
+    """用白话解释这一因素怎么拉动成绩。"""
+    lines: list[str] = []
+    lines.append(f"【{baseline.factor_label}】基线取值 = {baseline.value!r}")
+    if best is None:
+        lines.append("  各档都失败，无法比较。")
+        return "\n".join(lines)
+    if _values_equal(best.value, baseline.value):
+        lines.append(f"  建议：保持基线 {baseline.value!r}（对照档没有明显更好）。")
+    else:
+        lines.append(
+            f"  建议：改为 {best.value!r} "
+            f"（相对基线：净盈亏 {best.net_pnl - baseline.net_pnl:+.0f}，"
+            f"PF {best.profit_factor - baseline.profit_factor:+.2f}，"
+            f"回撤% {(best.max_drawdown_pct - baseline.max_drawdown_pct)*100:+.1f} 个百分点，"
+            f"覆盖 {best.profit_cover - baseline.profit_cover:+.0f}）。"
+        )
+    # 找变化最大的拦截层 / 离场方式
+    for row in variants:
+        if row.is_baseline or row.error:
+            continue
+        d_trades = row.trades - baseline.trades
+        d_rej = row.rejected - baseline.rejected
+        # 哪一层拦截增减最多
+        stage_notes: list[str] = []
+        all_stages = set(baseline.filter_stages) | set(row.filter_stages)
+        deltas = []
+        for st in all_stages:
+            deltas.append((st, int(row.filter_stages.get(st, 0)) - int(baseline.filter_stages.get(st, 0))))
+        deltas.sort(key=lambda x: abs(x[1]), reverse=True)
+        for st, d in deltas[:2]:
+            if d != 0:
+                stage_notes.append(f"{st}{d:+d}")
+        exit_notes: list[str] = []
+        all_ex = set(baseline.exit_mix) | set(row.exit_mix)
+        ed = []
+        for k in all_ex:
+            ed.append((k, int(row.exit_mix.get(k, 0)) - int(baseline.exit_mix.get(k, 0))))
+        ed.sort(key=lambda x: abs(x[1]), reverse=True)
+        for k, d in ed[:2]:
+            if d != 0:
+                exit_notes.append(f"{k}{d:+d}")
+        reason = "；".join(
+            x
+            for x in (
+                f"成交{d_trades:+d}笔" if d_trades else "",
+                f"没开成{d_rej:+d}" if d_rej else "",
+                ("拦截 " + "、".join(stage_notes)) if stage_notes else "",
+                ("离场 " + "、".join(exit_notes)) if exit_notes else "",
+            )
+            if x
+        ) or "指标变化较小"
+        lines.append(
+            f"  · 取值 {row.value!r}：净盈亏{row.net_pnl:.0f} PF{row.profit_factor:.2f} "
+            f"回撤{row.max_drawdown_pct:.1%} | {reason}"
+        )
+    return "\n".join(lines)
+
+
+def run_one_backtest(
+    cfg: dict[str, Any],
+    *,
+    symbol: str,
+    start_date: str | None,
+    end_date: str | None,
+    engine: str | None,
+    use_rollover: bool,
+    chain_capital: bool,
+) -> Any:
+    """与历史回测页同一套引擎入口（不含滑点压力，保证对照速度）。"""
+    from src.backtest.engine import run_backtest
+    from src.backtest.evaluation import EvaluationThresholds, evaluate_backtest
+    from src.backtest.rollover import run_backtest_rollover
+
+    if use_rollover:
+        result = run_backtest_rollover(
+            cfg,
+            symbol=symbol,
+            start_date=start_date,
+            end_date=end_date,
+            engine=engine,
+            chain_capital=chain_capital,
+        )
+    else:
+        result = run_backtest(
+            cfg,
+            symbol=symbol,
+            start_date=start_date,
+            end_date=end_date,
+            engine=engine,
+            chain_capital=chain_capital,
+            source="backtest",
+        )
+    # 评估结论与历史页同一套门槛；不做压力重跑，避免一轮对照变成几十次压力测试
+    th = EvaluationThresholds.from_cfg(cfg)
+    if th.enabled:
+        result.evaluation = evaluate_backtest(result, thresholds=th)
+    return result
+
+
+def run_ofat(
+    cfg: dict[str, Any],
+    *,
+    symbol: str,
+    start_date: str | None,
+    end_date: str | None,
+    engine: str | None,
+    use_rollover: bool = False,
+    chain_capital: bool = False,
+    factor_ids: list[str] | None = None,
+    progress: ProgressFn | None = None,
+    include_report_text: bool = False,
+) -> dict[str, Any]:
+    """
+    跑控制变量对照。
+
+    返回结构含 baseline、按因素分组的 runs、每因素建议、全文说明。
+    """
+    from src.backtest.report_text import backtest_summary_text
+
+    factors = list_factors(engine=engine or str((cfg.get("strategy") or {}).get("engine") or ""))
+    if factor_ids:
+        want = set(factor_ids)
+        factors = [f for f in factors if f.id in want]
+    if not factors:
+        raise ValueError("没有可对照的因素，请至少勾选一项。")
+
+    # 预先数总轮次：基线 1 + 每个因素非基线档
+    base_cfg = copy.deepcopy(cfg)
+    plan: list[tuple[OfatFactor, Any, bool]] = []
+    # 先占位基线（用第一个因素的当前值标记；实际基线只跑一次）
+    total = 1
+    for fac in factors:
+        base_v = baseline_value(base_cfg, fac)
+        for level in fac.levels:
+            if _values_equal(level, base_v):
+                continue
+            plan.append((fac, level, False))
+            total += 1
+
+    done = 0
+    if progress:
+        progress(done, total, "基线回测…")
+    baseline_result = run_one_backtest(
+        base_cfg,
+        symbol=symbol,
+        start_date=start_date,
+        end_date=end_date,
+        engine=engine,
+        use_rollover=use_rollover,
+        chain_capital=chain_capital,
+    )
+    base_text = ""
+    if include_report_text:
+        base_text = backtest_summary_text(
+            baseline_result,
+            cfg=base_cfg,
+            root_dir=None,
+            report_path=Path("data/ofat_baseline.json"),
+            header="控制变量·基线",
+            engine_fallback=str(engine or ""),
+        )
+    done = 1
+    if progress:
+        progress(done, total, "基线完成")
+
+    by_factor: dict[str, list[OfatRunMetrics]] = {}
+    narratives: list[str] = []
+    all_rows: list[OfatRunMetrics] = []
+    by_factor_out: dict[str, Any] = {}
+
+    for fac in factors:
+        base_v = baseline_value(base_cfg, fac)
+        base_row = extract_metrics(
+            baseline_result,
+            factor=fac,
+            value=base_v,
+            is_baseline=True,
+            report_text=base_text if include_report_text else "",
+        )
+        rows = [base_row]
+        for fac2, level, _ in plan:
+            if fac2.id != fac.id:
+                continue
+            if progress:
+                progress(done, total, f"{fac.label} = {level!r}")
+            try:
+                one_cfg = apply_factor(base_cfg, fac, level)
+                result = run_one_backtest(
+                    one_cfg,
+                    symbol=symbol,
+                    start_date=start_date,
+                    end_date=end_date,
+                    engine=engine,
+                    use_rollover=use_rollover,
+                    chain_capital=chain_capital,
+                )
+                text = ""
+                if include_report_text:
+                    text = backtest_summary_text(
+                        result,
+                        cfg=one_cfg,
+                        root_dir=None,
+                        report_path=Path(f"data/ofat_{fac.id}_{level}.json"),
+                        header=f"控制变量·{fac.label}={level!r}",
+                        engine_fallback=str(engine or ""),
+                    )
+                row = extract_metrics(
+                    result, factor=fac, value=level, is_baseline=False, report_text=text
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("控制变量 {}={} 失败", fac.id, level)
+                row = OfatRunMetrics(
+                    factor_id=fac.id,
+                    factor_label=fac.label,
+                    value=level,
+                    is_baseline=False,
+                    error=str(exc),
+                )
+            rows.append(row)
+            done += 1
+            if progress:
+                progress(done, total, f"{fac.label} = {level!r} 完成")
+        best = pick_best(rows)
+        narrative = explain_factor(base_row, rows, best)
+        by_factor[fac.id] = rows
+        all_rows.extend(rows)
+        narratives.append(narrative)
+        by_factor_out[fac.id] = {
+            "best": _row_to_dict(best),
+            "rows": [_row_to_dict(r) for r in rows],
+            "narrative": narrative,
+        }
+
+    payload = {
+        "ran_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "method": "OFAT",
+        "method_note": "控制变量法：一次只改一个条件，其余固定；与交叉测试（多维组合）不同",
+        "symbol": symbol,
+        "engine": engine or str((cfg.get("strategy") or {}).get("engine") or ""),
+        "start_date": start_date,
+        "end_date": end_date,
+        "use_rollover": bool(use_rollover),
+        "chain_capital": bool(chain_capital),
+        "factor_ids": [f.id for f in factors],
+        "runs": [_row_to_dict(r) for r in all_rows],
+        "by_factor": by_factor_out,
+        "narrative": "\n\n".join(narratives),
+    }
+    return payload
+
+
+def _row_to_dict(row: OfatRunMetrics | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    return {
+        "factor_id": row.factor_id,
+        "factor_label": row.factor_label,
+        "value": row.value,
+        "is_baseline": row.is_baseline,
+        "trades": row.trades,
+        "win_rate": row.win_rate,
+        "net_pnl": row.net_pnl,
+        "profit_factor": row.profit_factor,
+        "expectancy": row.expectancy,
+        "avg_r": row.avg_r,
+        "total_r": row.total_r,
+        "payoff": row.payoff,
+        "max_drawdown": row.max_drawdown,
+        "max_drawdown_pct": row.max_drawdown_pct,
+        "profit_cover": row.profit_cover,
+        "avg_hold_min": row.avg_hold_min,
+        "rejected": row.rejected,
+        "conclusion": row.conclusion,
+        "calmar": row.calmar,
+        "max_consec_losses": row.max_consec_losses,
+        "filter_stages": row.filter_stages,
+        "exit_mix": row.exit_mix,
+        "ran_at": row.ran_at,
+        "error": row.error,
+        # 全文可能很长，默认存进 json；导出 Excel 时可选用
+        "report_text": row.report_text,
+    }
+
+
+def format_ofat_report(payload: dict[str, Any]) -> str:
+    """给人看的对照总报告。"""
+    lines = [
+        f"控制变量对照完成  {payload.get('symbol')}",
+        f"跑完时间  {payload.get('ran_at')}",
+        f"方法      {payload.get('method')}（{payload.get('method_note')}）",
+        f"策略      {payload.get('engine')}",
+        f"区间      {payload.get('start_date')} ~ {payload.get('end_date')}",
+        f"主力连续  {'开' if payload.get('use_rollover') else '关'}",
+        "",
+        "—— 各因素建议（一次一因素）——",
+        str(payload.get("narrative") or "").strip(),
+        "",
+        "—— 明细表（每行一档）——",
+    ]
+    header = (
+        f"{'因素':<12} {'取值':<10} {'基线':<4} {'笔数':>4} {'胜率':>5} "
+        f"{'净盈亏':>8} {'PF':>5} {'期望':>5} {'回撤%':>6} {'覆盖':>8} {'结论':<4}"
+    )
+    lines.append(header)
+    for row in payload.get("runs") or []:
+        if row.get("error"):
+            lines.append(
+                f"{str(row.get('factor_label')):<12} {str(row.get('value')):<10} "
+                f"{'是' if row.get('is_baseline') else '':<4} 失败：{row.get('error')}"
+            )
+            continue
+        exp = row.get("expectancy")
+        exp_s = f"{float(exp):.2f}" if isinstance(exp, (int, float)) else "—"
+        lines.append(
+            f"{str(row.get('factor_label')):<12} {str(row.get('value')):<10} "
+            f"{'是' if row.get('is_baseline') else '':<4} "
+            f"{int(row.get('trades') or 0):>4} {float(row.get('win_rate') or 0):>5.0%} "
+            f"{float(row.get('net_pnl') or 0):>8.0f} {float(row.get('profit_factor') or 0):>5.2f} "
+            f"{exp_s:>5} {float(row.get('max_drawdown_pct') or 0):>6.1%} "
+            f"{float(row.get('profit_cover') or 0):>8.0f} "
+            f"{str(row.get('conclusion') or '—'):<4}"
+        )
+    lines.append("")
+    lines.append("说明：建议取值仅相对「当前基线」；换品种/换区间后请重跑。")
+    lines.append("详细 JSON：data/ofat_last.json；可用「导出控制变量对照」写入 Excel。")
+    return "\n".join(lines)
+
+
+def save_ofat_report(payload: dict[str, Any], path: Path | str) -> Path:
+    """写入 data/ofat_last.json（报告全文过长时仍保留，便于复盘）。"""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out

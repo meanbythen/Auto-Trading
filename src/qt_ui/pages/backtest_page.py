@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDateEdit,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -454,6 +456,20 @@ class BacktestPanel(QWidget):
             btn.clicked.connect(slot)
             row2.addWidget(btn)
         layout.addLayout(row2)
+        row3 = QHBoxLayout()
+        for text, slot in (
+            ("控制变量对照", self._ofat_scan),
+            ("导出控制变量对照", self._export_ofat),
+        ):
+            btn = QPushButton(text)
+            btn.setObjectName("Ghost")
+            btn.clicked.connect(slot)
+            row3.addWidget(btn)
+        tip = QLabel("一次只改一个条件，连跑多轮完整历史回测并对比报告（不是交叉测试）。")
+        tip.setObjectName("CardNote")
+        tip.setWordWrap(True)
+        layout.addLayout(row3)
+        layout.addWidget(tip)
         return box
 
     # ---------- 数据 ----------
@@ -930,12 +946,28 @@ class BacktestPanel(QWidget):
                 self._finish()
                 return
         if name == "backtest":
-            self.output.setPlainText(str(payload))
+            text = str(payload)
+            self.output.setPlainText(text)
             self.status.setText("回测完成")
+            # 完整报告另存 txt，导出 Excel「回测报告全文」时用
+            try:
+                (self.context.root_dir / "data" / "backtest_last.txt").write_text(
+                    text, encoding="utf-8"
+                )
+            except OSError as exc:
+                logger.warning("未能写入 backtest_last.txt: {}", exc)
             self._finish()
         elif name == "backtest_error":
             self.output.setPlainText(f"回测失败：\n{payload}")
             self.status.setText("回测失败")
+            self._finish()
+        elif name == "ofat":
+            self.output.setPlainText(str(payload))
+            self.status.setText("控制变量对照完成")
+            self._finish()
+        elif name == "ofat_error":
+            self.output.setPlainText(f"控制变量对照失败：\n{payload}")
+            self.status.setText("对照失败")
             self._finish()
         elif name == "table_done":
             self._table_busy = False
@@ -1118,6 +1150,151 @@ class BacktestPanel(QWidget):
 
         threading.Thread(target=_work, name="QtSlippageScan", daemon=True).start()
 
+    def _pick_ofat_factors(self, engine: str) -> list[str] | None:
+        """弹出勾选框：选要对照的因素。取消返回 None。"""
+        from src.backtest.ofat import list_factors
+
+        factors = list_factors(engine=engine)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("控制变量对照 · 选择因素")
+        dlg.resize(480, 520)
+        lay = QVBoxLayout(dlg)
+        tip = QLabel(
+            "一次只改一个条件、其余固定（OFAT）。\n"
+            "建议先勾 3～6 个开关类因素；档位多的因素会连跑多轮，耗时按轮数增加。"
+        )
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+        checks: list[tuple[QCheckBox, str]] = []
+        # 默认勾选常用过滤器开关
+        default_on = {
+            "use_slope_filter",
+            "use_dir_gap_filter",
+            "use_sar",
+            "use_bias_filter",
+            "max_entry_bias_atr",
+            "flatten_at_close",
+            "stop_style",
+        }
+        for fac in factors:
+            box = QCheckBox(f"{fac.label}（{fac.group}）")
+            if fac.note:
+                box.setToolTip(fac.note + "\n档位：" + "、".join(str(x) for x in fac.levels))
+            else:
+                box.setToolTip("档位：" + "、".join(str(x) for x in fac.levels))
+            box.setChecked(fac.id in default_on)
+            lay.addWidget(box)
+            checks.append((box, fac.id))
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        chosen = [fid for box, fid in checks if box.isChecked()]
+        if not chosen:
+            warn(self, "未勾选", "请至少勾选一个因素。")
+            return None
+        return chosen
+
+    def _ofat_scan(self) -> None:
+        """控制变量对照：与本页历史回测同一配置、同一实盘链路。"""
+        if self._running:
+            return
+        try:
+            cfg, symbol, start, end, engine = self._prepare_run()
+        except Exception as exc:  # noqa: BLE001
+            error(self, "无法开始对照", str(exc))
+            return
+        chosen = self._pick_ofat_factors(engine)
+        if not chosen:
+            return
+        # 粗算轮次，避免用户误勾太多
+        from src.backtest.ofat import baseline_value, list_factors
+
+        factors = [f for f in list_factors(engine=engine) if f.id in set(chosen)]
+        rounds = 1
+        for fac in factors:
+            base_v = baseline_value(cfg, fac)
+            rounds += sum(1 for lv in fac.levels if str(lv) != str(base_v))
+        if rounds > 40 and not confirm(
+            self,
+            "轮次较多",
+            f"大约要跑 {rounds} 轮完整回测，可能要很久。仍要继续吗？",
+        ):
+            return
+        use_rollover = self.use_rollover.isChecked()
+        chain = self.chain_capital.isChecked()
+        self._begin(f"控制变量对照进行中（约 {rounds} 轮）…")
+
+        def _work() -> None:
+            try:
+                from src.backtest.ofat import format_ofat_report, run_ofat, save_ofat_report
+
+                def _progress(done: int, total: int, note: str) -> None:
+                    self.context.post_to_main(
+                        lambda d=done, t=total, n=note: self.status.setText(
+                            f"控制变量对照 {d}/{t}：{n}"
+                        )
+                    )
+                    self.context.emit_log(f"控制变量 {done}/{total} {note}")
+
+                payload = run_ofat(
+                    cfg,
+                    symbol=symbol,
+                    start_date=start,
+                    end_date=end,
+                    engine=engine,
+                    use_rollover=use_rollover,
+                    chain_capital=chain,
+                    factor_ids=chosen,
+                    progress=_progress,
+                    include_report_text=False,
+                )
+                path = save_ofat_report(
+                    payload, self.context.root_dir / "data" / "ofat_last.json"
+                )
+                text = format_ofat_report(payload) + f"\n\n结果文件  {path}"
+                self.context.bridge.task_done.emit("ofat", text)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("控制变量对照失败")
+                self.context.bridge.task_done.emit("ofat_error", str(exc))
+
+        threading.Thread(target=_work, name="QtOfatScan", daemon=True).start()
+
+    def _export_ofat(self) -> None:
+        report = self.context.root_dir / "data" / "ofat_last.json"
+        if not report.exists():
+            warn(self, "还不能导出", "请先点「控制变量对照」，跑完后再导出。")
+            return
+        if self._running:
+            return
+        from src.export.book import default_workbook_path
+
+        default = default_workbook_path(self.context.root_dir)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出控制变量对照到统一 Excel", str(default), "Excel 文件 (*.xlsx)"
+        )
+        if not path:
+            return
+        self._begin("正在导出控制变量对照…")
+
+        def _work() -> None:
+            try:
+                from src.export.bundle import export_ofat
+
+                out = export_ofat(self.context.root_dir, path)
+                text = f"已写入「控制变量对照」表。\n文件：\n{out}"
+                self.context.emit_log(f"控制变量对照已导出 {out}")
+                self.context.bridge.task_done.emit("export_done", text)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("导出控制变量对照失败")
+                self.context.bridge.task_done.emit("export_error", str(exc))
+
+        threading.Thread(target=_work, name="QtOfatExport", daemon=True).start()
+
     def _export_backtest(self) -> None:
         report = self.context.root_dir / "data" / "backtest_last.json"
         if not report.exists():
@@ -1143,10 +1320,11 @@ class BacktestPanel(QWidget):
                     self.context.root_dir, path
                 )
                 text = (
-                    f"已追加到三张表，原来的记录还在：\n"
+                    f"已追加到多张表，原来的记录还在：\n"
                     f"回测摘要 新增 {summary_added} 行，合计 {summary_total} 行\n"
                     f"回测成交 新增 {trade_added} 行，合计 {trade_total} 行\n"
-                    f"回测信号 已追加本次没开成的信号和原因\n\n"
+                    f"回测信号 已追加本次没开成的信号和原因\n"
+                    f"回测报告全文 已追加界面完整报告\n\n"
                     f"文件：\n{out}"
                 )
                 self.context.emit_log(
