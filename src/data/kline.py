@@ -69,11 +69,57 @@ _HTTP_TIMEOUT = (5, 20)
 # 只缓存 keep_history=True（回测、优选）的结果；实盘扫描要最新一根，不能吃旧表。
 # 钥匙里带库文件时间戳：别的进程补了新K线，或本地库被重写，旧表自动作废。
 # ---------------------------------------------------------------------------
-_FETCH_CACHE_MAX_ENTRIES = 8
-_FETCH_CACHE_MAX_BYTES = 128 * 1024 * 1024
+# 默认上限：张数偏紧时交叉测试容易挤掉；内存按当前表体积还很宽裕。
+# 可经 runtime.fetch_cache_max_entries / fetch_cache_max_mb 或 configure_fetch_cache 改。
+_FETCH_CACHE_MAX_ENTRIES = 32
+_FETCH_CACHE_MAX_BYTES = 256 * 1024 * 1024
 _FETCH_CACHE: OrderedDict[tuple, pd.DataFrame] = OrderedDict()
 _FETCH_CACHE_BYTES = 0
 _FETCH_CACHE_LOCK = threading.Lock()
+
+
+def configure_fetch_cache(
+    *,
+    max_entries: int | None = None,
+    max_mb: float | None = None,
+) -> None:
+    """调整进程内 K 线解析缓存上限；立刻按新上限挤掉最久未用的表。"""
+    global _FETCH_CACHE_MAX_ENTRIES, _FETCH_CACHE_MAX_BYTES, _FETCH_CACHE_BYTES
+    with _FETCH_CACHE_LOCK:
+        if max_entries is not None:
+            _FETCH_CACHE_MAX_ENTRIES = max(1, int(max_entries))
+        if max_mb is not None:
+            _FETCH_CACHE_MAX_BYTES = max(1, int(float(max_mb) * 1024 * 1024))
+        while _FETCH_CACHE and (
+            len(_FETCH_CACHE) > _FETCH_CACHE_MAX_ENTRIES
+            or _FETCH_CACHE_BYTES > _FETCH_CACHE_MAX_BYTES
+        ):
+            _old_key, dropped = _FETCH_CACHE.popitem(last=False)
+            _FETCH_CACHE_BYTES -= _frame_bytes(dropped)
+            if _FETCH_CACHE_BYTES < 0:
+                _FETCH_CACHE_BYTES = 0
+
+
+def apply_fetch_cache_from_cfg(cfg: dict[str, Any] | None) -> None:
+    """从配置 runtime 段套用缓存上限；缺键保持当前值。"""
+    runtime = (cfg or {}).get("runtime") if isinstance(cfg, dict) else None
+    if not isinstance(runtime, dict):
+        return
+    entries = runtime.get("fetch_cache_max_entries")
+    mb = runtime.get("fetch_cache_max_mb")
+    kwargs: dict[str, Any] = {}
+    if entries is not None:
+        try:
+            kwargs["max_entries"] = int(entries)
+        except (TypeError, ValueError):
+            pass
+    if mb is not None:
+        try:
+            kwargs["max_mb"] = float(mb)
+        except (TypeError, ValueError):
+            pass
+    if kwargs:
+        configure_fetch_cache(**kwargs)
 
 
 def _frame_bytes(frame: pd.DataFrame) -> int:

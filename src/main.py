@@ -50,11 +50,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--once", action="store_true", help="只执行一次登录+扫描")
     parser.add_argument("--sim-test", action="store_true", help="运行模拟盘完整测试")
     parser.add_argument("--gui", action="store_true", help="启动图形控制台（默认 Qt）")
-    parser.add_argument("--legacy-ui", action="store_true", help="回退旧 CustomTkinter 界面")
     parser.add_argument(
         "--view-only",
         action="store_true",
-        help="旧版界面只读预览：不登录柜台、不启动常驻、不下单，可与新版同时打开",
+        help="只读预览：不登录柜台、不启动常驻、不下单，不占单实例锁，可与正在运行的实例同时打开",
     )
     parser.add_argument("--tick-record", action="store_true", help="常驻采集天勤实时 tick 并入库")
     parser.add_argument("--tick-status", action="store_true", help="打印天勤 tick 采集心跳")
@@ -75,33 +74,24 @@ def parse_args() -> argparse.Namespace:
 
 
 def _run_gui(view_only: bool = False) -> None:
-    """默认 Qt 界面；--legacy-ui 或 AUTO_TRADING_UI=tk 曾回退旧 Tk 界面（已废弃）。"""
-    import os
+    """打开 Qt 图形界面；view_only 时只读预览、不占单实例锁。"""
+    if view_only:
+        from src.utils.view_only import enable
 
-    legacy = (
-        "--legacy-ui" in sys.argv
-        or "--view-only" in sys.argv
-        or str(os.environ.get("AUTO_TRADING_UI", "")).strip().lower() == "tk"
-    )
-    if legacy:
-        print("旧版 CustomTkinter 界面已废弃，自动回退到新版 Qt 界面。", file=sys.stderr)
-        if view_only:
-            from src.utils.view_only import enable
-
-            enable()
+        enable()
     try:
         from src.qt_ui import run_app as qt_run_app
 
         qt_run_app()
-    except ImportError:
-        raise SystemExit("PySide6 界面不可用，且旧版 Tk 界面已废弃。")
+    except ImportError as exc:
+        raise SystemExit(f"PySide6 界面不可用（{exc}）。")
 
 
 def main() -> None:
     """主函数。"""
     args = parse_args()
 
-    if args.gui or getattr(args, "legacy_ui", False) or getattr(args, "view_only", False):
+    if args.gui or getattr(args, "view_only", False):
         _run_gui(view_only=bool(getattr(args, "view_only", False)))
         return
 

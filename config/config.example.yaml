@@ -914,6 +914,9 @@ risk:
 runtime:
   keep_display_awake: true
   watchdog_enabled: true  # 主循环心跳看门狗；阈值 max(3×扫描间隔, 180 秒)
+  # 进程内 K 线解析缓存（回测/交叉测试加速；满了按最久未用丢掉，只变慢不丢数据）
+  fetch_cache_max_entries: 32   # 最多缓存几张表
+  fetch_cache_max_mb: 256       # 总占用上限（MB）
   # 策略健康停开（默认关）：连续 health_block_days 个交易日偏离最近回测时，只停开新仓。
   # 止损、反手平仓和收盘清仓不受影响。默认只在界面上提醒，不停手。
   health_block_entry: false

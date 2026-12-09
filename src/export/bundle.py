@@ -249,17 +249,32 @@ def export_backtest(root: Path | str, excel_path: Path | str | None = None) -> t
         path, SHEET_BACKTEST_SIGNALS, signals, list(signals.columns)
     )
     report = _backtest_report_frame(root_path)
-    report_all, _ = _append_backtest_sheet(path, SHEET_BACKTEST_REPORT, report, list(report.columns))
+    report_all, report_added = _append_backtest_sheet(
+        path, SHEET_BACKTEST_REPORT, report, list(report.columns)
+    )
     path = write_sheet(path, SHEET_BACKTEST, summary_all)
     path = write_sheet(path, SHEET_BACKTEST_TRADES, trades_all)
     path = write_sheet(path, SHEET_BACKTEST_SIGNALS, signals_all)
     path = write_sheet(path, SHEET_BACKTEST_REPORT, report_all)
+    # 新表默认贴在最右边，重排后紧跟「回测信号」，并刷新「说明」页
+    try:
+        from src.export.book import reorder_sheets
+
+        reorder_sheets(path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("重排导出表顺序失败: {}", exc)
     try:
         from src.export.cta_decay import write_decay_from_backtest
 
         write_decay_from_backtest(root_path, payload)
     except Exception as exc:  # noqa: BLE001
         logger.warning("多因子衰减表没有写上: {}", exc)
+    logger.info(
+        "历史回测导出完成 {} | 报告全文新增 {} 行，合计 {} 行",
+        path,
+        report_added,
+        len(report_all),
+    )
     return path, summary_added, trades_added, int(len(summary_all)), int(len(trades_all))
 
 

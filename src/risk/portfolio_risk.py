@@ -173,15 +173,15 @@ def _check_gross_exposure_pct(policy: PortfolioRiskPolicy, state: PortfolioRiskS
 
 
 def _check_var(policy: PortfolioRiskPolicy, state: PortfolioRiskState) -> str:
+    """用历史法 VaR 与限额比较。注意：historical_var_cvar 返回 (VaR, CVaR)，不能解包反了。"""
     limit_var = float(policy.max_var_95_pct or 0)
-    limit_cvar = float(policy.max_cvar_95_pct or 0)
-    if limit_var <= 0 and limit_cvar <= 0:
+    if limit_var <= 0:
         return ""
     if state.equity <= 0 or len(state.daily_pnl_history) < 5:
         return ""
-    _, var = _var_from_pnl(state, policy.var_lookback_days)
+    var, _cvar = _var_from_pnl(state, policy.var_lookback_days)
     pct = var / state.equity * 100.0
-    if limit_var > 0 and pct > limit_var:
+    if pct > limit_var:
         return f"组合 VaR(95%) {pct:.1f}% 已超限额 {limit_var:.1f}%"
     return ""
 

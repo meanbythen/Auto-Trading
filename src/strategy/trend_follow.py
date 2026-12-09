@@ -144,15 +144,23 @@ class TrendFollowStrategy(StrategyBase):
         initial_stop: float | None = None,
     ) -> None:
         """成交回报。只平掉一部分时，剩下的仓继续用已经收紧过的止损。"""
+        from src.strategy.fill_accounting import book_open_fill
+
         pos = self.positions.setdefault(symbol, PositionState(symbol=symbol))
         pending = self._pending.pop(symbol, None) or {}
         if action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
-            pos.side = "long" if action == StrategyAction.BUY_OPEN else "short"
-            pos.volume = volume
-            pos.entry_price = price
-            pos.initial_stop = float(initial_stop or pending.get("stop") or price)
-            pos.trail_stop = pos.initial_stop
-            pos.trail_armed = True
+            side = "long" if action == StrategyAction.BUY_OPEN else "short"
+            stop_in = float(initial_stop or pending.get("stop") or price)
+            book_open_fill(
+                pos,
+                side=side,
+                price=float(price or 0.0),
+                volume=int(volume or 0),
+                stop_in=stop_in,
+                atr=None,
+                atr_mult=2.0,
+                log_ctx=f"symbol={symbol} engine=trend_follow",
+            )
             when = pending.get("time") or datetime.now()
             pos.opened_at = when.isoformat(timespec="seconds")
             opened_bar = str(pending.get("bar_id") or "")

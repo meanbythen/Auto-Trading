@@ -59,8 +59,11 @@ def _frame(closes: list[float]) -> pd.DataFrame:
 
 
 def _steady_up() -> list[float]:
-    """一路上涨，让 60 上穿 120，同时 5/10/20 自然排成多头。"""
-    return [80 + i * 0.6 for i in range(180)]
+    """一路上涨，让 60 上穿 120，同时 5/10/20 自然排成多头。
+
+    根数要盖住 required_bars（慢线×3≈360），否则 evaluate 会一直「K线不足」。
+    """
+    return [80 + i * 0.6 for i in range(420)]
 
 
 def test_trail_timeframe_follows_public_stop_period() -> None:
@@ -220,13 +223,15 @@ def test_opens_after_gap_even_if_cross_bar_skipped() -> None:
     不要求抓住交叉发生的那一根，只要现在已经 5<10<20 且在分界线下面就能开空。
     """
     # 先跌出死叉和空头排列，再反弹打乱快线，再一根大阴跳空排好。
-    down = [200 - i * 0.8 for i in range(150)]
+    # 前缀拉长，满足 required_bars（慢线×3）预热。
+    down = [200 - i * 0.8 for i in range(400)]
     bounce = [down[-1] + i * 1.2 for i in range(8)]
     gap = [bounce[-1] - 25]
     closes = down + bounce + gap
     s = EmaSwingStrategy(_cfg())
     opened = None
-    for i in range(122, len(closes)):
+    start_i = max(122, s.required_bars)
+    for i in range(start_i, len(closes)):
         bars = _frame(closes[: i + 1])
         now = bars.index[-1].to_pydatetime()
         decision = s.evaluate("bu2612", bars, now=now)

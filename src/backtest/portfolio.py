@@ -1039,9 +1039,14 @@ def combine_results(
             result["equity"] = fc
             result["equity_times"] = list(days)
             # 3. 用共享资金的真实撮合结果重算 performance（基于 equity 曲线）
-            # calc_performance 的 trades 参数传空列表——从 equity 曲线算 Sharpe/回撤/VaR 足够
+            # 无逐笔成交对象时走权益路径：回撤/Sharpe 从曲线算，不再因空成交列表整段归零
             result["performance"] = calc_performance(
                 [], fc, times=list(days)
+            )
+            # 旁注：本模式 Sharpe 是权益差分口径，不是每笔盈亏口径
+            notes.append(
+                "共享资金绩效：回撤/Sharpe/Sortino 按合并权益曲线；"
+                "收益率分母仍看峰值保证金时勿与「净盈亏÷本金」混读"
             )
             # 4. 用共享资金的真实保证金峰值
             result["margin_peak"] = shared_result.get("margin_peak", peak_margin)
@@ -1052,12 +1057,13 @@ def combine_results(
             )
             result["margin_source"] = "共享保证金池（vn.py 风格）"
             # 5. 风险也重算
-            result["risk"] = risk_summary(fc, days, correlation)
+            # 与单次回测共用 L2：日波动 / VaR / CVaR
+            result["risk"] = risk_summary(fc, days, correlation, capital=capital)
         else:
             # 共享资金没有成交（全被拒）→ 保留理想模型，记一条 note
             notes.append("共享资金模式下无可用成交，保留理想模型")
     else:
-        result["risk"] = risk_summary(portfolio_equity, days, correlation)
+        result["risk"] = risk_summary(portfolio_equity, days, correlation, capital=capital)
 
     # ═══════════════════════════════════════════════════════════════════
     # 60.22.8: 腿级独立评价 + Calmar + 风险贡献 + 分散化 + 模拟vs理想

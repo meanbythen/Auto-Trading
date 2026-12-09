@@ -12,15 +12,20 @@ from PySide6.QtCore import QDateTime, QEvent, Qt, QTimer
 from PySide6.QtGui import QAction, QCloseEvent, QIcon, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QStackedWidget,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -28,6 +33,13 @@ from PySide6.QtWidgets import (
 from src.qt_ui.assets import app_icon_path
 from src.qt_ui.context import AppContext
 from src.qt_ui.pages.placeholder import PlaceholderPage
+from src.qt_ui.system_prefs import (
+    autostart_supported,
+    build_autostart_command,
+    load_system_ui_prefs,
+    save_system_ui_prefs,
+    set_launch_at_startup,
+)
 from src.qt_ui.theme.qss import apply_theme
 from src.qt_ui.widgets.sidebar import NavGroups, Sidebar
 from src.utils.log_center import (
@@ -169,10 +181,16 @@ class MainWindow(QMainWindow):
         # 日志中心的原始行缓冲：(类别, 级别, 展示行)；筛选时从这里重建视图。
         self._log_entries: deque[tuple[str, str, str]] = deque(maxlen=LOG_MAX_BLOCKS)
         self._log_loaded = False
+        # 系统偏好：托盘隐藏 / 开机自启（见 data/system_ui_prefs.json）
+        self._system_prefs = load_system_ui_prefs(self.context.root_dir)
+        self._tray: QSystemTrayIcon | None = None
+        self._force_quit = False  # True=托盘「退出」或关托盘后确认退出，不再藏托盘
 
         self._build_ui()
         self._build_menus()
         self._wire_context()
+        self._apply_tray_from_prefs()
+        self._sync_autostart_from_prefs()
         self.navigate("run")
 
         self._status_timer = QTimer(self)
@@ -549,6 +567,10 @@ class MainWindow(QMainWindow):
         help_menu.addAction(about_action)
 
         system_menu = menu.addMenu("系统")
+        settings_action = QAction("系统设置…", self)
+        settings_action.triggered.connect(self._show_system_settings)
+        system_menu.addAction(settings_action)
+        system_menu.addSeparator()
         open_config = QAction("打开配置目录", self)
         open_config.triggered.connect(lambda: self._open_dir(self.context.root_dir / "config"))
         system_menu.addAction(open_config)
@@ -652,17 +674,181 @@ class MainWindow(QMainWindow):
             if callable(ensure):
                 ensure()
 
+    def _minimize_to_tray_enabled(self) -> bool:
+        return bool(self._system_prefs.get("minimize_to_tray"))
+
+    def _sync_autostart_from_prefs(self) -> None:
+        """启动时按偏好对齐注册表（路径变更后仍能开机打开）。"""
+        if not autostart_supported():
+            return
+        want = bool(self._system_prefs.get("launch_at_startup"))
+        try:
+            if want:
+                set_launch_at_startup(True, command=build_autostart_command())
+            # 关着时不在启动时强删注册表，避免误伤用户手改；取消勾选时在设置里删
+        except OSError as exc:
+            logger.warning("同步开机启动项失败: {}", exc)
+
+    def _apply_tray_from_prefs(self) -> None:
+        """按偏好创建或拆除系统托盘图标。"""
+        want = self._minimize_to_tray_enabled()
+        if want:
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                logger.warning("系统不支持托盘图标，无法启用「最小化到托盘」")
+                self._system_prefs["minimize_to_tray"] = False
+                save_system_ui_prefs(self.context.root_dir, self._system_prefs)
+                if self._tray is not None:
+                    self._tray.hide()
+                    self._tray.deleteLater()
+                    self._tray = None
+                return
+            if self._tray is None:
+                tray = QSystemTrayIcon(self)
+                icon_path = app_icon_path("app.ico") or app_icon_path()
+                if icon_path is not None:
+                    tray.setIcon(QIcon(str(icon_path)))
+                elif not self.windowIcon().isNull():
+                    tray.setIcon(self.windowIcon())
+                tray.setToolTip(f"Auto-Trading {__version__}")
+                menu = QMenu()
+                show_act = menu.addAction("显示主窗口")
+                show_act.triggered.connect(self._restore_from_tray)
+                menu.addSeparator()
+                quit_act = menu.addAction("退出")
+                quit_act.triggered.connect(self._quit_from_tray)
+                tray.setContextMenu(menu)
+                tray.activated.connect(self._on_tray_activated)
+                self._tray = tray
+            self._tray.show()
+        else:
+            if self._tray is not None:
+                self._tray.hide()
+                self._tray.deleteLater()
+                self._tray = None
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        # 双击托盘图标恢复主窗口（左键单击在部分系统上也会触发，这里只认双击）
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            self._restore_from_tray()
+
+    def _restore_from_tray(self) -> None:
+        """从托盘显示并前置主窗口。"""
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _hide_to_tray(self) -> None:
+        """藏到托盘；程序继续跑。"""
+        if self._tray is None:
+            self._apply_tray_from_prefs()
+        if self._tray is not None:
+            self.hide()
+            # 首次藏托盘给一句提示，避免用户以为程序退出了
+            if not getattr(self, "_tray_tip_shown", False):
+                self._tray.showMessage(
+                    "Auto-Trading",
+                    "程序仍在运行。双击托盘图标可打开窗口；右键可选退出。",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    4000,
+                )
+                self._tray_tip_shown = True
+
+    def _quit_from_tray(self) -> None:
+        """托盘菜单退出：与关窗确认同一套收尾。"""
+        self._force_quit = True
+        self.close()
+
+    def _show_system_settings(self) -> None:
+        """系统设置：开机自启 + 最小化到托盘。"""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("系统设置")
+        dlg.setMinimumWidth(420)
+        lay = QVBoxLayout(dlg)
+        tip = QLabel(
+            "登陆退出：\n"
+            "· 开机自动启动只打开本程序界面，不会自动「启动常驻」。\n"
+            "· 打开「最小化到托盘」后，最小化或点 × 都会藏到右下角；真正退出请用托盘右键「退出」。"
+        )
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+
+        launch_box = QCheckBox("开机自动启动")
+        launch_box.setChecked(bool(self._system_prefs.get("launch_at_startup")))
+        if not autostart_supported():
+            launch_box.setEnabled(False)
+            launch_box.setToolTip("开机自动启动仅支持 Windows")
+        lay.addWidget(launch_box)
+
+        tray_box = QCheckBox("最小化时隐藏到右下角托盘区域")
+        tray_box.setChecked(bool(self._system_prefs.get("minimize_to_tray")))
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            tray_box.setEnabled(False)
+            tray_box.setToolTip("当前系统不支持托盘图标")
+        lay.addWidget(tray_box)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.button(QDialogButtonBox.StandardButton.Close).setText("关闭")
+        buttons.rejected.connect(dlg.reject)
+        buttons.accepted.connect(dlg.accept)
+        lay.addWidget(buttons)
+
+        def _on_launch_toggled(checked: bool) -> None:
+            try:
+                if checked:
+                    set_launch_at_startup(True, command=build_autostart_command())
+                else:
+                    set_launch_at_startup(False)
+            except OSError as exc:
+                QMessageBox.warning(dlg, "开机自动启动", f"设置失败：{exc}")
+                launch_box.blockSignals(True)
+                launch_box.setChecked(False)
+                launch_box.blockSignals(False)
+                checked = False
+            self._system_prefs["launch_at_startup"] = bool(checked)
+            save_system_ui_prefs(self.context.root_dir, self._system_prefs)
+
+        def _on_tray_toggled(checked: bool) -> None:
+            self._system_prefs["minimize_to_tray"] = bool(checked)
+            save_system_ui_prefs(self.context.root_dir, self._system_prefs)
+            self._apply_tray_from_prefs()
+            # 关掉托盘时若窗口被藏着，立刻恢复，避免「没图标也看不见」
+            if not checked and not self.isVisible():
+                self._restore_from_tray()
+
+        launch_box.toggled.connect(_on_launch_toggled)
+        tray_box.toggled.connect(_on_tray_toggled)
+        dlg.exec()
+
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802 - Qt 命名
+        # 开托盘时：最小化 → 藏托盘（不进任务栏）
+        if (
+            event.type() == QEvent.Type.WindowStateChange
+            and self._minimize_to_tray_enabled()
+            and self.isMinimized()
+            and not self._force_quit
+        ):
+            event.accept()
+            # 延后 hide，避免与最小化动画抢状态
+            QTimer.singleShot(0, self._hide_to_tray)
+            return
+        super().changeEvent(event)
+
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt 命名
-        from PySide6.QtWidgets import QMessageBox
+        # 开托盘且非强制退出：× 只藏托盘，不退出
+        if self._minimize_to_tray_enabled() and not self._force_quit:
+            event.ignore()
+            self._hide_to_tray()
+            return
 
         reply = QMessageBox.question(
             self,
             "Auto-Trading",
             "确认退出?",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
-        if reply != QMessageBox.Yes:
+        if reply != QMessageBox.StandardButton.Yes:
+            self._force_quit = False
             event.ignore()
             return
         self.context.closing = True
@@ -691,13 +877,21 @@ class MainWindow(QMainWindow):
             shutdown_owned_counter(self.context)
         except Exception as exc:  # noqa: BLE001 - 柜台回收失败不能拦住关窗
             logger.exception("回收仿真柜台进程失败: {}", exc)
+        if self._tray is not None:
+            self._tray.hide()
         self.context.detach_log_sink()
         event.accept()
+        # QuitOnLastWindowClosed=False（托盘模式需要），确认退出后手动结束事件循环
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
 
 def main() -> None:
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("Auto-Trading")
+    # 藏到托盘后主窗口 hide，不能跟着退出；真正退出在 closeEvent 里 app.quit()
+    app.setQuitOnLastWindowClosed(False)
     icon = app_icon_path()
     if icon is not None:
         app.setWindowIcon(QIcon(str(icon)))

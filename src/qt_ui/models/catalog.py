@@ -145,9 +145,9 @@ def period_combo(code: str) -> PeriodComboBox:
 def engine_choices() -> list[tuple[str, str]]:
     """返回 [(中文名, 引擎代码)]；内置 + 插件 + 自定义规则统一一条数据源。
 
-    和旧 Tk UI（配置页/回测 tab/优化 tab）、交叉测试页共用同一套 `app_common`
-    注册表：`register_rule_engines()` 负责把 `config/rules/*.yaml` 和插件策略
-    追加进 `ENGINE_CHOICES` / `ENGINE_LABELS`，所有界面只从这里取，不再各写一份。
+    和回测 / 优化 / 交叉测试等页共用同一套 `app_common` 注册表：
+    `register_rule_engines()` 把 `config/rules/*.yaml` 和插件策略追加进
+    `ENGINE_CHOICES` / `ENGINE_LABELS`，所有界面只从这里取，不再各写一份。
     """
     from src.qt_ui.widgets.app_common import ENGINE_CHOICES, ENGINE_LABELS, register_rule_engines
 

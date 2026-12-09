@@ -11,6 +11,10 @@ from typing import Any
 
 # VaR/CVaR 至少要有这么多天日收益；样本太少时分位数没有意义。
 MIN_RISK_DAYS = 20
+# 日波动至少要有这么多天；更短就写「算不出」。
+MIN_VOL_DAYS = 5
+# 年化按约 250 个交易日折算（与组合/高级风险页同一习惯）。
+TRADING_DAYS_PER_YEAR = 250.0
 # 相关系数达到这个值就算同一簇：同簇品种按一个风险来源控制仓位。
 CLUSTER_THRESHOLD = 0.7
 
@@ -90,6 +94,23 @@ def historical_cvar(returns: list[float], level: float = 0.95) -> float | None:
     return max(0.0, -sum(tail) / len(tail))
 
 
+def daily_volatility(returns: list[float]) -> float | None:
+    """日收益总体标准差；样本不足或几乎不动时返回 None。"""
+    if len(returns) < MIN_VOL_DAYS:
+        return None
+    mean = sum(returns) / len(returns)
+    var = sum((item - mean) ** 2 for item in returns) / len(returns)
+    vol = var**0.5
+    return float(vol) if vol > 1e-12 else None
+
+
+def annual_volatility(vol_daily: float | None) -> float | None:
+    """日波动 × √250；日波动算不出时也为 None。"""
+    if vol_daily is None:
+        return None
+    return float(vol_daily) * (TRADING_DAYS_PER_YEAR**0.5)
+
+
 def worst_day(rows: list[tuple[str, float]]) -> dict[str, Any] | None:
     if not rows:
         return None
@@ -140,17 +161,49 @@ def risk_summary(
     correlation: dict[str, dict[str, float]] | None = None,
     *,
     cluster_threshold: float = CLUSTER_THRESHOLD,
+    capital: float | None = None,
 ) -> dict[str, Any]:
-    """组合层面的风险摘要。样本不足时各指标为 None，并写明原因。"""
+    """
+    路径风险摘要（单次回测与组合共用）。
+
+    口径：权益曲线压成日收益 → 日/年化波动、历史法 VaR/CVaR。
+    样本不足时各指标为 None，并写明原因。capital 有值时额外给出约合金额。
+    """
     rows = daily_returns(equity, times)
     values = [item[1] for item in rows]
     notes: list[str] = []
+    if len(values) < MIN_VOL_DAYS:
+        notes.append(f"日收益只有 {len(values)} 天，不足 {MIN_VOL_DAYS} 天，日波动算不出")
     if len(values) < MIN_RISK_DAYS:
         notes.append(f"日收益只有 {len(values)} 天，不足 {MIN_RISK_DAYS} 天，VaR/CVaR 算不出")
+    vol_d = daily_volatility(values)
+    vol_a = annual_volatility(vol_d)
+    var_box = {
+        label: historical_var(values, level) for label, level in (("95", 0.95), ("99", 0.99))
+    }
+    cvar_box = {"95": historical_cvar(values, 0.95)}
+    money: float | None = None
+    try:
+        if capital is not None and float(capital) > 1e-9:
+            money = float(capital)
+    except (TypeError, ValueError):
+        money = None
+
+    def _money(rate: float | None) -> float | None:
+        if rate is None or money is None:
+            return None
+        return round(float(rate) * money, 2)
+
     summary: dict[str, Any] = {
         "days": len(values),
-        "var": {label: historical_var(values, level) for label, level in (("95", 0.95), ("99", 0.99))},
-        "cvar": {"95": historical_cvar(values, 0.95)},
+        "vol_daily": None if vol_d is None else round(float(vol_d), 6),
+        "vol_annual": None if vol_a is None else round(float(vol_a), 6),
+        "var": var_box,
+        "cvar": cvar_box,
+        # 约合金额：日收益率 × 本金；没有本金时为 None
+        "var_money": {k: _money(v) for k, v in var_box.items()},
+        "cvar_money": {k: _money(v) for k, v in cvar_box.items()},
+        "capital": money,
         "worst_day": worst_day(rows),
         "worst_windows": [item for item in (worst_window(rows, size) for size in (5, 20)) if item],
         "clusters": cluster_symbols(correlation or {}, cluster_threshold),
@@ -171,17 +224,42 @@ def _cluster_note(clusters: list[list[str]]) -> str:
 
 
 def format_risk_lines(summary: dict[str, Any] | None) -> list[str]:
-    """把风险摘要写成中文几行，组合结果区直接用。"""
+    """把风险摘要写成中文几行；历史回测与组合结果区共用。"""
     if not summary:
         return []
-    lines: list[str] = []
+    lines: list[str] = [
+        "—— 路径风险（按日权益收益率，只展示；与实盘「日盈亏金额」VaR 限额不是同一套）——"
+    ]
+    vol_d = summary.get("vol_daily")
+    vol_a = summary.get("vol_annual")
+    if vol_d is not None:
+        lines.append(
+            f"日波动    {_number(vol_d):.2%}／年化 {_number(vol_a):.2%}"
+            f"（权益日收益标准差，年化按 {int(TRADING_DAYS_PER_YEAR)} 日）"
+        )
+    else:
+        lines.append("日波动    —（样本不足，算不出）")
+
     var = summary.get("var") or {}
     cvar = summary.get("cvar") or {}
+    var_m = summary.get("var_money") or {}
+    cvar_m = summary.get("cvar_money") or {}
     if var.get("95") is not None:
+        money_bits = []
+        if var_m.get("95") is not None:
+            money_bits.append(f"约 {_number(var_m.get('95')):.0f} 元")
+        if var_m.get("99") is not None:
+            money_bits.append(f"VaR99 约 {_number(var_m.get('99')):.0f} 元")
+        if cvar_m.get("95") is not None:
+            money_bits.append(f"CVaR95 约 {_number(cvar_m.get('95')):.0f} 元")
+        money_txt = ("；" + "，".join(money_bits)) if money_bits else ""
         lines.append(
-            f"风险      VaR95 {var['95']:.2%} · VaR99 {_number(var.get('99')):.2%} · "
-            f"CVaR95 {_number(cvar.get('95')):.2%}（历史法，单日）"
+            f"VaR/CVaR  VaR95 {var['95']:.2%} · VaR99 {_number(var.get('99')):.2%} · "
+            f"CVaR95 {_number(cvar.get('95')):.2%}（历史法·日收益率分位数；金额=比例×本金）{money_txt}"
         )
+    else:
+        lines.append("VaR/CVaR  —（样本不足，算不出）")
+
     worst = summary.get("worst_day") or {}
     parts = []
     if worst:
@@ -191,8 +269,9 @@ def format_risk_lines(summary: dict[str, Any] | None) -> list[str]:
     if parts:
         lines.append("极值      " + " · ".join(parts))
     clusters = summary.get("clusters") or []
-    if clusters:
-        lines.append("聚类      " + " ｜ ".join("[" + "×".join(group) + "]" for group in clusters))
+    merged = [group for group in clusters if len(group) > 1]
+    if merged:
+        lines.append("聚类      " + " ｜ ".join("[" + "×".join(group) + "]" for group in merged))
     for note in summary.get("notes") or []:
         lines.append("提示      " + note)
     return lines

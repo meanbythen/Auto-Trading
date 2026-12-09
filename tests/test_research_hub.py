@@ -1,4 +1,7 @@
-"""策略研究一级页签：五个二级页签的构建、跳页路由与切换刷新。"""
+"""策略研究一级页签：五个二级页签的构建、跳页路由与切换刷新。
+
+原用例依赖已删除的 CustomTkinter `src.ui`；整文件跳过，待补 Qt 版用例。
+"""
 
 from __future__ import annotations
 
@@ -6,6 +9,7 @@ import pytest
 
 from src.strategy.factory import ENGINE_LABELS
 
+pytestmark = pytest.mark.skip(reason="旧版 CustomTkinter UI（src.ui）已移除")
 
 RESEARCH_TABS = ["历史回测", "交叉测试", "策略优化", "复盘", "因子挖掘"]
 

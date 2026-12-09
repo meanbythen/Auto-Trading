@@ -126,7 +126,6 @@ _talib_binaries_to_skip = {
     "stream.pyi",
 }
 for _pkg in (
-    "customtkinter",
     "akshare",
     "uiautomation",
     "comtypes",

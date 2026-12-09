@@ -663,26 +663,27 @@ class CtpTrader(TraderBase):
             protective_side = "long" if "buy" in raw_side.lower() else "short"
             stop_price = float(req.stop_price or 0)
 
-            # ── 方向校验：成交价已经越过止损价，挂单会瞬间触发 ──
+            # ── 第三层：柜台条件单方向校验；冲突时按 ATR/比例重算后再挂 ──
             if fill_price is not None and fill_price > 0 and stop_price > 0:
-                if protective_side == "long" and fill_price <= stop_price:
-                    # 开多，成交价 ≤ 止损价 → 止损在当前价之上？不对，应该是止损在下方
-                    # 等等——开多止损应该在成交价下方。如果 fill_price=3739, stop=3784
-                    # 那止损在上方？不对，EMA60 是趋势线，做多止损设在 EMA60 之下。
-                    # 看日志：成交价 3739，止损 EMA60=3783.95，那止损在 3784，高于成交价
-                    # 这说明策略把"多头方向"的止损设在了 EMA60 上方？这是方向反了！
-                    # 但 CTP 条件止损是 LastPrice ≤ stop_price 触发，所以 3739 ≤ 3784 会瞬间触发
+                from src.strategy.fill_accounting import resolve_stop_after_fill
+
+                stop_price, corrected = resolve_stop_after_fill(
+                    protective_side,  # type: ignore[arg-type]
+                    float(fill_price),
+                    float(stop_price),
+                    atr=None,
+                    atr_mult=2.0,
+                    pct_fallback=0.005,
+                    log_ctx=f"ctp_protective symbol={req.symbol}",
+                )
+                if corrected:
                     logger.warning(
-                        "CTP 条件止损方向冲突: 开多成交价 {} ≤ 止损价 {} → 挂上去会瞬间触发，"
-                        "跳过挂单（止损价可能在错误方向）。symbol={}",
-                        fill_price, stop_price, req.symbol,
+                        "CTP 条件止损方向冲突已重算后挂单 symbol={} side={} fill={} stop={}",
+                        req.symbol, protective_side, fill_price, stop_price,
                     )
-                    return
-                if protective_side == "short" and fill_price >= stop_price:
+                if stop_price <= 0:
                     logger.warning(
-                        "CTP 条件止损方向冲突: 开空成交价 {} ≥ 止损价 {} → 挂上去会瞬间触发，"
-                        "跳过挂单（止损价可能在错误方向）。symbol={}",
-                        fill_price, stop_price, req.symbol,
+                        "CTP 条件止损重算后仍无效，跳过挂单 symbol={}", req.symbol,
                     )
                     return
 

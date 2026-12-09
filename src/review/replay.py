@@ -339,11 +339,31 @@ def _walk(
                 if pos and pos.side != "flat":
                     continue
                 entry = float(decision.entry_price or price)
+                # 与实盘/回测同一套算仓，不再直接用 strategy.volume
+                from src.risk.sizing import PositionSizer
+
+                stop_for_size = decision.stop_price
+                try:
+                    stop_for_size_f = float(stop_for_size) if stop_for_size is not None else None
+                except (TypeError, ValueError):
+                    stop_for_size_f = None
+                sized = PositionSizer(local).calc_open(
+                    symbol,
+                    entry,
+                    stop_for_size_f,
+                    current_abs_position=0,
+                    side="long" if decision.action == StrategyAction.BUY_OPEN else "short",
+                )
+                lots = int(getattr(sized, "volume", 0) or 0)
+                if lots <= 0:
+                    reason = str(getattr(sized, "reason", "") or "算仓为0")
+                    watch[f"复盘算仓拒开：{reason}"] += 1
+                    continue
                 strategy.on_filled(
                     symbol,
                     decision.action,
                     entry,
-                    int(getattr(strategy, "volume", 1) or 1),
+                    lots,
                     initial_stop=decision.stop_price,
                 )
                 bar_id = str((decision.meta or {}).get("bar_id", ""))
@@ -360,7 +380,7 @@ def _walk(
                         time_label,
                         side,
                         entry,
-                        decision.reason,
+                        f"{decision.reason}（算仓{lots}手）",
                         when=now,
                         stop=stop_val,
                         adx=_adx_at(adx_values, i),

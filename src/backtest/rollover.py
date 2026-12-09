@@ -637,7 +637,10 @@ def run_backtest_rollover(
     # 先改平仓原因再算绩效：只改文字，盈亏和曲线不变。
     _relabel_rollover_exits(trades)
     min_trades = 3 if len(trades) >= 3 else 2
-    perf = calc_performance(trades, equity, min_trades=min_trades)
+    # 合并段必须带时间轴，Sharpe/Sortino 才与单合约一样按年化
+    perf = calc_performance(
+        trades, equity, min_trades=min_trades, times=equity_times or None
+    )
     snap = copy.deepcopy(lasts[-1].params_snapshot or {})
     mult = PositionSizer(cfg).multiplier_for(product)
     skipped_note = ""
@@ -699,6 +702,22 @@ def run_backtest_rollover(
                 "各换月分段合并；同根冲突取更差候选，需细粒度复核。" if ambiguities else ""
             ),
         }
+    )
+    from src.backtest.metrics import attach_span_metrics, compute_return_rate
+
+    # 收益率与单合约回测、交叉测试同一口径
+    perf.return_rate = compute_return_rate(
+        perf.net_pnl, float(snap.get("margin_used") or 0)
+    )
+    # 换月合并曲线也补回撤天数 / 年化（单笔极值已在 calc_performance）
+    capital = float(snap.get("capital") or 0) or float(snap.get("margin_used") or 0)
+    attach_span_metrics(
+        perf,
+        capital=capital,
+        equity=equity,
+        times=equity_times,
+        start=snap.get("data_from"),
+        end=snap.get("data_to"),
     )
     # 各段的「没开成原因」合并，方便看出是不是某一类限制一直在拦。
     merged_skips: dict[str, int] = {}

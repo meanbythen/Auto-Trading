@@ -318,26 +318,26 @@ class DualCycleMixin(StrategyBase):
         initial_stop: float | None = None,
     ) -> None:
         """开仓记下止损和极值；平仓清掉记忆。"""
+        from src.strategy.fill_accounting import book_open_fill
+
         pos = self.positions.setdefault(symbol, PositionState(symbol=symbol))
         pending = self._pending.pop(symbol, None) or {}
         if action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
             side = "long" if action == StrategyAction.BUY_OPEN else "short"
             vol = max(1, int(volume or 1))
-            stop = float(initial_stop if initial_stop is not None else pending.get("stop") or price)
+            stop_in = float(initial_stop if initial_stop is not None else pending.get("stop") or price)
             when = pending.get("time") or datetime.now()
             bar_id = str(pending.get("bar_id") or "")
-            # 同方向加仓 → 累加 volume + 加权均价；否则新开仓
-            if pos.side == side and pos.volume > 0:
-                old_cost = pos.entry_price * pos.volume
-                pos.volume += vol
-                pos.entry_price = (old_cost + price * vol) / pos.volume
-            else:
-                pos.side = side
-                pos.volume = vol
-                pos.entry_price = float(price)
-            pos.initial_stop = stop
-            pos.trail_stop = stop
-            pos.trail_armed = True
+            book_open_fill(
+                pos,
+                side=side,
+                price=float(price or 0.0),
+                volume=vol,
+                stop_in=stop_in,
+                atr=None,
+                atr_mult=2.0,
+                log_ctx=f"symbol={symbol} engine=dual_cycle",
+            )
             pos.opened_at = when.isoformat(timespec="seconds") if hasattr(when, "isoformat") else str(when)
             self._extreme[symbol] = float(price)
             if bar_id:

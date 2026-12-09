@@ -2069,6 +2069,22 @@ def run_backtest(
     # 传时间轴给绩效：Sharpe/Sortino 据此年化，并算换手率与持仓暴露。
     perf = calc_performance(trades, equity, min_trades=min_trades, times=equity_times)
     snap = _params_snapshot(setup, run)
+    # 收益率与交叉测试同口径：净盈亏 ÷ 峰值占用保证金
+    # 再补回撤天数 / 年化收益（单笔极值已在 calc_performance 里算好）
+    from src.backtest.metrics import attach_span_metrics, compute_return_rate
+
+    perf.return_rate = compute_return_rate(
+        perf.net_pnl, float(snap.get("margin_used") or 0)
+    )
+    capital = float(snap.get("capital") or 0) or float(snap.get("margin_used") or 0)
+    attach_span_metrics(
+        perf,
+        capital=capital,
+        equity=equity,
+        times=equity_times,
+        start=snap.get("data_from"),
+        end=snap.get("data_to"),
+    )
     logger.info(
         "回测结束 {} | bars={} 成交{}笔 胜率{:.0%} 盈亏比{:.2f} 净盈亏{:.0f}",
         symbol,

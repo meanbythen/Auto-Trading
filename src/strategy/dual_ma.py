@@ -182,22 +182,25 @@ class DualMaStrategy(StrategyBase):
         volume: int,
         initial_stop: float | None = None,
     ) -> None:
+        from src.strategy.fill_accounting import atr_from_bars, book_open_fill
+
         pos = self.positions.setdefault(symbol, PositionState(symbol=symbol))
         pending = self._pending.pop(symbol, None) or {}
         if action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
             new_side = "long" if action == StrategyAction.BUY_OPEN else "short"
-            if pos.side == new_side and pos.volume > 0:
-                old_cost = pos.entry_price * pos.volume
-                pos.volume += volume
-                pos.entry_price = (old_cost + price * volume) / pos.volume
-            else:
-                pos.side = new_side
-                pos.volume = volume
-                pos.entry_price = price
-            stop = float(initial_stop if initial_stop is not None else pending.get("stop") or price)
-            pos.initial_stop = stop
-            pos.trail_stop = stop
-            pos.trail_armed = True
+            stop_in = float(initial_stop if initial_stop is not None else pending.get("stop") or price)
+            atr_period = int(getattr(self, "atr_period", 14) or 14)
+            atr_mult = float(getattr(self, "stop_atr_mult", 2.0) or 2.0)
+            book_open_fill(
+                pos,
+                side=new_side,
+                price=float(price or 0.0),
+                volume=int(volume or 0),
+                stop_in=stop_in,
+                atr=atr_from_bars(None, atr_period),
+                atr_mult=atr_mult,
+                log_ctx=f"symbol={symbol} engine=dual_ma",
+            )
             when = pending.get("time") or datetime.now()
             pos.opened_at = when.isoformat(timespec="seconds")
             opened_bar = str(pending.get("bar_id") or "")

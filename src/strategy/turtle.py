@@ -130,31 +130,28 @@ class TurtleStrategy(StrategyBase):
         volume: int,
         initial_stop: float | None = None,
     ) -> None:
+        from src.strategy.fill_accounting import apply_open_lots, resolve_stop_after_fill
+
         pos = self.positions.setdefault(symbol, PositionState(symbol=symbol))
         pending = self._pending.pop(symbol, None) or {}
         if action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
             new_side = "long" if action == StrategyAction.BUY_OPEN else "short"
-            # 同方向加仓 → 累加 volume + 加权均价；否则新开仓
-            if pos.side == new_side and pos.volume > 0:
-                old_cost = pos.entry_price * pos.volume
-                pos.volume += volume
-                pos.entry_price = (old_cost + price * volume) / pos.volume
-            else:
-                pos.side = new_side
-                pos.volume = volume
-                pos.entry_price = price
+            apply_open_lots(pos, new_side, float(price or 0.0), int(volume or 0))
             when = pending.get("time") or datetime.now()
             pos.opened_at = when.isoformat(timespec="seconds")
             self._last_entry_bar[symbol] = str(pending.get("bar_id") or "")
-            # VnPy 原版 on_trade：long_stop = trade.price - 2 × ATR
+            # VnPy 原版 on_trade：long_stop = trade.price - 2 × ATR；再做方向安全校验
             atr = float(pending.get("atr") or 0.0)
             if atr <= 0:
                 atr = max(abs(price) * 0.005, 1.0)
-            if pos.side == "long":
-                stop = price - 2.0 * atr
+            stop_in = price - 2.0 * atr if new_side == "long" else price + 2.0 * atr
+            stop, _ = resolve_stop_after_fill(
+                new_side, float(price or 0.0), float(stop_in), atr=atr, atr_mult=2.0,
+                log_ctx=f"symbol={symbol} engine=turtle",
+            )
+            if new_side == "long":
                 self._long_stop_init[symbol] = stop
             else:
-                stop = price + 2.0 * atr
                 self._short_stop_init[symbol] = stop
             pos.initial_stop = stop
             pos.trail_stop = stop

@@ -498,100 +498,49 @@ class EmaSwingStrategy(StrategyBase):
         *,
         bars: pd.DataFrame | None = None,
     ) -> None:
+        from src.strategy.fill_accounting import atr_from_bars, book_open_fill
+
         pos = self.positions.setdefault(symbol, PositionState(symbol=symbol))
         pending = self._pending.pop(symbol, None) or {}
         if action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
             new_side = "long" if action == StrategyAction.BUY_OPEN else "short"
-            if pos.side == new_side and pos.volume > 0:
-                old_cost = pos.entry_price * pos.volume
-                pos.volume += volume
-                pos.entry_price = (old_cost + price * volume) / pos.volume
-            else:
-                pos.side = new_side
-                pos.volume = volume
-                pos.entry_price = price
             stop_in = float(initial_stop if initial_stop is not None else pending.get("stop") or price)
+            atr_v = atr_from_bars(bars, int(self.bias_atr_period or 14))
 
-            # ── foreign 成交（外部终端/重启后遗留）止损价兜底 ──
-            # foreign 成交 initial_stop=None + pending.get("stop")=None
-            # → stop_in = price（止损在开仓价上 → 裸奔或永远触发）
-            # 修复：如果 stop_in 等于 price，用 ATR 算一个安全止损，方向靠下（多）或靠上（空）。
+            # foreign 成交：没有预设止损时，先用 ATR/比例给出初始 stop，再交给统一方向校验
             is_foreign_case = (
                 initial_stop is None
                 and not pending
                 and (stop_in == price or stop_in <= 0)
             )
             if is_foreign_case:
-                atr_v = None
-                if bars is not None and len(bars) > 1:
-                    try:
-                        close_s = pd.to_numeric(bars["close"], errors="coerce").astype(float)
-                        atr_v = latest_atr(bars, close_s, self.bias_atr_period)
-                    except Exception:  # noqa: BLE001
-                        atr_v = None
                 if atr_v and atr_v > 0:
                     mult = self.stop_atr_mult * atr_v
-                    foreign_stop = price - mult if new_side == "long" else price + mult
+                    stop_in = price - mult if new_side == "long" else price + mult
                     logger.info(
                         "foreign 成交重算止损 | symbol={} side={} fill={} "
-                        "→ stop={} ({}×ATR={:.2f})",
-                        symbol, new_side, price, foreign_stop, self.stop_atr_mult, atr_v,
+                        "→ stop={} ({}xATR={:.2f})",
+                        symbol, new_side, price, stop_in, self.stop_atr_mult, atr_v,
                     )
-                    stop_in = foreign_stop
                 else:
                     pct = max(0.005, float(self.stop_atr_mult or 2.5) * 0.01)
-                    foreign_stop = price * (1 - pct if new_side == "long" else 1 + pct)
+                    stop_in = price * (1 - pct if new_side == "long" else 1 + pct)
                     logger.info(
                         "foreign 成交重算止损(ATR不可用) | symbol={} side={} fill={} "
-                        "→ stop={} ({}%)",
-                        symbol, new_side, price, foreign_stop, pct * 100,
-                    )
-                    stop_in = foreign_stop
-
-            # ── 集合竞价跳空后的方向安全校验 ──
-            # 信号 close 时 entry_stop() 已经做过一次方向检查（EMA/SAR close 站对边），
-            # 但集合竞价跳空后 fill_price 可能越过 stop_price 方向。
-            # 如果方向冲突，用 ATR 重算一个安全的 stop_price，防止 runner 内部
-            # _check_touch_stop 瞬间触发平仓（开多 stop 在上方会导致 LastPrice≤stop 永远成立）。
-            stop = stop_in
-            direction_violated = False
-            if stop_in > 0 and price > 0:
-                if new_side == "long" and price <= stop_in:
-                    # 开多：fill_price 在 stop_price 下方（止损本来应该在下方支撑）
-                    # 说明信号 close 到 fill_price 之间跳空了，stop 方向反转
-                    direction_violated = True
-                elif new_side == "short" and price >= stop_in:
-                    # 开空：fill_price 在 stop_price 上方（止损本来应该在上方压力）
-                    direction_violated = True
-
-            if direction_violated:
-                # 用 ATR 重算安全止损
-                atr_v: float | None = None
-                if bars is not None and len(bars) > 1:
-                    try:
-                        close_s = pd.to_numeric(bars["close"], errors="coerce").astype(float)
-                        atr_v = latest_atr(bars, close_s, self.bias_atr_period)
-                    except Exception:  # noqa: BLE001
-                        atr_v = None
-                if atr_v is not None and atr_v > 0:
-                    mult = self.stop_atr_mult * atr_v
-                    stop = price - mult if new_side == "long" else price + mult
-                    logger.warning(
-                        "fill_price 方向冲突已修正 symbol={} side={} fill={} old_stop={} → new_stop={} ({}×ATR={:.2f})",
-                        symbol, new_side, price, stop_in, stop, self.stop_atr_mult, atr_v,
-                    )
-                else:
-                    # 连 ATR 都拿不到，用 1% 固定比例兜底（比裸奔强）
-                    pct = max(0.001, float(self.stop_atr_mult or 1.0) * 0.01)
-                    stop = price * (1 - pct if new_side == "long" else 1 + pct)
-                    logger.warning(
-                        "fill_price 方向冲突已修正 symbol={} side={} fill={} old_stop={} → new_stop={} (ATR 不可用，1%固定比例)",
-                        symbol, new_side, price, stop_in, stop,
+                        "→ stop={} ({:.2%})",
+                        symbol, new_side, price, stop_in, pct,
                     )
 
-            pos.initial_stop = stop
-            pos.trail_stop = stop
-            pos.trail_armed = True
+            book_open_fill(
+                pos,
+                side=new_side,
+                price=float(price or 0.0),
+                volume=int(volume or 0),
+                stop_in=float(stop_in or 0.0),
+                atr=atr_v,
+                atr_mult=float(self.stop_atr_mult or 2.0),
+                log_ctx=f"symbol={symbol} engine=ema_swing",
+            )
             when = pending.get("time") or datetime.now()
             pos.opened_at = when.isoformat(timespec="seconds")
         elif action == StrategyAction.CLOSE:

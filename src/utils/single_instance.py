@@ -5,7 +5,7 @@
 原理：Windows 用命名互斥量；其它平台用临时目录占位文件。同一进程重复获取直接成功。
 
 调试/测试模式（绕过锁）：
-  1. 命令行：app_entry.py / src/ui/__main__.py 加 --no-single-instance
+  1. 命令行：app_entry.py 加 --no-single-instance
   2. 环境变量：AUTO_TRADING_ALLOW_MULTI=1 或 AUTO_TRADING_DEBUG=1
   3. 调试器附着时自动绕过（sys.gettrace() 非空，或 pydevd/debugpy 已加载）
   三种方式都不会弹出"程序已在运行"的错误框。

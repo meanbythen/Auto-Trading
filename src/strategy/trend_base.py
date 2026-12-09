@@ -119,16 +119,28 @@ class TrendStrategyBase(StrategyBase):
         initial_stop: float | None = None,
         **kwargs: Any,
     ) -> None:
+        """成交记账：手数累加 + 跳空后止损方向重算（与均线波段同一套口径）。"""
+        from src.strategy.fill_accounting import atr_from_bars, book_open_fill
+
         pos = self.positions.setdefault(symbol, PositionState(symbol=symbol))
         pending = self._pending.pop(symbol, None) or {}
         if action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
-            pos.side = "long" if action == StrategyAction.BUY_OPEN else "short"
-            pos.volume = volume
-            pos.entry_price = price
-            stop = float(initial_stop if initial_stop is not None else pending.get("stop") or price)
-            pos.initial_stop = stop
-            pos.trail_stop = stop
-            pos.trail_armed = True
+            side = "long" if action == StrategyAction.BUY_OPEN else "short"
+            stop_in = float(
+                initial_stop if initial_stop is not None else pending.get("stop") or price
+            )
+            atr_mult = float(self.box.get("stop_atr_mult") or self.box.get("atr_mult") or 2.0)
+            atr_v = atr_from_bars(kwargs.get("bars"), int(self.atr_period or 14))
+            book_open_fill(
+                pos,
+                side=side,
+                price=float(price or 0.0),
+                volume=int(volume or 0),
+                stop_in=stop_in,
+                atr=atr_v,
+                atr_mult=atr_mult,
+                log_ctx=f"symbol={symbol} engine={self.section}",
+            )
             when = pending.get("time") or datetime.now()
             pos.opened_at = when.isoformat(timespec="seconds")
             opened_bar = str(pending.get("bar_id") or "")

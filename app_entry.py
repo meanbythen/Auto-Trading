@@ -1,4 +1,4 @@
-﻿"""
+"""
 打包入口（PyInstaller）
 功能：双击 exe 打开图形界面；也可带参数走命令行（--once 等）。
 """
@@ -14,16 +14,9 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 
-def _want_legacy_ui(argv: list[str]) -> bool:
-    """旧 Tk 界面回退：--legacy-ui、--view-only 或 AUTO_TRADING_UI=tk。"""
-    if "--legacy-ui" in argv or "--view-only" in argv:
-        return True
-    return str(os.environ.get("AUTO_TRADING_UI", "")).strip().lower() == "tk"
-
-
 def _want_gui(argv: list[str]) -> bool:
     """无参数或显式 --gui → 开界面；--once / --sim-test / tick 命令 → 命令行。"""
-    gui_flags = ("--gui", "--legacy-ui", "--view-only", "--no-single-instance")
+    gui_flags = ("--gui", "--view-only", "--no-single-instance")
     if any(f in argv for f in gui_flags):
         return True
     cli_flags = (
@@ -81,7 +74,7 @@ def main() -> int:
         flush=True,
     )
 
-    # 旧版只读预览不碰交易，允许和正在运行的新版并存，也就不占单实例锁。
+    # 只读预览不碰交易，允许和正在运行的实例并存，也就不占单实例锁。
     if "--view-only" in argv:
         enable_view_only()
 
@@ -92,6 +85,7 @@ def main() -> int:
         print(message, file=sys.stderr)
         if _want_gui(argv):
             try:
+                # 系统自带 tkinter：只弹错误框，不是旧 CustomTkinter 主界面
                 import tkinter as tk
                 from tkinter import messagebox
 
@@ -104,15 +98,12 @@ def main() -> int:
         return 2
 
     if _want_gui(argv):
-        if _want_legacy_ui(argv):
-            # 旧版 Tk UI 已删除，提示并回退到新版
-            print("旧版 CustomTkinter 界面已废弃，自动回退到新版 Qt 界面。", file=sys.stderr)
         try:
             from src.qt_ui import run_app as qt_run_app
 
             qt_run_app()
         except ImportError as exc:
-            print(f"PySide6 界面不可用（{exc}），且旧版 Tk 界面已废弃。", file=sys.stderr)
+            print(f"PySide6 界面不可用（{exc}）。", file=sys.stderr)
             return 1
         return 0
 

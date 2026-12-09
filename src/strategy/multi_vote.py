@@ -164,13 +164,14 @@ class MultiVoteStrategy(StrategyBase):
         volume: int,
         initial_stop: float | None = None,
     ) -> None:
+        from src.strategy.fill_accounting import apply_open_lots
+
         pos = self.positions.setdefault(symbol, PositionState(symbol=symbol))
         pending = self._pending.pop(symbol, None) or {}
         if action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
-            pos.side = "long" if action == StrategyAction.BUY_OPEN else "short"
-            pos.volume = volume
-            pos.entry_price = price
-            pos.trail_stop = price
+            side = "long" if action == StrategyAction.BUY_OPEN else "short"
+            apply_open_lots(pos, side, float(price or 0.0), int(volume or 0))
+            pos.trail_stop = float(price or 0.0)
             pos.trail_armed = False
             when = pending.get("time") or datetime.now()
             pos.opened_at = when.isoformat(timespec="seconds")

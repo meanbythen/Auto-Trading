@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QSplitter,
     QTimeEdit,
     QVBoxLayout,
@@ -404,14 +405,28 @@ class DataPage(QWidget):
         return card
 
     def _build_cache_card(self) -> Card:
-        card = Card("K线缓存与目录", "进程内解析缓存；清空后下一次回测会重新读文件")
+        card = Card(
+            "K线缓存与目录",
+            "进程内解析缓存；满了按最久未用丢掉（只变慢）。上限可改，点「应用上限」写入配置。",
+        )
         form = FormGrid(columns=2)
         self.cache_entries = QLabel("-")
         form.add("缓存表数", self.cache_entries)
         self.cache_bytes = QLabel("-")
         form.add("占用内存", self.cache_bytes)
         self.cache_limit = QLabel("-")
-        form.add("上限", self.cache_limit)
+        form.add("当前生效上限", self.cache_limit)
+        self.cache_max_entries = QSpinBox()
+        self.cache_max_entries.setRange(1, 512)
+        self.cache_max_entries.setValue(32)
+        self.cache_max_entries.setToolTip("runtime.fetch_cache_max_entries")
+        form.add("最多缓存张数", self.cache_max_entries)
+        self.cache_max_mb = QSpinBox()
+        self.cache_max_mb.setRange(8, 4096)
+        self.cache_max_mb.setValue(256)
+        self.cache_max_mb.setSuffix(" MB")
+        self.cache_max_mb.setToolTip("runtime.fetch_cache_max_mb")
+        form.add("最多占用内存", self.cache_max_mb)
         self.catalog_status = QLabel("尚未刷新")
         self.catalog_status.setObjectName("CardNote")
         form.add("数据目录", self.catalog_status)
@@ -424,14 +439,19 @@ class DataPage(QWidget):
         refresh.setObjectName("Ghost")
         refresh.clicked.connect(self.refresh)
         row.addWidget(refresh, 0, 0)
+        apply_limit = QPushButton("应用上限")
+        apply_limit.setObjectName("Ghost")
+        apply_limit.setToolTip("写入 config.yaml 的 runtime，并立刻按新上限挤掉多余缓存")
+        apply_limit.clicked.connect(self._apply_cache_limits)
+        row.addWidget(apply_limit, 0, 1)
         clear = QPushButton("清空缓存")
         clear.setObjectName("Danger")
         clear.clicked.connect(self._clear_cache)
-        row.addWidget(clear, 0, 1)
+        row.addWidget(clear, 0, 2)
         update = QPushButton("刷新数据目录")
         update.setObjectName("Ghost")
         update.clicked.connect(self._refresh_catalog)
-        row.addWidget(update, 0, 2)
+        row.addWidget(update, 0, 3)
         for index, (label, rel) in enumerate(
             (("数据目录", "data"), ("配置目录", "config"), ("日志目录", "logs"))
         ):
@@ -1860,8 +1880,13 @@ class DataPage(QWidget):
 
     @wrap_slot
     def refresh(self) -> None:
-        from src.data.kline import fetch_cache_info
+        from src.data.kline import apply_fetch_cache_from_cfg, fetch_cache_info
 
+        # 先按当前配置套一次上限，再读概况（避免界面数字与生效值脱节）
+        try:
+            apply_fetch_cache_from_cfg(self.context.cfg)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             info_row = fetch_cache_info()
         except Exception as exc:  # noqa: BLE001
@@ -1869,10 +1894,36 @@ class DataPage(QWidget):
             return
         self.cache_entries.setText(str(info_row.get("entries", 0)))
         self.cache_bytes.setText(f"{float(info_row.get('bytes') or 0) / 1024:.1f} KB")
-        self.cache_limit.setText(
-            f"{int(info_row.get('max_entries') or 0)} 张 / "
-            f"{float(info_row.get('max_bytes') or 0) / (1024 * 1024):.0f} MB"
-        )
+        max_entries = int(info_row.get("max_entries") or 0)
+        max_mb = float(info_row.get("max_bytes") or 0) / (1024 * 1024)
+        self.cache_limit.setText(f"{max_entries} 张 / {max_mb:.0f} MB")
+        # 输入框跟生效值对齐（用户正在改、尚未应用时不抢焦点覆盖——仅当未聚焦）
+        if not self.cache_max_entries.hasFocus():
+            self.cache_max_entries.setValue(max(1, max_entries))
+        if not self.cache_max_mb.hasFocus():
+            self.cache_max_mb.setValue(max(8, int(round(max_mb))))
+
+    @wrap_slot
+    def _apply_cache_limits(self) -> None:
+        """把界面上限写入 runtime 配置并立刻生效。"""
+        from src.data.kline import configure_fetch_cache
+
+        entries = int(self.cache_max_entries.value())
+        mb = int(self.cache_max_mb.value())
+        runtime = self.context.cfg.setdefault("runtime", {})
+        if not isinstance(runtime, dict):
+            runtime = {}
+            self.context.cfg["runtime"] = runtime
+        runtime["fetch_cache_max_entries"] = entries
+        runtime["fetch_cache_max_mb"] = mb
+        try:
+            configure_fetch_cache(max_entries=entries, max_mb=mb)
+            self.context.save()
+        except Exception as exc:  # noqa: BLE001
+            warn(self, "应用上限失败", str(exc))
+            return
+        self.catalog_status.setText(f"缓存上限已改为 {entries} 张 / {mb} MB，并写入配置")
+        self.refresh()
 
     @wrap_slot
     def _clear_cache(self) -> None:

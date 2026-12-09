@@ -98,6 +98,16 @@ class Performance:
     turnover: float = 0.0  # 换手率：年成交笔数；无时间跨度时为 0
     cost_ratio: float = 0.0  # 成本占比：总手续费÷毛盈利
     score: float = 0.0
+    # 收益率 = 净盈亏 ÷ 这次峰值占用保证金；没有保证金可除时为 None（展示成 —）
+    return_rate: float | None = None
+    # 回撤持续天数：权益峰值到谷底隔了多少自然日；没有时间轴时为 0
+    drawdown_days: int = 0
+    # 年化收益：净盈亏/本金 再按自然日折年；算不出时为 None
+    annual_return: float | None = None
+    # 单笔极值：最大盈利、最大亏损（通常为负）、最大盈利占净利润比例
+    max_win: float = 0.0
+    max_loss: float = 0.0
+    max_win_share: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -123,7 +133,127 @@ class Performance:
             "turnover": round(self.turnover, 4),
             "cost_ratio": round(self.cost_ratio, 4),
             "score": round(self.score, 4),
+            "return_rate": (
+                None if self.return_rate is None else round(float(self.return_rate), 6)
+            ),
+            "drawdown_days": int(self.drawdown_days or 0),
+            "annual_return": (
+                None
+                if self.annual_return is None
+                else round(float(self.annual_return), 6)
+            ),
+            "max_win": round(self.max_win, 2),
+            "max_loss": round(self.max_loss, 2),
+            "max_win_share": (
+                None
+                if self.max_win_share is None
+                else round(float(self.max_win_share), 4)
+            ),
         }
+
+
+def compute_return_rate(net_pnl: float, margin_used: float) -> float | None:
+    """
+    收益率 = 净盈亏 ÷ 峰值占用保证金（与交叉测试同一口径）。
+    分母≤0 时算不出，返回 None，避免界面误显示成 0%。
+    """
+    try:
+        margin = float(margin_used or 0)
+        if margin <= 1e-9:
+            return None
+        return float(net_pnl or 0) / margin
+    except (TypeError, ValueError):
+        return None
+
+
+def format_return_rate_line(
+    return_rate: float | None,
+    *,
+    margin_used: float | None = None,
+    margin_rate: float | None = None,
+) -> str:
+    """历史回测报告里的收益率一行。"""
+    if return_rate is None:
+        return "收益率    —（没有保证金可除，算不出）"
+    rate_txt = f"{float(return_rate) * 100:.1f}%"
+    extra = "净盈亏÷峰值占用保证金"
+    try:
+        if margin_used is not None and float(margin_used) > 0:
+            extra += f"；峰值保证金约 {float(margin_used):.0f} 元"
+        if margin_rate is not None and float(margin_rate) > 0:
+            extra += f"；比例按 {float(margin_rate):.0%}"
+    except (TypeError, ValueError):
+        pass
+    return f"收益率    {rate_txt}（{extra}）"
+
+
+def format_simple_extra_lines(perf: Any) -> list[str]:
+    """
+    历史回测补充三行：回撤持续天数、年化收益、单笔极值占比。
+    只展示，不改评估门槛。
+    """
+
+    def pick(key: str, default: Any = None) -> Any:
+        if isinstance(perf, dict):
+            return perf.get(key, default)
+        return getattr(perf, key, default)
+
+    lines: list[str] = []
+    dd_days = int(pick("drawdown_days", 0) or 0)
+    if dd_days > 0:
+        lines.append(f"回撤持续  {dd_days} 天（权益从峰值掉到谷底隔了多久）")
+    else:
+        lines.append("回撤持续  —（没有时间轴或未发生回撤，算不出天数）")
+
+    annual = pick("annual_return", None)
+    if annual is None:
+        lines.append("年化收益  —（缺本金或起止日期，算不出）")
+    else:
+        lines.append(
+            f"年化收益  {float(annual) * 100:.1f}%"
+            "（净盈亏÷配置本金×252/自然日；与「收益率=净盈亏÷峰值保证金」分母不同）"
+        )
+
+    max_win = float(pick("max_win", 0) or 0)
+    max_loss = float(pick("max_loss", 0) or 0)
+    share = pick("max_win_share", None)
+    if share is None:
+        share_txt = "—"
+    else:
+        share_txt = f"{float(share) * 100:.0f}%"
+    lines.append(
+        f"单笔极值  最大盈利 {max_win:.0f} 元（占净利 {share_txt}）；"
+        f"最大亏损 {max_loss:.0f} 元"
+    )
+    return lines
+
+
+def attach_span_metrics(
+    perf: Performance,
+    *,
+    capital: float,
+    equity: list[float] | None,
+    times: list[str] | None,
+    start: Any = None,
+    end: Any = None,
+) -> Performance:
+    """
+    给绩效补上「回撤持续天数」「年化收益」。
+    原理：天数看权益峰值→谷底；年化用评估同一套 annual_return（本金口径）。
+    """
+    from src.backtest.evaluation import annual_return, drawdown_duration
+
+    perf.drawdown_days = int(drawdown_duration(list(equity or []), times))
+    first = start
+    last = end
+    if (not first or not last) and times and len(times) >= 2:
+        first = first or times[0]
+        last = last or times[-1]
+    if capital and first and last:
+        perf.annual_return = float(annual_return(perf.net_pnl, float(capital), first, last))
+    else:
+        perf.annual_return = None
+    return perf
 
 
 def payoff_ratio(avg_win: float, avg_loss: float) -> float:
@@ -189,10 +319,24 @@ def format_risk_metrics_lines(perf: Any) -> list[str]:
     else:
         annualized = bool(getattr(perf, "sharpe_annualized", False))
 
-    lines = ["—— 风险指标（每笔盈亏口径）——"]
+    trade_count = 0
+    try:
+        trade_count = int(
+            perf.get("trades", 0) if isinstance(perf, dict) else getattr(perf, "trades", 0) or 0
+        )
+    except (TypeError, ValueError):
+        trade_count = 0
+    # 无成交却有 Sharpe 时，说明走了权益路径（共享资金等）
+    path_mode = trade_count <= 0 and abs(sharpe) > 1e-9
+    if path_mode:
+        lines = ["—— 风险指标（权益曲线口径；与每笔盈亏口径不可混读）——"]
+        sharpe_note = "相邻权益差分均值÷标准差"
+    else:
+        lines = ["—— 风险指标（每笔盈亏口径）——"]
+        sharpe_note = "每笔盈亏均值÷标准差"
     ann = "（年化）" if annualized else "（未年化）"
     if abs(sharpe) > 1e-9:
-        lines.append(f"Sharpe   {sharpe:.3f}{ann}（每笔盈亏均值÷标准差；越大越稳）")
+        lines.append(f"Sharpe   {sharpe:.3f}{ann}（{sharpe_note}；越大越稳）")
     else:
         lines.append("Sharpe   —（样本不足或无波动，算不出）")
     if abs(sortino) > 1e-9:
@@ -312,6 +456,59 @@ def _span_years(times: list[str] | None) -> float | None:
     return days / 365.0
 
 
+def _apply_equity_curve_metrics(
+    p: Performance,
+    equity: list[float],
+    times: list[str] | None,
+) -> None:
+    """无成交或共享资金场景：只从权益曲线填回撤 / Ulcer / 路径 Sharpe。
+
+    路径 Sharpe 用相邻权益差分当「日收益」，有时间轴时按 sqrt(年点数) 年化。
+    与「每笔盈亏口径」的 Sharpe 不是同一套，报告旁注会写明分母。
+    """
+    if not equity:
+        return
+    peak = equity[0]
+    max_dd = 0.0
+    max_dd_pct = 0.0
+    dd_sq_sum = 0.0
+    dd_count = 0
+    for e in equity:
+        peak = max(peak, e)
+        dd = peak - e
+        dd_pct = dd / peak if peak > 1e-9 else 0.0
+        dd_sq_sum += dd_pct * dd_pct
+        dd_count += 1
+        if dd > max_dd:
+            max_dd = dd
+            max_dd_pct = dd_pct
+    p.max_drawdown = float(max_dd)
+    p.max_drawdown_pct = float(max_dd_pct)
+    if dd_count:
+        p.ulcer = math.sqrt(dd_sq_sum / dd_count)
+
+    rets: list[float] = []
+    for i in range(1, len(equity)):
+        prev = float(equity[i - 1])
+        cur = float(equity[i])
+        if abs(prev) > 1e-12:
+            rets.append((cur - prev) / abs(prev))
+        else:
+            rets.append(0.0)
+    if len(rets) < 2:
+        return
+    mean_r, std_r, down_r = _trade_risk_stats(rets)
+    p.sharpe = (mean_r / std_r) if std_r > 1e-12 else 0.0
+    p.sortino = (mean_r / down_r) if down_r > 1e-12 else 0.0
+    years = _span_years(times)
+    if years is not None and years > 0 and std_r > 1e-12:
+        annual_factor = math.sqrt(len(rets) / years)
+        p.sharpe = p.sharpe * annual_factor
+        if down_r > 1e-12:
+            p.sortino = p.sortino * annual_factor
+        p.sharpe_annualized = True
+
+
 def calc_performance(
     trades: list[TradeRecord],
     equity: list[float],
@@ -324,9 +521,16 @@ def calc_performance(
     times：可选，与 equity 平行的时间戳列表。提供后 sharpe/sortino 会按
     sqrt(年成交笔数) 年化，并计算 turnover（年成交笔数）与 exposure（持仓暴露）。
     不提供时这些指标退化为未年化值或 0，不抛异常。
+
+    成交列表为空但权益曲线足够长时（组合共享资金等），仍从曲线算回撤与路径 Sharpe，
+    避免把真实回撤误显示成 0。
     """
     p = Performance(trades=len(trades))
     if not trades:
+        if equity and len(equity) >= 2:
+            p.net_pnl = float(equity[-1]) - float(equity[0])
+            _apply_equity_curve_metrics(p, equity, times)
+        p.score = -999.0
         return p
 
     pnls = [t.pnl for t in trades]
@@ -347,6 +551,17 @@ def calc_performance(
     p.avg_loss = p.gross_loss / p.losses if p.losses else 0.0
     p.payoff = payoff_ratio(p.avg_win, p.avg_loss)
     p.expectancy = unit_expectancy(p.win_rate, p.avg_win, p.avg_loss)
+    # 单笔极值：看是不是少数暴赚/暴亏撑起来的
+    try:
+        p.max_win = float(max(pnls))
+        p.max_loss = float(min(pnls))
+    except ValueError:
+        p.max_win = 0.0
+        p.max_loss = 0.0
+    if p.net_pnl > 1e-9 and p.max_win > 1e-9:
+        p.max_win_share = float(p.max_win) / float(p.net_pnl)
+    else:
+        p.max_win_share = None
 
     # 最大回撤（按权益曲线），同时累计 Ulcer Index 需要的回撤平方均值。
     if equity:

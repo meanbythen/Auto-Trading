@@ -12,8 +12,10 @@ import json
 from typing import Any, Callable
 
 from loguru import logger
-from PySide6.QtCore import QDate, Qt
+from PySide6.QtCore import QDate, QSize, Qt, QTimer
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDateEdit,
@@ -23,12 +25,17 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
+    QLineEdit,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -66,6 +73,59 @@ def date_edit(default: QDate) -> QDateEdit:
 
 def date_text(edit: QDateEdit) -> str:
     return edit.date().toString("yyyy-MM-dd")
+
+
+def _fit_combo_width(box: QComboBox, *, pad: int = 40) -> None:
+    """
+    下拉框宽度刚好包住最长选项（含箭头），不撑满、也不截字。
+    原理：用字体量每条文字宽度，再加一点边距；设成 Fixed，避免被布局拉长。
+    """
+    box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+    box.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+    fm = box.fontMetrics()
+    widest = fm.horizontalAdvance(box.currentText() or "")
+    for i in range(box.count()):
+        widest = max(widest, fm.horizontalAdvance(box.itemText(i)))
+    box.setFixedWidth(max(widest + pad, 72))
+
+
+def _report_checkbox_style() -> str:
+    """
+    历史报告勾选框样式：白底、深色边框；选中后黑勾。
+    原理：用主题目录里的两张 SVG 当 indicator 图，盖过暗色主题默认几乎看不见的勾选框。
+    """
+    theme = Path(__file__).resolve().parent.parent / "theme"
+    unchecked = (theme / "checkbox_unchecked.svg").as_posix()
+    checked = (theme / "checkbox_checked.svg").as_posix()
+    return (
+        "QCheckBox { background: transparent; spacing: 0px; }"
+        "QCheckBox::indicator {"
+        "  width: 15px; height: 15px;"
+        "  border: none;"
+        f"  image: url({unchecked});"
+        "}"
+        "QCheckBox::indicator:unchecked {"
+        f"  image: url({unchecked});"
+        "}"
+        "QCheckBox::indicator:checked {"
+        f"  image: url({checked});"
+        "}"
+    )
+
+
+def _make_report_checkbox(*, exp_id: str, checked: bool) -> QWidget:
+    """居中放一个白底黑勾复选框；实验编号记在 property 里供批量删除读取。"""
+    box = QCheckBox()
+    box.setChecked(checked)
+    box.setProperty("exp_id", exp_id)
+    box.setCursor(Qt.CursorShape.PointingHandCursor)
+    box.setStyleSheet(_report_checkbox_style())
+    cell = QWidget()
+    lay = QHBoxLayout(cell)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    lay.addWidget(box)
+    return cell
 
 
 def extend_end_for_night(end: str, cfg: dict[str, Any]) -> str:
@@ -213,7 +273,10 @@ class BacktestPanel(QWidget):
         left_box.addStretch(1)
         left.setWidget(left_content)
 
-        result_card = Card("历史回测结果", "最近一次报告保存在 data/backtest_last.json")
+        result_card = Card(
+            "历史回测结果",
+            "最近一次在 data/backtest_last.json；历史全文与当时配置可点「查看历史报告」",
+        )
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
         self.output.setPlaceholderText("点「开始历史回测」后在这里显示绩效、评估与成交明细")
@@ -440,6 +503,7 @@ class BacktestPanel(QWidget):
             ("1 分钟复核", self._minute_review),
             ("滑点灵敏度", self._slippage_scan),
             ("导出本次历史回测", self._export_backtest),
+            ("查看历史报告", self._browse_backtest_reports),
         ):
             btn = QPushButton(text)
             btn.setObjectName("Ghost")
@@ -907,6 +971,10 @@ class BacktestPanel(QWidget):
             runner=_runner,
             on_start=on_start,
         )
+        # L2/L3：路径风险 + 成交层蒙特卡洛（只展示，不改过关结论）
+        from src.backtest.analyze import analyze_backtest
+
+        analyze_backtest(result, cfg=cfg)
         path = self.context.root_dir / "data" / "backtest_last.json"
         save_backtest_report(result, path)
         return backtest_summary_text(
@@ -949,13 +1017,19 @@ class BacktestPanel(QWidget):
             text = str(payload)
             self.output.setPlainText(text)
             self.status.setText("回测完成")
-            # 完整报告另存 txt，导出 Excel「回测报告全文」时用
+            # 完整报告另存 txt，导出 Excel「回测报告全文」时用；并挂到实验归档
             try:
                 (self.context.root_dir / "data" / "backtest_last.txt").write_text(
                     text, encoding="utf-8"
                 )
             except OSError as exc:
                 logger.warning("未能写入 backtest_last.txt: {}", exc)
+            try:
+                from src.backtest.report_archive import attach_report_text
+
+                attach_report_text(self.context.root_dir, text)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("挂载历史报告全文失败: {}", exc)
             self._finish()
         elif name == "backtest_error":
             self.output.setPlainText(f"回测失败：\n{payload}")
@@ -1150,23 +1224,93 @@ class BacktestPanel(QWidget):
 
         threading.Thread(target=_work, name="QtSlippageScan", daemon=True).start()
 
-    def _pick_ofat_factors(self, engine: str) -> list[str] | None:
-        """弹出勾选框：选要对照的因素。取消返回 None。"""
-        from src.backtest.ofat import list_factors
+    def _pick_ofat_factors(
+        self, engine: str
+    ) -> tuple[list[str], dict[str, list[Any]]] | None:
+        """
+        弹出勾选 + 自定义档位；可从交易/风控清单添加因素。
+        返回 (因素 id 列表, id→档位)；取消或校验失败返回 None。
+        对照只改临时拷贝，不写回交易配置。
+        """
+        from src.backtest.ofat import (
+            MAX_OFAT_FACTORS,
+            MAX_OFAT_LEVELS,
+            builtin_factors,
+            catalog_factors,
+            catalog_groups,
+            level_slot_texts,
+            load_ofat_ui_prefs,
+            parse_levels_slots,
+            save_ofat_ui_prefs,
+        )
 
-        factors = list_factors(engine=engine)
+        catalog = {f.id: f for f in catalog_factors(engine=engine)}
+        builtin_ids = {f.id for f in builtin_factors(engine=engine)}
+        saved = load_ofat_ui_prefs(self.context.root_dir, engine)
+        saved_checked = set(saved.get("checked") or []) if saved else set()
+        saved_slots = (saved.get("slots") or {}) if saved else {}
+        saved_extra = list(saved.get("extra_ids") or []) if saved else []
+        use_saved = bool(saved)
+
+        # 本页初始行：默认因素 + 已保存的 extra
+        page_ids: list[str] = [f.id for f in builtin_factors(engine=engine)]
+        for eid in saved_extra:
+            if eid in catalog and eid not in page_ids:
+                page_ids.append(eid)
+
         dlg = QDialog(self)
-        dlg.setWindowTitle("控制变量对照 · 选择因素")
-        dlg.resize(480, 520)
+        dlg.setWindowTitle("控制变量对照 · 选择因素与档位")
+        dlg.setWindowFlags(
+            Qt.WindowType.Dialog
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
+        dlg.setSizeGripEnabled(True)
+        dlg.resize(920, 560)
+        dlg.setMinimumSize(720, 420)
         lay = QVBoxLayout(dlg)
         tip = QLabel(
-            "一次只改一个条件、其余固定（OFAT）。\n"
-            "建议先勾 3～6 个开关类因素；档位多的因素会连跑多轮，耗时按轮数增加。"
+            "一次只改一个条件、其余固定（OFAT）。"
+            f"最多勾选 {MAX_OFAT_FACTORS} 个因素参与运行。\n"
+            f"开关类 2 格；数字/选项最多 {MAX_OFAT_LEVELS} 格，一框一档，不填的为空。"
+            "可用「从清单添加」纳入交易/风控项；清单加进来的可点「删除」去掉，策略默认项不可删。\n"
+            "本页对照只改临时拷贝，不写回交易配置 / config。"
+            "点「保存」记住本引擎勾选与档位。"
         )
         tip.setWordWrap(True)
         lay.addWidget(tip)
-        checks: list[tuple[QCheckBox, str]] = []
-        # 默认勾选常用过滤器开关
+
+        # 工具按钮放在列表上方，方便边改边添加/保存
+        tool_row = QHBoxLayout()
+        add_btn = QPushButton("从清单添加…")
+        add_btn.setToolTip("从交易/风控/策略白名单勾选，加入本页对照列表")
+        save_btn = QPushButton("保存")
+        save_btn.setToolTip("把当前勾选与各格档位按本引擎写入本机，下次打开自动恢复")
+        tool_row.addWidget(add_btn)
+        tool_row.addWidget(save_btn)
+        tool_row.addStretch(1)
+        lay.addLayout(tool_row)
+
+        # 表头：控制变量 | 测试挡位（与下方每行左勾选、右档位对齐）
+        header = QWidget()
+        header_lay = QHBoxLayout(header)
+        header_lay.setContentsMargins(0, 4, 0, 4)
+        col_var = QLabel("控制变量")
+        col_var.setMinimumWidth(220)
+        col_var.setStyleSheet("font-weight: bold;")
+        col_levels = QLabel("测试挡位")
+        col_levels.setStyleSheet("font-weight: bold;")
+        header_lay.addWidget(col_var, 0)
+        header_lay.addWidget(col_levels, 1)
+        lay.addWidget(header)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        body_lay = QVBoxLayout(body)
         default_on = {
             "use_slope_filter",
             "use_dir_gap_filter",
@@ -1174,47 +1318,253 @@ class BacktestPanel(QWidget):
             "use_bias_filter",
             "max_entry_bias_atr",
             "flatten_at_close",
-            "stop_style",
         }
-        for fac in factors:
+        # (勾选框, 档位框们, 因素, 行容器) —— 行容器便于整行删除
+        rows: list[tuple[QCheckBox, list[QLineEdit], Any, QWidget]] = []
+        extra_ids: list[str] = [x for x in page_ids if x not in builtin_ids]
+
+        def _remove_extra_row(fac_id: str) -> None:
+            """只允许删「从清单添加」的项；策略默认因素不动。"""
+            if fac_id in builtin_ids:
+                return
+            for i, (box, slot_edits, fac, row_w) in enumerate(rows):
+                if fac.id != fac_id:
+                    continue
+                rows.pop(i)
+                if fac_id in extra_ids:
+                    extra_ids.remove(fac_id)
+                body_lay.removeWidget(row_w)
+                row_w.setParent(None)
+                row_w.deleteLater()
+                break
+
+        def _make_row(fac: Any, *, checked: bool) -> None:
+            removable = fac.id not in builtin_ids
+            row_w = QWidget()
+            row = QHBoxLayout(row_w)
+            row.setContentsMargins(0, 0, 0, 0)
             box = QCheckBox(f"{fac.label}（{fac.group}）")
+            box.setMinimumWidth(220)
+            tip_bits = []
             if fac.note:
-                box.setToolTip(fac.note + "\n档位：" + "、".join(str(x) for x in fac.levels))
+                tip_bits.append(fac.note)
+            tip_bits.append(f"类型={fac.kind}；右侧每格一档，空格跳过")
+            if removable:
+                tip_bits.append("此项从清单添加，可点「删除」从本页去掉")
             else:
-                box.setToolTip("档位：" + "、".join(str(x) for x in fac.levels))
-            box.setChecked(fac.id in default_on)
-            lay.addWidget(box)
-            checks.append((box, fac.id))
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(dlg.accept)
-        buttons.rejected.connect(dlg.reject)
+                tip_bits.append("策略默认对照项，不可从本页删除")
+            box.setToolTip("\n".join(tip_bits))
+            box.setChecked(checked)
+            row.addWidget(box, 0)
+            slot_n = 2 if fac.kind == "bool" else MAX_OFAT_LEVELS
+            slot_edits: list[QLineEdit] = []
+            presets = level_slot_texts(fac.levels, slots=slot_n)
+            remembered = saved_slots.get(fac.id) if use_saved else None
+            for i in range(slot_n):
+                if isinstance(remembered, list) and i < len(remembered):
+                    initial = str(remembered[i] if remembered[i] is not None else "")
+                else:
+                    initial = presets[i] if i < len(presets) else ""
+                edit = QLineEdit(initial)
+                edit.setFixedWidth(72 if fac.kind != "bool" else 88)
+                edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                if fac.kind == "bool":
+                    edit.setPlaceholderText("true/false")
+                    edit.setToolTip("开关：true/false 或 1/0；空=不用这一档")
+                elif fac.kind == "number":
+                    edit.setPlaceholderText("如 2.5")
+                    edit.setToolTip("数字档；空=不用这一档")
+                else:
+                    edit.setPlaceholderText("档位")
+                    edit.setToolTip("空=不用这一档")
+                row.addWidget(edit, 0)
+                slot_edits.append(edit)
+            row.addStretch(1)
+            if removable:
+                del_btn = QPushButton("删除")
+                del_btn.setFixedWidth(52)
+                del_btn.setToolTip("从本页去掉此项（策略默认项不会出现此按钮）")
+                del_btn.clicked.connect(lambda _=False, fid=fac.id: _remove_extra_row(fid))
+                row.addWidget(del_btn, 0)
+            # 插在底部 stretch 之前，保证新加的行仍在列表区
+            if body_lay.count() and body_lay.itemAt(body_lay.count() - 1).spacerItem():
+                body_lay.insertWidget(body_lay.count() - 1, row_w)
+            else:
+                body_lay.addWidget(row_w)
+            rows.append((box, slot_edits, fac, row_w))
+
+        for fid in page_ids:
+            fac = catalog.get(fid)
+            if fac is None:
+                continue
+            if use_saved:
+                checked = fac.id in saved_checked
+            else:
+                checked = fac.id in default_on
+            _make_row(fac, checked=checked)
+        body_lay.addStretch(1)
+        scroll.setWidget(body)
+        lay.addWidget(scroll, 1)
+
+        buttons = QDialogButtonBox()
+        run_btn = buttons.addButton("运行", QDialogButtonBox.ButtonRole.AcceptRole)
+        cancel_btn = buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
+        run_btn.setDefault(True)
+
+        def _present_ids() -> set[str]:
+            return {fac.id for _, _, fac, _ in rows}
+
+        def _on_add_from_catalog() -> None:
+            present = _present_ids()
+            pick = QDialog(dlg)
+            pick.setWindowTitle("从清单添加对照变量")
+            pick.resize(480, 420)
+            pick_lay = QVBoxLayout(pick)
+            pick_lay.addWidget(
+                QLabel("勾选要加入本页的项（已在列表中的不再显示）。仍是一次只改一个条件。")
+            )
+            pick_scroll = QScrollArea()
+            pick_scroll.setWidgetResizable(True)
+            pick_body = QWidget()
+            pick_body_lay = QVBoxLayout(pick_body)
+            pick_boxes: list[tuple[QCheckBox, str]] = []
+            groups = catalog_groups(engine=engine)
+            for group_name, items in groups.items():
+                visible = [f for f in items if f.id not in present]
+                if not visible:
+                    continue
+                pick_body_lay.addWidget(QLabel(f"—— {group_name} ——"))
+                for fac in visible:
+                    cb = QCheckBox(f"{fac.label}")
+                    note = fac.note or f"路径={'/'.join(fac.path)}"
+                    cb.setToolTip(note)
+                    pick_body_lay.addWidget(cb)
+                    pick_boxes.append((cb, fac.id))
+            if not pick_boxes:
+                pick_body_lay.addWidget(QLabel("清单里的项都已在本页。"))
+            pick_body_lay.addStretch(1)
+            pick_scroll.setWidget(pick_body)
+            pick_lay.addWidget(pick_scroll, 1)
+            pick_btns = QDialogButtonBox(
+                QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+            )
+            pick_btns.button(QDialogButtonBox.StandardButton.Ok).setText("加入")
+            pick_btns.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+            pick_btns.accepted.connect(pick.accept)
+            pick_btns.rejected.connect(pick.reject)
+            pick_lay.addWidget(pick_btns)
+            if pick.exec() != QDialog.DialogCode.Accepted:
+                return
+            added = 0
+            for cb, fid in pick_boxes:
+                if not cb.isChecked():
+                    continue
+                fac = catalog.get(fid)
+                if fac is None or fid in _present_ids():
+                    continue
+                # 清单项才可删；若误勾到已是策略默认的 id，不会出现删除钮
+                _make_row(fac, checked=True)
+                if fid not in builtin_ids and fid not in extra_ids:
+                    extra_ids.append(fid)
+                added += 1
+            if added:
+                info(dlg, "已加入", f"新加了 {added} 个对照变量，可改档位后点「运行」。")
+
+        def _collect_ui_state() -> tuple[list[str], dict[str, list[str]]]:
+            checked_ids: list[str] = []
+            slot_map: dict[str, list[str]] = {}
+            for box, slot_edits, fac, _ in rows:
+                texts = [e.text() for e in slot_edits]
+                slot_map[fac.id] = texts
+                if box.isChecked():
+                    checked_ids.append(fac.id)
+            return checked_ids, slot_map
+
+        def _on_save() -> None:
+            checked_ids, slot_map = _collect_ui_state()
+            if len(checked_ids) > MAX_OFAT_FACTORS:
+                warn(
+                    dlg,
+                    "勾选过多",
+                    f"一次最多对照 {MAX_OFAT_FACTORS} 个因素，请先去掉几项再保存。",
+                )
+                return
+            for box, slot_edits, fac, _ in rows:
+                if not box.isChecked():
+                    continue
+                try:
+                    parse_levels_slots([e.text() for e in slot_edits], fac.kind)
+                except ValueError as exc:
+                    warn(dlg, f"「{fac.label}」档位有误", str(exc))
+                    return
+            path = save_ofat_ui_prefs(
+                self.context.root_dir,
+                engine,
+                checked=checked_ids,
+                slots=slot_map,
+                extra_ids=extra_ids,
+            )
+            info(dlg, "已保存", f"本引擎对照设置已写入：\n{path}")
+
+        add_btn.clicked.connect(_on_add_from_catalog)
+        save_btn.clicked.connect(_on_save)
+        run_btn.clicked.connect(dlg.accept)
+        cancel_btn.clicked.connect(dlg.reject)
         lay.addWidget(buttons)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return None
-        chosen = [fid for box, fid in checks if box.isChecked()]
+
+        chosen: list[str] = []
+        levels_map: dict[str, list[Any]] = {}
+        for box, slot_edits, fac, _ in rows:
+            if not box.isChecked():
+                continue
+            chosen.append(fac.id)
+            try:
+                levels_map[fac.id] = parse_levels_slots(
+                    [e.text() for e in slot_edits], fac.kind
+                )
+            except ValueError as exc:
+                warn(self, f"「{fac.label}」档位有误", str(exc))
+                return None
         if not chosen:
             warn(self, "未勾选", "请至少勾选一个因素。")
             return None
-        return chosen
+        if len(chosen) > MAX_OFAT_FACTORS:
+            warn(
+                self,
+                "勾选过多",
+                f"一次最多对照 {MAX_OFAT_FACTORS} 个因素，请先去掉几项。",
+            )
+            return None
+        return chosen, levels_map
 
     def _ofat_scan(self) -> None:
         """控制变量对照：与本页历史回测同一配置、同一实盘链路。"""
         if self._running:
             return
-        try:
-            cfg, symbol, start, end, engine = self._prepare_run()
-        except Exception as exc:  # noqa: BLE001
-            error(self, "无法开始对照", str(exc))
+        # 与「开始历史回测」共用 _prepare，读品种/区间/引擎/开关
+        prepared = self._prepare()
+        if prepared is None:
             return
-        chosen = self._pick_ofat_factors(engine)
-        if not chosen:
+        cfg, symbol, start, end, engine = prepared
+        picked = self._pick_ofat_factors(engine)
+        if not picked:
             return
+        chosen, levels_map = picked
         # 粗算轮次，避免用户误勾太多
-        from src.backtest.ofat import baseline_value, list_factors
+        from src.backtest.ofat import (
+            baseline_value,
+            factor_with_levels,
+            list_factors,
+        )
 
-        factors = [f for f in list_factors(engine=engine) if f.id in set(chosen)]
+        catalog = {f.id: f for f in list_factors(engine=engine)}
+        factors = [
+            factor_with_levels(catalog[fid], levels_map[fid])
+            for fid in chosen
+            if fid in catalog
+        ]
         rounds = 1
         for fac in factors:
             base_v = baseline_value(cfg, fac)
@@ -1225,8 +1575,8 @@ class BacktestPanel(QWidget):
             f"大约要跑 {rounds} 轮完整回测，可能要很久。仍要继续吗？",
         ):
             return
-        use_rollover = self.use_rollover.isChecked()
-        chain = self.chain_capital.isChecked()
+        use_rollover = self.rollover.isChecked()
+        chain = self.chain.isChecked()
         self._begin(f"控制变量对照进行中（约 {rounds} 轮）…")
 
         def _work() -> None:
@@ -1250,6 +1600,7 @@ class BacktestPanel(QWidget):
                     use_rollover=use_rollover,
                     chain_capital=chain,
                     factor_ids=chosen,
+                    factor_levels=levels_map,
                     progress=_progress,
                     include_report_text=False,
                 )
@@ -1295,6 +1646,567 @@ class BacktestPanel(QWidget):
 
         threading.Thread(target=_work, name="QtOfatExport", daemon=True).start()
 
+    def _browse_backtest_reports(self) -> None:
+        """弹窗：按日期/品种/策略/周期查历史回测全文与当时配置。"""
+        from src.backtest.param_history import strategy_display_name
+        from src.backtest.report_archive import (
+            delete_experiment_archive,
+            filter_choices,
+            list_backtest_reports,
+            load_report_bundle,
+        )
+
+        root = self.context.root_dir
+        dlg = QDialog(self)
+        dlg.setWindowTitle("历史回测报告")
+        # 允许最大化 / 最小化 / 拖边缩放（默认对话框在 Windows 上往往只有关闭）
+        dlg.setWindowFlags(
+            Qt.WindowType.Dialog
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
+        dlg.setSizeGripEnabled(True)
+        dlg.setMinimumSize(720, 480)
+        dlg.resize(960, 640)
+        lay = QVBoxLayout(dlg)
+        tip = QLabel(
+            "每次历史回测都会归档到 data/experiments/。"
+            "这里可按条件查询报告全文，并查看当时的详细配置（已脱敏）。"
+        )
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+
+        filters = QHBoxLayout()
+        from src.utils.trading_day import futures_trading_day
+
+        today = futures_trading_day()
+        date_from = date_edit(QDate(today.year - 1, today.month, today.day))
+        date_to = date_edit(QDate(today.year, today.month, today.day))
+        filters.addWidget(QLabel("从"))
+        filters.addWidget(date_from)
+        filters.addWidget(QLabel("到"))
+        filters.addWidget(date_to)
+
+        choices = filter_choices(root)
+        sym_box = QComboBox()
+        sym_box.setEditable(True)
+        sym_box.addItem("（全部品种）", "")
+        for s in choices["symbols"]:
+            sym_box.addItem(s, s)
+        eng_box = QComboBox()
+        eng_box.addItem("（全部策略）", "")
+        for e in choices["engines"]:
+            eng_box.addItem(strategy_display_name(e) or e, e)
+        tf_box = QComboBox()
+        tf_box.addItem("（全部周期）", "")
+        for t in choices["timeframes"]:
+            tf_box.addItem(f"{t} 分", t)
+        # 下拉/按钮按文字定宽，保证「（全部周期）」等显示完整；右侧留白
+        _fit_combo_width(sym_box, pad=48)  # 可编辑，多留一点输入余量
+        _fit_combo_width(eng_box)
+        _fit_combo_width(tf_box)
+        query_btn = QPushButton("查询")
+        query_btn.setObjectName("Primary")
+        query_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        filters.addWidget(QLabel("品种"))
+        filters.addWidget(sym_box)
+        filters.addWidget(QLabel("策略"))
+        filters.addWidget(eng_box)
+        filters.addWidget(QLabel("周期"))
+        filters.addWidget(tf_box)
+        filters.addWidget(query_btn)
+        filters.addStretch(1)
+        lay.addLayout(filters)
+
+        # 最左：复选框、序号；最右：操作。点表头可排序（勾选/序号/操作除外）
+        check_col = 0
+        seq_col = 1
+        col_labels = [
+            "",  # 复选列表头改用与行内同款白底方框图标（不可勾选，点击仍全选）
+            "序号",
+            "时间",
+            "品种",
+            "策略",
+            "周期",
+            "净盈亏",
+            "笔数",
+            "胜率",
+            "盈亏比",
+            "收益期望",
+            "卡尔玛",
+            "最大连亏",
+            "最大回撤",
+            "回撤天数",
+            "年化收益",
+            "单笔盈利占比",
+            "盈利覆盖",
+            "收益率",
+            "日波动",
+            "VaR95",
+            "实验编号",
+            "操作",
+        ]
+        # (字段名, 类型 num/str) —— 与 col_labels 一一对应；勾选/序号/操作列为 None
+        col_sort_spec: list[tuple[str, str] | None] = [
+            None,
+            None,
+            ("created_at", "str"),
+            ("symbol", "str"),
+            ("engine", "str"),
+            ("timeframe", "str"),
+            ("net_pnl", "num"),
+            ("trades", "num"),
+            ("win_rate", "num"),
+            ("payoff", "num"),
+            ("expectancy", "num"),
+            ("calmar", "num"),
+            ("consecutive_losses", "num"),
+            ("max_drawdown_pct", "num"),
+            ("drawdown_days", "num"),
+            ("annual_return", "num"),
+            ("max_win_share", "num"),
+            ("profit_cover", "num"),
+            ("return_rate", "num"),
+            ("vol_daily", "num"),
+            ("var95", "num"),
+            ("experiment_id", "str"),
+            None,
+        ]
+        op_col = len(col_labels) - 1
+        id_col = op_col - 1
+
+        table = QTableWidget(0, len(col_labels))
+        table.setHorizontalHeaderLabels(col_labels)
+        # 关键指标列旁注分母，避免同名混读（收益率≠年化；回撤≠VaR）
+        _header_tips = {
+            "最大回撤": "权益曲线峰值口径：从最高点掉了多少（金额与%）",
+            "年化收益": "净盈亏÷配置本金，再按自然日折年；分母不是保证金",
+            "收益率": "净盈亏÷峰值占用保证金；与年化分母不同，勿直接对照",
+            "日波动": "权益日收益率的标准差（路径风险）；不是实盘日盈亏金额",
+            "VaR95": "历史法·日收益率分位数（≥20 天）；实盘限额 VaR 另看日盈亏金额",
+            "回撤天数": "权益从峰值掉到谷底隔了多少个交易日",
+            "单笔盈利占比": "最大一笔盈利 ÷ 净盈亏；看成绩是不是靠少数暴赚",
+        }
+        for col_i, label in enumerate(col_labels):
+            tip = _header_tips.get(label)
+            if not tip:
+                continue
+            item = table.horizontalHeaderItem(col_i)
+            if item is None:
+                item = QTableWidgetItem(label)
+                table.setHorizontalHeaderItem(col_i, item)
+            item.setToolTip(tip)
+        # 勾选列表头：与行内同款白底方框图标（不可勾选，点击仍全选/取消）
+        _check_icon = QIcon(
+            str(Path(__file__).resolve().parent.parent / "theme" / "checkbox_unchecked.svg")
+        )
+        _check_header = QTableWidgetItem()
+        _check_header.setIcon(_check_icon)
+        _check_header.setToolTip("点这里：全选/取消勾选（此框本身不能勾）")
+        _check_header.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        table.setHorizontalHeaderItem(check_col, _check_header)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.verticalHeader().setVisible(False)
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setStretchLastSection(False)
+        header.setSectionsClickable(True)
+        header.setSortIndicatorShown(True)
+        header.setIconSize(QSize(15, 15))
+        # 勾选 / 序号 / 操作：固定窄列
+        header.setSectionResizeMode(check_col, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(seq_col, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(op_col, QHeaderView.ResizeMode.Fixed)
+        table.setColumnWidth(check_col, 40)
+        table.setColumnWidth(seq_col, 48)
+        table.setColumnWidth(op_col, 56)
+        table.verticalHeader().setDefaultSectionSize(28)
+        table.setAlternatingRowColors(True)
+        header.setCascadingSectionResizes(False)
+        lay.addWidget(table, 1)
+
+        viewer = QPlainTextEdit()
+        viewer.setReadOnly(True)
+        viewer.setPlaceholderText("选中一行后点「看报告」或「看当时配置」")
+        lay.addWidget(viewer, 2)
+
+        btn_row = QHBoxLayout()
+        view_report_btn = QPushButton("看报告")
+        view_cfg_btn = QPushButton("看当时配置")
+        open_folder_btn = QPushButton("打开归档文件夹")
+        batch_del_btn = QPushButton("批量删除")
+        batch_del_btn.setObjectName("Ghost")
+        batch_del_btn.setToolTip("删除勾选的报告（全文、配置、归档目录），不可恢复")
+        close_btn = QPushButton("关闭")
+        btn_row.addWidget(view_report_btn)
+        btn_row.addWidget(view_cfg_btn)
+        btn_row.addWidget(open_folder_btn)
+        btn_row.addWidget(batch_del_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(close_btn)
+        lay.addLayout(btn_row)
+
+        rows_cache: list[dict[str, Any]] = []
+        # 默认按「时间」列（下标 2）从新到旧
+        sort_state: dict[str, Any] = {"col": 2, "asc": False}
+
+        def _selected_id() -> str | None:
+            r = table.currentRow()
+            if r < 0 or r >= len(rows_cache):
+                return None
+            return str(rows_cache[r].get("experiment_id") or "") or None
+
+        def _fmt_pct(value: Any) -> str:
+            if value is None or value == "":
+                return ""
+            try:
+                return f"{float(value) * 100:.1f}%"
+            except (TypeError, ValueError):
+                return ""
+
+        def _fmt_num(value: Any, *, places: int = 2) -> str:
+            if value is None or value == "":
+                return ""
+            try:
+                return f"{float(value):,.{places}f}"
+            except (TypeError, ValueError):
+                return ""
+
+        def _fmt_money(value: Any) -> str:
+            if value is None or value == "":
+                return ""
+            try:
+                return f"{float(value):,.0f}"
+            except (TypeError, ValueError):
+                return ""
+
+        def _row_checkbox(row: int) -> QCheckBox | None:
+            cell = table.cellWidget(row, check_col)
+            if cell is None:
+                return None
+            if isinstance(cell, QCheckBox):
+                return cell
+            return cell.findChild(QCheckBox)
+
+        def _checked_ids() -> list[str]:
+            """当前勾选的实验编号（按表行顺序）。"""
+            ids: list[str] = []
+            for r in range(table.rowCount()):
+                box = _row_checkbox(r)
+                if box is None or not box.isChecked():
+                    continue
+                eid = str(box.property("exp_id") or "").strip()
+                if eid:
+                    ids.append(eid)
+            return ids
+
+        def _sync_sort_indicator() -> None:
+            """只在可排序列上画三角；勾选/序号/操作列永远不显示升降序箭头。"""
+            sort_col = int(sort_state["col"])
+            if (
+                sort_col in {check_col, seq_col, op_col}
+                or sort_col < 0
+                or sort_col >= len(col_sort_spec)
+                or col_sort_spec[sort_col] is None
+            ):
+                header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+                return
+            header.setSortIndicator(
+                sort_col,
+                Qt.SortOrder.AscendingOrder
+                if sort_state["asc"]
+                else Qt.SortOrder.DescendingOrder,
+            )
+
+        def _paint_table() -> None:
+            """按当前排序把 rows_cache 画进表格；重画前记住勾选，画完再恢复。"""
+            kept_checks = set(_checked_ids())
+            spec = col_sort_spec[int(sort_state["col"])]
+            if spec is not None:
+                key, kind = spec
+
+                def _key(row: dict[str, Any]) -> Any:
+                    raw = row.get(key)
+                    if kind == "num":
+                        try:
+                            if raw is None or raw == "":
+                                return float("-inf")
+                            return float(raw)
+                        except (TypeError, ValueError):
+                            return float("-inf")
+                    if key == "engine":
+                        return strategy_display_name(str(raw or "")) or str(raw or "")
+                    return str(raw or "")
+
+                rows_cache.sort(key=_key, reverse=not bool(sort_state["asc"]))
+                _sync_sort_indicator()
+
+            table.setRowCount(0)
+            for row in rows_cache:
+                i = table.rowCount()
+                table.insertRow(i)
+                eng_id = str(row.get("engine") or "")
+                exp_id = str(row.get("experiment_id") or "")
+                table.setCellWidget(
+                    i,
+                    check_col,
+                    _make_report_checkbox(
+                        exp_id=exp_id, checked=exp_id in kept_checks
+                    ),
+                )
+                seq_item = QTableWidgetItem(str(i + 1))
+                seq_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                seq_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                table.setItem(i, seq_col, seq_item)
+                # 最大回撤优先显示百分比，没有再显示金额
+                dd_text = _fmt_pct(row.get("max_drawdown_pct"))
+                if not dd_text:
+                    dd_text = _fmt_money(row.get("max_drawdown"))
+                streak = row.get("consecutive_losses")
+                try:
+                    streak_text = "" if streak is None else str(int(float(streak)))
+                except (TypeError, ValueError):
+                    streak_text = ""
+                dd_days = row.get("drawdown_days")
+                try:
+                    dd_days_text = "" if dd_days is None or dd_days == "" else str(int(float(dd_days)))
+                except (TypeError, ValueError):
+                    dd_days_text = ""
+                vals = [
+                    str(row.get("created_at") or "")[:19].replace("T", " "),
+                    str(row.get("symbol") or ""),
+                    strategy_display_name(eng_id) or eng_id,
+                    str(row.get("timeframe") or ""),
+                    _fmt_money(row.get("net_pnl")),
+                    "" if row.get("trades") is None else str(row.get("trades")),
+                    _fmt_pct(row.get("win_rate")),
+                    _fmt_num(row.get("payoff"), places=2),
+                    _fmt_num(row.get("expectancy"), places=2),
+                    _fmt_num(row.get("calmar"), places=2),
+                    streak_text,
+                    dd_text,
+                    dd_days_text,
+                    _fmt_pct(row.get("annual_return")),
+                    _fmt_pct(row.get("max_win_share")),
+                    _fmt_money(row.get("profit_cover")),
+                    _fmt_pct(row.get("return_rate")),
+                    _fmt_pct(row.get("vol_daily")),
+                    _fmt_pct(row.get("var95")),
+                    exp_id,
+                ]
+                for offset, text in enumerate(vals):
+                    table.setItem(i, seq_col + 1 + offset, QTableWidgetItem(text))
+                del_btn = QPushButton("删除")
+                del_btn.setObjectName("Ghost")
+                del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                del_btn.setToolTip("删除本条报告全文、配置快照和归档目录，不可恢复")
+                # 盖过 QDialog QPushButton { min-width:72px }，按钮按两字收窄，列宽跟着自适应
+                del_btn.setStyleSheet(
+                    "QPushButton#Ghost {"
+                    "  min-width: 0px; padding: 1px 8px;"
+                    "  min-height: 18px; max-height: 22px;"
+                    "  font-size: 12px;"
+                    "}"
+                )
+                del_btn.clicked.connect(
+                    lambda _checked=False, eid=exp_id: _delete_one(eid)
+                )
+                cell = QWidget()
+                cell_lay = QHBoxLayout(cell)
+                cell_lay.setContentsMargins(6, 2, 6, 2)
+                cell_lay.setSpacing(0)
+                cell_lay.addStretch(1)
+                cell_lay.addWidget(del_btn)
+                cell_lay.addStretch(1)
+                table.setCellWidget(i, op_col, cell)
+            # 列宽 = max(内容宽, 表头文字宽) + 固定余量（给排序三角箭头留空）
+            sort_arrow_pad = 28
+            side_pad = 12
+            fm = header.fontMetrics()
+            for c, label in enumerate(col_labels):
+                if c in {check_col, seq_col, op_col}:
+                    continue
+                table.resizeColumnToContents(c)
+                content_w = int(table.columnWidth(c))
+                header_w = int(fm.horizontalAdvance(label)) + sort_arrow_pad + side_pad
+                width = max(content_w, header_w)
+                if c == id_col:
+                    width = max(160, min(280, width))
+                table.setColumnWidth(c, width)
+            table.setColumnWidth(check_col, 40)
+            table.setColumnWidth(seq_col, max(48, int(fm.horizontalAdvance("序号")) + 16))
+            sample = table.cellWidget(0, op_col)
+            if sample is not None:
+                op_w = max(int(sample.sizeHint().width()) + 4, 52)
+            else:
+                op_w = 56
+            table.setColumnWidth(op_col, op_w)
+            arrow = "↑" if sort_state["asc"] else "↓"
+            label = col_labels[int(sort_state["col"])]
+            n_checked = len(_checked_ids())
+            viewer.setPlainText(
+                f"共 {len(rows_cache)} 条（按「{label}」{arrow}），已勾选 {n_checked} 条。"
+                f"点表头可换排序；点「□」可全选/取消；勾选后可批量删除。"
+            )
+
+        def _toggle_all_checks() -> None:
+            """点「□」表头：全选或全不选。"""
+            ids_now = _checked_ids()
+            turn_on = len(ids_now) < table.rowCount()
+            for r in range(table.rowCount()):
+                box = _row_checkbox(r)
+                if box is not None:
+                    box.setChecked(turn_on)
+
+        def _do_query() -> None:
+            nonlocal rows_cache
+            sym = str(sym_box.currentData() if sym_box.currentData() is not None else sym_box.currentText() or "")
+            if sym_box.currentIndex() == 0:
+                sym = ""
+            elif not sym:
+                sym = sym_box.currentText().strip()
+                if sym == "（全部品种）":
+                    sym = ""
+            eng = str(eng_box.currentData() or "")
+            tf = str(tf_box.currentData() or "")
+            d0 = date_from.date().toPython()
+            d1 = date_to.date().toPython()
+            rows_cache = list_backtest_reports(
+                root,
+                date_from=d0,
+                date_to=d1,
+                symbol=sym or None,
+                engine=eng or None,
+                timeframe=tf or None,
+            )
+            _paint_table()
+
+        def _on_header_clicked(section: int) -> None:
+            # 勾选列：只做全选/取消，不参与排序
+            if section == check_col:
+                _toggle_all_checks()
+                _sync_sort_indicator()
+                # Qt 点表头有时会事后改指示器，延后一拍再拨回真正排序列
+                QTimer.singleShot(0, _sync_sort_indicator)
+                return
+            # 序号、操作列：不排序、不显示升降序箭头
+            if section in {seq_col, op_col} or col_sort_spec[section] is None:
+                _sync_sort_indicator()
+                QTimer.singleShot(0, _sync_sort_indicator)
+                return
+            if int(sort_state["col"]) == section:
+                sort_state["asc"] = not bool(sort_state["asc"])
+            else:
+                sort_state["col"] = section
+                # 数字列默认从大到小，文字列默认从小到大
+                kind = col_sort_spec[section][1]
+                sort_state["asc"] = kind != "num"
+            _paint_table()
+
+        def _delete_one(exp_id: str) -> None:
+            eid = str(exp_id or "").strip()
+            if not eid:
+                return
+            if not confirm(
+                dlg,
+                "确认删除？",
+                f"将永久删除实验 {eid} 的报告、配置和归档文件夹，不能恢复。\n确定删除吗？",
+            ):
+                return
+            try:
+                delete_experiment_archive(root, eid)
+            except Exception as exc:  # noqa: BLE001
+                error(dlg, "删除失败", str(exc))
+                return
+            viewer.setPlainText(f"已删除 {eid}")
+            _do_query()
+
+        def _delete_batch() -> None:
+            ids = _checked_ids()
+            if not ids:
+                warn(dlg, "还没勾选", "请先勾选要删除的报告，或点「□」表头全选。")
+                return
+            if not confirm(
+                dlg,
+                "确认批量删除？",
+                f"将永久删除选中的 {len(ids)} 条报告（全文、配置、归档目录），不能恢复。\n确定删除吗？",
+            ):
+                return
+            ok = 0
+            failed: list[str] = []
+            for eid in ids:
+                try:
+                    delete_experiment_archive(root, eid)
+                    ok += 1
+                except Exception as exc:  # noqa: BLE001
+                    failed.append(f"{eid}：{exc}")
+            _do_query()
+            if failed:
+                error(
+                    dlg,
+                    "部分删除失败",
+                    f"成功 {ok} 条，失败 {len(failed)} 条：\n" + "\n".join(failed[:8]),
+                )
+            else:
+                viewer.setPlainText(f"已批量删除 {ok} 条。")
+                info(dlg, "已删除", f"已完整删除 {ok} 条报告。")
+
+        def _show_report() -> None:
+            exp_id = _selected_id()
+            if not exp_id:
+                warn(dlg, "还没选中", "请先在表里点一行。")
+                return
+            bundle = load_report_bundle(root, exp_id)
+            note = ""
+            if not bundle.get("has_report_text_file"):
+                note = "（本条只有简要摘要；升级后新跑的回测会带完整全文）\n\n"
+            viewer.setPlainText(note + str(bundle.get("report_text") or ""))
+
+        def _show_cfg() -> None:
+            exp_id = _selected_id()
+            if not exp_id:
+                warn(dlg, "还没选中", "请先在表里点一行。")
+                return
+            bundle = load_report_bundle(root, exp_id)
+            cfg = bundle.get("config_snapshot") or {}
+            if not cfg:
+                viewer.setPlainText("这条归档里没有配置快照。")
+                return
+            text = json.dumps(cfg, ensure_ascii=False, indent=2)
+            header = (
+                f"实验 {exp_id}\n"
+                f"品种 {bundle.get('symbol')}｜策略 {bundle.get('engine')}｜"
+                f"周期 {bundle.get('timeframe')}\n"
+                f"目录 {bundle.get('folder')}\n\n"
+            )
+            viewer.setPlainText(header + text)
+
+        def _open_folder() -> None:
+            exp_id = _selected_id()
+            if not exp_id:
+                warn(dlg, "还没选中", "请先在表里点一行。")
+                return
+            bundle = load_report_bundle(root, exp_id)
+            _open_path(str(bundle.get("folder") or ""))
+
+        query_btn.clicked.connect(_do_query)
+        header.sectionClicked.connect(_on_header_clicked)
+        view_report_btn.clicked.connect(_show_report)
+        view_cfg_btn.clicked.connect(_show_cfg)
+        open_folder_btn.clicked.connect(_open_folder)
+        batch_del_btn.clicked.connect(_delete_batch)
+        close_btn.clicked.connect(dlg.accept)
+        table.doubleClicked.connect(lambda *_: _show_report())
+        _do_query()
+        dlg.exec()
+
     def _export_backtest(self) -> None:
         report = self.context.root_dir / "data" / "backtest_last.json"
         if not report.exists():
@@ -1324,8 +2236,10 @@ class BacktestPanel(QWidget):
                     f"回测摘要 新增 {summary_added} 行，合计 {summary_total} 行\n"
                     f"回测成交 新增 {trade_added} 行，合计 {trade_total} 行\n"
                     f"回测信号 已追加本次没开成的信号和原因\n"
-                    f"回测报告全文 已追加界面完整报告\n\n"
-                    f"文件：\n{out}"
+                    f"回测报告全文 已追加界面完整报告"
+                    f"（在「回测信号」右边；若 Excel 正开着原文件，可能写到了另一份）\n\n"
+                    f"文件：\n{out}\n\n"
+                    f"不想翻 Excel 时，可点「查看历史报告」按日期/品种查询。"
                 )
                 self.context.emit_log(
                     f"历史回测已追加到 {out} | 摘要新增{summary_added}合计{summary_total}"

@@ -2396,16 +2396,23 @@ class RuleStrategy(StrategyBase):
         volume: int,
         initial_stop: float | None = None,
     ) -> None:
+        from src.strategy.fill_accounting import book_open_fill
+
         pos = self.positions.setdefault(symbol, PositionState(symbol=symbol))
         pending = self._pending.pop(symbol, None) or {}
         if action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
-            pos.side = "long" if action == StrategyAction.BUY_OPEN else "short"
-            pos.volume = volume
-            pos.entry_price = price
-            stop = float(initial_stop if initial_stop is not None else pending.get("stop") or price)
-            pos.initial_stop = stop
-            pos.trail_stop = stop
-            pos.trail_armed = True
+            side = "long" if action == StrategyAction.BUY_OPEN else "short"
+            stop_in = float(initial_stop if initial_stop is not None else pending.get("stop") or price)
+            book_open_fill(
+                pos,
+                side=side,
+                price=float(price or 0.0),
+                volume=int(volume or 0),
+                stop_in=stop_in,
+                atr=None,
+                atr_mult=2.0,
+                log_ctx=f"symbol={symbol} engine=rule_dsl",
+            )
             when = pending.get("time") or datetime.now()
             pos.opened_at = when.isoformat(timespec="seconds")
             opened_bar = str(pending.get("bar_id") or "")

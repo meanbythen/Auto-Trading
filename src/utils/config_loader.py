@@ -541,6 +541,14 @@ def load_config(
         except Exception as exc:  # noqa: BLE001
             logger.warning("整理策略腿配置时出错，仍按当前配置加载: {}", exc)
 
+    # K 线进程内解析缓存上限（回测/交叉测试用；缺键用模块默认 32 张 / 256MB）
+    try:
+        from src.data.kline import apply_fetch_cache_from_cfg
+
+        apply_fetch_cache_from_cfg(cfg)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("套用 K 线缓存上限跳过: {}", exc)
+
     return cfg
 
 

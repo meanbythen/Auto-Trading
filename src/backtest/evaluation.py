@@ -861,8 +861,27 @@ def _evaluate_core(
             "consecutive_losses": float(streak),
             "drawdown_days": float(dd_days),
             "trades": float(perf.trades),
+            # 与交叉测试同口径；旧结果缺字段时仍可为 None
+            "return_rate": (
+                None
+                if getattr(perf, "return_rate", None) is None
+                else float(perf.return_rate)
+            ),
+            # 与 performance 同步：历史报告列表可直接读
+            "max_win": float(getattr(perf, "max_win", 0) or 0),
+            "max_loss": float(getattr(perf, "max_loss", 0) or 0),
+            "max_win_share": (
+                None
+                if getattr(perf, "max_win_share", None) is None
+                else float(perf.max_win_share)
+            ),
         }
     )
+    # 评估已算年化/回撤天数时，回写 performance，避免报告全文缺字段
+    if getattr(perf, "annual_return", None) is None:
+        perf.annual_return = float(annual)
+    if not int(getattr(perf, "drawdown_days", 0) or 0):
+        perf.drawdown_days = int(dd_days)
     if groups is not None:
         report.metrics.update(
             {

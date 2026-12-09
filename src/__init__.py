@@ -4,7 +4,7 @@
 
 # !!! 必须在导入任何 src 子模块之前清理陈旧缓存
 # 改过代码后，旧 __pycache__ 可能让报错行号对不上、界面行为和代码对不上。
-# 包初始化是 python -m src.main / python -m src.ui / 测试的共同入口，
+# 包初始化是 python -m src.main / app_entry.py（Qt）/ 测试的共同入口，
 # 在这里清掉 src/ 下所有 __pycache__，代价只是每次启动重新编译（不足一秒）。
 import shutil as _shutil
 from pathlib import Path as _Path

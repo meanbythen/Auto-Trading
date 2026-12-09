@@ -31,7 +31,7 @@
 from __future__ import annotations
 
 from datetime import datetime, time as dtime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 from loguru import logger
@@ -647,14 +647,25 @@ class DailyBodyStrategy(StrategyBase):
         initial_stop: float | None = None,
     ) -> None:
         """成交之后记住仓位。止损就是开仓时冻结的箱沿，不再盘中收紧。"""
+        from src.strategy.fill_accounting import book_open_fill
+
         pos = self.positions.setdefault(symbol, PositionState(symbol=symbol))
         if action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
-            pos.side = "long" if action == StrategyAction.BUY_OPEN else "short"
-            pos.volume = volume
-            pos.entry_price = price
-            pos.initial_stop = float(initial_stop or 0)
-            pos.trail_stop = pos.initial_stop
-            pos.trail_armed = pos.initial_stop > 0
+            side: Literal["long", "short"] = (
+                "long" if action == StrategyAction.BUY_OPEN else "short"
+            )
+            # 箱沿止损仍优先；跳空越过箱沿时统一重算，避免立刻被触价
+            book_open_fill(
+                pos,
+                side=side,
+                price=float(price or 0.0),
+                volume=int(volume or 0),
+                stop_in=float(initial_stop or 0),
+                atr=None,
+                atr_mult=2.0,
+                pct_fallback=0.005,
+                log_ctx=f"symbol={symbol} engine=daily_body",
+            )
             pos.opened_at = datetime.now().isoformat(timespec="seconds")
             # 真正开成后才占掉这一段名额；点单失败不占，后面的 K 线还能再试。
             session = self._pending_session.pop(symbol, "")
@@ -666,7 +677,7 @@ class DailyBodyStrategy(StrategyBase):
                     self._stop_closed[symbol] = False
                     self._entry_eth.pop(symbol, None)
                     self._used_kinds[symbol] = set()
-                # 开新仓时清掉可能残留的止损挂起（比如止损单没成交、后来手动平账）。
+                # 开新仓时清掉可能残留的止损挂起（比如止损单没成交、后来手工平账）。
                 self._pending_stop.pop(symbol, None)
                 self._pending_stop_at.pop(symbol, None)
                 self._open_count[symbol] = self._open_count.get(symbol, 0) + 1

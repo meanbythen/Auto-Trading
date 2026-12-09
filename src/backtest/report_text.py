@@ -53,6 +53,32 @@ def format_skipped(skipped: dict[str, Any]) -> str:
     return f"跳过开仓  {total} 次（" + "，".join(parts) + "）"
 
 
+def _analysis_lines(result: Any, cfg: dict[str, Any] | None) -> list[str]:
+    """路径风险 + 蒙特卡洛。优先用已挂上的 analysis，没有就现场算。"""
+    from src.backtest.analyze import analyze_backtest, format_analysis_lines
+
+    analysis = getattr(result, "analysis", None) or {}
+    if not analysis:
+        analysis = analyze_backtest(result, cfg=cfg)
+    return format_analysis_lines(analysis)
+
+
+def _robustness_lines(result: Any) -> list[str]:
+    """稳健性分区：优先读 analysis.robustness，否则现场 bootstrap。"""
+    from src.backtest.robustness import analyze_experiment, format_robustness_lines
+
+    analysis = getattr(result, "analysis", None) or {}
+    rob = analysis.get("robustness") if isinstance(analysis, dict) else None
+    if not rob:
+        rob = analyze_experiment(
+            {
+                "trades": [{"pnl": float(t.pnl)} for t in (getattr(result, "trades", None) or [])],
+                "trials": [],
+            }
+        )
+    return format_robustness_lines(rob)
+
+
 def format_limit_lines(snap: dict[str, Any]) -> str:
     """结果里写明这次有没有套用开仓限制，方便和上一把对比。"""
     if not snap.get("apply_limits", True):
@@ -91,9 +117,10 @@ def backtest_summary_text(
     from src.backtest.metrics import (
         format_expectancy_line,
         format_payoff_lines,
+        format_return_rate_line,
         format_risk_metrics_lines,
+        format_simple_extra_lines,
     )
-    from src.backtest.robustness import analyze_experiment, format_robustness_lines
     from src.backtest.rollover import format_rollover_lines
     from src.backtest.slippage import build_ladder, ladder_lines
     from src.data.periods import period_label
@@ -161,8 +188,24 @@ def backtest_summary_text(
         *format_payoff_lines(p.avg_win, p.avg_loss, p.payoff),
         format_expectancy_line(summary["win_rate"], p.avg_win, p.avg_loss, p.expectancy),
         f"净盈亏    {summary['net_pnl']:.0f} 元",
+        format_return_rate_line(
+            getattr(p, "return_rate", None),
+            margin_used=(
+                float(snap["margin_used"])
+                if isinstance(snap.get("margin_used"), (int, float))
+                else None
+            ),
+            margin_rate=(
+                float(snap["margin_rate"])
+                if isinstance(snap.get("margin_rate"), (int, float))
+                else None
+            ),
+        ),
         f"盈利因子  {summary['profit_factor']:.2f}",
-        f"最大回撤  {summary['max_drawdown']:.0f} 元（{p.max_drawdown_pct:.2%}）",
+        f"最大回撤  {summary['max_drawdown']:.0f} 元（{p.max_drawdown_pct:.2%}；权益峰值口径）",
+        *format_simple_extra_lines(p),
+        "口径旁注  收益率÷峰值保证金；年化÷配置本金；回撤看权益峰值；"
+        "路径 VaR 看日收益率（≥20 天）；实盘限额 VaR 看日盈亏金额——同名勿混读",
         *format_cover_lines(
             summary["net_pnl"],
             summary["max_drawdown"],
@@ -172,16 +215,11 @@ def backtest_summary_text(
         ),
         stress_note,
         *format_evaluation_lines(result.evaluation),
-        # 批次1可信度底座：风险指标 + 稳健性分区（只展示，不改变评估结论）。
+        # 批次1可信度底座：按笔风险指标（只展示，不改变评估结论）。
         *format_risk_metrics_lines(p),
-        *format_robustness_lines(
-            analyze_experiment(
-                {
-                    "trades": [{"pnl": float(t.pnl)} for t in result.trades],
-                    "trials": [],
-                }
-            )
-        ),
+        # L2/L3：路径风险 + 成交层蒙特卡洛；没有 analysis 时现场算一份（旧结果兼容）。
+        *_analysis_lines(result, cfg),
+        *_robustness_lines(result),
         f"报告      {report_path}",
         note.strip(),
         "",

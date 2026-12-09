@@ -284,6 +284,53 @@ def write_sheet(path: Path | str, sheet: str, frame: pd.DataFrame) -> Path:
         return alt
 
 
+def reorder_sheets(path: Path | str) -> None:
+    """
+    按 SHEET_HELP 顺序排表，并把「说明」页行数刷新。
+    原理：单独追加新表时 Excel 会把新表丢在最右边，用户容易以为没导出。
+    """
+    out = Path(path)
+    if not out.exists():
+        return
+    try:
+        from openpyxl import load_workbook
+    except ImportError:
+        return
+    try:
+        wb = load_workbook(out)
+    except OSError as exc:
+        logger.warning("无法重排导出表顺序 {}: {}", out, exc)
+        return
+    desired = [name for name, _text in SHEET_HELP]
+    by_title = {ws.title: ws for ws in wb.worksheets}
+    ordered = [by_title[name] for name in desired if name in by_title]
+    ordered.extend(ws for ws in wb.worksheets if ws.title not in {s.title for s in ordered})
+    wb._sheets = ordered  # noqa: SLF001 — openpyxl 官方排序方式
+
+    # 刷新说明页：表名 / 用途 / 数据行数
+    if SHEET_INDEX in by_title:
+        counts: dict[str, int] = {}
+        for name, ws in by_title.items():
+            if name == SHEET_INDEX:
+                continue
+            # max_row 含表头；没有数据时记 0
+            counts[name] = max(0, int(ws.max_row or 1) - 1)
+        help_ws = by_title[SHEET_INDEX]
+        # 整页重写，避免旧说明缺「回测报告全文」一行
+        if help_ws.max_row:
+            help_ws.delete_rows(1, help_ws.max_row)
+        help_ws.append(["工作表", "内容", "数据行数"])
+        for name, text in SHEET_HELP:
+            if name == SHEET_INDEX:
+                continue
+            help_ws.append([name, text, int(counts.get(name, 0))])
+    try:
+        wb.save(out)
+        logger.info("已按固定顺序重排导出表 {}", out)
+    except OSError as exc:
+        logger.warning("保存重排后的导出文件失败 {}: {}", out, exc)
+
+
 def write_book(path: Path | str, sheets: dict[str, pd.DataFrame]) -> Path:
     """
     一次写成完整工作簿。

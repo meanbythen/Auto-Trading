@@ -12,15 +12,19 @@ from __future__ import annotations
 import copy
 import json
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from loguru import logger
 
 # 进度回调：(已完成轮次, 总轮次, 当前说明)
 ProgressFn = Callable[[int, int, str], None]
+
+# 防爆炸：一次最多勾几个因素、每个因素最多几个离散档
+MAX_OFAT_FACTORS = 6
+MAX_OFAT_LEVELS = 7
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,113 @@ class OfatFactor:
     levels: tuple[Any, ...]
     kind: str = "enum"  # bool / enum / number
     note: str = ""
+
+
+def level_slot_texts(
+    levels: Sequence[Any], *, slots: int = MAX_OFAT_LEVELS
+) -> list[str]:
+    """把默认档位拆成固定栏位文字列表（不足补空串），供逐格输入框预填。"""
+    parts: list[str] = []
+    for item in list(levels)[:slots]:
+        parts.append(_format_level_token(item))
+    while len(parts) < slots:
+        parts.append("")
+    return parts
+
+
+def format_levels_slots(
+    levels: Sequence[Any], *, slots: int = MAX_OFAT_LEVELS
+) -> str:
+    """
+    把档位排成固定栏位字符串（兼容旧界面/测试）。
+    原理：始终输出 slots 段、用英文逗号隔开；不足的栏位留空。
+    例：(0.0, 2.5, 3.5, 5.0) → "0, 2.5, 3.5, 5, , , "
+    """
+    return ", ".join(level_slot_texts(levels, slots=slots))
+
+
+def _format_level_token(value: Any) -> str:
+    """单个档位写成可再解析的短文本。"""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        # :g 去掉多余 0，仍保留小数（2.5 → 2.5，3.0 → 3）
+        return f"{value:g}"
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return str(value)
+
+
+def parse_level_token(token: str, kind: str) -> Any:
+    """
+    把一栏文字转成该因素类型的取值。
+    数字用 float（支持一位及以上小数）；开关认 true/false/0/1/开/关。
+    """
+    text = str(token).strip()
+    if not text:
+        raise ValueError("档位不能为空")
+    if kind == "bool":
+        low = text.lower()
+        if low in {"1", "true", "yes", "on", "开", "是"}:
+            return True
+        if low in {"0", "false", "no", "off", "关", "否"}:
+            return False
+        raise ValueError(f"开关档位只能填 true/false（或 1/0、开/关），收到「{text}」")
+    if kind == "number":
+        try:
+            return float(text.replace("％", "").replace("%", ""))
+        except ValueError as exc:
+            raise ValueError(f"数字档位要写成小数，例如 2.5，收到「{text}」") from exc
+    # enum / 字符串：原样保留（周期 "15"、止损 "trail" 等）
+    return text
+
+
+def parse_levels_slots(
+    slots: Sequence[str], kind: str, *, max_levels: int = MAX_OFAT_LEVELS
+) -> list[Any]:
+    """
+    解析逐格填写的档位。
+    空格跳过；最多 max_levels 个有效值；去重但保序。
+    """
+    values: list[Any] = []
+    for raw in slots:
+        slot = str(raw or "").strip()
+        if not slot:
+            continue
+        values.append(parse_level_token(slot, kind))
+        if len(values) > max_levels:
+            raise ValueError(f"每个因素最多 {max_levels} 个档位")
+    if not values:
+        raise ValueError("请至少填一个档位（不要全空）")
+    uniq: list[Any] = []
+    for item in values:
+        if any(_values_equal(item, old) for old in uniq):
+            continue
+        uniq.append(item)
+    return uniq
+
+
+def parse_levels_text(text: str, kind: str, *, max_levels: int = MAX_OFAT_LEVELS) -> list[Any]:
+    """
+    解析逗号分隔的档位文字（兼容旧输入）。
+    例："0, 2.5, 3, 4, 5, , ," → [0.0, 2.5, 3.0, 4.0, 5.0]
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        raise ValueError("请至少填一个档位")
+    normalized = raw.replace("，", ",").replace("、", ",")
+    slots = [p.strip() for p in normalized.split(",")]
+    return parse_levels_slots(slots, kind, max_levels=max_levels)
+
+
+def factor_with_levels(factor: OfatFactor, levels: Sequence[Any]) -> OfatFactor:
+    """复制因素并换成自定义档位（仍受上限约束）。"""
+    lv = tuple(levels)
+    if not lv:
+        raise ValueError(f"「{factor.label}」至少要有一个档位")
+    if len(lv) > MAX_OFAT_LEVELS:
+        raise ValueError(f"「{factor.label}」最多 {MAX_OFAT_LEVELS} 个档位")
+    return replace(factor, levels=lv)
 
 
 # 均线波段常用开关与阈值（离散档，便于 OFAT；不是穷举优化）
@@ -206,14 +317,170 @@ EMA_SWING_FACTORS: tuple[OfatFactor, ...] = (
 )
 
 
-def list_factors(*, engine: str | None = None) -> list[OfatFactor]:
-    """列出可对照因素。目前目录以均线波段为主；其它引擎仍可用通用项。"""
+# 交易 / 回测通用（各引擎都可对照；与均线波段目录去重后合并）
+COMMON_TRADE_FACTORS: tuple[OfatFactor, ...] = (
+    OfatFactor(
+        "flatten_at_close",
+        "收盘清仓",
+        "交易",
+        ("strategy", "flatten_at_close"),
+        (False, True),
+        "bool",
+        "到点强平；打开后很难真正隔夜",
+    ),
+    OfatFactor(
+        "timeframe",
+        "信号周期(分)",
+        "交易",
+        ("strategy", "timeframe"),
+        ("5", "15", "30"),
+        "enum",
+        "会同时改止损周期为同一档",
+    ),
+    OfatFactor(
+        "trail_timeframe",
+        "止损周期(分)",
+        "交易",
+        ("strategy", "trail_timeframe"),
+        ("5", "15", "30"),
+        "enum",
+        "只改止损/跟踪用的周期",
+    ),
+    OfatFactor(
+        "stop_mode",
+        "止损触发方式",
+        "交易",
+        ("strategy", "stop_mode"),
+        ("touch", "close"),
+        "enum",
+        "touch=影线碰到就平；close=收盘确认",
+    ),
+    OfatFactor(
+        "entry_mode",
+        "开仓触发方式",
+        "交易",
+        ("strategy", "entry_mode"),
+        ("close", "trigger"),
+        "enum",
+        "close=收盘确认；trigger=盘中碰到触发价",
+    ),
+    OfatFactor(
+        "slippage_ticks",
+        "滑点跳数",
+        "交易",
+        ("backtest", "slippage_ticks"),
+        (0.0, 1.0, 2.0),
+        "number",
+        "只改成交成本，不改开平信号",
+    ),
+)
+
+
+# 资金 / 风控白名单（回测算仓与闸门能读到的键）
+RISK_FACTORS: tuple[OfatFactor, ...] = (
+    OfatFactor(
+        "risk_per_trade_pct",
+        "单笔风险%",
+        "风控",
+        ("risk", "risk_per_trade_pct"),
+        (0.5, 1.0, 2.0),
+        "number",
+        "固定风险口径；与凯利取更小值",
+    ),
+    OfatFactor(
+        "margin_usage_pct",
+        "保证金占用%",
+        "风控",
+        ("risk", "margin_usage_pct"),
+        (50.0, 80.0, 100.0),
+        "number",
+        "权益里最多拿出多少交保证金；0=按全部权益估",
+    ),
+    OfatFactor(
+        "max_daily_loss",
+        "日亏损限额(元)",
+        "风控",
+        ("risk", "leg", "default", "max_daily_loss"),
+        (0.0, 1000.0, 3000.0, 5000.0),
+        "number",
+        "0=关闭日亏熔断",
+    ),
+    OfatFactor(
+        "min_order_interval_sec",
+        "开仓间隔(秒)",
+        "风控",
+        ("risk", "leg", "default", "min_order_interval_sec"),
+        (0, 60, 300),
+        "number",
+        "0=不限制开仓间隔",
+    ),
+    OfatFactor(
+        "kelly_enabled",
+        "启用凯利公式",
+        "风控",
+        ("risk", "kelly", "enabled"),
+        (False, True),
+        "bool",
+    ),
+    OfatFactor(
+        "kelly_max_f_pct",
+        "凯利每笔最多%",
+        "风控",
+        ("risk", "kelly", "max_f_pct"),
+        (0.5, 1.0, 2.0),
+        "number",
+        "与单笔风险取更小，不能突破固定风险",
+    ),
+    OfatFactor(
+        "kelly_fraction",
+        "凯利占用比例",
+        "风控",
+        ("risk", "kelly", "fraction"),
+        (0.25, 0.5, 1.0),
+        "number",
+        "0.25=四分之一凯利（推荐）",
+    ),
+)
+
+
+def _dedupe_factors(items: Sequence[OfatFactor]) -> list[OfatFactor]:
+    """按 id 去重保序。"""
+    seen: set[str] = set()
+    out: list[OfatFactor] = []
+    for fac in items:
+        if fac.id in seen:
+            continue
+        seen.add(fac.id)
+        out.append(fac)
+    return out
+
+
+def builtin_factors(*, engine: str | None = None) -> list[OfatFactor]:
+    """对话框默认列出的因素（策略专有 + 少量通用交易项）。"""
     eng = str(engine or "").strip().lower()
     if eng in {"", "ema_swing", "macd_swing"}:
         return list(EMA_SWING_FACTORS)
-    # 非均线波段：只留成交与收盘清仓等通用项
-    common_ids = {"flatten_at_close", "timeframe", "slippage_ticks"}
-    return [f for f in EMA_SWING_FACTORS if f.id in common_ids]
+    # 其它引擎：通用交易三项（与旧行为一致）
+    want = {"flatten_at_close", "timeframe", "slippage_ticks"}
+    return [f for f in COMMON_TRADE_FACTORS if f.id in want]
+
+
+def catalog_factors(*, engine: str | None = None) -> list[OfatFactor]:
+    """完整可添加清单：默认因素 + 交易/风控白名单。"""
+    return _dedupe_factors([*builtin_factors(engine=engine), *COMMON_TRADE_FACTORS, *RISK_FACTORS])
+
+
+def catalog_groups(*, engine: str | None = None) -> dict[str, list[OfatFactor]]:
+    """按分组整理清单，供「从清单添加」对话框使用。"""
+    groups: dict[str, list[OfatFactor]] = {}
+    for fac in catalog_factors(engine=engine):
+        groups.setdefault(fac.group, []).append(fac)
+    return groups
+
+
+def list_factors(*, engine: str | None = None) -> list[OfatFactor]:
+    """列出可对照因素（运行层用完整目录，含风控白名单）。"""
+    return catalog_factors(engine=engine)
 
 
 def _set_path(cfg: dict[str, Any], path: tuple[str, ...], value: Any) -> None:
@@ -571,12 +838,14 @@ def run_ofat(
     use_rollover: bool = False,
     chain_capital: bool = False,
     factor_ids: list[str] | None = None,
+    factor_levels: dict[str, Sequence[Any]] | None = None,
     progress: ProgressFn | None = None,
     include_report_text: bool = False,
 ) -> dict[str, Any]:
     """
     跑控制变量对照。
 
+    factor_levels：可选，因素 id → 自定义离散档；缺省用目录默认档。
     返回结构含 baseline、按因素分组的 runs、每因素建议、全文说明。
     """
     from src.backtest.report_text import backtest_summary_text
@@ -585,8 +854,20 @@ def run_ofat(
     if factor_ids:
         want = set(factor_ids)
         factors = [f for f in factors if f.id in want]
+    # 套上用户自定义档位（仍受个数上限）
+    if factor_levels:
+        patched: list[OfatFactor] = []
+        for fac in factors:
+            custom = factor_levels.get(fac.id)
+            if custom is None:
+                patched.append(fac)
+            else:
+                patched.append(factor_with_levels(fac, custom))
+        factors = patched
     if not factors:
         raise ValueError("没有可对照的因素，请至少勾选一项。")
+    if len(factors) > MAX_OFAT_FACTORS:
+        raise ValueError(f"一次最多对照 {MAX_OFAT_FACTORS} 个因素，请少勾几项。")
 
     # 预先数总轮次：基线 1 + 每个因素非基线档
     base_cfg = copy.deepcopy(cfg)
@@ -796,3 +1077,77 @@ def save_ofat_report(payload: dict[str, Any], path: Path | str) -> Path:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return out
+
+
+def ofat_ui_prefs_path(root: Path | str) -> Path:
+    """控制变量对照界面偏好文件路径（勾选 + 各格档位文字）。"""
+    return Path(root) / "data" / "ofat_ui_prefs.json"
+
+
+def load_ofat_ui_prefs(root: Path | str, engine: str) -> dict[str, Any] | None:
+    """读某引擎上次保存的对照界面设置；没有或损坏返回 None。
+
+    返回形如 {"checked": [...], "slots": {...}, "extra_ids": [...]}。
+    """
+    path = ofat_ui_prefs_path(root)
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("读控制变量对照偏好失败 {}: {}", path, exc)
+        return None
+    if not isinstance(raw, dict):
+        return None
+    by_engine = raw.get("by_engine")
+    if not isinstance(by_engine, dict):
+        return None
+    box = by_engine.get(str(engine or "").strip())
+    if not isinstance(box, dict):
+        return None
+    checked = box.get("checked")
+    slots = box.get("slots")
+    if not isinstance(checked, list) or not isinstance(slots, dict):
+        return None
+    clean_checked = [str(x) for x in checked if str(x or "").strip()]
+    clean_slots: dict[str, list[str]] = {}
+    for key, vals in slots.items():
+        if not isinstance(vals, list):
+            continue
+        clean_slots[str(key)] = [str(v) if v is not None else "" for v in vals]
+    extra_raw = box.get("extra_ids") or []
+    extra_ids = [str(x) for x in extra_raw if str(x or "").strip()] if isinstance(extra_raw, list) else []
+    return {"checked": clean_checked, "slots": clean_slots, "extra_ids": extra_ids}
+
+
+def save_ofat_ui_prefs(
+    root: Path | str,
+    engine: str,
+    *,
+    checked: Sequence[str],
+    slots: dict[str, Sequence[str]],
+    extra_ids: Sequence[str] | None = None,
+) -> Path:
+    """把对照界面勾选与各格文字按引擎写入 data/ofat_ui_prefs.json。"""
+    path = ofat_ui_prefs_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {"version": 1, "by_engine": {}}
+    if path.is_file():
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(old, dict) and isinstance(old.get("by_engine"), dict):
+                payload["by_engine"] = dict(old["by_engine"])
+        except (OSError, json.JSONDecodeError):
+            pass
+    eng = str(engine or "").strip() or "_default"
+    payload["by_engine"][eng] = {
+        "checked": [str(x) for x in checked if str(x or "").strip()],
+        "slots": {
+            str(fid): [str(v) if v is not None else "" for v in (vals or [])]
+            for fid, vals in slots.items()
+        },
+        "extra_ids": [str(x) for x in (extra_ids or []) if str(x or "").strip()],
+        "saved_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path

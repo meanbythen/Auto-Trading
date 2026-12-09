@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import pytest
+
 from src.backtest.ofat import (
+    MAX_OFAT_LEVELS,
     OfatRunMetrics,
     apply_factor,
     baseline_value,
+    builtin_factors,
+    catalog_factors,
+    catalog_groups,
+    format_levels_slots,
     list_factors,
+    parse_levels_text,
     pick_best,
 )
 
@@ -76,3 +84,82 @@ def test_baseline_value_reads_nested() -> None:
     cfg = {"strategy": {"ema_swing": {"use_slope_filter": True}}}
     fac = next(f for f in list_factors(engine="ema_swing") if f.id == "use_slope_filter")
     assert baseline_value(cfg, fac) is True
+
+
+def test_parse_levels_slots_from_boxes() -> None:
+    from src.backtest.ofat import level_slot_texts, parse_levels_slots
+
+    assert level_slot_texts((0.0, 2.5, 3.5))[:3] == ["0", "2.5", "3.5"]
+    got = parse_levels_slots(["0", "2.5", "", "3", " ", "4"], "number")
+    assert got == [0.0, 2.5, 3.0, 4.0]
+
+
+def test_ofat_ui_prefs_roundtrip(tmp_path) -> None:
+    from src.backtest.ofat import load_ofat_ui_prefs, save_ofat_ui_prefs
+
+    path = save_ofat_ui_prefs(
+        tmp_path,
+        "ema_swing",
+        checked=["use_sar", "flatten_at_close"],
+        slots={"use_sar": ["false", "true"], "max_entry_bias_atr": ["0", "2.5", "", ""]},
+        extra_ids=["risk_per_trade_pct", "margin_usage_pct"],
+    )
+    assert path.is_file()
+    got = load_ofat_ui_prefs(tmp_path, "ema_swing")
+    assert got is not None
+    assert got["checked"] == ["use_sar", "flatten_at_close"]
+    assert got["slots"]["use_sar"] == ["false", "true"]
+    assert got["slots"]["max_entry_bias_atr"][1] == "2.5"
+    assert got["extra_ids"] == ["risk_per_trade_pct", "margin_usage_pct"]
+    assert load_ofat_ui_prefs(tmp_path, "other_engine") is None
+
+
+def test_catalog_includes_trade_and_risk() -> None:
+    """白名单：交易/风控项并入完整目录；其它引擎默认行仍少。"""
+    cat = {f.id for f in catalog_factors(engine="turtle")}
+    assert "risk_per_trade_pct" in cat
+    assert "margin_usage_pct" in cat
+    assert "kelly_enabled" in cat
+    assert "stop_mode" in cat
+    assert "entry_mode" in cat
+    builtin = {f.id for f in builtin_factors(engine="turtle")}
+    assert builtin == {"flatten_at_close", "timeframe", "slippage_ticks"}
+    groups = catalog_groups(engine="turtle")
+    assert "交易" in groups and "风控" in groups
+    # 均线波段完整目录含策略专有 + 风控
+    ema_ids = {f.id for f in list_factors(engine="ema_swing")}
+    assert "use_slope_filter" in ema_ids
+    assert "risk_per_trade_pct" in ema_ids
+
+
+def test_apply_factor_risk_path_isolated() -> None:
+    """对照只改拷贝，不改原配置；风控路径可写入。"""
+    cfg = {"risk": {"risk_per_trade_pct": 1.0}}
+    fac = next(f for f in catalog_factors(engine="turtle") if f.id == "risk_per_trade_pct")
+    out = apply_factor(cfg, fac, 2.0)
+    assert out["risk"]["risk_per_trade_pct"] == 2.0
+    assert cfg["risk"]["risk_per_trade_pct"] == 1.0
+
+
+def test_parse_levels_text_skips_empty_and_accepts_float() -> None:
+    # 固定 7 栏：中间空位跳过；中文逗号也认
+    got = parse_levels_text("0, 2.5, 3，4, 5, , ", "number")
+    assert got == [0.0, 2.5, 3.0, 4.0, 5.0]
+
+
+def test_parse_levels_text_bool() -> None:
+    assert parse_levels_text("false, true, , , , , ", "bool") == [False, True]
+
+
+def test_parse_levels_text_rejects_too_many() -> None:
+    text = ", ".join(str(i) for i in range(MAX_OFAT_LEVELS + 1))
+    with pytest.raises(ValueError, match="最多"):
+        parse_levels_text(text, "number")
+
+
+def test_format_levels_slots_pads_to_seven() -> None:
+    text = format_levels_slots((0.0, 2.5, 3.5, 5.0))
+    parts = [p.strip() for p in text.split(",")]
+    assert len(parts) == MAX_OFAT_LEVELS
+    assert parts[0] == "0"
+    assert parts[1] == "2.5"

@@ -236,24 +236,23 @@ class SwingTrendStrategy(StrategyBase):
             when = pending.get("time") or datetime.now()
             bar_id = str(pending.get("bar_id") or "")
 
+            from src.strategy.fill_accounting import apply_open_lots, resolve_stop_after_fill
+
             if pos.side == side and pos.volume > 0 and scale == "add":
-                # 同向加仓：手数累加，开仓价改成加权均价。
-                old_v = int(pos.volume)
-                old_p = float(pos.entry_price or price)
-                new_v = old_v + lots
-                pos.entry_price = (old_p * old_v + float(price) * lots) / max(1, new_v)
-                pos.volume = new_v
+                apply_open_lots(pos, side, float(price), lots)
                 self._adds_done[symbol] = int(self._adds_done.get(symbol, 0)) + 1
                 self._units_held[symbol] = int(self._units_held.get(symbol, 1)) + 1
             else:
-                pos.side = side
-                pos.volume = lots
-                pos.entry_price = float(price)
+                apply_open_lots(pos, side, float(price), lots)
                 self._adds_done[symbol] = 0
                 self._units_held[symbol] = 1
                 self._reduced_on_extend[symbol] = False
                 self._best_price[symbol] = float(price)
 
+            stop, _ = resolve_stop_after_fill(
+                side, float(price or 0.0), float(stop), atr=None, atr_mult=2.0,
+                log_ctx=f"symbol={symbol} engine=swing_trend",
+            )
             pos.initial_stop = stop
             pos.trail_stop = stop
             pos.trail_armed = True
