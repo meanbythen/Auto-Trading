@@ -20,9 +20,9 @@ if str(ROOT) not in sys.path:
 
 
 def main() -> int:
-    from src.utils.config_loader import load_config
+    from src.utils.config_assemble import load_runtime_config
 
-    cfg = load_config()
+    cfg = load_runtime_config()
     box = ((cfg or {}).get("runtime") or {}).get("remote_control") or {}
     app_id = str(box.get("app_id") or "").strip()
     env_name = str(box.get("app_secret_env") or "FEISHU_APP_SECRET").strip() or "FEISHU_APP_SECRET"

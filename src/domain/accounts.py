@@ -285,11 +285,19 @@ def profile_of(account_id: Any = None, *, root: str | Path | None = None) -> dic
     return dict(PROFILES[LIVE])
 
 
+def _data_dir(root: str | Path) -> Path:
+    """账本、持仓、委托都放在项目根下的 data 目录。
+
+    领域层只回答「文件在哪个文件夹」，自己把名字拼出来。
+    不去工具包问：工具包一打开就会读配置，读配置又会带上账号、策略、品种表和行情。
+    拼出来的位置与 WorkspacePaths 里同名文件一致，只是不再经过那一层。
+    """
+    return Path(root) / "data"
+
+
 def active_file(root: str | Path) -> Path:
     """当前选中哪一本，记在这个小文件里。不写进配置，避免改你正在用的策略数字。"""
-    from src.utils.workspace_paths import WorkspacePaths
-
-    return WorkspacePaths.from_root(root).active_account
+    return _data_dir(root) / "active_account.json"
 
 
 def load_active_id(root: str | Path) -> str:
@@ -309,27 +317,21 @@ def load_active_id(root: str | Path) -> str:
 
 
 def book_file(root: str | Path, account_id: Any = None) -> Path:
-    """当前（或指定）账的账本路径。"""
-    from src.utils.workspace_paths import WorkspacePaths
-
+    """当前（或指定）账的账本路径。文件名由这本账的档案决定，目录固定在 data 下。"""
     name = profile_of(account_id, root=root)["book_name"]
-    return WorkspacePaths.from_root(root).book_file(str(name))
+    return _data_dir(root) / str(name)
 
 
 def periods_folder(root: str | Path, account_id: Any = None) -> Path:
     """当前（或指定）账的旧账期文件夹。"""
-    from src.utils.workspace_paths import WorkspacePaths
-
     name = profile_of(account_id, root=root)["periods_dir"]
-    return WorkspacePaths.from_root(root).periods_folder(str(name))
+    return _data_dir(root) / str(name)
 
 
 def state_file(root: str | Path, account_id: Any = None) -> Path:
     """当前（或指定）账的程序持仓文件。"""
-    from src.utils.workspace_paths import WorkspacePaths
-
     name = profile_of(account_id, root=root)["state_name"]
-    return WorkspacePaths.from_root(root).bot_state(str(name))
+    return _data_dir(root) / str(name)
 
 
 def intent_file(root: str | Path, account_id: Any = None) -> Path:
@@ -338,15 +340,11 @@ def intent_file(root: str | Path, account_id: Any = None) -> Path:
 
     只为兼容升级前崩溃遗留的记录（启动时仍会读、会清）；新委托写在 intent_dir 里，一笔一个文件。
     """
-    from src.utils.workspace_paths import WorkspacePaths
-
     name = profile_of(account_id, root=root)["intent_name"]
-    return WorkspacePaths.from_root(root).intent_file(str(name))
+    return _data_dir(root) / str(name)
 
 
 def intent_dir(root: str | Path, account_id: Any = None) -> Path:
     """当前（或指定）账按笔存放委托意图的目录：一笔一个 JSON，互不覆盖。"""
-    from src.utils.workspace_paths import WorkspacePaths
-
     aid = normalize_id(account_id) if account_id is not None else load_active_id(root)
-    return WorkspacePaths.from_root(root).intent_dir(str(aid))
+    return _data_dir(root) / "intents" / str(aid)

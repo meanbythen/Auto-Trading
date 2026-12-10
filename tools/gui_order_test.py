@@ -25,7 +25,7 @@ from loguru import logger
 
 from src.login import AppLoginManager
 from src.trader.gui_trader import GuiTrader
-from src.utils.config_loader import load_config
+from src.utils.config_assemble import load_runtime_config
 
 
 PREVIEW_KEYS = [
@@ -57,7 +57,7 @@ def main() -> None:
     pyautogui.FAILSAFE = False
     pyautogui.PAUSE = 0.25
 
-    cfg = load_config()
+    cfg = load_runtime_config()
     # 本脚本专门测真实点击，临时关闭模拟开关（不改写 config.yaml）
     cfg["dry_run"] = False
     trade = cfg.setdefault("trade", {})

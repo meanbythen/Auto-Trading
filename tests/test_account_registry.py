@@ -571,7 +571,7 @@ def test_switch_gui_account_clears_previous_password(
 
 
 def test_inject_ctp_secrets_skips_registry_managed_password(monkeypatch) -> None:
-    from src.utils.config_loader import inject_ctp_secrets
+    from src.utils.config_assemble import inject_ctp_secrets
 
     monkeypatch.setenv("FUTURES_PASSWORD", "env-pw")
     cfg = {"account": {"resolved_password": "", "_from_active_account": True}}

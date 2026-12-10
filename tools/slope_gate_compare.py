@@ -37,7 +37,7 @@ from src.backtest.slope_gate import (  # noqa: E402
     threshold_stat,
 )
 from src.risk.universe_table import product_key  # noqa: E402
-from src.utils.config_loader import load_config  # noqa: E402
+from src.utils.config_assemble import load_runtime_config  # noqa: E402
 
 GATE_ENGINES = {"trend_follow", "supertrend"}
 
@@ -255,7 +255,7 @@ def main() -> int:
     parser.add_argument("--out", default="", help="输出 JSON；留空按引擎命名")
     args = parser.parse_args()
 
-    cfg = load_config()
+    cfg = load_runtime_config()
     engine = args.engine.strip()
     if engine != "ema_swing" and engine not in GATE_ENGINES:
         print(f"不支持的引擎：{engine}（可用：ema_swing / trend_follow / supertrend）")

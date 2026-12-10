@@ -29,7 +29,7 @@ from src.data.tick.vnpy_store import (
     to_tick_data,
 )
 from src.data.tq_source import main_contract, tq_symbol
-from src.utils import load_secrets
+from src.utils.config_loader import load_secrets
 from src.utils.holidays import calendar_from_config
 from src.utils.session_clock import in_trading_sessions, parse_hhmm, sessions_for_symbol
 from src.utils.trading_day import futures_trading_day, is_trading_day

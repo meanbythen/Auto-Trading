@@ -20,7 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from src.scheduler import TradingBot  # noqa: E402
-from src.utils import load_config, setup_logger  # noqa: E402
+from src.utils.config_assemble import load_runtime_config  # noqa: E402
+from src.utils.logger import setup_logger  # noqa: E402
 
 
 def main() -> None:
@@ -29,7 +30,7 @@ def main() -> None:
     parser.add_argument("--interval", type=int, default=5, help="每轮间隔秒")
     args = parser.parse_args()
 
-    cfg = load_config()
+    cfg = load_runtime_config()
     cfg = deepcopy(cfg)
     cfg["dry_run"] = True
     cfg.setdefault("trade", {})["executor"] = "sim"

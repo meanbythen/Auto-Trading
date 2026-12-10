@@ -58,7 +58,7 @@ from src.trader.ctp_orders import (
 )
 from src.trader.ctp_symbols import ctp_instrument_id
 from src.trader.ctp_trader import CtpTrader
-from src.utils.config_loader import load_config
+from src.utils.config_assemble import load_runtime_config
 
 QUOTE_ROWS = 5
 QUOTE_HEADERS = ("合约", "最新", "买一", "买一量", "卖一", "卖一量", "涨停", "跌停", "行情时间")
@@ -482,7 +482,7 @@ class DeskPage(QWidget):
             if self._settings_mode(self.trader) == mode:
                 return self.trader
             self._drop_session()
-        cfg = load_config()
+        cfg = load_runtime_config()
         if mode == "self_test":
             from src.account.session import resolve_session
 
@@ -1115,7 +1115,7 @@ class DeskPage(QWidget):
     def _current_order_limit(self, trader: CtpTrader) -> int:
         """配置页可能在登录后改过；按当前配置再压一次，避免继续用旧上限。"""
         try:
-            cfg = load_config(apply_universe=False)
+            cfg = load_runtime_config(apply_universe=False)
             if trader.settings.is_self_test:
                 from src.account.session import resolve_session
 

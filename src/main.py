@@ -40,7 +40,8 @@ import time
 from loguru import logger
 
 from src.scheduler import TradingBot
-from src.utils import load_config, setup_logger
+from src.utils.config_assemble import load_runtime_config
+from src.utils.logger import setup_logger
 
 
 def parse_args() -> argparse.Namespace:
@@ -99,7 +100,7 @@ def main() -> None:
         script = _ROOT / "tools" / "sim_full_test.py"
         raise SystemExit(subprocess.call([sys.executable, str(script)]))
 
-    cfg = load_config(args.config)
+    cfg = load_runtime_config(args.config)
     log_cfg = cfg.get("logging", {})
     root = Path(cfg["_project_root"])
     setup_logger(

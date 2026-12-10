@@ -13,11 +13,12 @@ from PySide6.QtCore import QObject, Signal
 
 from src.kernel.events import Event, EventBus
 from src.qt_ui.widgets.bot_worker import BotWorker
-from src.utils import load_config, save_config
+from src.utils.config_assemble import load_runtime_config, save_runtime_config
 from src.utils.log_center import CHANNEL_ACTION, CHANNEL_RUN, CHANNEL_SYSTEM, channel_of
 from src.utils.paths import project_root
 from src.utils.ui_log import ui_sink_filter
-from src.utils.workspace_paths import LogPort, WorkspacePaths
+from src.utils.workspace_paths import WorkspacePaths
+from src.utils.workspace_ports import LogPort
 from src.risk.limits_view import RiskLimitsView
 from src.risk.sizing_policy import SizingPolicy
 
@@ -46,7 +47,7 @@ class AppContext:
         from src.utils.config_loader import ensure_runtime_layout
 
         ensure_runtime_layout()
-        self.cfg: dict[str, Any] = copy.deepcopy(cfg) if cfg is not None else load_config()
+        self.cfg: dict[str, Any] = copy.deepcopy(cfg) if cfg is not None else load_runtime_config()
         logs_sub = str(self.cfg.get("logging", {}).get("dir", "logs") or "logs")
         self.paths = WorkspacePaths.from_root(self.root_dir, logs_subdir=logs_sub)
         self.log_port = LogPort(self.paths)
@@ -188,12 +189,12 @@ class AppContext:
     def reload(self) -> dict[str, Any]:
         # 测试或首次运行时还没有落盘文件：保留内存里的同一份，避免回退到示例配置。
         if self.config_path.exists():
-            self.cfg = load_config(self.config_path)
+            self.cfg = load_runtime_config(self.config_path)
         return copy.deepcopy(self.cfg)
 
     def save(self, cfg: dict[str, Any] | None = None) -> Path:
         target = copy.deepcopy(cfg if cfg is not None else self.cfg)
-        path = save_config(target, self.config_path)
+        path = save_runtime_config(target, self.config_path)
         self.cfg = target
         self.emit_log(f"配置已保存: {path}", CHANNEL_SYSTEM)
         self.refresh_remote_control()

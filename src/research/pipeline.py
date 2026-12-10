@@ -22,7 +22,7 @@ from src.research.filter_combo import (
     build_per_symbol_recommendations,
     format_filter_combo_table,
 )
-from src.utils.config_loader import load_config, save_config
+from src.utils.config_assemble import load_runtime_config, save_runtime_config
 
 
 PIPELINE_VERSION = "1.0"
@@ -279,7 +279,7 @@ class OptimizationPipeline:
 
     def _load_cfg(self) -> dict[str, Any]:
         """加载 config.yaml，恢复出厂如果需要。"""
-        cfg = load_config()
+        cfg = load_runtime_config()
         # 恢复出厂参数（策略参数的出厂值）
         # 注意：不清 per_symbol —— 它是品种特异性配置，reset 不应该抹掉
         if self.cfg.reset_factory:
@@ -326,9 +326,9 @@ class OptimizationPipeline:
             if ps_overrides:
                 cfg.setdefault("strategy", {})["per_symbol"] = ps_overrides
                 logger.info(f"step_0: 写入 UI 指定 per_symbol={list(ps_overrides.keys())}")
-            save_config(cfg)
+            save_runtime_config(cfg)
             # 重新加载，让后续 step 用最新 cfg_dict
-            self.cfg_dict = load_config()
+            self.cfg_dict = load_runtime_config()
             self._emit(0, "done", output={"cfg_keys": list(cfg.keys())})
         except Exception as exc:  # noqa: BLE001
             logger.exception("step_0 异常")
@@ -596,7 +596,7 @@ class OptimizationPipeline:
         """
         self._emit(7, "running")
         try:
-            final_cfg = load_config()
+            final_cfg = load_runtime_config()
             per_symbol: dict[str, dict[str, Any]] = {}
 
             # ── 来源 1: Part 3 过滤器实验 ──
@@ -645,7 +645,7 @@ class OptimizationPipeline:
                     # 生成可读描述
                     keys = list(ov.get("ema_swing", {}).keys())
                     applied[sym] = f"apply ({', '.join(keys)})"
-                save_config(final_cfg)
+                save_runtime_config(final_cfg)
             else:
                 for sym in opt_by_sym:
                     applied[sym] = "keep_global"

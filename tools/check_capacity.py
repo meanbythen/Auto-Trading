@@ -27,7 +27,7 @@ from src.backtest.capacity import (
 from src.data.kline import KlineProvider
 from src.domain.contracts import MARGIN_RATE
 from src.risk.universe_table import apply_universe_table_to_cfg, product_key
-from src.utils import load_config
+from src.utils.config_assemble import load_runtime_config
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -36,7 +36,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lookback", type=int, default=DEFAULT_LOOKBACK, help="取最近多少根 K 线，默认 20")
     args = parser.parse_args(argv)
 
-    cfg = load_config()
+    cfg = load_runtime_config()
     apply_universe_table_to_cfg(cfg)
     st = cfg.get("strategy") or {}
     contracts = (cfg.get("risk") or {}).get("contracts") or {}

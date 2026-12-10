@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT))
 from src.backtest.engine import run_backtest, save_backtest_report
 from src.backtest.portfolio import run_portfolio_backtest
 from src.backtest.rollover import run_backtest_rollover
-from src.utils.config_loader import load_config
+from src.utils.config_assemble import load_runtime_config
 
 
 def _parse_symbols(single: str, multi: str, cfg: dict[str, Any]) -> list[str]:
@@ -108,7 +108,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    cfg = load_config()
+    cfg = load_runtime_config()
     cfg["_project_root"] = str(ROOT)
 
     selected = _parse_symbols(args.symbol, args.symbols, cfg)

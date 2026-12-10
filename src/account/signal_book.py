@@ -1154,11 +1154,11 @@ def write_capital_to_config(balance: float) -> None:
 
     先读磁盘上的整份配置，只改这一项再保存，避免把界面上还没保存的别的设置盖掉。
     """
-    from src.utils.config_loader import load_config, save_config
+    from src.utils.config_assemble import load_runtime_config, save_runtime_config
 
-    disk = load_config()
+    disk = load_runtime_config()
     disk.setdefault("risk", {})["capital"] = round(float(balance), 2)
-    save_config(disk)
+    save_runtime_config(disk)
 
 
 def _stamp(text: str) -> str:

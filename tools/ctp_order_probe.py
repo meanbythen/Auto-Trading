@@ -196,7 +196,7 @@ def main() -> int:
         print("手数必须大于 0。")
         return 2
 
-    from src.utils.config_loader import load_config
+    from src.utils.config_assemble import load_runtime_config
     from src.utils.single_instance import acquire
 
     if not acquire():
@@ -204,7 +204,7 @@ def main() -> int:
         print("否则同一账号两条连接会互相把对方踢下线。")
         return 2
 
-    cfg = load_config()
+    cfg = load_runtime_config()
     symbols = [str(item).strip() for item in (args.symbols or []) if str(item).strip()]
     if not symbols:
         symbols = [

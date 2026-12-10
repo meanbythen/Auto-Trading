@@ -173,7 +173,7 @@ class CtpSettings:
         account = cfg.get("account") or {}
         # 保存配置会从磁盘副本拿掉密钥；连柜台前再从密钥文件补进内存。
         try:
-            from src.utils.config_loader import inject_ctp_secrets
+            from src.utils.config_assemble import inject_ctp_secrets
 
             inject_ctp_secrets(cfg)
             trade = cfg.get("trade") or trade

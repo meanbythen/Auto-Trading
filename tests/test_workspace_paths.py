@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.utils.workspace_paths import HousekeepingPolicy, HousekeepingPort, WorkspacePaths
+from src.utils.workspace_paths import WorkspacePaths
+from src.utils.workspace_ports import HousekeepingPolicy, HousekeepingPort
 
 
 def test_workspace_paths_layout(tmp_path: Path) -> None:

@@ -46,7 +46,7 @@ from src.data.periods import (
     trading_minutes_between,
 )
 from src.data.tq_source import session_open_minutes
-from src.utils import load_secrets
+from src.utils.config_loader import load_secrets
 
 
 def _rebuildable_minute_period(period: str) -> bool:
@@ -297,9 +297,9 @@ class KlineProvider(BaseDatafeed):
         if cfg is None:
             # 无参调用：自动从项目根加载 config.yaml。手册示例代码用 KlineProvider() 即可。
             try:
-                from src.utils.config_loader import load_config
+                from src.utils.config_assemble import load_runtime_config
 
-                cfg = load_config()
+                cfg = load_runtime_config()
             except Exception:  # noqa: BLE001
                 cfg = {"_project_root": str(Path.cwd())}
         root = Path(cfg.get("_project_root", "."))

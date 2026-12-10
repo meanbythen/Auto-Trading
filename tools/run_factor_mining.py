@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT))
 from src.data.kline import KlineProvider
 from src.research.pool import load_pool, save_pool
 from src.research.scan import scan_regularities, format_scan_report
-from src.utils.config_loader import load_config
+from src.utils.config_assemble import load_runtime_config
 from src.data.periods import drop_forming_bar
 
 
@@ -54,7 +54,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    cfg = load_config()
+    cfg = load_runtime_config()
     if not args.symbols:
         # 复用 history_cross_page.py 的逻辑
         from src.qt_ui.models.catalog import universe_symbols as _us

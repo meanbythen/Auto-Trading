@@ -37,7 +37,7 @@ from src.ops.health import (  # noqa: E402
     WATCH_DAYS_TO_BLOCK,
     WINRATE_DROP,
 )
-from src.utils.config_loader import load_config  # noqa: E402
+from src.utils.config_assemble import load_runtime_config  # noqa: E402
 
 
 def _num(value: Any, default: float = 0.0) -> float:
@@ -305,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
-    cfg = load_config()
+    cfg = load_runtime_config()
     cfg["_project_root"] = str(ROOT)
     legs = _legs(cfg, args.symbols)
     if not legs:

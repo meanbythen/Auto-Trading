@@ -3109,7 +3109,8 @@ class TradingBot(
         # 清旧日志、CTP 连接残留、state .bak 轮转、过期 K 线缓存。
         # 幂等安全，删不掉就跳过，不会影响交易。
         try:
-            from src.utils.workspace_paths import HousekeepingPort, WorkspacePaths
+            from src.utils.workspace_paths import WorkspacePaths
+            from src.utils.workspace_ports import HousekeepingPort
 
             paths = getattr(self, "paths", None) or WorkspacePaths.from_root(Path(self.root))
             # 兼容旧字段 logs_dir；重构后统一走 WorkspacePaths.logs

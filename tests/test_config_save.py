@@ -45,7 +45,8 @@ def test_save_config_keeps_the_old_file_when_replace_fails(tmp_path, monkeypatch
     def _boom(src, dst):
         raise OSError("磁盘忙")
 
-    monkeypatch.setattr(config_loader.os, "replace", _boom)
+    # 写盘走 jsonio 里的 os.replace。替换失败时原文件必须还在。
+    monkeypatch.setattr("src.utils.jsonio.os.replace", _boom)
     with pytest.raises(OSError):
         config_loader.save_config({"strategy": {"engine": "daily_body"}})
 

@@ -18,12 +18,12 @@ if str(_ROOT) not in sys.path:
 
 from src.review.certification import format_certification_lines, run_certification
 from src.risk.universe_table import apply_universe_table_to_cfg
-from src.utils import load_config
+from src.utils.config_assemble import load_runtime_config
 
 
 def main(argv: list[str] | None = None) -> int:
     args = list(argv if argv is not None else sys.argv[1:])
-    cfg = load_config()
+    cfg = load_runtime_config()
     try:
         apply_universe_table_to_cfg(cfg)
     except Exception as exc:  # noqa: BLE001

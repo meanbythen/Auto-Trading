@@ -80,7 +80,7 @@ def test_load_config_defaults_dry_run_true(tmp_path, monkeypatch) -> None:
     path = tmp_path / "config.yaml"
     path.write_text("trade:\n  symbol: bu2612\n", encoding="utf-8")
 
-    cfg = config_loader.load_config(path, apply_universe=False)
+    cfg = config_loader.load_config(path)
 
     assert cfg["dry_run"] is True
 
@@ -2165,7 +2165,9 @@ def test_config_loader_reads_password_env_per_profile(tmp_path, monkeypatch) -> 
         encoding="utf-8",
     )
 
-    cfg = config_loader.load_config(path, apply_universe=False)
+    from src.utils.config_assemble import load_runtime_config
+
+    cfg = load_runtime_config(path, apply_universe=False)
     profiles = cfg["trade"]["ctp"]["ctp_profiles"]
 
     assert profiles["huatai_sim"]["resolved_password"] == "huatai-secret"

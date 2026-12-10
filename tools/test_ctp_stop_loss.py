@@ -84,7 +84,7 @@ def _load_config(root: Path) -> dict[str, Any]:
 
     # 补密钥（密码、认证码在独立密钥文件里）
     try:
-        from src.utils.config_loader import inject_ctp_secrets
+        from src.utils.config_assemble import inject_ctp_secrets
         inject_ctp_secrets(cfg)
     except Exception as exc:
         logger.warning(f"补密钥失败: {exc}（密码/认证码可能为空）")

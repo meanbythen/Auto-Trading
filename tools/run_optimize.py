@@ -26,7 +26,7 @@ from src.backtest.optimizer import (
     optimize_strategy,
     save_optimization_report,
 )
-from src.utils.config_loader import load_config, save_config
+from src.utils.config_assemble import load_runtime_config, save_runtime_config
 
 
 def _parse_symbols(single: str, multi: str, cfg: dict[str, Any]) -> tuple[str | None, list[str]]:
@@ -116,7 +116,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    cfg = load_config()
+    cfg = load_runtime_config()
     cfg["_project_root"] = str(ROOT)
 
     # —— 决定是否强制 rollover ——
@@ -188,7 +188,7 @@ def main() -> int:
 
     if args.apply and result.accepted and result.best_params:
         new_cfg = apply_params_to_config(cfg, result.best_params, engine=result.engine)
-        save_config(new_cfg)
+        save_runtime_config(new_cfg)
         print("已把通过验收的参数写入 config.yaml，请重新加载后再启动。")
     elif args.apply:
         print("没有写入。检验没过，或没有挑出参数。配置没有改。")

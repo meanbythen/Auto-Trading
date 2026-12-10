@@ -47,7 +47,8 @@ from src.risk.universe_table import (
     resolve_universe_path,
     write_universe_table,
 )
-from src.utils import load_config, load_secrets
+from src.utils.config_assemble import load_runtime_config
+from src.utils.config_loader import load_secrets
 
 
 # —— 品种中文名、合理的默认乘数/每跳（旧表没填到时用）——
@@ -192,7 +193,7 @@ def refresh_universe_table(
     # 再兜底：从 config.yaml → data.tq.user 和 secrets.local.yaml → tq_user/tq_password 读
     if not tq_user or not tq_password:
         try:
-            cfg = load_config()
+            cfg = load_runtime_config()
             tq_cfg = (cfg.get("data") or {}).get("tq") or {}
             if not tq_user:
                 tq_user = str(tq_cfg.get("user") or "").strip()

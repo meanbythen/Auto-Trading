@@ -1228,7 +1228,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source", default="", help="只查这一家；空=各家并排")
     parser.add_argument("--market-health", action="store_true", help="只汇总实时行情延迟日志")
     args = parser.parse_args(argv)
-    from src.utils import load_config
+    from src.utils.config_assemble import load_runtime_config
     from src.utils.paths import project_root
 
     root = project_root()
@@ -1237,7 +1237,7 @@ def main(argv: list[str] | None = None) -> int:
         path = write_market_health_summary(root)
         print(f"行情延迟样本 {len(table)} 组，已保存 {path}")
         return 0 if len(table) else 1
-    cfg = load_config()
+    cfg = load_runtime_config()
     symbol = str(args.symbol or ((cfg.get("strategy") or {}).get("symbols") or ["fu2701"])[0])
     period = str(args.period or (cfg.get("strategy") or {}).get("timeframe") or "5")
     if str(args.source).strip():

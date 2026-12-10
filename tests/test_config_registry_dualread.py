@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 from src.utils import config_loader
+from src.utils.config_assemble import load_runtime_config
 
 
 def _cfg(account_registry: object | None = None) -> dict:
@@ -63,7 +64,7 @@ def _write(path: Path, cfg: dict) -> None:
 def test_load_config_migrates_and_materializes(sandbox: Path) -> None:
     _write(sandbox, _cfg())
 
-    cfg = config_loader.load_config(apply_universe=False)
+    cfg = load_runtime_config(apply_universe=False)
 
     assert (sandbox / "config" / "accounts.yaml").exists()
     profile = cfg["trade"]["ctp"]["ctp_profiles"]["huatai_sim"]
@@ -78,7 +79,7 @@ def test_saved_config_has_no_plaintext_secret(sandbox: Path) -> None:
     )
     _write(sandbox, _cfg())
 
-    cfg = config_loader.load_config(apply_universe=False)
+    cfg = load_runtime_config(apply_universe=False)
     assert cfg["account"]["resolved_password"] == "gui-secret"
 
     path = config_loader.save_config(cfg)
@@ -92,7 +93,7 @@ def test_saved_config_has_no_plaintext_secret(sandbox: Path) -> None:
 def test_registry_can_be_disabled(sandbox: Path) -> None:
     _write(sandbox, _cfg(account_registry=False))
 
-    cfg = config_loader.load_config(apply_universe=False)
+    cfg = load_runtime_config(apply_universe=False)
 
     assert not (sandbox / "config" / "accounts.yaml").exists()
     assert "account_id" not in cfg["trade"]["ctp"]["ctp_profiles"]["huatai_sim"]
@@ -102,7 +103,7 @@ def test_broken_registry_falls_back_to_legacy(sandbox: Path) -> None:
     _write(sandbox, _cfg())
     (sandbox / "config" / "accounts.yaml").write_text("::: broken", encoding="utf-8")
 
-    cfg = config_loader.load_config(apply_universe=False)
+    cfg = load_runtime_config(apply_universe=False)
 
     profile = cfg["trade"]["ctp"]["ctp_profiles"]["huatai_sim"]
     assert "account_id" not in profile
@@ -111,7 +112,7 @@ def test_broken_registry_falls_back_to_legacy(sandbox: Path) -> None:
 
 def test_registry_changes_win_over_old_profile(sandbox: Path) -> None:
     _write(sandbox, _cfg())
-    config_loader.load_config(apply_universe=False)
+    load_runtime_config(apply_universe=False)
 
     registry_path = sandbox / "config" / "accounts.yaml"
     data = yaml.safe_load(registry_path.read_text(encoding="utf-8"))
@@ -121,5 +122,5 @@ def test_registry_changes_win_over_old_profile(sandbox: Path) -> None:
             account["display_name"] = "仿真二号"
     registry_path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
-    cfg = config_loader.load_config(apply_universe=False)
+    cfg = load_runtime_config(apply_universe=False)
     assert cfg["trade"]["ctp"]["ctp_profiles"]["huatai_sim"]["user_id"] == "28088"

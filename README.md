@@ -1,6 +1,6 @@
 # Auto-Trading 期货自动交易机器人
 
-当前版本 **65.0.0**（2026-12-10）。更新记录在 `CHANGELOG.md`。多人协作先读 [docs/协作文档.md](docs/协作文档.md)。完整架构见 [docs/auto-trading-architecture/自动交易系统完整架构.html](docs/auto-trading-architecture/自动交易系统完整架构.html)（版本 **65.0.0**）。故障恢复见 [docs/故障恢复手册.md](docs/故障恢复手册.md)。
+当前版本 **65.0.1**（2026-12-10）。更新记录在 `CHANGELOG.md`。多人协作先读 [docs/协作文档.md](docs/协作文档.md)。完整架构见 [docs/auto-trading-architecture/自动交易系统完整架构.html](docs/auto-trading-architecture/自动交易系统完整架构.html)（版本 **65.0.1**）。故障恢复见 [docs/故障恢复手册.md](docs/故障恢复手册.md)。
 
 面向个人期货交易者的自动交易机器人：主力通道为华泰期货 CTP 穿透式接入，仿真与实盘共用一套代码；同花顺期货通 GUI 点击仅作为无程序化权限时的辅助通道。  
 **当前主力策略：多因子 CTA 加权打分（`multi_factor`）与均线波段（`ema_swing`），实盘配置均为 15 分钟信号/止损。另有日内实体、Keltner 通道、海龟、多时间框架、多因子投票、长线箱体突破、双周期回调分型等可选引擎。**  
@@ -10,7 +10,7 @@
 
 ## 版本
 
-版本号写成三节：`大更新.功能更新.小更新`。现在是 `65.0.0`。从 15.0.0 起，价格均线全部用指数均线（EMA）；成交量均量、ATR 仍是简单平均。SAR 完全按同花顺/通达信内置口径：当前 K 线先更新极值和加速因子再算本根，多头 SAR 不高于本根与前一根最低价、且不低于上一根 SAR，翻向价位按「高点是否前一根所创」取；红绿点按 SAR 自身多空状态判断。60.18.0 起新增通用指标库（`src/indicators/`，~65 函数）、因子研究框架（`src/factor/`，预处理/绩效/表达式引擎/Alpha101+158）、风险平价与 VaR（`src/risk/` 4 新模块）、表达式驱动策略引擎 `expr_rule`（`src/strategy/expr_rule.py`）。60.18.1 起加一键生成：scan.py 过门的表达式因子 → `src/research/expr_generator.py` 生成 `[strategy.expr_rule]` 小节，粘进 strategy.toml 就能跑。60.19.0 起落地路线图第二阶段 ML 模型集成（`src/factor/models/`，LassoCV / LightGBM / MLP + IC 回退），正式引入 `scikit-learn` + `lightgbm` + `statsmodels` 新依赖。其余模块（indicators/risk/expressions）保持纯 pandas/numpy/matplotlib，不引入新 ML 库。60.21.8 起补两个 VnPy 经典策略：唐奇安不对称突破 `dual_thrust`、RSI 反转 + ATR `atr_rsi`。60.21.10 起把原来的趋势跟随 / SuperTrend / 长线趋势加减仓 / 双周期通道突破替换成 VnPy 原版严格复刻：`turtle`（海龟）、`keltner`（KingKeltner）、`multi_tf`（多时间框架），并新增 `multi_vote`（多因子投票）；旧引擎名全部保留为别名，旧配置文件照常能打开。引擎下拉只列 21 个正式名（`PRIMARY_ENGINES`），别名不再重复出现。60.23.x 起补齐 ML 因子研究闭环：`eval_factor_expr` 默认 `shift_protection=True` 防前视偏差；三品种（TA0/HC0/AU0）36 条因子表达式 LightGBM 挖掘 → Top-3 ML importance 权重 → Walk-forward 组合回测（`tools/_ml_combo_backtest.py`，训练集 80% 算权重 + 测试集 20% 验证）。60.23.7 诊断发现 mom_10↔donchian_pos_20 corr=0.77 高度同质、ts_std_60 测试集 IC 暴跌至 -0.18，用 Alpha-101 的 alpha23（量价相关倒数，corr_mom=0.03）和 alpha32（跳空反转，corr_mom=0.25）去同质替换后，HC0 等权 combo 测试集 score 从 0.353 飙升到 0.630（+78%），**alpha23 成为跨品种稳定 alpha**（TA0 PF=1.13、HC0 PF=1.79，测试集均盈利）。ML importance 权重在因子 IC 量级接近时完全不可靠（LightGBM train_r2 ≈ 0.003，特征弱到模型无法学习），uniform prior 正则依然更稳。60.23.8 把整套组合回测从命令行脚本独立为 Qt 页面：策略研究分组新增「组合回测」（历史回测下方、交叉测试上方），两个 Tab 覆盖腿级组合回测（5 种权重模式含 VnPy 风格共享保证金池）和 ML 因子 Walk-forward（12 因子池 + 等权/LightGBM 权重）。核心算法不改，只做 UI 封装。64.4.0 起回测镜像与实盘追价闸门共用一套实现；实盘滑点建议按不利跳数绝对值；开仓超时会撤单；条件止损按最小变动取整并支持平昨。
+版本号写成三节：`大更新.功能更新.小更新`。现在是 `65.0.1`。从 15.0.0 起，价格均线全部用指数均线（EMA）；成交量均量、ATR 仍是简单平均。SAR 完全按同花顺/通达信内置口径：当前 K 线先更新极值和加速因子再算本根，多头 SAR 不高于本根与前一根最低价、且不低于上一根 SAR，翻向价位按「高点是否前一根所创」取；红绿点按 SAR 自身多空状态判断。60.18.0 起新增通用指标库（`src/indicators/`，~65 函数）、因子研究框架（`src/factor/`，预处理/绩效/表达式引擎/Alpha101+158）、风险平价与 VaR（`src/risk/` 4 新模块）、表达式驱动策略引擎 `expr_rule`（`src/strategy/expr_rule.py`）。60.18.1 起加一键生成：scan.py 过门的表达式因子 → `src/research/expr_generator.py` 生成 `[strategy.expr_rule]` 小节，粘进 strategy.toml 就能跑。60.19.0 起落地路线图第二阶段 ML 模型集成（`src/factor/models/`，LassoCV / LightGBM / MLP + IC 回退），正式引入 `scikit-learn` + `lightgbm` + `statsmodels` 新依赖。其余模块（indicators/risk/expressions）保持纯 pandas/numpy/matplotlib，不引入新 ML 库。60.21.8 起补两个 VnPy 经典策略：唐奇安不对称突破 `dual_thrust`、RSI 反转 + ATR `atr_rsi`。60.21.10 起把原来的趋势跟随 / SuperTrend / 长线趋势加减仓 / 双周期通道突破替换成 VnPy 原版严格复刻：`turtle`（海龟）、`keltner`（KingKeltner）、`multi_tf`（多时间框架），并新增 `multi_vote`（多因子投票）；旧引擎名全部保留为别名，旧配置文件照常能打开。引擎下拉只列 21 个正式名（`PRIMARY_ENGINES`），别名不再重复出现。60.23.x 起补齐 ML 因子研究闭环：`eval_factor_expr` 默认 `shift_protection=True` 防前视偏差；三品种（TA0/HC0/AU0）36 条因子表达式 LightGBM 挖掘 → Top-3 ML importance 权重 → Walk-forward 组合回测（`tools/_ml_combo_backtest.py`，训练集 80% 算权重 + 测试集 20% 验证）。60.23.7 诊断发现 mom_10↔donchian_pos_20 corr=0.77 高度同质、ts_std_60 测试集 IC 暴跌至 -0.18，用 Alpha-101 的 alpha23（量价相关倒数，corr_mom=0.03）和 alpha32（跳空反转，corr_mom=0.25）去同质替换后，HC0 等权 combo 测试集 score 从 0.353 飙升到 0.630（+78%），**alpha23 成为跨品种稳定 alpha**（TA0 PF=1.13、HC0 PF=1.79，测试集均盈利）。ML importance 权重在因子 IC 量级接近时完全不可靠（LightGBM train_r2 ≈ 0.003，特征弱到模型无法学习），uniform prior 正则依然更稳。60.23.8 把整套组合回测从命令行脚本独立为 Qt 页面：策略研究分组新增「组合回测」（历史回测下方、交叉测试上方），两个 Tab 覆盖腿级组合回测（5 种权重模式含 VnPy 风格共享保证金池）和 ML 因子 Walk-forward（12 因子池 + 等权/LightGBM 权重）。核心算法不改，只做 UI 封装。64.4.0 起回测镜像与实盘追价闸门共用一套实现；实盘滑点建议按不利跳数绝对值；开仓超时会撤单；条件止损按最小变动取整并支持平昨。
 
 开仓触发方式从 57.0.0 起真正区分：`trigger`（触发即开仓）盘中用未收线 K 线的最高/最低碰到触发价就开仓，支持日内实体、`keltner`、`turtle`、布林突破、以损定开、凯利突破、SAR波段、长线箱体、`multi_tf`、`dual_thrust`、`atr_rsi`；双均线、均线波段、多因子、双周期分型、`multi_vote`、自定义规则没有固定触发价，仍按收盘确认。
 
@@ -20,7 +20,7 @@
 | 功能更新 | 多了一个能用的功能，原来的配置和用法还在 | `1.0.0` → `1.1.0` |
 | 小更新 | 修错误、改文字、改间距、日志少刷。不改变哪根 K 线会开仓 | `1.0.0` → `1.0.1` |
 
-一次修改里如果又加了功能、又改了开仓规则，按更高的那一档，也就是大更新，后面两节回到 0。现在是 `65.0.0`。
+一次修改里如果又加了功能、又改了开仓规则，按更高的那一档，也就是大更新，后面两节回到 0。现在是 `65.0.1`。
 
 每次交给你用的修改，都在 `CHANGELOG.md` 最上面加一节：版本号、日期、以及你能注意到的变化。已经写过的旧版本不再改写。只提问、不改程序时，版本号不动。
 

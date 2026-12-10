@@ -539,7 +539,7 @@ class DataPage(QWidget):
         self.symbol_combo.blockSignals(False)
 
     def _reload_quote_fields(self) -> None:
-        from src.utils import load_secrets
+        from src.utils.config_loader import load_secrets
 
         data = self.context.cfg.get("data") or {}
         tq = data.get("tq") if isinstance(data.get("tq"), dict) else {}
@@ -558,7 +558,7 @@ class DataPage(QWidget):
 
     @wrap_slot
     def _save_quote(self) -> None:
-        from src.utils import save_secrets
+        from src.utils.config_loader import save_secrets
 
         data = self.context.cfg.setdefault("data", {})
         tq = data.get("tq") if isinstance(data.get("tq"), dict) else {}

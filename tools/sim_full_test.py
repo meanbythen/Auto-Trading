@@ -36,7 +36,8 @@ from src.risk import RiskGuardian  # noqa: E402
 from src.scheduler import TradingBot  # noqa: E402
 from src.strategy.dual_ma import DualMaStrategy  # noqa: E402
 from src.strategy.types import StrategyAction  # noqa: E402
-from src.utils import load_config, setup_logger  # noqa: E402
+from src.utils.config_assemble import load_runtime_config  # noqa: E402
+from src.utils.logger import setup_logger  # noqa: E402
 
 
 def _ok(name: str, detail: str = "") -> dict[str, Any]:
@@ -95,7 +96,7 @@ def _make_short_cross() -> pd.DataFrame:
 
 def run() -> dict[str, Any]:
     results: list[dict[str, Any]] = []
-    cfg = load_config()
+    cfg = load_runtime_config()
     root = Path(cfg["_project_root"])
     setup_logger(log_dir=str(root / "logs"), level="INFO")
 

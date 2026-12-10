@@ -20,7 +20,7 @@ from typing import Any
 import pandas as pd
 
 from ..strategy.ema_swing import ema_series, parabolic_sar_series
-from ..utils.config_loader import load_config
+from ..utils.config_assemble import load_runtime_config
 
 
 STAGE_LABELS: dict[str, str] = {
@@ -127,7 +127,7 @@ def analyze_filter_contributions(
         return analysis
 
     # 加载 K 线
-    cfg = cfg or load_config()
+    cfg = cfg or load_runtime_config()
     from ..data.kline import KlineProvider  # 延迟导入避免循环
 
     provider = KlineProvider(cfg)

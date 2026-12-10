@@ -144,10 +144,10 @@ def _default_root() -> Path:
 def ctp_user_id(kind: str, root: str | Path | None = None) -> str:
     """仿真或真实资金账号。仿真默认 28077；真实用配置页「资金账号」。"""
     try:
-        from src.utils.config_loader import load_config
+        from src.utils.config_assemble import load_runtime_config
         from src.trader.ctp_logic import overlay_ctp_profile
 
-        cfg = load_config()
+        cfg = load_runtime_config()
         ctp = overlay_ctp_profile(
             (cfg.get("trade") or {}).get("ctp") or {},
             kind,
