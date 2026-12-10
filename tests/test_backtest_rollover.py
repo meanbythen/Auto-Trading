@@ -433,7 +433,7 @@ def test_format_rollover_lines_lists_segments() -> None:
     text = rollover.format_rollover_lines(snap)
 
     assert "共 2 段" in text
-    assert "新主力空仓按策略重新开" in text
+    assert "新主力按映射开回原方向" in text
     assert "rb2605" in text and "rb2610" in text
     assert "+100元" in text and "-50元" in text
     assert "合计  3笔 +50元" in text
@@ -481,8 +481,8 @@ def test_relabel_mid_segment_flatten_not_backtest_end() -> None:
     assert trades[2].reason_exit == "回测结束强平"
 
 
-def test_rollover_does_not_pass_carry_into_next_segment(tmp_path, monkeypatch) -> None:
-    """换月后新主力从空仓开始，不把上一手方向交给下一段。"""
+def test_rollover_maps_open_position_into_next_segment(tmp_path, monkeypatch) -> None:
+    """上一段收盘还拿着多单时，下一段收到映射，不再从空仓等信号。"""
     path = tmp_path / "2026年主力合约表.xlsx"
     _write_table(path, _periods())
     seen: list[object] = []
@@ -497,13 +497,13 @@ def test_rollover_does_not_pass_carry_into_next_segment(tmp_path, monkeypatch) -
                 exit_time="2026-04-02 15:00:00",
                 entry_price=100.0,
                 exit_price=101.0,
-                volume=1,
+                volume=2,
                 pnl=100.0,
                 reason_exit="回测结束强平",
             )
             equity = [float(initial_capital), float(initial_capital) + 100.0]
             perf = calc_performance([trade], equity, min_trades=1)
-            return BacktestResult(
+            result = BacktestResult(
                 symbol=symbol,
                 timeframe="15",
                 trail_timeframe="15",
@@ -513,6 +513,15 @@ def test_rollover_does_not_pass_carry_into_next_segment(tmp_path, monkeypatch) -
                 equity=equity,
                 params_snapshot={"skipped_opens": {}},
             )
+            # 段末仍持仓。手数和止损交给下一段按新价格映射。
+            result.carry_out = {
+                "side": "long",
+                "volume": 2,
+                "mark_price": 101.0,
+                "stop": 99.0,
+                "map_mode": "notional",
+            }
+            return result
         return _fake_backtest(symbol, initial_capital=initial_capital, **kwargs)
 
     monkeypatch.setattr(rollover, "run_backtest", fake)
@@ -523,8 +532,11 @@ def test_rollover_does_not_pass_carry_into_next_segment(tmp_path, monkeypatch) -
         end_date="2026-10-30",
         table_path=path,
     )
-    assert seen
-    assert all(item is None for item in seen)
+    assert seen[0] is None
+    assert seen[1]["side"] == "long"
+    assert seen[1]["volume"] == 2
+    assert seen[1]["mark_price"] == 101.0
+    assert all(item is None for item in seen[2:])
 
 
 def test_rollover_merges_execution_ambiguities(tmp_path, monkeypatch) -> None:

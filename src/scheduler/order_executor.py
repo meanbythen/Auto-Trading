@@ -26,6 +26,32 @@ from src.trader.ctp_orders import ctp_order
 from src.trader.order_timeline import elapsed_ms, now_iso
 
 
+def _section(cfg: dict[str, Any] | None, key: str) -> dict[str, Any]:
+    """取出配置里已经确认是字典的一节。缺了或不是字典就当没写，避免对 None 取字段。"""
+    if not isinstance(cfg, dict):
+        return {}
+    section = cfg.get(key)
+    if isinstance(section, dict):
+        return section
+    return {}
+
+
+def _budget_symbols(cfg: dict[str, Any] | None) -> list[str]:
+    """这次一起分预算的品种。优先用策略名单，再补上当前交易合约。"""
+    strategy = _section(cfg, "strategy")
+    raw = strategy.get("symbols")
+    names: list[str] = []
+    if isinstance(raw, list):
+        names.extend(str(item).strip() for item in raw if str(item).strip())
+    elif isinstance(raw, str) and raw.strip():
+        names.append(raw.strip())
+    trade = _section(cfg, "trade")
+    current = str(trade.get("symbol") or "").strip()
+    if current and current not in names:
+        names.append(current)
+    return names
+
+
 def _ops_alert(host: Any, code: str, message: str, *, level: str = "warning") -> None:
     """
     除日志外，再写一条运行页「最近告警」能看到的事。
@@ -961,6 +987,16 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
         sizer = sizer_for(self, decision.symbol)
         if sizer is None:
             return 0, "没有可用的手数计算器"
+        # 波动预算默认关。关掉时不读各品种 K 线，calc_open 的手数与原来一致。
+        volatilities = None
+        if getattr(sizer, "vol_margin_budget", False):
+            from src.risk.margin_budget import live_volatility_map
+
+            volatilities = live_volatility_map(
+                getattr(self, "_last_bars", None),
+                _budget_symbols(getattr(self, "cfg", None)),
+                int(getattr(sizer, "vol_margin_window", 20) or 20),
+            )
         sized = sizer.calc_open(
             decision.symbol,
             decision.entry_price,
@@ -970,6 +1006,7 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             max_per_order=order_volume_cap(getattr(self, "trader", None)),
             kelly_rows=kelly_rows,
             side=side,
+            volatilities=volatilities,
         )
         if sized.volume <= 0 and "保证金比例" in sized.reason:
             # 缺保证金比例时单信号算仓会拒开；除日志外再写一条运行页告警。

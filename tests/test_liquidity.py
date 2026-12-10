@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pandas as pd
 
 from src.backtest.engine import run_backtest
@@ -18,6 +20,7 @@ def test_defaults_are_on() -> None:
     assert model.block_limit_locked is True
     assert model.max_volume_pct == 0.1
     assert model.entry_timeout_bars == 1
+    assert model.use_exchange_limits is False
     assert model.locked(_bar(100.0, 100.0)) is True
     assert model.cap_open_volume(5, _bar(100.0, 100.0, volume=10)) == 1
 
@@ -143,4 +146,158 @@ def test_backtest_snapshot_records_liquidity_settings() -> None:
         "block_limit_locked": True,
         "max_volume_pct": 0.2,
         "entry_timeout_bars": 1,
+        "use_exchange_limits": False,
     }
+
+
+def _trade_key(trade: Any) -> tuple[Any, ...]:
+    """用来对照两次回测是不是同一笔：方向、时间、价格、手数。"""
+    return (
+        trade.side,
+        trade.entry_time,
+        trade.exit_time,
+        trade.entry_price,
+        trade.exit_price,
+        trade.volume,
+    )
+
+
+def _sample_cfg(**liquidity: Any) -> dict[str, Any]:
+    box = {"block_limit_locked": True, "max_volume_pct": 0, "entry_timeout_bars": 1}
+    box.update(liquidity)
+    return {
+        "dry_run": True,
+        "strategy": {
+            "engine": "dual_ma",
+            "timeframe": "5",
+            "symbols": ["bu"],
+            "flatten_at_close": False,
+            "market_filter": {"enabled": False},
+            "dual_ma": {"short_period": 3, "long_period": 8, "reverse_on_cross": True},
+        },
+        "trade": {"volume": 1, "symbol": "bu", "ctp": {"price_tick": 1}},
+        "schedule": {"trading_sessions": [["09:00", "15:00"]]},
+        "risk": {"capital": 14000, "contracts": {"bu": {"multiplier": 10}}},
+        "backtest": {"slippage_ticks": 0, "liquidity": box},
+    }
+
+
+def _sample_bars(with_limits: bool, *, limit_up: float = 1000.0, limit_down: float = 1.0) -> pd.DataFrame:
+    idx = pd.date_range("2026-10-23 09:00", periods=80, freq="5min")
+    closes = [100.0] * 20 + [100.0 + i for i in range(60)]
+    bars = pd.DataFrame(
+        {
+            "open": closes,
+            "high": [c + 0.4 for c in closes],
+            "low": [c - 0.4 for c in closes],
+            "close": closes,
+            "volume": [100.0] * len(closes),
+        },
+        index=idx,
+    )
+    if with_limits:
+        bars["limit_up"] = limit_up
+        bars["limit_down"] = limit_down
+    return bars
+
+
+def test_exchange_limits_default_off_does_not_change_trades() -> None:
+    """关掉开关时，哪怕 K 线写了涨跌停价，开平仓也和没写这个开关一样。"""
+    bars = _sample_bars(True, limit_up=101.0, limit_down=99.0)
+    off = run_backtest(_sample_cfg(), symbol="bu", bars_signal=bars, warmup=10, volume=1)
+    bare = run_backtest(
+        _sample_cfg(use_exchange_limits=False),
+        symbol="bu",
+        bars_signal=bars.drop(columns=["limit_up", "limit_down"]),
+        warmup=10,
+        volume=1,
+    )
+    assert [_trade_key(item) for item in off.trades] == [_trade_key(item) for item in bare.trades]
+    assert "没有涨跌停价" not in str(off.params_snapshot.get("fill_note") or "")
+
+
+def test_missing_limit_columns_keep_one_price_rule() -> None:
+    """打开开关但 K 线没有涨跌停价时，仍用一字板，并且说明里写出来。"""
+    bars = _sample_bars(False)
+    off = run_backtest(_sample_cfg(), symbol="bu", bars_signal=bars, warmup=10, volume=1)
+    on = run_backtest(
+        _sample_cfg(use_exchange_limits=True),
+        symbol="bu",
+        bars_signal=bars,
+        warmup=10,
+        volume=1,
+    )
+    assert [_trade_key(item) for item in on.trades] == [_trade_key(item) for item in off.trades]
+    assert "没有涨跌停价，仍用一字板" in str(on.params_snapshot.get("fill_note") or "")
+
+
+def test_pierce_blocks_open_without_flipping_side() -> None:
+    """买开高于涨停、卖开低于跌停时不成交。拦下的方向仍是原来的多或空。"""
+    model = LiquidityModel.from_cfg(
+        {"backtest": {"liquidity": {"use_exchange_limits": True}}}
+    )
+    bar = pd.Series(
+        {
+            "open": 110.0,
+            "high": 111.0,
+            "low": 109.0,
+            "close": 110.0,
+            "limit_up": 105.0,
+            "limit_down": 95.0,
+        }
+    )
+    assert model.locked(bar) is False
+    assert model.open_pierces_limit(bar, "long", 105.0) is False
+    assert model.open_pierces_limit(bar, "long", 105.1) is True
+    assert model.open_pierces_limit(bar, "short", 95.0) is False
+    assert model.open_pierces_limit(bar, "short", 94.9) is True
+    # 开关关闭时，同一根价打穿也不拦。
+    closed = LiquidityModel.from_cfg({})
+    assert closed.open_pierces_limit(bar, "long", 200.0) is False
+
+    wide = run_backtest(
+        _sample_cfg(use_exchange_limits=True),
+        symbol="bu",
+        bars_signal=_sample_bars(True, limit_up=1000.0, limit_down=1.0),
+        warmup=10,
+        volume=1,
+    )
+    blocked = run_backtest(
+        _sample_cfg(use_exchange_limits=True),
+        symbol="bu",
+        bars_signal=_sample_bars(True, limit_up=50.0, limit_down=200.0),
+        warmup=10,
+        volume=1,
+    )
+    assert wide.trades
+    assert blocked.trades == []
+    for item in wide.trades:
+        assert item.side in {"long", "short"}
+        assert item.entry_time >= str(wide.trades[0].entry_time)[:10]
+    for item in blocked.rejected:
+        if "涨跌停价" in item.reason:
+            assert item.side in {"多", "空"}
+
+
+def test_backtest_page_switch_only_changes_the_run_copy() -> None:
+    """界面勾选只写入这一次回测副本，原来的一字板和成交量上限还在。"""
+    from src.qt_ui.pages.backtest_page import apply_run_switches, exchange_limits_enabled
+
+    cfg = {
+        "strategy": {},
+        "backtest": {
+            "liquidity": {
+                "block_limit_locked": True,
+                "max_volume_pct": 0.1,
+                "use_exchange_limits": False,
+            }
+        },
+    }
+    assert exchange_limits_enabled(cfg["backtest"]) is False
+    apply_run_switches(cfg, flatten_at_close=True, use_exchange_limits=True)
+    assert cfg["backtest"]["liquidity"]["use_exchange_limits"] is True
+    assert cfg["backtest"]["liquidity"]["max_volume_pct"] == 0.1
+    assert cfg["backtest"]["liquidity"]["block_limit_locked"] is True
+    # 不传这个参数时，不把已经打开的开关关掉，也不清掉别的成交约束。
+    apply_run_switches(cfg, flatten_at_close=True)
+    assert cfg["backtest"]["liquidity"]["use_exchange_limits"] is True

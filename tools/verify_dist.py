@@ -83,12 +83,13 @@ def main() -> int:
         "strategies/sar_trend.yaml",
         "strategies/multi_factor.yaml",
         "strategies/swing_box.yaml",
-        "docs/均线波段.md",
         "VERSION",
         "CHANGELOG.md",
-        "docs/日内实体操作说明书.md",
         "docs/配置说明书.md",
         "docs/实盘交易简易说明书.md",
+        "docs/策略编辑器使用说明.md",
+        "docs/当前策略配置说明.md",
+        "docs/均线波段策略优化闭环操作手册.md",
     ):
         path = DIST / rel
         if not path.exists():
@@ -120,16 +121,20 @@ def main() -> int:
         if not path.exists():
             errors.append(f"缺少目录 {rel}")
 
-    # === 自用版：验证完整账号密码配置已打包 ===
+    # === 自用版：验证账号密码与本机关键设置已打包 ===
     for rel in (
         "config/config.yaml",
         "config/accounts.yaml",
         "config/secrets.local.yaml",
         "config/secrets.dpapi.json",
+        "data/active_account.json",
     ):
         path = DIST / rel
         if not path.exists():
-            errors.append(f"自用版缺少 {rel}")
+            # 源码树本身没有时不拦（例如全新机器）；有源才要求进包
+            src = ROOT / rel
+            if src.exists():
+                errors.append(f"自用版缺少 {rel}")
     # === 自用版验证 END ===
 
     dlls = list((DIST / "ctp" / "api").glob("*.dll")) + list((DIST / "ctp" / "vendor_libs").glob("*.dll"))

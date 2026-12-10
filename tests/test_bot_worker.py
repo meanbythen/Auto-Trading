@@ -1,4 +1,4 @@
-﻿"""常驻还在跑时，不能再起一套试跑。"""
+"""常驻还在跑时，不能再起一套试跑。"""
 
 from src.qt_ui.widgets.bot_worker import BotWorker
 

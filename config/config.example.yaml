@@ -551,6 +551,14 @@ strategy:
     protect_pct: 100.0
     min_premium: 0.0
 
+  # 按品种覆盖策略参数（仍有效）。键可用主力代号（ru0）或具体合约（ru2509）；
+  # 回测/实盘加载该品种时，会把下面的键深合并进 strategy 同名小节（如 ema_swing）。
+  # 没写的品种继续用上面的全局默认。示例：橡胶关掉 SAR 确认，其它品种不变。
+  per_symbol:
+    ru0:
+      ema_swing:
+        use_sar: false
+
 data:
   source: "tq"
   # 行情来源。tq 是天勤（主源），akshare 是新浪（备源）。界面下拉里选，一次只用一家。
@@ -645,6 +653,12 @@ backtest:
   # 成交近似：信号下一根开盘价成交；滑点按买卖方向各让几跳。
   fill_on_next_open: true
   slippage_ticks: 1.0
+  # 成交量滑点只出现在回测报告的对照列，不替换上面的跳数，也不进实盘委托价。
+  # 参与比例 = 手数 / 这根成交量，最多不超过 volume_slip_max_share。
+  # 对照价 = 加跳数前的参考价 ± 参考价 × volume_slip_impact × 参与比例。
+  # 这根没有成交量时对照列空着，净盈亏仍按跳数。
+  volume_slip_impact: 0.1
+  volume_slip_max_share: 0.1
   # 品种级滑点（跳）：键可写合约（fu2701）、品种代码（fu）或小写；
   # 命中的品种用它，没写的退回上面的 slippage_ticks（默认不配，历史成绩不变）。
   # slippage_by_symbol:
@@ -661,10 +675,13 @@ backtest:
   #   block_limit_locked: 成交这根最高=最低（一字板）时不开仓，平仓顺延到下一根。
   #   max_volume_pct: 单根新开仓手数不超过该根成交量的比例，超出算部分成交、余量当根撤单，0=不限。
   #   entry_timeout_bars: 开仓挂单最多等几根可成交K线，等到超时按撤单处理。
+  #   use_exchange_limits: 默认 false。打开后，只有 K 线自己带了涨跌停价，
+  #     买开高于涨停或卖开低于跌停才不成交。没有这个字段时仍用一字板，不编造价格。
   liquidity:
     block_limit_locked: true
     max_volume_pct: 0.1
     entry_timeout_bars: 1
+    use_exchange_limits: false
   # 策略优化：搜索深度、防过拟合方式（一次性留出 / 滚动验证）。
   optimize_depth: "标准"
   optimize_mode: "一次切断"
@@ -857,6 +874,13 @@ risk:
   risk_per_trade_pct: 0.5
   # 权益里最多拿出这么多交保证金，推荐 70~80。例：2 手×10500、上限 70% → 权益至少约 30000
   margin_usage_pct: 80
+  # 按波动分保证金。默认关。关掉时手数与现在逐笔一致，也不改组合回测的共享保证金池。
+  # 打开后，两个以上品种按逆波动分同一笔保证金预算：波动大的少占。再和单笔风险、单笔上限取更小。
+  # 只有一个品种时占比是 1，手数不变。某个品种波动算不出来，这次预算作废，仍用原来的手数。
+  # 窗口不要在同一段行情上边挑边当验收。要比较不同窗口，用策略优化已有的训练段和冻结段分开跑。
+  vol_margin_budget: false
+  vol_margin_cap: 1.0
+  vol_margin_window: 20
   min_volume: 1
   max_daily_loss: 5000
   min_order_interval_sec: 60

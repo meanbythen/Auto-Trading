@@ -320,7 +320,7 @@ def _rollover_timeline(
     换月模式：把各期主力合约的K线接成一条时间线。
 
     这条线只用来切训练段/检验段、算冻结段；真正打分仍由 run_backtest_rollover
-    按日期逐段跑（每段换月平仓、新主力空仓重开）。
+    按日期逐段跑（每段换月平旧仓，新主力按映射开回原方向）。
     换月关闭或拿不到主力表时返回 None。
     """
     plan = _rollover_plan(cfg, symbol, start_date, end_date)

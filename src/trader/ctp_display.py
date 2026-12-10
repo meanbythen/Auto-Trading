@@ -502,6 +502,34 @@ def trade_footer(rows: list[tuple[str, ...]]) -> tuple[str, ...]:
     )
 
 
+def order_status_caption(status: str) -> str:
+    """给人看的订单状态：原来的中文旁边加上对照名。
+
+    原理：柜台和未完成单判断仍用 submitted / partial / filled / cancelled / rejected
+    这五个短名。这里只改展示文字，不改那五个字，对账也不读对照名。
+    「待报」还没进柜台，对照名写成 New。其余短名走订单对照表。
+    未知状态仍按对照表收成 Submitted，并且调用方不能据此当成已结束。
+    """
+    from src.trader.order_status import to_canonical
+
+    key = str(status or "").strip().lower()
+    chinese = {
+        "pending": "待报",
+        "submitted": "已报",
+        "rejected": "拒单",
+        "partial": "部分成交",
+        "filled": "全部成交",
+        "cancelled": "撤单",
+    }.get(key)
+    if key == "pending":
+        canonical = "New"
+    else:
+        canonical = to_canonical(key if chinese else status)
+    if chinese is None:
+        chinese = str(status or "未知")
+    return f"{chinese}（{canonical}）"
+
+
 def remaining_volume(order: Any) -> int:
     """还能成交的手数。柜台给过剩余就用剩余，否则用委托量减已成交。"""
     left = int(getattr(order, "remaining", 0) or 0)

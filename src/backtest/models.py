@@ -59,6 +59,8 @@ class BacktestResult:
     # P4 统一运行清单：run_id/trace_id/策略版本/数据版本/耗时。
     run: dict[str, Any] = field(default_factory=dict)
     _experiment_data: dict[str, Any] = field(default_factory=dict, repr=False)
+    # 段末仍持有的仓。换月时交给下一段映射；单合约回测用不到，保持空。
+    carry_out: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {

@@ -219,6 +219,8 @@ class EmaSwingStrategy(StrategyBase):
         # 换月移仓：上一段结束时还拿着仓，新主力沿用这个方向，不再等三线重新排。
         self._carry_side: str | None = None
         self._carry_volume: int = 1
+        # 映射过来的止损。没给就用这张合约自己的止损线。
+        self._carry_stop: float = 0.0
 
     @property
     def slope_gate_on(self) -> bool:
@@ -437,14 +439,23 @@ class EmaSwingStrategy(StrategyBase):
         self._hist_index = pd.DatetimeIndex(bars.index)
         self._hist_prep = prep
 
-    def set_rollover_carry(self, side: str, volume: int = 1) -> None:
-        """回测换月：下一根空仓时按这个方向在新主力开仓。"""
+    def set_rollover_carry(self, side: str, volume: int = 1, stop: float | None = None) -> None:
+        """
+        换月映射：下一根空仓时按这个方向和手数开，不再问均线信号。
+
+        方向和手数来自旧仓。stop 是已经按价差平移过的止损；不传就用本合约自己的止损线。
+        新合约排列坏了、甚至看起来该开反方向，也不改这一笔。
+        """
         text = str(side or "").strip().lower()
         self._carry_side = text if text in {"long", "short"} else None
         try:
             self._carry_volume = max(1, int(volume or 1))
         except (TypeError, ValueError):
             self._carry_volume = 1
+        try:
+            self._carry_stop = float(stop or 0)
+        except (TypeError, ValueError):
+            self._carry_stop = 0.0
 
     def is_flatten_time(self, now: datetime | None = None) -> bool:
         if not self.flatten_at_close:
@@ -818,44 +829,41 @@ class EmaSwingStrategy(StrategyBase):
                 slope_t=slope_t,
             )
 
-        # 换月移仓：方向、分界线、三线排列、SAR 同向都要满足；乖离率仍不拦移仓。
+        # 换月映射：空仓的第一根直接按旧方向开，不看排列、死叉或反向信号。
+        # 收盘前和非交易时段先拿着这笔意图，下一根能交易再开，避免映射被时段丢掉。
         if self._carry_side in {"long", "short"}:
             wait_side = self._carry_side
             if self.is_flatten_time(now):
                 return StrategyDecision(StrategyAction.HOLD, symbol, "收盘清仓时段，换月移仓等下一根")
             if not self.in_entry_session(now, symbol):
                 return StrategyDecision(StrategyAction.HOLD, symbol, "非交易时段，换月移仓等下一根")
-            sar_against = self.use_sar and sar_bull is not None and sar_bull != (wait_side == "long")
-            dir_bad = self.use_dir_filter and (not last_cross or last_cross != wait_side)
-            side_bad = self.use_dir_filter and _broke_stop_ma(wait_side, close, e_side)
-            sig_bad = self.use_sig_filter and not _fast_stacked(wait_side, va, vb, vc)
-            if dir_bad or side_bad or sig_bad or sar_against:
-                self._carry_side = None
-            else:
-                lots = max(1, int(self._carry_volume or 1))
-                self._carry_side = None
-                _atr_for_snap = self._ensure_atr(bars, atr_now)
-                snap = self._build_factor_snapshot(
-                    atr=_atr_for_snap,
-                    e_fast=e_fast, e_slow=e_slow, e_stop=e_stop, e_side=e_side,
-                    va=va, vb=vb, vc=vc,
-                    sar_bull=sar_bull, sar_now=sar_now,
-                    slope_deg=slope_deg, adx_now=adx_now, spread_atr=spread_atr_now,
-                )
-                return self._open(
-                    symbol,
-                    now,
-                    bar_id,
-                    close,
-                    wait_side,
-                    entry_stop(wait_side, announce=True),
-                    va,
-                    vb,
-                    vc,
-                    rollover=True,
-                    volume=lots,
-                    factor_snapshot=snap,
-                )
+            lots = max(1, int(self._carry_volume or 1))
+            carried_stop = float(self._carry_stop or 0)
+            self._carry_side = None
+            self._carry_stop = 0.0
+            stop = carried_stop if carried_stop > 0 else entry_stop(wait_side, announce=True)
+            _atr_for_snap = self._ensure_atr(bars, atr_now)
+            snap = self._build_factor_snapshot(
+                atr=_atr_for_snap,
+                e_fast=e_fast, e_slow=e_slow, e_stop=e_stop, e_side=e_side,
+                va=va, vb=vb, vc=vc,
+                sar_bull=sar_bull, sar_now=sar_now,
+                slope_deg=slope_deg, adx_now=adx_now, spread_atr=spread_atr_now,
+            )
+            return self._open(
+                symbol,
+                now,
+                bar_id,
+                close,
+                wait_side,
+                stop,
+                va,
+                vb,
+                vc,
+                rollover=True,
+                volume=lots,
+                factor_snapshot=snap,
+            )
 
         if self.is_flatten_time(now):
             return StrategyDecision(StrategyAction.HOLD, symbol, "收盘清仓时段，不再开新仓")

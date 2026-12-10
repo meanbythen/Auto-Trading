@@ -27,6 +27,13 @@
    - 由调用方传入当前交易对象的 max_order_volume；回测不传，历史结果不变
    - 委托超过这个数会在发单前被本机拦住，所以算仓时直接压到上限
 
+4) 波动预算（risk.vol_margin_budget，默认关）
+   - 关掉时这一层不存在，手数与上面三项取小完全一样
+   - 打开且只有一个品种：占比是 1，手数不变
+   - 打开且两个以上品种：按逆波动分同一笔保证金预算，再和上面几项取更小
+   - 波动算不出来：这一次预算作废，保持原来的手数，不当成全仓
+   - 不替换组合回测里已经有的共享保证金池
+
 开仓前另外还要过（不算进手数，只决定能不能下单）：
    - 日最大亏损熔断（只拦开新仓，不自动平仓）
    - 两笔开仓最小间隔、每天最多开仓次数
@@ -99,6 +106,12 @@ class PositionSizer:
         self.margin_usage_pct = float(policy.margin_usage_pct)
 
         self.contracts = build_contracts(cfg)
+        # 波动预算默认关。关的时候 calc_open 不读波动，原因文字和手数都与原来一致。
+        from src.risk.margin_budget import budget_cap, budget_enabled, window_bars
+
+        self.vol_margin_budget = budget_enabled(cfg)
+        self.vol_margin_cap = budget_cap(cfg)
+        self.vol_margin_window = window_bars(cfg)
         # 多品种组合分配：品种 → 这条腿最多几手（含已持有）。None=不启用。
         # 由下单前按当前权益和价格现算，单品种模式保持原来的先到先得。
         self.leg_quota: dict[str, int] | None = None
@@ -221,6 +234,7 @@ class PositionSizer:
         max_per_order: int | None = None,
         kelly_rows: list[dict[str, Any]] | None = None,
         side: str | None = None,
+        volatilities: dict[str, float] | None = None,
     ) -> SizeResult:
         """
         计算开仓手数。
@@ -234,6 +248,7 @@ class PositionSizer:
             max_per_order: 本机单笔上限（交易对象的 max_order_volume）。
             kelly_rows: 当前账本已平仓配对；传入空列表也表示这条腿确实没有样本。
             side: long/short。期权买方按权利金、卖方按保证金；缺省按卖方（更保守）。
+            volatilities: 各品种波动。只有波动预算开关打开才用；缺省或无效时不改手数。
         """
         from src.domain.options import is_option
 
@@ -289,6 +304,13 @@ class PositionSizer:
         if max_per_order is not None and int(max_per_order) > 0:
             order_cap = int(max_per_order)
             caps.append(order_cap)
+        # 开关关闭、或这次波动不可用时，vol_lots 保持空，后面的取小和原因文字都不提它。
+        vol_lots: int | None = None
+        vol_note = ""
+        if intent > 0 and lot_margin > 0 and margin_lots is not None:
+            vol_lots, vol_note = self._vol_budget_lots(symbol, lot_margin, volatilities)
+            if vol_lots is not None:
+                caps.append(vol_lots)
         vol = min(caps)
 
         if margin_lots is not None and margin_lots <= 0 and intent > 0:
@@ -306,7 +328,16 @@ class PositionSizer:
             )
 
         if vol < self.min_volume:
-            if intent < self.min_volume and stop_dist > 0:
+            if (
+                vol_lots is not None
+                and vol_lots < intent
+                and (margin_lots is None or vol_lots < margin_lots)
+            ):
+                why = (
+                    f"波动预算只允许{vol_lots}手（{vol_note}），"
+                    f"低于最小{self.min_volume}手。波动大的品种少占保证金，不够就不做。"
+                )
+            elif intent < self.min_volume and stop_dist > 0:
                 why = (
                     f"按风险{(risk_cash / self.capital * 100 if self.capital > 0 else 0):g}%只允许约{intent}手，低于最小{self.min_volume}手"
                     f"（止损距{stop_dist:.2f}点，每手亏≈{risk_per_lot:.0f}元，"
@@ -334,6 +365,8 @@ class PositionSizer:
             reason += f" / 仓位上限{margin_lots}"
         if order_cap is not None:
             reason += f" / 单笔上限{order_cap}"
+        if vol_lots is not None:
+            reason += f" / 波动预算{vol_lots}"
         if margin_lots is not None:
             reason += f"；{margin_note}，每手{lot_margin:.0f}元"
         reason += "）"
@@ -504,6 +537,47 @@ class PositionSizer:
             note = note + f"，组合分配上限{total_cap}手"
             lots = quota_left
         return lots, need, note
+
+    def _vol_budget_lots(
+        self,
+        symbol: str,
+        lot_margin: float,
+        volatilities: dict[str, float] | None,
+    ) -> tuple[int | None, str]:
+        """按波动占比还能占多少保证金。返回空表示这一层不参与，手数保持原样。"""
+        if not self.vol_margin_budget or lot_margin <= 0:
+            return None, ""
+        from src.risk.margin_budget import budget_shares
+
+        shares = budget_shares(volatilities, cap=self.vol_margin_cap)
+        share = self._budget_share(symbol, shares)
+        if share is None:
+            return None, ""
+        pct = float(self.margin_usage_pct or 0)
+        if pct <= 0:
+            budget = float(self.capital)
+        else:
+            budget = float(self.capital) * (min(pct, 100.0) / 100.0)
+        money = budget * float(share)
+        lots = int(money // float(lot_margin)) if money >= float(lot_margin) else 0
+        note = f"占比{share:.0%}，预算{money:.0f}元"
+        return lots, note
+
+    def _budget_share(self, symbol: str, shares: dict[str, float]) -> float | None:
+        """用合约或品种代码对上占比。表里没有当前品种时返回空，避免把它砍成 0 手。"""
+        if not shares:
+            return None
+        names = {str(symbol).strip().lower(), self._product_key(symbol)}
+        for key, share in shares.items():
+            if str(key).strip().lower() in names:
+                try:
+                    value = float(share)
+                except (TypeError, ValueError):
+                    return None
+                if value > 0:
+                    return value
+                return None
+        return None
 
     def _premium_budget_lots(
         self,

@@ -122,7 +122,8 @@ def test_holdout_replays_only_the_holdout_window(monkeypatch) -> None:
         seen.update(kwargs)
         return _Full()
 
-    monkeypatch.setattr(optimizer_module, "run_backtest", fake_run)
+    # 检验段现在走 dispatch_backtest，不再挂在 optimizer.run_backtest 这个旧名字上。
+    monkeypatch.setattr(optimizer_module, "dispatch_backtest", fake_run)
     bars = pd.DataFrame(
         {"open": [1.0], "high": [1.0], "low": [1.0], "close": [1.0]},
         index=[pd.Timestamp("2026-10-20 09:00")],
@@ -950,7 +951,7 @@ def test_optimization_evaluation_gate_and_training_snapshot(
         return EvaluationReport(skipped=skipped, conclusion=conclusion), {}, {}
 
     monkeypatch.setattr("src.backtest.optimizer.KlineProvider", Provider)
-    monkeypatch.setattr("src.backtest.optimizer.run_backtest", train_runner)
+    monkeypatch.setattr("src.backtest.optimizer.dispatch_backtest", train_runner)
     monkeypatch.setattr(
         "src.backtest.optimizer._score_grid_on_slice",
         lambda *_args, **_kwargs: [
@@ -1047,7 +1048,7 @@ def test_optimize_walk_mode_keeps_rolling_search(monkeypatch) -> None:
 
     monkeypatch.setattr("src.backtest.optimizer.KlineProvider", Provider)
     monkeypatch.setattr(
-        "src.backtest.optimizer.run_backtest", lambda *_a, **_k: _champion_eval_result(5)
+        "src.backtest.optimizer.dispatch_backtest", lambda *_a, **_k: _champion_eval_result(5)
     )
     monkeypatch.setattr(
         "src.backtest.optimizer._score_grid_on_slice",
@@ -1368,7 +1369,7 @@ def test_walk_mode_uses_one_anchored_params_set_for_all_folds(monkeypatch) -> No
         "src.backtest.optimizer._holdout_perf_for_params", fake_holdout
     )
     monkeypatch.setattr(
-        "src.backtest.optimizer.run_backtest",
+        "src.backtest.optimizer.dispatch_backtest",
         lambda *_a, **_k: _champion_eval_result(3),
     )
 

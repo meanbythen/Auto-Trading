@@ -48,6 +48,10 @@ class TradeRecord:
     underlying: str = ""
     # 开仓时的初始风险（元）= |开仓价−初始止损| × 乘数 × 手数。老结果没有这个字段。
     risk: float | None = None
+    # 若按参与成交量加滑点，开仓价、平仓价会是多少。空着表示这根没有成交量。
+    # 真正的 entry_price / exit_price / pnl 仍按跳数，这两列只给报告对照。
+    volume_slip_entry: float | None = None
+    volume_slip_exit: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """导出可 JSON 的成交字典。"""

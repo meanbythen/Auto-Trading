@@ -465,6 +465,14 @@ class OptimizationPipeline:
             )
             tradable = [item for item in found if getattr(item, "verdict", "") == "tradable"]
             observe = [item for item in found if getattr(item, "verdict", "") != "tradable"]
+            # 成绩单只附加说明。可交易条数在上面已经数完，这里不再改 verdict。
+            scorecards: list[dict[str, Any]] = []
+            try:
+                from src.research.factor_scorecard import build_scorecard_notes
+
+                scorecards = build_scorecard_notes(found, bars_by_symbol)
+            except Exception as exc:  # noqa: BLE001  成绩单失败不能挡住已经扫完的结论
+                logger.warning("因子成绩单没附上: {}", exc)
             advice_obj = advise_styles(found) if found else None
             advice = {
                 "primary": getattr(advice_obj, "primary", ""),
@@ -500,6 +508,8 @@ class OptimizationPipeline:
             primary_label = STYLE_LABELS.get(primary, primary) if primary else ""
             if "回归" in primary_label or "震荡" in primary_label:
                 why.append("风格偏回归/震荡：只作过滤提醒，本程序不加震荡专用引擎。")
+            if scorecards:
+                why.append("成绩单已附上：用了未来涨跌，不会下单，也不改可交易条数。")
 
             self.results["factor_mining"] = {
                 "total_found": len(found),
@@ -512,6 +522,7 @@ class OptimizationPipeline:
                 "skipped": skipped,
                 "diagnostics": diagnostics,
                 "style_advice": advice,
+                "scorecards": scorecards,
                 "note": " ".join(why),
                 "pool_written": True,
             }

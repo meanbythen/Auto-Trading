@@ -1,7 +1,10 @@
 """
 历史回测引擎
 功能：用历史分钟K线，按与实盘相同的策略逻辑模拟开平仓，输出成交与绩效。
-原理：按时间一根根推进；每根已收盘K上调用 strategy.evaluate；成交价取当根收盘价近似。
+原理：按时间一根根推进；每根已收盘 K 上调用 strategy.evaluate。
+成交时刻由 backtest.fill_on_next_open 决定，默认 true：信号在当根收盘确认，
+下一根可交易 K 线的开盘价成交（午休整点会跳过）。关掉才退回当根收盘。
+止损仍可按当根高低判断是否打穿。这不是「用当根收盘假装已经成交」。
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from src.backtest.experiment import archive_report, new_experiment, research_dat
 from src.backtest.exit_policy import (
     carry_stop_price as _carry_stop_price,
     exit_fill_price as _exit_fill_price,
+    exit_reference_price as _exit_reference_price,
     is_stop_exit_reason as _is_stop_exit_reason,
     next_open_price as _next_open_price,  # noqa: F401  旧调用方和测试仍从 engine 取这个名字
     next_tradable_bar_index as _next_tradable_bar_index,  # noqa: F401
@@ -204,6 +208,49 @@ def _adx_at(values: list[float | None], index: int) -> float | None:
     return values[index]
 
 
+def _optional_price(value: Any) -> float | None:
+    """把配置或记录里的价格收成正数。空的、写错的、不是正数的都当成没有。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number <= 0:
+        return None
+    return number
+
+
+def _volume_compare(run: _BacktestRun, ref: float, is_buy: bool, lots: int, bar: Any) -> float | None:
+    """按这根成交量估一个对照价。没有成交量时返回空，真正的跳数成交价不动。"""
+    from src.backtest.volume_slippage import compare_price, read_bar_volume, settings
+
+    impact, share = settings(run.cfg)
+    return compare_price(
+        ref,
+        is_buy=is_buy,
+        lots=lots,
+        bar_volume=read_bar_volume(bar),
+        impact=impact,
+        max_share=share,
+    )
+
+
+def _exit_volume_bar(
+    run: _BacktestRun,
+    ctx: _BarContext,
+    *,
+    stop_on_this_bar: bool,
+    bar: Any,
+    next_open: float | None,
+) -> Any:
+    """平仓对照用哪根的成交量：打在当根止损上就用当根，否则用下一根开盘那根。"""
+    if stop_on_this_bar or next_open is None:
+        return bar
+    idx = ctx.next_index if ctx.next_index is not None else ctx.i + 1
+    if 0 <= int(idx) < len(run.bars_signal):
+        return run.bars_signal.iloc[int(idx)]
+    return bar
+
+
 def _make_trade_record(
     *,
     symbol: str,
@@ -220,8 +267,13 @@ def _make_trade_record(
     open_meta: dict[str, Any],
     multiplier: float,
     adx_at_entry: float | None = None,
+    volume_slip_exit: float | None = None,
 ) -> TradeRecord:
-    """记一笔已平仓交易；多因子会附上四因子得分和分摊盈亏。"""
+    """记一笔已平仓交易；多因子会附上四因子得分和分摊盈亏。
+
+    volume_slip_entry / volume_slip_exit 只是「按成交量滑点会差多少」的对照，
+    不参与上面已经算好的 entry_price、exit_price 和 pnl。
+    """
     extra = factor_fields_for_trade(open_meta, pnl)
     try:
         risk_per_lot = float(open_meta.get("risk_per_lot") or 0.0)
@@ -243,6 +295,8 @@ def _make_trade_record(
         multiplier=float(multiplier or 0.0) or None,
         adx_at_entry=adx_at_entry,
         risk=risk,
+        volume_slip_entry=_optional_price(open_meta.get("volume_slip_entry")),
+        volume_slip_exit=_optional_price(volume_slip_exit),
         **extra,
     )
 
@@ -563,6 +617,8 @@ class _BacktestRun:
     cash: float
     carry: dict[str, Any] | None = None
     carry_pending: bool = False
+    # 段末仍持仓时记在这里，下一段按映射开回去。策略自己平掉的不记。
+    carry_out: dict[str, Any] | None = None
     # 上一根涨跌停没平掉，这一根接着试。
     pending_exit: StrategyDecision | None = None
     trades: list[TradeRecord] = field(default_factory=list)
@@ -776,8 +832,23 @@ def _prepare_backtest(
                 lots = max(1, int(inherit_position.get("volume") or 1))
             except (TypeError, ValueError):
                 lots = 1
-            carry = {"side": side, "volume": lots}
-            logger.info("换月移仓 {} 沿用上一段{} {}手", symbol, "多" if side == "long" else "空", lots)
+            carry = {
+                "side": side,
+                "volume": lots,
+                "mark_price": inherit_position.get("mark_price") or 0,
+                "stop": inherit_position.get("stop") or 0,
+                "opened_at": inherit_position.get("opened_at") or "",
+                "map_mode": inherit_position.get("map_mode") or "notional",
+                "old_atr": inherit_position.get("old_atr") or 0,
+                "new_atr": inherit_position.get("new_atr") or 0,
+            }
+            logger.info(
+                "换月移仓 {} 沿用上一段{} {}手，到新合约再按{}映射",
+                symbol,
+                "多" if side == "long" else "空",
+                lots,
+                carry["map_mode"],
+            )
 
     logger.info(
         "回测数据就绪 symbol={} engine={} 信号K={}根 止损K={}根 大周期K={}根 warmup={} max_bars={}",
@@ -857,6 +928,115 @@ def _trigger_entry_price(trigger: float, bar: Any) -> float:
     return float(bar["open"])
 
 
+def _remember_roll_carry(run: _BacktestRun, pos: Any, mark_price: float) -> None:
+    """段末或交割月把仓平掉之前，记下要映射到下一张合约的旧仓。"""
+    from src.backtest.rollover_map import rollover_map_mode
+
+    side = str(getattr(pos, "side", "") or "")
+    if side not in {"long", "short"}:
+        return
+    try:
+        volume = int(getattr(pos, "volume", 0) or 0)
+    except (TypeError, ValueError):
+        return
+    if volume <= 0:
+        return
+    stop = float(getattr(pos, "initial_stop", 0) or getattr(pos, "trail_stop", 0) or 0)
+    run.carry_out = {
+        "side": side,
+        "volume": volume,
+        "mark_price": float(mark_price or 0),
+        "stop": stop,
+        "opened_at": str(getattr(pos, "opened_at", "") or ""),
+        "map_mode": rollover_map_mode(run.cfg),
+    }
+
+
+def _rollover_carry_decision(
+    run: _BacktestRun,
+    symbol: str,
+    bars: Any,
+    px: float,
+    next_open: float | None,
+    box: dict[str, Any],
+    now: datetime,
+) -> StrategyDecision | None:
+    """
+    新段第一根：按映射开回旧方向。
+
+    手数默认按名义市值四舍五入。止损优先用旧止损加价差；
+    平移后已经站到价格错误一侧时，才退回 2 倍 ATR，避免一开就被打掉。
+    四舍五入不足 1 手时这根不开，交给后面的普通空仓规则等待。
+    """
+    from src.backtest.rollover_map import map_lots, shift_stop
+
+    side = str(box.get("side") or "long")
+    if side not in {"long", "short"}:
+        side = "long"
+    try:
+        old_volume = max(1, int(box.get("volume") or 1))
+    except (TypeError, ValueError):
+        old_volume = 1
+    try:
+        mark = float(box.get("mark_price") or 0)
+    except (TypeError, ValueError):
+        mark = 0.0
+    ref = float(next_open) if next_open else float(px)
+    mode = str(box.get("map_mode") or "notional")
+    lots = map_lots(
+        old_volume,
+        mark,
+        ref,
+        mode=mode,
+        old_atr=float(box.get("old_atr") or 0),
+        new_atr=float(box.get("new_atr") or 0),
+    )
+    if lots <= 0:
+        run.note_reject(
+            "换月映射",
+            "等名义市值四舍五入不足 1 手，新合约先空着，等策略自己的信号",
+            "多" if side == "long" else "空",
+            at=now,
+            price=ref,
+            stop=None,
+            key="换月映射不足1手",
+        )
+        return None
+    try:
+        old_stop = float(box.get("stop") or 0)
+    except (TypeError, ValueError):
+        old_stop = 0.0
+    moved = shift_stop(old_stop, mark, ref, side) if mark > 0 else None
+    if moved is not None:
+        stop = moved
+        stop_note = f"止损按价差平移到 {stop:.2f}"
+    else:
+        stop = _carry_stop_price(bars, ref, side)
+        stop_note = f"止损改按 2 倍 ATR {stop:.2f}"
+    mode_name = {"lots": "等手数", "risk": "等风险"}.get(mode, "等名义市值")
+    spread = (ref - mark) if mark > 0 else 0.0
+    spread_note = (
+        f"，价差 {spread:+.2f}（旧收盘 {mark:.2f} → 新合约 {ref:.2f}）" if mark > 0 else ""
+    )
+    reason = (
+        f"换月移仓：沿用上一段{'多' if side == 'long' else '空'}，"
+        f"按{mode_name}映射 {lots} 手{spread_note}，{stop_note}。"
+        "旧合约的手续费和滑点记在上一笔，这一笔另计开仓成本"
+    )
+    meta: dict[str, Any] = {"rollover_carry": True, "volume": lots}
+    opened = str(box.get("opened_at") or "").strip()
+    if opened:
+        meta["product_opened_at"] = opened
+    return StrategyDecision(
+        StrategyAction.BUY_OPEN if side == "long" else StrategyAction.SELL_OPEN,
+        symbol,
+        reason,
+        stop_price=stop,
+        entry_price=ref,
+        meta=meta,
+    )
+
+
 def _decide_bar(run: _BacktestRun, i: int, view: Any) -> _BarContext:
     """这一根做什么：换月接仓 / 策略评估 / 通用止损 / 交割闸门 / 开仓过滤。"""
     strategy = run.strategy
@@ -884,21 +1064,21 @@ def _decide_bar(run: _BacktestRun, i: int, view: Any) -> _BarContext:
             stop_before = 0.0
     decision = None
     if run.carry_pending:
-        # 换月移仓：只在新段第一根按上一段的仓位补回来，用后清空。
-        # 以前只有 macd_swing 自己认接仓，别的策略在换月点会静默丢掉持仓。
-        run.carry_pending = False
-        side = str(run.carry["side"]) if run.carry else "long"
-        lots = int(run.carry["volume"]) if run.carry else 1
-        run.carry = None
-        stop = _carry_stop_price(signal_df, px, side)
-        decision = StrategyDecision(
-            StrategyAction.BUY_OPEN if side == "long" else StrategyAction.SELL_OPEN,
-            symbol,
-            f"换月移仓：沿用上一段{'多' if side == 'long' else '空'}单 {lots} 手，保护止损按 2 倍 ATR",
-            stop_price=stop,
-            entry_price=px,
-            meta={"rollover_carry": True, "volume": lots},
-        )
+        # 换月是执行层映射：方向接着旧仓，不把这根交给信号重新决定。
+        # 这一根如果是一字板没成交，意图留到下一根再试，避免敞口在换月点断掉。
+        # 已经持仓说明映射成交过了，后面的 K 线交回策略自己的止损。
+        held_now = strategy.positions.get(symbol)
+        if held_now is not None and held_now.side != "flat":
+            run.carry_pending = False
+            run.carry = None
+        else:
+            box = dict(run.carry or {})
+            decision = _rollover_carry_decision(
+                run, symbol, signal_df, px, next_open, box, now
+            )
+            if decision is None:
+                run.carry_pending = False
+                run.carry = None
     if decision is None:
         extra: dict[str, Any] = {}
         if forming is not None and _accepts_kwarg(strategy, "forming"):
@@ -1132,6 +1312,22 @@ def _open_position(run: _BacktestRun, ctx: _BarContext) -> bool | None:
             fill=run.fill,
             touch_stop=touch_stop,
         )
+        # 对照价用同一根参考价，不叠在已经加过跳数的成交价上，也不写回 exit_px。
+        exit_ref = _exit_reference_price(
+            side=held,
+            stop=pos_stop,
+            bar=signal_df,
+            next_open=next_open,
+            close_px=px,
+            touch_stop=touch_stop,
+        )
+        exit_volume_bar = _exit_volume_bar(
+            run,
+            ctx,
+            stop_on_this_bar=bool(stop_filled),
+            bar=signal_df,
+            next_open=None if stop_filled else next_open,
+        )
         exit_dt = _exit_fill_time(run, ctx, stop_filled=stop_filled, next_open=next_open)
         exit_time = exit_dt.isoformat(timespec="seconds")
         entry_px = float(pos.entry_price or run.open_meta.get("entry_price") or exit_px)
@@ -1167,6 +1363,9 @@ def _open_position(run: _BacktestRun, ctx: _BarContext) -> bool | None:
                 open_meta=run.open_meta,
                 multiplier=mult,
                 adx_at_entry=run.open_meta.get("adx_at_entry"),
+                volume_slip_exit=_volume_compare(
+                    run, exit_ref, held == "short", vol_now, exit_volume_bar
+                ),
             )
         )
         strategy.on_filled(symbol, StrategyAction.CLOSE, exit_px, vol_now)
@@ -1343,6 +1542,19 @@ def _open_position(run: _BacktestRun, ctx: _BarContext) -> bool | None:
         if decision.action == StrategyAction.BUY_OPEN
         else run.fill.sell(float(entry_ref))
     )
+    # 滑点之后的成交价才是真正要报的价。默认不查涨跌停价；
+    # 只有打开开关、并且这根 K 线自己带了价，打穿才不成交。方向仍是原来的多或空。
+    if run.liquidity.open_pierces_limit(exec_bar, want, entry):
+        run.note_reject(
+            "涨跌停",
+            "开仓价打穿这根K线自带的涨跌停价，不成交",
+            "多" if want == "long" else "空",
+            at=_ts_to_dt(entry_ts),
+            price=float(entry),
+            stop=decision.stop_price,
+            key="涨跌停价不开仓",
+        )
+        return None
     stop = decision.stop_price
     # 先按权益/风险算出允许手数；策略指定的单元手数只能往下压，不能绕过。
     allowed_vol, allowed_reason = run.limits.size_open(symbol, entry, stop)
@@ -1380,7 +1592,8 @@ def _open_position(run: _BacktestRun, ctx: _BarContext) -> bool | None:
             + (f"（{allowed_reason}）" if allowed_reason else "")
         )
     # 流动性/部分成交：单根新开仓手数不能超过这根成交量的约定比例，余量当根撤单。
-    if open_vol > 0 and run.liquidity.max_volume_pct > 0:
+    # 换月是把已有敞口搬过去，不是新的冒险。不因这根本身成交量小就把映射手数砍成 0。
+    if open_vol > 0 and run.liquidity.max_volume_pct > 0 and not meta.get("rollover_carry"):
         capped = run.liquidity.cap_open_volume(open_vol, exec_bar)
         if capped <= 0:
             reason = "这根成交量太小，开仓部分成交 0 手，余量撤单"
@@ -1399,6 +1612,14 @@ def _open_position(run: _BacktestRun, ctx: _BarContext) -> bool | None:
             note = f"部分成交 {capped}/{open_vol} 手，余量当根撤单"
             size_reason = f"{note}（{size_reason}）" if size_reason else note
             open_vol = capped
+    # 手数定下来之后才估对照价。参考价是加跳数之前的那一个，不替换 entry。
+    volume_entry = _volume_compare(
+        run,
+        float(entry_ref),
+        decision.action == StrategyAction.BUY_OPEN,
+        open_vol,
+        exec_bar,
+    )
     if open_vol <= 0:
         run.limits.note_skip(size_reason)
         run.note_reject(
@@ -1411,12 +1632,16 @@ def _open_position(run: _BacktestRun, ctx: _BarContext) -> bool | None:
             key=skip_reason_key(size_reason),
         )
         return None
-    allowed, block_reason = run.limits.allow_open(
-        now,
-        open_vol,
-        side="buy_open" if decision.action == StrategyAction.BUY_OPEN else "sell_open",
-        symbol=symbol,
-    )
+    if meta.get("rollover_carry"):
+        # 每日开仓次数、日亏损熔断拦的是新信号。换月保持原来的敞口，不在这里被清成空仓。
+        allowed, block_reason = True, ""
+    else:
+        allowed, block_reason = run.limits.allow_open(
+            now,
+            open_vol,
+            side="buy_open" if decision.action == StrategyAction.BUY_OPEN else "sell_open",
+            symbol=symbol,
+        )
     if not allowed:
         run.limits.note_skip(block_reason)
         run.note_reject(
@@ -1436,6 +1661,9 @@ def _open_position(run: _BacktestRun, ctx: _BarContext) -> bool | None:
         open_vol,
         initial_stop=stop,
     )
+    if meta.get("rollover_carry"):
+        run.carry_pending = False
+        run.carry = None
     entry_time = _ts_to_dt(entry_ts)
     run.limits.on_open(entry_time, decision.action.value, open_vol, symbol)
     pos_after = strategy.positions.get(symbol)
@@ -1468,11 +1696,21 @@ def _open_position(run: _BacktestRun, ctx: _BarContext) -> bool | None:
         # entry_time 保持最早一笔，供成交明细展示；平今/平昨按各 lot 自己的时间判断。
         lots.append({"time": entry_text, "volume": open_vol})
         run.open_meta["lots"] = lots
+        from src.backtest.volume_slippage import blend_entry
+
+        # 加仓的对照均价按手数加权。其中一笔没有成交量，整笔对照留空，均价本身不变。
+        run.open_meta["volume_slip_entry"] = blend_entry(
+            _optional_price(run.open_meta.get("volume_slip_entry")),
+            prev_vol,
+            volume_entry,
+            open_vol,
+        )
     else:
         run.open_meta = {
             "side": "long" if decision.action == StrategyAction.BUY_OPEN else "short",
             "entry_time": _ts_to_dt(entry_ts).isoformat(timespec="seconds"),
             "entry_price": float(entry),
+            "volume_slip_entry": volume_entry,
             "reason": decision.reason,
             "open_fee": open_fee,
             "open_volume": open_vol,
@@ -1491,6 +1729,10 @@ def _open_position(run: _BacktestRun, ctx: _BarContext) -> bool | None:
             "atr": meta.get("atr"),
             "adx_at_entry": _adx_at(run.adx_values, ctx.i),
         }
+        # 品种从哪天拿着的，记在这笔上供对照。持仓对象的开仓时间仍是本合约成交时间，
+        # 通用止损才能对准这张合约的 K 线，不会把换月前的时间套到新合约的预热段上。
+        if meta.get("product_opened_at"):
+            run.open_meta["product_opened_at"] = str(meta.get("product_opened_at") or "")
     bar_id = str(meta.get("bar_id", ""))
     if bar_id:
         strategy.set_last_entry_bar(symbol, bar_id)
@@ -1623,6 +1865,9 @@ def _close_position(run: _BacktestRun, ctx: _BarContext) -> bool:
             vol = held
     else:
         vol = held
+    # 交割月把整仓平掉时，这仓还要映射到下一手，不能当成策略自己想空仓。
+    if meta.get("delivery_flatten") and vol >= held:
+        _remember_roll_carry(run, pos, float(px))
     gross = (exit_px - entry) * vol * mult if side == "long" else (entry - exit_px) * vol * mult
     exit_time = exit_dt.isoformat(timespec="seconds")
     optimistic_meta = copy.deepcopy(run.open_meta) if ambiguity is not None else None
@@ -1670,6 +1915,26 @@ def _close_position(run: _BacktestRun, ctx: _BarContext) -> bool:
             open_meta=run.open_meta,
             multiplier=mult,
             adx_at_entry=run.open_meta.get("adx_at_entry"),
+            volume_slip_exit=_volume_compare(
+                run,
+                _exit_reference_price(
+                    side=side,
+                    stop=pos_stop,
+                    bar=fill_bar,
+                    next_open=exit_next_open,
+                    close_px=px,
+                    touch_stop=use_stop,
+                ),
+                side == "short",
+                vol,
+                _exit_volume_bar(
+                    run,
+                    ctx,
+                    stop_on_this_bar=use_stop,
+                    bar=fill_bar,
+                    next_open=exit_next_open,
+                ),
+            ),
         )
     )
     strategy.on_filled(symbol, StrategyAction.CLOSE, exit_px, vol)
@@ -1754,6 +2019,8 @@ def _force_close_at_end(run: _BacktestRun) -> None:
     if not pos or pos.side == "flat" or not pos.volume:
         return
     px = float(run.bars_signal["close"].iloc[-1])
+    # 先记下映射用的收盘价。后面的强平成交会再加滑点，价差不要把滑点算进去。
+    _remember_roll_carry(run, pos, px)
     now = _ts_to_dt(run.bars_signal.index[-1])
     # 用实际成交价算盈亏；策略里的 entry_price 可能是信号价，和真实成交不一致。
     entry = float(run.open_meta.get("entry_price") or pos.entry_price)
@@ -1793,6 +2060,9 @@ def _force_close_at_end(run: _BacktestRun) -> None:
             open_meta=run.open_meta,
             multiplier=run.mult,
             adx_at_entry=run.open_meta.get("adx_at_entry"),
+            volume_slip_exit=_volume_compare(
+                run, px, side == "short", vol, run.bars_signal.iloc[-1]
+            ),
         )
     )
     run.equity.append(run.cash)
@@ -1867,7 +2137,13 @@ def _params_snapshot(setup: _BacktestSetup, run: _BacktestRun) -> dict[str, Any]
         "slippage_sample_n": setup.slippage_calibration.get("sample_n", 0),
         "slippage_calibration_reason": setup.slippage_calibration.get("reason", ""),
         "price_tick": fill.price_tick,
-        "fill_note": fill.describe() + "\n" + run.liquidity.describe(),
+        "fill_note": fill.describe() + "\n" + run.liquidity.describe(
+            limits_on_bars=(
+                run.liquidity.frame_has_limits(bars_signal)
+                if run.liquidity.use_exchange_limits
+                else None
+            )
+        ),
         # 回测没有模拟的实盘环节，集中写清楚，避免拿回测净盈亏直接对上实盘。
         "live_gap_note": (
             "硬差（很难对齐）：实盘可看形成中影线/Tick，回测主要看已收盘 K；"
@@ -1947,8 +2223,9 @@ def run_backtest(
         engine: 可选，临时指定策略引擎（不改磁盘配置）
         chain_capital: 真实账户口径。None=读 backtest.chain_capital（默认关）。
             开=手数跟着剩余权益走；关=每一笔都按本段起始资金。
-        inherit_position: 换月移仓。上一段结束时还拿着仓，就带
-            {"side": "long"|"short", "volume": 手数}，新主力第一根按同方向开。
+        inherit_position: 换月映射。上一段结束还拿着仓时带上
+            side、volume、mark_price（旧收盘）、stop。新主力第一根按同方向开，
+            手数默认按名义市值换算，止损按价差平移。不是让信号重新决定。
         source: 研究来源，backtest/cross_test/optimizer，写进统一运行清单。
         run_id: 外部指定的运行号；不传则本次生成一个。
     """
@@ -2174,6 +2451,7 @@ def run_backtest(
         experiment=new_experiment("backtest", cfg, details=details),
         run=manifest,
         _experiment_data=snapshot_bars(signal=bars_signal, trail=bars_trail, trend=bars_trend),
+        carry_out=run.carry_out,
     )
     if eval_thresholds.enabled:
         result.evaluation = evaluate_backtest(result, thresholds=eval_thresholds)

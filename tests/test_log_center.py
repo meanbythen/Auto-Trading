@@ -154,6 +154,6 @@ def test_setup_logger_routes_records_to_channel_files(tmp_path: Path) -> None:
 
     first = next(line for line in system.splitlines() if "系统启动" in line)
     assert re.match(
-        r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} \| INFO\s+\| system \| - \| ",
+        r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} \| INFO\s+\| system \| \S+ \| .+ - ",
         first,
     )

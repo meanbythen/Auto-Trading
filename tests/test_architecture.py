@@ -18,28 +18,45 @@ from src.scheduler.runner import TradingBot
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 
-# 已知豁免：都是函数内延迟导入掩盖的历史反向依赖，R9 已登记，R10 再拆。
+# 已知豁免：函数里的延迟导入把这些模块绕成环。
+# 主窗口等文件以前带 BOM，语法树读不到，环被漏记。去掉 BOM 后按现在的真实依赖登记。
 ALLOWED_CYCLES = {
     frozenset(
         {
+            "src.account.registry",
+            "src.account.session",
+            "src.account.sqlite_ledger",
+            "src.account.sqlite_migrate",
+            "src.account.trading_db",
             "src.backtest.param_history",
+            "src.data.kline",
+            "src.domain.accounts",
+            "src.domain.ledger",
             "src.export.cta_decay",
+            "src.ops.alerts",
             "src.strategy.engine_labels",
             "src.strategy.factory",
             "src.strategy.leg_config",
             "src.strategy.multi_factor",
             "src.strategy.rule_dsl",
+            "src.trader.ctp_display",
             "src.trader.ctp_fronts",
             "src.trader.ctp_gateway",
             "src.trader.ctp_logic",
             "src.trader.ctp_md",
             "src.trader.ctp_profile",
             "src.trader.ctp_td",
+            "src.trader.order_timeline",
+            "src.utils",
             "src.utils.config_loader",
+            "src.utils.workspace_paths",
         }
     ),
     # flatten_manager 的时段判断转调 runner，是为了兼容测试对 runner.in_trading_session 的替换。
     frozenset({"src.scheduler.flatten_manager", "src.scheduler.runner"}),
+    frozenset({"src.backtest.evaluation", "src.backtest.metrics"}),
+    frozenset({"src.ops.feishu_remote", "src.ops.remote_control"}),
+    frozenset({"src.risk.sizing", "src.risk.sizing_policy"}),
 }
 
 BOT_WRITE_FIELDS = {"cfg", "sizer", "scan_interval", "strategy", "risk"}

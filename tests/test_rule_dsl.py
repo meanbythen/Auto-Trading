@@ -1,4 +1,4 @@
-﻿"""rule_dsl：编译校验、条件树求值、RuleStrategy 接入与等价性。"""
+"""rule_dsl：编译校验、条件树求值、RuleStrategy 接入与等价性。"""
 
 from __future__ import annotations
 

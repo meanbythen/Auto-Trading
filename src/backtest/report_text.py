@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from src.backtest.volume_slippage import format_section_line, format_trade_compare
+
 
 def source_line(snap: dict[str, Any]) -> str:
     """结果里写明这一把用的哪家行情，避免和内存缓存串库。"""
@@ -225,6 +227,8 @@ def backtest_summary_text(
         "",
         f"—— 成交明细（最多显示最近 {max_trades} 笔）——",
     ]
+    if result.trades:
+        lines.append(format_section_line())
     for t in result.trades[-max_trades:]:
         # 换月连续时必须写出合约，否则 lh2609 平仓和 lh2611 开仓会看成同一张合约被强平。
         exit_txt = str(t.reason_exit or "")
@@ -232,6 +236,7 @@ def backtest_summary_text(
             f"{t.symbol} {t.entry_time[:16]}→{t.exit_time[:16]} {t.side}{t.volume}手 "
             f"{t.entry_price:.1f}->{t.exit_price:.1f} "
             f"pnl={t.pnl:.0f} | {exit_txt[:48]}"
+            + format_trade_compare(t)
         )
     if result.rejected:
         lines.append("")

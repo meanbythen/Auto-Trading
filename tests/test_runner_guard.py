@@ -144,7 +144,9 @@ def test_close_books_when_broker_already_empty() -> None:
     )
     booked: list[tuple[str, float, str]] = []
 
-    def _book(symbol: str, exit_price: float, reason: str = "") -> tuple[dict, float]:
+    def _book(symbol: str, exit_price: float, reason: str = "", when: str | None = None) -> tuple[dict, float]:
+        # 补记平仓会带上柜台成交时间；没有柜台时间时 when 为空，价格仍按调用方传入的算。
+        del when
         booked.append((symbol, float(exit_price), reason))
         return {"symbol": symbol}, 0.0
 

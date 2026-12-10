@@ -95,12 +95,9 @@ def _install_exception_hooks() -> None:
     # 主线程（含 Qt 事件循环里未捕获的异常）
     def _sys_hook(exc_type, exc_value, exc_tb):
         _log_crash(exc_type, exc_value, exc_tb, thread="main")
-        # KeyboardInterrupt / SystemExit：交给默认钩子结束进程，不再当 error 刷屏
+        # Ctrl+C / 进程退出：只留上面那行「正常中断」，不再把默认 Traceback 打到终端
+        # （Qt 回调里被打断时，默认钩子会看起来像「还有未处理报错」）
         if _is_exit_signal(exc_type):
-            try:
-                sys.__excepthook__(exc_type, exc_value, exc_tb)
-            except Exception:
-                pass
             return
         # 保留默认行为：如果用户没改过 sys.excepthook，原来的默认是打印到 stderr
         if not getattr(_install_exception_hooks, "_prev_sys", None):

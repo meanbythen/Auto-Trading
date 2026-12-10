@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import os
 import socket
@@ -261,18 +261,72 @@ def test_follow_tq_switch_and_quiet_quote(counter: RunningCounter) -> None:
     assert counter.admin("status")["follow_tq"] is True
 
 
-def test_follow_targets_and_tick_come_from_watch_list_and_contracts() -> None:
-    """跟随只推关注列表里、柜台已有的合约；期权用合约表的 tick。"""
-    import pytest
+def test_follow_targets_and_tick_come_from_watch_list_and_contracts(qapp, tmp_path, monkeypatch) -> None:
+    """跟随只推关注列表里、柜台已有的合约；期权用合约表的最小变动价。"""
+    del qapp
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.sim_counter_page import SimCounterPage
 
-    pytest.skip("SimCounterWindow (CTk GUI) 已从 sim_counter.py 移除，相关逻辑待迁移到 qt_ui 对应位置")
+    page = SimCounterPage(
+        AppContext(
+            root=tmp_path,
+            cfg={"strategy": {"symbols": ["rb2703C3000", "fu2701"]}},
+        )
+    )
+    # 柜台里只有期权。燃油不在柜台，就不能凭空跟出一张合约。
+    page._instrument_symbols = {"rb2703c3000"}
+    assert page._follow_targets() == ["rb2703C3000"]
+    monkeypatch.setattr(
+        "src.domain.contracts.build_contracts",
+        lambda _cfg: {"rb2703c3000": {"price_tick": 0.5}},
+    )
+    assert page._follow_price_tick("rb2703C3000") == 0.5
 
 
-def test_follow_push_quotes_latest_price_to_counter(monkeypatch) -> None:
-    """推送天勤实时一档：有买一卖一和买卖量就照用，没有就退回最新价加减一跳。"""
-    import pytest
+def test_follow_push_quotes_latest_price_to_counter(qapp, tmp_path, monkeypatch) -> None:
+    """推送天勤实时一档：有买一卖一就照用，没有就退回最新价加减一跳。"""
+    del qapp
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.sim_counter_page import SimCounterPage
 
-    pytest.skip("SimCounterWindow (CTk GUI) 已从 sim_counter.py 移除，相关逻辑待迁移到 qt_ui 对应位置")
+    page = SimCounterPage(AppContext(root=tmp_path, cfg={"strategy": {"symbols": ["rb2703"]}}))
+    sent: list[dict] = []
+
+    def _capture(command, payload, **_kwargs):
+        sent.append({"command": command, **payload})
+        return {}
+
+    monkeypatch.setattr(page, "_follow_targets", lambda: ["rb2703"])
+    monkeypatch.setattr(page, "_follow_price_tick", lambda _symbol: 1.0)
+    monkeypatch.setattr(page, "_follow_tq_credentials", lambda: ("user", "secret"))
+    monkeypatch.setattr(
+        "src.data.tq_source.fetch_quotes",
+        lambda targets, user, password: {
+            "rb2703": {
+                "last": 100.0,
+                "bid": 0,
+                "ask": 0,
+                "bid_volume": 3,
+                "ask_volume": 4,
+            }
+        },
+    )
+    monkeypatch.setattr("src.qt_ui.pages.sim_counter_page.request_once", _capture)
+
+    page._push_follow_quotes()
+
+    assert sent == [
+        {
+            "command": "set_quote",
+            "symbol": "rb2703",
+            "last": 100.0,
+            "bid": 99.0,
+            "ask": 101.0,
+            "bid_volume": 3.0,
+            "ask_volume": 4.0,
+            "quiet": True,
+        }
+    ]
 
 
 def test_local_front_cannot_be_used_by_normal_or_live_account() -> None:

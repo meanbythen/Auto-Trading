@@ -155,6 +155,9 @@ def test_broker_ledger_mismatch_blocks_and_aligns_memory(tmp_path, monkeypatch) 
         available=5000.0,
         account={},
         refresh=lambda timeout=None: True,
+        # 真柜台用这个函数看持仓快照有多旧。假对象补上，避免对账时当快照不存在。
+        positions_age_sec=lambda: 0.0,
+        positions_ready=True,
         table=SimpleNamespace(orders={}),
         unknown_working=False,
     )

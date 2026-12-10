@@ -1,7 +1,8 @@
-﻿"""Qt 主窗口：菜单栏 + 左侧分组导航 + 右侧内容区 + 底部状态栏。"""
+"""Qt 主窗口：菜单栏 + 左侧分组导航 + 右侧内容区 + 底部状态栏。"""
 
 from __future__ import annotations
 
+import signal
 import sys
 from collections import deque
 from pathlib import Path
@@ -927,10 +928,56 @@ class MainWindow(QMainWindow):
             self._tray.hide()
         self.context.detach_log_sink()
         event.accept()
+        # 先卸滚轮过滤器，再 quit：避免退出瞬间 Ctrl+C/析构打进 eventFilter
+        try:
+            from src.qt_ui.widgets.wheel_guard import uninstall_wheel_guard
+
+            uninstall_wheel_guard()
+        except Exception:  # noqa: BLE001
+            pass
         # QuitOnLastWindowClosed=False（托盘模式需要），确认退出后手动结束事件循环
         app = QApplication.instance()
         if app is not None:
             app.quit()
+
+
+def _install_console_interrupt_quit(app: QApplication) -> None:
+    """终端 Ctrl+C 改成正常退出界面，而不是在 Qt 回调里抛 KeyboardInterrupt。
+
+    原理：默认 SIGINT 会在某个 Python 字节码间隙抛异常；若正巧落在 eventFilter，
+    PySide 会先刷「Error calling Python override…」，看起来像还有未处理报错。
+    这里改成 app.quit()，并用短定时器让 Windows 上也能及时收到信号。
+    """
+
+    def _quit_from_sigint(*_args: object) -> None:
+        try:
+            from src.qt_ui.widgets.wheel_guard import uninstall_wheel_guard
+
+            uninstall_wheel_guard()
+        except Exception:  # noqa: BLE001
+            pass
+        app.quit()
+
+    try:
+        signal.signal(signal.SIGINT, _quit_from_sigint)
+    except (ValueError, OSError):
+        # 非主线程或不支持信号的环境：保持默认行为
+        return
+    # Windows：信号处理只在解释器运行 Python 代码时触发；Qt 卡住时靠定时器「醒」一下
+    tick = QTimer(app)
+    tick.setInterval(200)
+    tick.timeout.connect(lambda: None)
+    tick.start()
+
+    def _on_about_to_quit() -> None:
+        try:
+            from src.qt_ui.widgets.wheel_guard import uninstall_wheel_guard
+
+            uninstall_wheel_guard()
+        except Exception:  # noqa: BLE001
+            pass
+
+    app.aboutToQuit.connect(_on_about_to_quit)
 
 
 def main() -> None:
@@ -942,6 +989,7 @@ def main() -> None:
     if icon is not None:
         app.setWindowIcon(QIcon(str(icon)))
     apply_theme(app)
+    _install_console_interrupt_quit(app)
     window = MainWindow()
     window.show()
     sys.exit(app.exec())

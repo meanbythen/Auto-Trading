@@ -129,6 +129,25 @@ def stop_breached(side: str, stop: float, bar: pd.DataFrame) -> bool:
     return False
 
 
+def exit_reference_price(
+    *,
+    side: str,
+    stop: float,
+    bar: pd.DataFrame,
+    next_open: float | None,
+    close_px: float,
+    touch_stop: bool = True,
+) -> float:
+    """平仓还没加跳数之前的参考价。成交价仍由 exit_fill_price 加跳数，这里不改它。"""
+    ref = None
+    if touch_stop and stop_breached(side, stop, bar):
+        bar_open = float(bar["open"].iloc[-1])
+        ref = min(stop, bar_open) if side == "long" else max(stop, bar_open)
+    if ref is None:
+        ref = next_open if next_open is not None else close_px
+    return float(ref)
+
+
 def exit_fill_price(
     *,
     side: str,
@@ -147,10 +166,12 @@ def exit_fill_price(
     退回下一根开盘价 / 当根收盘价，避免回测把收盘确认方式算得过于理想。
     两种都再按买卖方向让滑点。
     """
-    ref = None
-    if touch_stop and stop_breached(side, stop, bar):
-        bar_open = float(bar["open"].iloc[-1])
-        ref = min(stop, bar_open) if side == "long" else max(stop, bar_open)
-    if ref is None:
-        ref = next_open if next_open is not None else close_px
+    ref = exit_reference_price(
+        side=side,
+        stop=stop,
+        bar=bar,
+        next_open=next_open,
+        close_px=close_px,
+        touch_stop=touch_stop,
+    )
     return fill.sell(ref) if side == "long" else fill.buy(ref)

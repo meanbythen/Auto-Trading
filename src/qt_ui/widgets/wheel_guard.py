@@ -20,19 +20,21 @@ from PySide6.QtWidgets import (
 
 _SETTING_TYPES = (QComboBox, QAbstractSpinBox, QSlider)
 _GUARD: "WheelGuard | None" = None
+# 正在退出时不再进滚轮逻辑，避免关进程瞬间还去碰 Qt 控件
+_QUITTING = False
 
 
 class WheelGuard(QObject):
     """应用级过滤器：设置项吞掉滚轮，再把滚轮转给页面滚动条。"""
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
-        # Ctrl+C / 关进程时，解释器可能正在执行本过滤器；异常若冒出 C++ 层，
-        # 会刷「Error calling Python override…」并被当成未捕获崩溃。这里吞掉退出类异常。
+        # Ctrl+C / 关进程时，中断可能在进入本函数体之前就抛出；能拦的在这里拦，
+        # 冒到 C++ 层会刷「Error calling Python override…」。退出标志见 mark_quitting。
+        if _QUITTING:
+            return False
         try:
             return self._filter_wheel(obj, event)
-        except (KeyboardInterrupt, SystemExit):
-            return False
-        except Exception:  # noqa: BLE001 - 滚轮保护绝不能拖垮主界面
+        except BaseException:  # noqa: BLE001 - 含 KeyboardInterrupt；滚轮保护绝不能拖垮主界面
             return False
 
     def _filter_wheel(self, obj: QObject, event: QEvent) -> bool:
@@ -83,12 +85,35 @@ def _scroll_area(obj: QWidget) -> QAbstractScrollArea | None:
     return None
 
 
+def mark_quitting() -> None:
+    """主窗口/进程开始退出时调用：后续滚轮过滤直接放行，少碰一遍控件。"""
+    global _QUITTING
+    _QUITTING = True
+
+
+def uninstall_wheel_guard() -> None:
+    """卸掉应用级过滤器；关窗/Ctrl+C 退出前调用，避免退出瞬间还进 Python 回调。"""
+    global _GUARD
+    mark_quitting()
+    app = QApplication.instance()
+    guard = _GUARD
+    _GUARD = None
+    if app is None or guard is None:
+        return
+    try:
+        app.removeEventFilter(guard)
+    except RuntimeError:
+        # Qt 对象可能已在析构，忽略即可
+        pass
+
+
 def install_wheel_guard() -> None:
     """挂一次即可；重复调用不会叠加过滤器。"""
     app = QApplication.instance()
     if app is None or not isinstance(app, QApplication):
         return
-    global _GUARD
+    global _GUARD, _QUITTING
+    _QUITTING = False
     if _GUARD is not None and _GUARD.parent() is app:
         return
     _GUARD = WheelGuard(app)

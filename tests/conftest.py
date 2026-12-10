@@ -42,6 +42,34 @@ def _isolated_alert_store(tmp_path, monkeypatch):
     yield tmp_path
 
 
+@pytest.fixture
+def qapp():
+    """给界面测试一个已经套好主题的 Qt 应用。没有显示器时走离屏，不弹出窗口。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from src.qt_ui.theme.qss import apply_theme
+
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app)
+    yield app
+
+
+@pytest.fixture(autouse=True)
+def _answer_quit_dialog(monkeypatch):
+    """关主窗口会问「确认退出」。测试里没人点，整套会停住。这里自动选退出。"""
+    try:
+        from PySide6.QtWidgets import QMessageBox
+    except Exception:
+        return
+    yes = QMessageBox.StandardButton.Yes
+    ok = QMessageBox.StandardButton.Ok
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *args, **kwargs: yes))
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *args, **kwargs: ok))
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *args, **kwargs: ok))
+    monkeypatch.setattr(QMessageBox, "critical", staticmethod(lambda *args, **kwargs: ok))
+
+
 @pytest.fixture(autouse=True)
 def _isolated_secret_store(tmp_path, monkeypatch):
     """每个用例用自己的空密钥库，别把开发机上的真实密码读进断言。"""
@@ -55,15 +83,3 @@ def _isolated_secret_store(tmp_path, monkeypatch):
     monkeypatch.setattr(session_module, "default_store", lambda: store)
     monkeypatch.setattr(registry_module, "default_store", lambda: store)
     yield store
-
-
-@pytest.fixture(scope="module")
-def _real_app_module():
-    """旧 CustomTkinter 整窗夹具已随 src.ui 删除；请求时直接跳过。"""
-    pytest.skip("旧版 CustomTkinter UI（src.ui）已移除；请改测 src.qt_ui")
-
-
-@pytest.fixture
-def real_app(_real_app_module):
-    """兼容旧用例名；实际会在 _real_app_module 处 skip。"""
-    return _real_app_module

@@ -5,7 +5,7 @@ ML 模型集成：因子重要性排序 / 弱因子筛选 / 信号生成。
 
 依赖边界（importlinter 契约不禁止这些库）：
 - 本目录 → 可以 import sklearn / lightgbm / statsmodels / numpy / pandas
-- 不反过来依赖 src.scheduler / src.ui / src.trader / src.risk / src.research
+- 不反过来依赖调度、界面、交易通道、风控或研究流程
 """
 
 from __future__ import annotations

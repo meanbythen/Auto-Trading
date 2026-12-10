@@ -126,6 +126,77 @@ def _code_identity() -> dict[str, Any]:
     return identity
 
 
+def _as_bool(value: Any, default: bool) -> bool:
+    """配置里的开关可能是 true/false，也可能是字符串。认不出来就用默认值。"""
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def _as_float(value: Any, default: float) -> float:
+    """抄配置里的数字。写错时用默认值，避免实验记录因为一个空格子写不出来。"""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def study_fields(cfg: dict[str, Any] | None) -> dict[str, Any]:
+    """从现有配置抄出实验四栏，不重新计算成交。
+
+    四栏是：数据从哪天到哪天、拟合按哪条规则理解、是不是下一根开盘成交、
+    手续费和滑点跳数。日期只抄配置里写的字。配置空着就空着，
+    不拿 K 线去推算，也不改回测引擎怎么成交。
+
+    拟合结束日和数据结束日写成同一个配置值。末尾留出百分之几、
+    冻结最后多少天，只是说明「末尾那段用来验收、不参与挑选」。
+    真正切分仍由优化器原来的逻辑做。
+    """
+    box = cfg if isinstance(cfg, dict) else {}
+    backtest = box.get("backtest") if isinstance(box.get("backtest"), dict) else {}
+    start = str(backtest.get("start_date") or "")
+    end = str(backtest.get("end_date") or "")
+    contracts = box.get("contracts") if isinstance(box.get("contracts"), dict) else {}
+    fees: list[dict[str, Any]] = []
+    for name, item in contracts.items():
+        if not isinstance(item, dict):
+            continue
+        if not any(key in item for key in ("commission", "commission_close", "commission_close_today")):
+            continue
+        fees.append(
+            {
+                "symbol": str(name),
+                "open_per_lot": item.get("commission"),
+                "close_per_lot": item.get("commission_close"),
+                "close_today_per_lot": item.get("commission_close_today"),
+            }
+        )
+    return {
+        "data_start": start,
+        "data_end": end,
+        "fit_start": start,
+        "fit_end": end,
+        "fit_holdout_pct": _as_float(backtest.get("optimize_holdout_pct", 30), 30.0),
+        "fit_freeze_final_oos": _as_bool(backtest.get("freeze_final_oos", True), True),
+        "fit_freeze_final_days": int(_as_float(backtest.get("freeze_final_days", 180), 180.0)),
+        "fill_on_next_open": _as_bool(backtest.get("fill_on_next_open", True), True),
+        "slippage_ticks": _as_float(backtest.get("slippage_ticks", 1.0), 1.0),
+        "commission_per_lot": fees,
+        "note": (
+            "四栏从配置抄出，不重新计算成交。"
+            "拟合结束日与数据结束日相同；留出比例和冻结天数只说明末尾用来验收。"
+            "手续费是品种表里的每手金额，没有表时这里是空列表。"
+        ),
+    }
+
+
 def new_experiment(
     kind: str,
     cfg: dict[str, Any] | None,
@@ -136,9 +207,14 @@ def new_experiment(
 
     ``details`` 是自由 dict，可携带治理字段（如 ``hypothesis_id`` / ``failure_reason``），
     归档与索引重建时会从 ``manifest.details`` 透传到实验索引。
+    若调用方没有自己写 ``study``，这里补上从配置抄来的四栏。
+    已有 ``study`` 时不覆盖，避免把别人显式写好的记录换掉。
     """
     now = datetime.now().astimezone()
     snapshot = sanitize_config(cfg)
+    merged = dict(details or {})
+    if "study" not in merged:
+        merged["study"] = study_fields(cfg)
     return {
         "schema_version": SCHEMA_VERSION,
         "experiment_id": f"{now:%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:10]}",
@@ -146,7 +222,7 @@ def new_experiment(
         "created_at": now.isoformat(timespec="seconds"),
         "code": dict(_code_identity()),
         "config": {"sha256": config_sha256(snapshot), "snapshot": snapshot},
-        "details": _json_safe(details or {}),
+        "details": _json_safe(merged),
         "data": {"snapshot_format": "csv.gz", "files": []},
         "promotion": {
             "stage": "research",

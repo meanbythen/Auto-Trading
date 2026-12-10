@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 
 from loguru import logger
 
+from src.trader.ctp_display import order_status_caption
 from src.trader.order_timeline import elapsed_ms, new_trace_id, now_iso
 from src.trader.ctp_logic import (
     CTP_KIND_LIVE,
@@ -46,6 +47,8 @@ from src.trader.ctp_logic import (
 )
 
 
+# 五个短状态对应的中文。界面和日志展示用 order_status_caption，会在中文旁加对照名。
+# 不要把对照名写进这个字典，对账和未完成单仍只认短名。
 STATUS_TEXT = {
     "pending": "待报",
     "submitted": "已报",
@@ -631,7 +634,7 @@ class CtpGateway:
             logger.warning(
                 "报单 {} 超时撤单后结束：{}，成交 {} 手",
                 order.order_ref,
-                STATUS_TEXT.get(order.status, order.status),
+                order_status_caption(order.status),
                 order.filled,
             )
         else:
@@ -944,7 +947,7 @@ class CtpGateway:
             order.last_report_received_at = received_at
             self._stamp_order_meta(order, extra)
             apply_order_report(order, status_code=status_code, filled=filled, message=message)
-            mapped = STATUS_TEXT.get(order.status, order.status)
+            mapped = order_status_caption(order.status)
             raw = str(message or "").strip()
             # 本机状态已经是「全部成交」时，柜台仍可能再推「已提交/未成交」。
             # 不要把两句并成「全部成交 未成交」，以免看起来像判断错了。
@@ -1108,7 +1111,7 @@ class CtpGateway:
             logger.info(
                 "报单 {} {} 价 {} 手数 {}",
                 order_ref,
-                STATUS_TEXT.get(order.status, order.status),
+                order_status_caption(order.status),
                 price,
                 volume,
             )

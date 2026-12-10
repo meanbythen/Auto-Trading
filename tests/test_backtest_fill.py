@@ -476,6 +476,41 @@ def test_inherit_position_opens_at_segment_start_for_any_engine() -> None:
     assert pd.Timestamp(first.entry_time) <= pd.Timestamp(bars.index[20]) + timedelta(minutes=5)
 
 
+def test_inherit_position_remaps_lots_by_notional() -> None:
+    """旧价 100 的 2 手，新合约 200，按名义市值开 1 手，不再原样搬 2 手。"""
+    index = pd.date_range("2026-10-16 10:00", periods=40, freq="5min")
+    bars = pd.DataFrame(
+        {
+            "open": [200.0] * 40,
+            "high": [201.0] * 40,
+            "low": [199.0] * 40,
+            "close": [200.0] * 40,
+            "volume": [100.0] * 40,
+        },
+        index=index,
+    )
+    result = run_backtest(
+        _cfg(slippage_ticks=0),
+        symbol="bu",
+        bars_signal=bars,
+        warmup=20,
+        volume=1,
+        inherit_position={
+            "side": "long",
+            "volume": 2,
+            "mark_price": 100.0,
+            "stop": 90.0,
+            "map_mode": "notional",
+        },
+    )
+    assert result.trades
+    first = result.trades[0]
+    assert first.side == "long"
+    assert first.volume == 1
+    assert "等名义市值" in first.reason_entry
+    assert "价差" in first.reason_entry
+
+
 class _RaiseStop(TrendStrategyBase):
     """测试用：每根都把止损推到本根最高价上方，模拟大阳线抬高止损。"""
 

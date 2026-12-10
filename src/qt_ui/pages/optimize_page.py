@@ -1,4 +1,4 @@
-﻿"""策略优化独立页：网格搜索、参数版本历史与参数曲面。
+"""策略优化独立页：网格搜索、参数版本历史与参数曲面。
 
 后台线程只通过 AppContext.post_to_main / QtBridge.task_done 回主线程；
 这里只复用 src.backtest 等后台模块，不修改它们的算法。
@@ -45,6 +45,8 @@ from src.qt_ui.context import AppContext
 from src.qt_ui.models.catalog import engine_choices, period_combo, read_period
 from src.qt_ui.pages.backtest_page import (
     apply_run_switches,
+    apply_sizing_switches,
+    exchange_limits_enabled,
     date_edit as _date_edit,
     date_text as _date_text,
     extend_end_for_night,
@@ -321,7 +323,11 @@ class OptimizePanel(QWidget):
         form.add("冻结天数", self.freeze_days, "默认180天。这段只验收一次，搜索碰不到；看过就不能再当验收")
 
         self.rollover = QCheckBox("按主力合约换月连续回测")
-        form.add("主力换月", self.rollover, "具体合约勾上后会在每个换月点自动切新主力；默认关，跟你传的 symbol 一致")
+        form.add(
+            "主力换月",
+            self.rollover,
+            "具体合约勾上后，换月点平旧仓并按名义市值把原方向映射到新主力；默认关，跟你传的合约一致",
+        )
 
         card.body().addWidget(form)
         # 持久化按钮行：保存/加载页面配置（和历史回测、交叉测试页一致）
@@ -380,6 +386,13 @@ class OptimizePanel(QWidget):
         form.add("账户权益(元)", self.capital, "可改成准备投入的资金；只影响本次优化副本")
         self.risk_pct = self._double_spin(form, "每笔风险%", 0.0, 100.0, 2, "跟配置页一致，2 表示权益的 2%")
         self.margin_usage = self._double_spin(form, "仓位上限%", 0.0, 100.0, 1, "跟配置页一致；权益×此比例内交保证金")
+        # 实盘开关在风控管理页。这里只决定这一次优化算不算这两层，不写配置文件。
+        self.vol_margin_budget = QCheckBox("两个以上品种时，波动大的少占保证金")
+        form.add(
+            "按波动分保证金",
+            self.vol_margin_budget,
+            "只影响这一次。单品种手数不变。不改实盘。",
+        )
         self.volume_ro = self._int_spin(form, "固定手数", 1, 1000, "跟配置页一致")
         self.min_volume = self._int_spin(form, "最少手数", 1, 1000, "跟配置文件 risk.min_volume 一致")
         self.max_loss = self._double_spin(form, "日最大亏损(元)", 0.0, 1e9, 2, "当天亏到这里就停开；0=不限")
@@ -396,6 +409,13 @@ class OptimizePanel(QWidget):
         switch_form.add("下一根开盘", self.fill_next_open)
         self.mirror = QCheckBox("过期K、追价过大的根放弃开仓")
         switch_form.add("实盘镜像闸门", self.mirror)
+        # 与历史回测页同一开关。默认关，只影响本次优化副本，不改实盘报价。
+        self.exchange_limits = QCheckBox("这根K线自己带了涨跌停价时，打穿不开仓")
+        switch_form.add(
+            "交易所涨跌停价",
+            self.exchange_limits,
+            "默认关，仍用一字板。打开后没有涨跌停价就仍用一字板。",
+        )
         self.slippage = QDoubleSpinBox()
         self.slippage.setRange(0.0, 1000.0)
         self.slippage.setDecimals(1)
@@ -609,7 +629,12 @@ class OptimizePanel(QWidget):
         self.fill_next_open.setChecked(bool(backtest.get("fill_on_next_open", True)))
         # 研究页默认打开镜像闸门（配置没写时勾上）；挂机配置显式写 false 仍会关掉。
         self.mirror.setChecked(bool(backtest.get("mirror_live_gates", True)))
+        self.exchange_limits.setChecked(exchange_limits_enabled(backtest))
         self.slippage.setValue(self._as_float(backtest.get("slippage_ticks"), 1.0))
+        from src.risk.margin_budget import budget_enabled
+
+        # 配置里没写这个键时就是关。优化页勾选不写回交易配置。
+        self.vol_margin_budget.setChecked(budget_enabled(cfg))
 
         self.limits_on.setChecked(bool(risk.get("apply_limits", True)))
         self.capital.setValue(self._as_float(risk.get("capital"), 100000.0))
@@ -665,9 +690,15 @@ class OptimizePanel(QWidget):
             fill_on_next_open=self.fill_next_open.isChecked(),
             mirror_live_gates=self.mirror.isChecked(),
             slippage_ticks=float(self.slippage.value()),
+            use_exchange_limits=self.exchange_limits.isChecked(),
         )
 
     def _apply_limits(self, cfg: dict[str, Any], symbol: str) -> None:
+        # 先写下手数开关。后面「关掉限制」会提前返回，不能把勾选漏掉。
+        apply_sizing_switches(
+            cfg,
+            vol_margin_budget=self.vol_margin_budget.isChecked(),
+        )
         risk = cfg.setdefault("risk", {})
         trade = cfg.setdefault("trade", {})
         risk["apply_limits"] = self.limits_on.isChecked()
@@ -938,7 +969,7 @@ class OptimizePanel(QWidget):
                 roll = getattr(result, "rollover", None) or {}
                 if roll.get("enabled"):
                     segs = list(roll.get("segments") or [])
-                    mode_line += f"，主力换月 开（{len(segs)} 段，换月平旧仓）"
+                    mode_line += f"，主力换月 开（{len(segs)} 段，换月平旧仓并映射到新主力）"
                 else:
                     mode_line += "，主力换月 关（单合约）"
 
@@ -1973,6 +2004,8 @@ class OptimizePanel(QWidget):
             "chain": self.chain.isChecked(),
             "fill_next_open": self.fill_next_open.isChecked(),
             "mirror": self.mirror.isChecked(),
+            "exchange_limits": self.exchange_limits.isChecked(),
+            "vol_margin_budget": self.vol_margin_budget.isChecked(),
             "slippage": float(self.slippage.value()),
         }
 
@@ -2007,6 +2040,8 @@ class OptimizePanel(QWidget):
                 ("chain", self.chain),
                 ("fill_next_open", self.fill_next_open),
                 ("mirror", self.mirror),
+                ("exchange_limits", self.exchange_limits),
+                ("vol_margin_budget", self.vol_margin_budget),
             ]:
                 if key in s:
                     widget.setChecked(bool(s[key]))

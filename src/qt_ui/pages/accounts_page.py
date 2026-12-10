@@ -59,7 +59,7 @@ from src.trader.ctp_display import (
     money_text,
     remaining_volume,
 )
-from src.trader.ctp_gateway import STATUS_TEXT
+from src.trader.ctp_display import order_status_caption
 from src.trader.ctp_logic import direction_cn, offset_cn, position_avg_price, symbol_key
 
 COUNTER_POSITION_HEADERS = [
@@ -1099,7 +1099,7 @@ class AccountsPage(QWidget):
             values = [
                 str(row.get("time") or ""),
                 str(row.get("symbol") or ""),
-                STATUS_TEXT.get(status, status),
+                order_status_caption(status),
                 direction_cn(str(row.get("direction") or "")),
                 offset_cn(str(row.get("offset") or "")),
                 f"{float(row.get('price') or 0):g}" if float(row.get("price") or 0) else "",

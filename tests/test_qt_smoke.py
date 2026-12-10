@@ -1,4 +1,4 @@
-﻿"""Qt 外壳冒烟：offscreen 下建窗口、切页、配置页腿与模块。"""
+"""Qt 外壳冒烟：offscreen 下建窗口、切页、配置页腿与模块。"""
 
 from __future__ import annotations
 
@@ -83,7 +83,9 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
         "strategy_legs",
         "risk_manage",
         "rule_editor",
+        "research_pipeline",
         "research_backtest",
+        "research_portfolio",
         "research_cross",
         "research_optimize",
         "research_review",
@@ -104,7 +106,9 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
         "config",
         "strategy_legs",
         "risk_manage",
+        "research_pipeline",
         "research_backtest",
+        "research_portfolio",
         "research_cross",
         "research_optimize",
         "research_review",
@@ -120,7 +124,9 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     ]
     # 策略编辑器归到「策略研究」末尾，不再挂在「交易」下。
     assert window.sidebar._groups["策略研究"].buttons.keys() == {
+        "research_pipeline",
         "research_backtest",
+        "research_portfolio",
         "research_cross",
         "research_optimize",
         "research_review",
@@ -254,7 +260,7 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     # 全局风控统一在「风控管理」页设置，状态卡读的就是这里保存的值。
     risk_page = window._pages["risk_manage"]
     risk_page.capital.setValue(120_000)
-    risk_page.max_loss.setValue(6_000)
+    risk_page.l1_max_loss.setValue(6_000)
     risk_page.risk_pct.setValue(0.6)
     risk_page.margin_pct.setValue(70)
     risk_page.kelly_enabled.setChecked(True)
@@ -486,7 +492,8 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     assert run_page._cards["risk"][0].text() == "待命"
     risk_text = run_page._cards["risk"][1].text()
     assert "资金 10.0 万" in risk_text
-    assert "单日最大亏损 5,000" in risk_text
+    # 亏损上限跟风控页刚保存的数，不再读这次函数参数里的旧字段。
+    assert "单日最大亏损 6,000" in risk_text
     assert "单笔风险 0.8%" in risk_text and "保证金 80%" in risk_text
     run_page._refresh_risk_card(
         {"risk": {"capital": 100_000, "max_daily_loss": 5_000}},
@@ -608,8 +615,13 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     window.navigate("account_analysis")
     qapp.processEvents()
     accounts = window._pages["account_analysis"]
-    assert accounts.counter_positions.columnCount() == 11
-    assert accounts.counter_positions.horizontalHeaderItem(10).text() == "操作"
+    headers = [
+        accounts.counter_positions.horizontalHeaderItem(i).text()
+        for i in range(accounts.counter_positions.columnCount())
+    ]
+    assert headers[-1] == "操作"
+    assert "止损" in headers
+    assert "资金占比" in headers
     combo = accounts._position_action_widget("fu2701", "")
     assert combo.placeholderText() == "选择"
     assert [combo.itemText(i) for i in range(combo.count())] == ["接管", "不接管"]
@@ -830,7 +842,7 @@ def test_leg_independent_risk_and_stop_panels(qapp, tmp_path) -> None:
     page.select(row, "risk")
     qapp.processEvents()
     assert page.stack.currentWidget() is row.modules["risk"]
-    assert "风控管理" in page.panel_title.text()
+    assert "仓位覆盖" in page.panel_title.text()
     row.modules["risk"].risk_pct.setValue(1.25)
     assert page._dirty
 
@@ -1439,6 +1451,46 @@ def test_setting_widgets_keep_old_free_inputs(qapp, tmp_path) -> None:
     assert slip_points.maximum() >= 100_000.0
 
 
+def test_vol_margin_checkbox_does_not_change_live_config(qapp, tmp_path) -> None:
+    """研究页勾选只进这一次副本。风控页要保存才写交易配置，默认不勾。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.backtest_page import BacktestPanel
+    from src.qt_ui.pages.optimize_page import OptimizePanel
+    from src.qt_ui.pages.risk_page import RiskPage
+
+    context = AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG))
+    risk = RiskPage(context)
+    backtest = BacktestPanel(context)
+    optimize = OptimizePanel(context)
+
+    assert risk.vol_margin_budget.isChecked() is False
+    assert backtest.vol_margin_budget.isChecked() is False
+    assert optimize.vol_margin_budget.isChecked() is False
+    assert not hasattr(risk, "garch_scale")
+    assert not hasattr(backtest, "garch_scale")
+
+    # 风控页勾上后，收集结果里是开，但还没保存，正在用的配置仍没有这一项。
+    risk.vol_margin_budget.setChecked(True)
+    collected = risk._collect()
+    assert collected["risk"]["vol_margin_budget"] is True
+    assert "garch_scale" not in collected["risk"]
+    assert "vol_margin_budget" not in context.cfg["risk"]
+
+    backtest.vol_margin_budget.setChecked(True)
+    run = copy.deepcopy(context.cfg)
+    backtest._apply_limits(run, "fu2701")
+    assert run["risk"]["vol_margin_budget"] is True
+    assert "garch_scale" not in run["risk"]
+    assert "vol_margin_budget" not in context.cfg["risk"]
+
+    # 研究页取消勾选时，这一次副本也写成关，不会沿用副本里原来的开。
+    run["risk"]["vol_margin_budget"] = True
+    optimize.vol_margin_budget.setChecked(False)
+    optimize._apply_limits(run, "fu2701")
+    assert run["risk"]["vol_margin_budget"] is False
+    assert "vol_margin_budget" not in context.cfg["risk"]
+
+
 def test_form_grid_keeps_uniform_field_width(qapp) -> None:
     """表单值框统一初始宽度，说明跟在右边；只有长文本才按内容放宽。"""
     from PySide6.QtWidgets import QLineEdit, QSpinBox
@@ -1719,7 +1771,7 @@ def test_cross_page_dates_are_pickers(qapp, tmp_path) -> None:
 
 
 def test_cross_page_keeps_old_page_tools(qapp, tmp_path, monkeypatch) -> None:
-    """旧版交叉测试页的五个入口要保留：全选/全不选、多品种验收、组合回测、导出、双击看K线。"""
+    """交叉测试页保留全选/全不选、多品种验收、导出、双击看K线。组合回测已单独成页。"""
     from src.qt_ui.context import AppContext
     from src.qt_ui.pages.research_cross_page import CrossTestPage
 
@@ -1728,11 +1780,8 @@ def test_cross_page_keeps_old_page_tools(qapp, tmp_path, monkeypatch) -> None:
     assert page.check_all_btn.text() == "全选"
     assert page.check_none_btn.text() == "全不选"
     assert page.opt_cross_btn.text() == "用最近优化参数做多品种验收"
-    assert page.portfolio_btn.text() == "组合回测（勾选的品种）"
     assert page.export_btn.text() == "导出本次交叉测试"
-    from src.backtest.portfolio import MODE_LABELS
-    assert page.weight.count() == len(MODE_LABELS)
-    assert page.use_legs.isChecked() is False
+    assert not hasattr(page, "portfolio_btn")
 
     page._check_all(False)
     assert page.symbol_list.count() >= 1
@@ -1748,9 +1797,7 @@ def test_cross_page_keeps_old_page_tools(qapp, tmp_path, monkeypatch) -> None:
         lambda _parent, title, _text="": warned.append(title),
     )
     page.opt_cross_validate()
-    page.portfolio_backtest()
     assert "还没有优化结果" in warned
-    assert "品种不够" in warned
 
     # 双击结果行时，能从文字里认出勾选的合约，交给K线弹窗。
     opened: list[tuple[str, str]] = []

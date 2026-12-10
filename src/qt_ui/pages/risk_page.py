@@ -471,6 +471,14 @@ class RiskPage(QWidget):
         self.margin_pct.setSuffix(" %")
         self.margin_pct.valueChanged.connect(self.mark_dirty)
         form.add("保证金占用", self.margin_pct, "新仓最多占用资金配额的比例；0=按全部权益")
+        # 这是实盘手数开关。默认不勾。勾上后要点保存，常驻运行时下一轮才按新手数算。
+        self.vol_margin_budget = QCheckBox("两个以上品种时，波动大的少占保证金")
+        self.vol_margin_budget.toggled.connect(self.mark_dirty)
+        form.add(
+            "按波动分保证金",
+            self.vol_margin_budget,
+            "默认关。保存后实盘才改手数。只有一个品种时手数不变。",
+        )
         card.body().addWidget(form)
 
         # ---- 下单手数上限 ----
@@ -769,6 +777,10 @@ class RiskPage(QWidget):
             self.margin_pct.setValue(
                 float(risk.get("margin_usage_pct", DEFAULT_MARGIN_USAGE_PCT))
             )
+            from src.risk.margin_budget import budget_enabled
+
+            # 配置没写就保持不勾。保存这一页才会把勾选写进交易配置。
+            self.vol_margin_budget.setChecked(budget_enabled(cfg))
 
             # ── 三层风控（61.4 新体系）───────────────────────────────
             self._load_layers(risk)
@@ -889,6 +901,8 @@ class RiskPage(QWidget):
         risk["capital"] = float(self.capital.value())
         risk["risk_per_trade_pct"] = float(self.risk_pct.value())
         risk["margin_usage_pct"] = float(self.margin_pct.value())
+        # 实盘算手数读这个键。不勾就写成关，避免页面上关着、文件里还留着开。
+        risk["vol_margin_budget"] = bool(self.vol_margin_budget.isChecked())
         risk["kelly"] = self._kelly_cfg_from_form()
 
         # ── 三层风控（61.4 新体系）───────────────────────────────
@@ -1079,6 +1093,11 @@ class RiskPage(QWidget):
         try:
             self.risk_pct.setValue(float(merged.get("risk_per_trade_pct") or 0))
             self.margin_pct.setValue(float(merged.get("margin_usage_pct") or 0))
+            from src.strategy.types import config_flag
+
+            self.vol_margin_budget.setChecked(
+                config_flag(merged.get("vol_margin_budget"), default=False)
+            )
             kelly = merged.get("kelly") if isinstance(merged.get("kelly"), dict) else {}
             self.kelly_enabled.setChecked(bool(kelly.get("enabled", False)))
             self.kelly_fraction.setCurrentText(

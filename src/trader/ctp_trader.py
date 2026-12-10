@@ -19,7 +19,7 @@ from typing import Any, Callable
 from loguru import logger
 
 from src.trader.base import DEFAULT_CAPABILITIES, Capabilities, OrderRequest, OrderResult, TraderBase
-from src.trader.ctp_gateway import STATUS_TEXT, CtpGateway, CtpSettings
+from src.trader.ctp_gateway import CtpGateway, CtpSettings
 from src.trader.ctp_logic import (
     OFFSET_OPEN,
     CloseSlice,
@@ -798,12 +798,17 @@ def _offset_text(offset: str) -> str:
 
 
 def _status_text(order: Any) -> str:
-    """报单状态。撤单时如果已经成交过，要把成交手数说清楚。"""
+    """报单状态。撤单时如果已经成交过，要把成交手数说清楚。
+
+    中文旁边带对照名，只给界面和日志看。order.status 仍是原来的短名。
+    """
+    from src.trader.ctp_display import order_status_caption
+
     status = str(getattr(order, "status", "") or "")
     filled = int(getattr(order, "filled", 0) or 0)
     if status == "cancelled" and filled > 0:
-        return f"成交{filled}手后撤单"
-    return STATUS_TEXT.get(status, status)
+        return f"成交{filled}手后撤单（Cancelled）"
+    return order_status_caption(status)
 
 
 def _avg_price(orders: list[Any]) -> float:

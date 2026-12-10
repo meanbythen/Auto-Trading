@@ -705,14 +705,23 @@ def test_reject_is_not_a_fill() -> None:
     assert "拒单" in result.message
 
 
-def test_broker_funds_do_not_block_when_positions_match() -> None:
+def _gateway_on_temp_book(tmp_path, client: FakeClient) -> CtpGateway:
+    """对账会把柜台资金写进账本。测试必须写临时目录，不能写正在用的账号账。"""
+    settings = _settings()
+    settings.project_root = str(tmp_path)
+    return CtpGateway(settings, client)
+
+
+def test_broker_funds_do_not_block_when_positions_match(tmp_path) -> None:
     """资金数字和本地不一样时，按柜台改本地权益，持仓一致仍允许开仓。"""
     client = FakeClient()
-    gateway = CtpGateway(_settings(), client)
+    gateway = _gateway_on_temp_book(tmp_path, client)
     trader = CtpTrader({"dry_run": False}, gateway)
     trader.connect()
     gateway.positions = {"bu2612": PositionView(long_today=1)}
     gateway.positions_ready = True
+    # 快照标成刚查过，对账就用上面放进去的持仓，不再向假客户端重查把仓清掉。
+    gateway._positions_refreshed_at = time.time()
     gateway.available = 88000
     gateway.account = {"balance": 123456.78, "available": 88000}
     trader._last_query = time.time()
@@ -727,13 +736,14 @@ def test_broker_funds_do_not_block_when_positions_match() -> None:
     assert "停止开新仓" not in note
 
 
-def test_mismatch_stops_new_opens_until_books_match() -> None:
+def test_mismatch_stops_new_opens_until_books_match(tmp_path) -> None:
     client = FakeClient()
-    gateway = CtpGateway(_settings(), client)
+    gateway = _gateway_on_temp_book(tmp_path, client)
     trader = CtpTrader({"dry_run": False}, gateway)
     trader.connect()
     gateway.positions = {"bu2612": PositionView(long_today=1)}
     gateway.positions_ready = True
+    gateway._positions_refreshed_at = time.time()
     gateway.available = 1000
     trader._last_query = time.time()
     ok, note = trader.reconcile({"bu2612": 2})

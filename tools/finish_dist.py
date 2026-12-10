@@ -36,12 +36,15 @@ def _readme_txt(version: str) -> str:
 - 当前策略：日内实体、趋势跟随、SuperTrend、双均线、长线趋势加减仓、长线箱体突破、多因子、自定义规则（DSL）
 - 策略插件：把导出 SPEC（code/label/factory/version）的 .py 放进本文件夹的 plugins\\，重启后自动出现在策略下拉框；加载失败只跳过该插件
 - 自定义规则：config\\rules\\ 下的 YAML 用指标条件组合搭策略，不写代码；改完重启生效，写错会停止开仓并写告警
-- 日内实体怎么挂机：看 docs\\日内实体操作说明书.md
+- 均线波段怎么调参：看 docs\\均线波段策略优化闭环操作手册.md；配置总表看 docs\\配置说明书.md
 - 日期用日历选择，查看/删除本地K线用时分下拉；同花顺图只给回测，不写进实盘来源
 - 已删除的策略（如均线Pin动量、缺口C、SAR、MACD 等）不会再出现在程序里；旧配置会回退到日内实体
 - 开平仓规则以当前版本说明书为准，换版本后请重新回测
 - 交叉测试 / 回测 / 优化导出含盈利覆盖、每笔收益、日均等列
-- 交易密码、仿真密码、认证码、天勤密码请到界面「账号」页填写（发布包故意不带密钥文件）
+- 【自用版】已带入本机 config.yaml、accounts.yaml、secrets.local.yaml、secrets.dpapi.json、
+  gui_coords.yaml，以及 data 里的当前账号、界面页状态、配置存档、账本等；开箱可直接用。
+  注意：DPAPI 密文只在同一 Windows 用户下可读；换电脑请依赖 secrets.local.yaml 明文项。
+  此包含密码，勿拷给别人、勿上传网盘公开目录。
 - config\\品种与合约.xlsx 是保证金比例和每手数量的来源，请勿删除；比例填 23 表示 23%，占用随开仓价变
 - config\\多因子复合CTA回测评估与因子衰减监控模板.xlsx 是 CTA 因子衰减导出的表头模板，请勿删除
 - config\\主力合约表.xlsx 是回测换月的依据：回测页「更新主力合约表」手动重算，「打开表格」可在「手动修正」页覆盖任意换月段，更新时该页保留
@@ -154,20 +157,20 @@ def main() -> int:
             shutil.copy2(src, DIST / name)
     docs_dst = DIST / "docs"
     docs_dst.mkdir(parents=True, exist_ok=True)
-    for doc_name in (
-        "日内实体操作说明书.md",
-        "均线波段.md",
-        "配置说明书.md",
-        "实盘交易简易说明书.md",
-        "CTP上线流程.md",
-        "华泰程序化外接测试操作说明.md",
-        "系统蓝图.md",
-        "策略编辑器使用说明.md",
+    # 现行说明书（文档清理后旧文件名已不在根目录；缺了就跳过，不拦打包）
+    for doc_name, candidates in (
+        ("配置说明书.md", (ROOT / "docs" / "配置说明书.md",)),
+        ("实盘交易简易说明书.md", (ROOT / "docs" / "实盘交易简易说明书.md",)),
+        ("策略编辑器使用说明.md", (ROOT / "docs" / "策略编辑器使用说明.md",)),
+        ("当前策略配置说明.md", (ROOT / "docs" / "当前策略配置说明.md",)),
+        ("策略迭代进化说明.md", (ROOT / "docs" / "策略迭代进化说明.md",)),
+        ("故障恢复手册.md", (ROOT / "docs" / "故障恢复手册.md",)),
+        ("均线波段策略优化闭环操作手册.md", (ROOT / "docs" / "均线波段策略优化闭环操作手册.md",)),
+        (
+            "华泰程序化外接测试操作说明.md",
+            (ROOT / "docs" / "测试报告" / "华泰程序化外接测试操作说明.md",),
+        ),
     ):
-        candidates = (
-            ROOT / "docs" / doc_name,
-            ROOT / "docs" / "archive" / doc_name,
-        )
         doc_src = next((p for p in candidates if p.exists()), None)
         if doc_src is not None:
             shutil.copy2(doc_src, docs_dst / doc_name)
@@ -187,7 +190,7 @@ def main() -> int:
         shutil.copy2(coords, DIST / "config" / "gui_coords.yaml")
         print("已复制 gui_coords.yaml")
 
-    # === 自用版：完整账号密码配置一并打包 ===
+    # === 自用版：账号密码 + 本机环境设置一并打包（勿对外分发）===
     accounts_src = ROOT / "config" / "accounts.yaml"
     if accounts_src.exists():
         shutil.copy2(accounts_src, DIST / "config" / "accounts.yaml")
@@ -202,6 +205,39 @@ def main() -> int:
     if secrets_dpapi_src.exists():
         shutil.copy2(secrets_dpapi_src, DIST / "config" / "secrets.dpapi.json")
         print("已复制 secrets.dpapi.json")
+
+    # 界面页状态、当前账号、存档、开机偏好等：换目录/重装后开箱即用
+    data_dst = DIST / "data"
+    data_dst.mkdir(parents=True, exist_ok=True)
+    personal_data_files = (
+        "active_account.json",
+        "system_ui_prefs.json",
+        "backtest_page_state.json",
+        "optimize_page_state.json",
+        "cross_test_page_state.json",
+        "pipeline_page_state.json",
+        "ofat_ui_prefs.json",
+        "config_presets.json",
+        "risk_presets.json",
+        "go_live.json",
+        "gui_coord_presets.json",
+        "param_history.json",
+        "frozen_oos_registry.json",
+        "trading.db",
+    )
+    copied_data = 0
+    for name in personal_data_files:
+        src = ROOT / "data" / name
+        if src.is_file():
+            shutil.copy2(src, data_dst / name)
+            copied_data += 1
+    # 各账号账本与机器人状态（持仓/信号记忆），自用续跑需要
+    for pattern in ("bot_state_*.json", "signal_account_*.json", "risk_state_*.json"):
+        for src in sorted((ROOT / "data").glob(pattern)):
+            if src.is_file() and ".bak" not in src.name:
+                shutil.copy2(src, data_dst / src.name)
+                copied_data += 1
+    print(f"已复制本机 data 设置/账本 {copied_data} 个文件")
     # === 自用版配置 END ===
 
     # 策略说明：只拷当前还在用的，已删策略的 yaml 不带进发布包

@@ -1,4 +1,4 @@
-﻿"""状态栏执行通道卡片：CTP 要写出连没连上。"""
+"""状态栏执行通道卡片：CTP 要写出连没连上。"""
 
 from src.qt_ui.widgets.app_common import format_exec_card
 

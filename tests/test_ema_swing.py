@@ -750,8 +750,8 @@ def test_rollover_carry_opens_when_conditions_hold() -> None:
     assert opened.meta.get("rollover_carry") is True
 
 
-def test_rollover_carry_cancels_when_stack_breaks() -> None:
-    """三线排列已经破坏时，不再按移仓硬开，改回普通开仓流程。"""
+def test_rollover_carry_keeps_side_when_stack_breaks() -> None:
+    """新合约排列坏了也按旧多单映射开多，不改开空，也不空等新信号。"""
     closes = _steady_up() + [185.0 - 2.0 * i for i in range(1, 11)]
     s = EmaSwingStrategy(_cfg())
     bars = _frame(closes)
@@ -759,7 +759,9 @@ def test_rollover_carry_cancels_when_stack_breaks() -> None:
     s.set_rollover_carry("long", 1)
     decision = s.evaluate("bu2612", bars, now=now)
     assert s._carry_side is None
-    assert decision.action == StrategyAction.HOLD
+    assert decision.action == StrategyAction.BUY_OPEN
+    assert "换月移仓" in decision.reason
+    assert decision.meta.get("rollover_carry") is True
 
 
 def test_old_macd_engine_still_falls_back() -> None:

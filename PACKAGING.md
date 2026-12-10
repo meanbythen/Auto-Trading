@@ -42,11 +42,13 @@ app_entry.py
 预检（Python/PyInstaller 版本、必需文件、compileall）
   → 清理（只删 build/Auto-Trading、dist/Auto-Trading）
   → PyInstaller（.spec，--noconfirm --clean）
-  → tools/finish_dist.py（补可写目录、拷配置/模板/文档、删密钥）
-  → tools/verify_dist.py（版本、资源、PYZ 模块、已删策略残留）
+  → tools/finish_dist.py（补可写目录、拷配置/模板/文档；**自用版保留密钥与本机设置**）
+  → tools/verify_dist.py（版本、资源、PYZ 模块、已删策略残留；自用版检查密钥是否进包）
   → build/packaging/build-info.json（版本/大小/SHA256/时间）
   → 12 秒启动冒烟
 ```
+
+**自用版（当前默认）**：`finish_dist` 会把本机 `config.yaml`、`accounts.yaml`、`secrets.local.yaml`、`secrets.dpapi.json`、`gui_coords.yaml`，以及 `data` 里的当前账号、界面页状态、配置存档、账本等一并拷进 `dist/Auto-Trading/`。含密码，只给自己用，勿对外分发。DPAPI 密文仅同一 Windows 用户可读。
 
 `build/testkit/` 里的覆盖率与基线产物不在清理范围内，不会被误删。
 
@@ -185,8 +187,8 @@ Remove-Item -Recurse -Force build\Auto-Trading, dist\Auto-Trading -ErrorAction S
 | 层 | 检查 |
 |---|---|
 | spec | 必需资源存在；`collect_all` 全成功 |
-| finish | 必需文件齐全；可写目录创建；`secrets.local.yaml` 删除；已删策略说明清理 |
-| verify | `_internal/VERSION` 与源码一致；资源（含 `schema.sql`、CTA 模板）在包内；PYZ 含全部 `src` 模块；CTP dll 存在；无密钥文件 |
+| finish | 必需文件齐全；可写目录创建；自用版保留密钥与本机设置；已删策略说明清理 |
+| verify | `_internal/VERSION` 与源码一致；资源（含 `schema.sql`、CTA 模板）在包内；PYZ 含全部 `src` 模块；CTP dll 存在；自用版检查密钥已进包 |
 | smoke | exe 启动后存活 12 秒 |
 
 ### 人工（换一台没装 Python 的机器）

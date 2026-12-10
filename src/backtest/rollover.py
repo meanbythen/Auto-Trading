@@ -2,12 +2,14 @@
 按主力合约时段自动换月的回测
 
 功能：读 config/主力合约表.xlsx 的「主力时段」页，把一个品种的历史拆成若干段；
-      每段用它当期的主力合约回测，换月时旧仓在段末按最后收盘价平掉。
-      新主力从空仓开始，按策略自己重新评估，不再沿用上一手的多空。
+      每段用它当期的主力合约回测。换月时旧仓在段末按收盘价平掉，
+      新主力按映射把原来的方向和手数开回去，不再等新的开仓信号。
       每段用同一份起始资金（便于和单合约回测对照），各段盈亏累计平移成一条净值曲线。
-原理：单合约回测仍用 run_backtest；这里只做分段、权益衔接和结果汇总。
+原理：仓位挂在品种上，合约只是载体。换月是执行层换载体，不是信号层重新决策。
       换月日当天仍用旧合约，下一交易日起才改用新合约。
-      新主力用它自己更早的K线把均线算热，再等策略给开仓信号。
+      回测按段切开，做的是「同日先后」：旧收盘平、新合约下一根开盘开。
+      实盘保证金够时可以先开新后平旧，那两笔单要在交易台自己下，这里不发实盘单。
+      新主力仍用它自己更早的 K 线把均线算热，但第一根的接仓不看那些均线。
 """
 
 from __future__ import annotations
@@ -280,7 +282,7 @@ def clip_periods(
 
 # 换月时旧主力段末仍持仓，引擎会先按「回测结束强平」记账；
 # 拼完整条连续后，中间段改写成这句，最后一段才保留「回测结束强平」。
-ROLLOVER_FLAT_REASON = "换月平仓：不接仓，新主力按策略重新开"
+ROLLOVER_FLAT_REASON = "换月平仓：旧合约按收盘平掉，仓位映射到新主力"
 
 
 def _is_segment_end_flatten(reason: str) -> bool:
@@ -300,7 +302,7 @@ def _relabel_rollover_exits(trades: list[TradeRecord]) -> None:
 
     原理：每一段回测自己收尾，引擎不知道后面还有新主力。后面还有成交，
     就说明这不是整个回测结束，只是换合约。最后一笔如果还是强平，才是测到头了。
-    新主力不再沿用上一手方向，所以这里只改平仓说明，不去改后面的开仓。
+    新主力的开仓由下一段第一根的映射单完成，这里只改旧段的平仓说明。
     """
     for trade in trades[:-1]:
         if _is_segment_end_flatten(trade.reason_exit):
@@ -444,7 +446,8 @@ def run_backtest_rollover(
     也按这份资金算手数，可直接和单合约、和当时实盘对照；各段盈亏累计平移成一条净值曲线。
     chain_capital=True（真实账户口径开）：上一段剩余权益接到下一段，段内手数也跟着
     剩余权益走；前面亏多了后面可能开不了仓。
-    换月只换合约：旧仓段末平掉，新主力空仓等策略信号，不把上一手的多空搬过去。
+    换月只换合约：旧仓段末平掉，新主力按等名义市值（可改）把方向和手数映射开回去。
+    backtest.rollover_map 写成 signal 时，才退回平掉后等新信号。
 
     bars_signal / bars_trail：可选，预先提供完整时段的 K 线（可含自定义因子列）。
     提供时，内部各段按 start_date/end_date 从这份预存 K 线里切分，不再从 period.symbol
@@ -547,9 +550,13 @@ def run_backtest_rollover(
     equity_offset = 0.0
     # 凯利样本跨段累计：按品种聚合，换月后仍沿用同一品种的已平仓记录。
     kelly_seed: list[dict[str, Any]] = []
+    # 上一段结束还拿着的仓。下一段第一根按这个映射开，不重新问信号。
+    from src.backtest.rollover_map import rollover_map_mode
+
+    map_mode = rollover_map_mode(cfg)
+    pending_inherit: dict[str, Any] | None = None
     for period, seg_start, seg_end in segments:
         try:
-            # 新主力从空仓开始。不把上一手方向搬过去：远近月价差会让止损立刻被扫。
             # bars_signal 预存 K 线时，run_backtest 内部会按 seg_start/seg_end 自动
             # 过滤出该时段的切片（含 warmup 预热），expr_rule 引擎的因子列能正确读到。
             seg_signal = bars_signal
@@ -570,6 +577,7 @@ def run_backtest_rollover(
                 kelly_seed=kelly_seed,
                 bars_signal=seg_signal,
                 bars_trail=seg_trail,
+                inherit_position=pending_inherit,
             )
         except Exception as e:  # noqa: BLE001
             reason = str(e).strip() or type(e).__name__
@@ -586,6 +594,12 @@ def run_backtest_rollover(
             )
             continue
         lasts.append(result)
+        pending_inherit = None
+        carried = getattr(result, "carry_out", None)
+        # signal 模式平掉后等新信号。其余模式把这段末尾的仓交给下一段。
+        if map_mode != "signal" and isinstance(carried, dict):
+            pending_inherit = dict(carried)
+            pending_inherit["map_mode"] = map_mode
         total_bars += int(result.bars)
         trades.extend(result.trades)
         for trade in result.trades:
@@ -678,7 +692,8 @@ def run_backtest_rollover(
             "rollover_skipped": run.skipped,
             "rollover_manual": manual_count,
             "rollover_note": (tail_note + manual_note + skipped_note).strip(),
-            "rollover_carry": False,
+            "rollover_carry": map_mode != "signal",
+            "rollover_map": map_mode,
             # 外层写用户选的起止。不要用最后一段自己的日期，否则结束日空着
             # 也会显示成主力表最后一天（例如 10-30），看起来像没测到最新。
             "start_date": start_date or "",
@@ -824,9 +839,13 @@ def format_rollover_lines(snap: dict[str, Any] | None) -> str:
         return note
     segments = snap.get("rollover_segments") or []
     mode = "真实账户口径，资金连续" if snap.get("rollover_chain") else "每段固定起始资金"
+    if str(snap.get("rollover_map") or "") == "signal":
+        how = "新主力空仓等新信号"
+    else:
+        how = "新主力按映射开回原方向"
     lines = [
         f"主力切换  按主力时段换月，共 {len(segments)} 段（{mode}；"
-        "旧仓段末平掉，新主力空仓按策略重新开；交割月不再交易旧合约）"
+        f"旧仓段末平掉，{how}；交割月不再交易旧合约）"
     ]
     for row in segments[:MAX_LISTED_SEGMENTS]:
         mark = "（手动）" if row.get("manual") else ""

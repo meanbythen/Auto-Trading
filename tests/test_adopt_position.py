@@ -110,7 +110,9 @@ def test_adopt_broker_position_attaches_strategy_stop() -> None:
         def _position_for(self, symbol):
             return self.strategy.positions.get(symbol)
 
-        def _record_signal_account(self, symbol, decision, volume, price, side):
+        def _record_signal_account(self, symbol, decision, volume, price, side, fee=0.0):
+            # 认领柜台仓时会把开仓手续费一并记上；假账本收下这个数，不改余额。
+            del fee
             return 100000.0
 
         def _release_frozen_symbol(self, symbol):

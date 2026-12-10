@@ -854,6 +854,7 @@ class FactorMiningPage(QWidget):
 
                 text = ""
                 items: list[Any] = []
+                scorecards: list[Any] = []
                 engine_ids: set[str] = set()
                 diagnostics: dict[str, Any] = {}
                 if goal != GOAL_REGIME:
@@ -896,6 +897,19 @@ class FactorMiningPage(QWidget):
                         diagnostics=diagnostics,
                     )
                     text += f"\n候选池  {pool_path}"
+                    # 成绩单附在报告末尾。扫描结论已经写入候选池，这里不再改 verdict。
+                    try:
+                        from src.research.factor_scorecard import (
+                            build_scorecard_notes,
+                            format_scorecard_section,
+                        )
+
+                        scorecards = build_scorecard_notes(items, bars_by_symbol)
+                        text += "\n" + format_scorecard_section(scorecards)
+                    except Exception as exc:  # noqa: BLE001  展示失败不推翻已经扫完的结论
+                        logger.warning("因子成绩单没附上: {}", exc)
+                        scorecards = []
+                        text += "\n\n因子成绩单这次没算出来。扫描结论不变，也不会下单。"
                 else:
                     text = "状态识别完成（这不是买卖点，挖掘层不会下单）\n"
                     text += "品种  " + ("、".join(counts) if counts else "无") + "\n"
@@ -943,6 +957,7 @@ class FactorMiningPage(QWidget):
                     "period": period,
                     "diagnostics": diagnostics,
                     "items": [item.to_dict() for item in items],
+                    "scorecards": scorecards,
                     "engines": sorted(engine_ids),
                 }
                 (run_dir / "results.json").write_text(

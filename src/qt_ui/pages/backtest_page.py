@@ -154,6 +154,15 @@ FLATTEN_NESTED_SECTIONS = {
 }
 
 
+def exchange_limits_enabled(backtest: dict[str, Any] | None) -> bool:
+    """读「用 K 线自带涨跌停价」开关。没写就是关，避免旧配置突然改成交。"""
+    from src.strategy.types import config_flag
+
+    box = backtest if isinstance(backtest, dict) else {}
+    liquidity = box.get("liquidity") if isinstance(box.get("liquidity"), dict) else {}
+    return config_flag(liquidity.get("use_exchange_limits"), default=False)
+
+
 def apply_run_switches(
     cfg: dict[str, Any],
     *,
@@ -162,8 +171,13 @@ def apply_run_switches(
     fill_on_next_open: bool = True,
     mirror_live_gates: bool = False,
     slippage_ticks: float = 1.0,
+    use_exchange_limits: bool | None = None,
 ) -> None:
-    """收盘清仓、真实账户口径与成交模拟只写进本次回测/优化副本，不改交易配置。"""
+    """收盘清仓、真实账户口径与成交模拟只写进本次回测/优化副本，不改交易配置。
+
+    use_exchange_limits 不传时，保留配置里原来的涨跌停开关。
+    界面勾选会传 True 或 False，只改这一次副本里的 backtest.liquidity。
+    """
     strategy = cfg.setdefault("strategy", {})
     strategy["flatten_at_close"] = flatten_at_close
     section = FLATTEN_NESTED_SECTIONS.get(str(strategy.get("engine") or ""))
@@ -176,7 +190,33 @@ def apply_run_switches(
     backtest["fill_on_next_open"] = fill_on_next_open
     backtest["mirror_live_gates"] = mirror_live_gates
     backtest["slippage_ticks"] = float(slippage_ticks)
+    # 不传就不动原来的流动性设置，避免把「一字板、成交量上限」清掉。
+    if use_exchange_limits is not None:
+        liquidity = backtest.get("liquidity")
+        if not isinstance(liquidity, dict):
+            liquidity = {}
+            backtest["liquidity"] = liquidity
+        liquidity["use_exchange_limits"] = bool(use_exchange_limits)
 
+
+
+def apply_sizing_switches(
+    cfg: dict[str, Any],
+    *,
+    vol_margin_budget: bool,
+) -> None:
+    """按波动分保证金只写进本次回测或优化副本，不改交易配置。
+
+    实盘手数读的是「风控管理」保存进配置文件的那个开关。
+    研究页勾上只影响这一次计算，不会把实盘开关打开。
+    不勾则这次副本写成关，就算配置文件里曾经打开，这一次也不跟着少占。
+    """
+    risk = cfg.get("risk")
+    if not isinstance(risk, dict):
+        risk = {}
+        cfg["risk"] = risk
+    # 只改这一个键，每笔风险、仓位上限、固定手数都留着。
+    risk["vol_margin_budget"] = bool(vol_margin_budget)
 
 
 def _leg_scope(cfg: dict[str, Any], symbol: str) -> dict[str, str]:
@@ -335,7 +375,11 @@ class BacktestPanel(QWidget):
         self.flatten = QCheckBox("到点强平，仓不留过收盘")
         form.add("收盘清仓", self.flatten, "开=到清仓时刻强平；关=仓可以隔夜")
         self.rollover = QCheckBox("按主力合约换月连续回测")
-        form.add("主力换月", self.rollover, "换月日仍用旧合约，次日切新主力，不沿用旧仓方向")
+        form.add(
+            "主力换月",
+            self.rollover,
+            "换月日仍用旧合约，次日切新主力。旧仓收盘平掉，新主力按名义市值把原方向开回去，止损按价差平移",
+        )
         self.chain = QCheckBox("手数跟着账户剩余权益走")
         form.add("真实账户口径", self.chain, "开=上一段权益接到下一段；关=每笔都按同一份起始资金")
         card.body().addWidget(form)
@@ -365,6 +409,13 @@ class BacktestPanel(QWidget):
         form.add("下一根开盘", self.fill_next_open, "关=按信号那根收盘价成交，容易偏乐观")
         self.mirror = QCheckBox("过期K、追价过大的根放弃开仓")
         form.add("实盘镜像闸门", self.mirror, "和实盘一样，过期K或滑点过大就不开这一根")
+        # 默认不勾。勾上只拦「K 线自己写了涨跌停价、并且开仓价打穿」的情况，不改实盘报价。
+        self.exchange_limits = QCheckBox("这根K线自己带了涨跌停价时，打穿不开仓")
+        form.add(
+            "交易所涨跌停价",
+            self.exchange_limits,
+            "默认关，仍用一字板。打开后没有涨跌停价就仍用一字板。",
+        )
         self.slippage = QDoubleSpinBox()
         self.slippage.setRange(0.0, 1000.0)
         self.slippage.setDecimals(1)
@@ -424,6 +475,13 @@ class BacktestPanel(QWidget):
             "本页这项才进回测；风控页改了必须点「按配置页重新填入」",
         )
         self.margin_usage = _spin(form, "仓位上限%", 0.0, 100.0, 1, "跟配置页一致；权益×此比例内交保证金")
+        # 实盘开关在风控管理页。这里只决定这一次回测算不算这两层，不写配置文件。
+        self.vol_margin_budget = QCheckBox("两个以上品种时，波动大的少占保证金")
+        form.add(
+            "按波动分保证金",
+            self.vol_margin_budget,
+            "只影响这一次。单品种手数不变。不改实盘。",
+        )
         self.volume_ro = _int_spin(form, "固定手数", 1, 1000, "跟配置页一致")
         self.min_volume = _int_spin(form, "最少手数", 1, 1000, "跟配置文件 risk.min_volume 一致")
         self.max_loss = _spin(
@@ -590,7 +648,12 @@ class BacktestPanel(QWidget):
         self.fill_next_open.setChecked(bool(backtest.get("fill_on_next_open", True)))
         # 研究页默认打开镜像闸门（配置没写时勾上）；挂机配置显式写 false 仍会关掉。
         self.mirror.setChecked(bool(backtest.get("mirror_live_gates", True)))
+        self.exchange_limits.setChecked(exchange_limits_enabled(backtest))
         self.slippage.setValue(_as_float(backtest.get("slippage_ticks"), 1.0))
+        from src.risk.margin_budget import budget_enabled
+
+        # 配置里没写这个键时就是关，避免旧页面一打开就少占保证金。
+        self.vol_margin_budget.setChecked(budget_enabled(cfg))
 
         self.limits_on.setChecked(bool(risk.get("apply_limits", True)))
         self.capital.setValue(_as_float(risk.get("capital"), 100000.0))
@@ -745,9 +808,15 @@ class BacktestPanel(QWidget):
             fill_on_next_open=self.fill_next_open.isChecked(),
             mirror_live_gates=self.mirror.isChecked(),
             slippage_ticks=float(self.slippage.value()),
+            use_exchange_limits=self.exchange_limits.isChecked(),
         )
 
     def _apply_limits(self, cfg: dict[str, Any], symbol: str) -> None:
+        # 先写下手数开关。后面「关掉限制」会提前返回，不能把勾选漏掉。
+        apply_sizing_switches(
+            cfg,
+            vol_margin_budget=self.vol_margin_budget.isChecked(),
+        )
         risk = cfg.setdefault("risk", {})
         trade = cfg.setdefault("trade", {})
         risk["apply_limits"] = self.limits_on.isChecked()
@@ -2469,6 +2538,8 @@ class BacktestPanel(QWidget):
             "source": self.source.currentText(),
             "fill_next_open": self.fill_next_open.isChecked(),
             "mirror": self.mirror.isChecked(),
+            "exchange_limits": self.exchange_limits.isChecked(),
+            "vol_margin_budget": self.vol_margin_budget.isChecked(),
             "slippage": float(self.slippage.value()),
             "limits_on": self.limits_on.isChecked(),
             "sizing": self.sizing.currentData(),
@@ -2525,6 +2596,11 @@ class BacktestPanel(QWidget):
                 self.fill_next_open.setChecked(bool(s["fill_next_open"]))
             if "mirror" in s:
                 self.mirror.setChecked(bool(s["mirror"]))
+            if "exchange_limits" in s:
+                self.exchange_limits.setChecked(bool(s["exchange_limits"]))
+            # 旧的页面记忆没有这一项时保持不勾，不从别的页把实盘开关抄过来。
+            if "vol_margin_budget" in s:
+                self.vol_margin_budget.setChecked(bool(s["vol_margin_budget"]))
             if "slippage" in s:
                 self.slippage.setValue(float(s["slippage"]))
             if "limits_on" in s:

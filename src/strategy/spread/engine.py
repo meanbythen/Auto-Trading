@@ -3,7 +3,7 @@
 
 路线图 3.4.1 完整落地。所有方法纯 pandas/numpy + statsmodels.api。
 
-不依赖 src.strategy（除了本目录），不依赖 src.ui。
+不依赖 src.strategy 里的其他引擎，也不依赖界面。
 """
 
 from __future__ import annotations

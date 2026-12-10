@@ -1,4 +1,4 @@
-﻿"""配置页整页存档：名字、开关、密码不落盘。"""
+"""配置页整页存档：名字、开关、密码不落盘。"""
 
 from datetime import datetime
 from pathlib import Path

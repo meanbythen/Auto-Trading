@@ -52,7 +52,7 @@ def test_trades_from_missing_report_are_empty(tmp_path) -> None:
 def test_format_mentions_no_new_opens() -> None:
     report = review_trades_on_minutes([], None)
     text = format_minute_review(report)
-    assert "不会自己找开仓点" in text
+    assert "不会在 1 分钟或 Tick 上另找开仓点" in text
     assert "没有1分钟" in text
 
 

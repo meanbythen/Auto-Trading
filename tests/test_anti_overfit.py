@@ -82,7 +82,7 @@ def test_second_look_at_same_freeze_cannot_pass(tmp_path, monkeypatch) -> None:
         "src.backtest.optimizer._holdout_perf_for_params",
         lambda *_a, **_k: ({"net_pnl": 999.0, "trades": 20, "profit_factor": 2.0}, []),
     )
-    accepted, reason, freeze_box, _mc = _gate_freeze_and_monte_carlo(
+    accepted, reason, freeze_box, _mc, _robustness = _gate_freeze_and_monte_carlo(
         cfg,
         accepted=True,
         reason="检验过关。",
@@ -119,7 +119,7 @@ def test_first_freeze_look_is_recorded_even_if_fail(tmp_path, monkeypatch) -> No
         "src.backtest.optimizer._holdout_perf_for_params",
         lambda *_a, **_k: ({"net_pnl": -900.0, "trades": 8, "profit_factor": 0.4}, []),
     )
-    accepted, reason, freeze_box, _mc = _gate_freeze_and_monte_carlo(
+    accepted, reason, freeze_box, _mc, _robustness = _gate_freeze_and_monte_carlo(
         cfg,
         accepted=True,
         reason="检验过关。",
@@ -193,7 +193,7 @@ def test_failed_search_does_not_peek_frozen(monkeypatch) -> None:
         "searchable_bars": 220,
         "freeze_start_ts": pd.Timestamp("2025-07-01"),
     }
-    accepted, reason, freeze_box, _mc = _gate_freeze_and_monte_carlo(
+    accepted, reason, freeze_box, _mc, _robustness = _gate_freeze_and_monte_carlo(
         {"risk": {"capital": 100000}, "strategy": {"timeframe": "D"}, "backtest": {"freeze_final_oos": True}},
         accepted=False,
         reason="前一段没有赚到钱。",
