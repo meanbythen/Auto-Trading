@@ -162,6 +162,8 @@ ENGINE_SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "bias_quantile_window": 500,
         # ADX 趋势强度过滤：ADX<adx_flat 判定为震荡，不开新仓；开关关=完全不看 ADX。
         "use_adx_filter": False,
+        # 空着 = 跟信号周期算 ADX。填「D」等才改用另一档 K 线，不改开仓和止损。
+        "adx_timeframe": "",
         "adx_period": 14,
         "adx_mode": "wilder",
         "adx_flat": 20.0,

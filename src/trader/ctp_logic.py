@@ -671,8 +671,15 @@ def absorb_position_row(view: PositionView, row: dict[str, Any]) -> None:
     """
     把柜台一行持仓加进今仓/昨仓。
 
-    上期所（沥青）同一合约会拆成两行：一行只有昨仓，一行只有今仓。
-    大商所（玉米）通常一行里同时给出今仓和昨仓。
+    上期所、能源中心（沥青）同一合约会拆成两行：一行只有昨仓，一行只有今仓。
+    这一行的 Position 就是这一行还剩的手数。
+
+    大商所、郑商所、中金所、广期所通常只回一行。
+    Position 是现在还持有的总手数，TodayPosition 是其中今天新开的。
+    YdPosition 是昨天收盘时的仓，今天把隔夜仓平掉以后，这个数字经常还不归零。
+    所以不能把 YdPosition 直接加进持仓。剩余昨仓用「总持仓减今仓」。
+    总持仓已经是 0，就是空仓，哪怕昨仓数字还写着 1。
+
     多空用 PosiDirection：2 是多，3 是空。
     """
     position = int(row.get("position") or 0)
@@ -685,6 +692,7 @@ def absorb_position_row(view: PositionView, row: dict[str, Any]) -> None:
     product = product_code(str(row.get("symbol") or ""))
     shfe_style = exchange in {"SHFE", "INE"} or product == "bu"
     if shfe_style:
+        # 这一行要么是昨仓，要么是今仓。Position 为 0 时用昨仓/今仓数字兜底。
         if yesterday > 0 and today == 0:
             add_yd = position or yesterday
             add_td = 0
@@ -692,10 +700,12 @@ def absorb_position_row(view: PositionView, row: dict[str, Any]) -> None:
             add_td = position or today
             add_yd = 0
     else:
-        add_td = today
-        add_yd = yesterday
-        if add_td == 0 and add_yd == 0:
-            add_yd = position
+        # 现在还剩几手只看 Position。昨仓字段平仓后可能残留，不能再加一次。
+        held = position
+        if held <= 0:
+            return
+        add_td = min(max(today, 0), held)
+        add_yd = held - add_td
     # 开仓成本和浮盈跟这一行的方向走。上期所今昨拆成两行时，两边各自加一次。
     cost = float(row.get("open_cost") or 0)
     profit = float(row.get("position_profit") or 0)

@@ -102,20 +102,34 @@ def new_book(initial_capital: float, *, version: str, started_at: str | None = N
     }
 
 
+def _read_deduped_book(root: str | Path, path: Path) -> dict[str, Any] | None:
+    """读一本账，并把「同一笔记了两行」收成一行后写回。
+
+    报单先成交时，程序有时先用报单号记一笔（时间用的是当时的电脑钟），
+    柜台成交号随后再到，时间差十几秒。两行内容是同一笔卖开，账本手数就会多 1。
+    """
+    with _LOCK:
+        book = read_book_file(path)
+        if not isinstance(book, dict):
+            return None
+        removed = dedupe_identical_fills(book)
+        if removed:
+            logger.warning("账本去掉 {} 笔重复成交（同一笔柜台回报被记了两次）", removed)
+            _write_json(path, book)
+            _mirror_sqlite(root, book)
+        return book
+
+
 def load_named_book(root: str | Path, account_id: Any) -> dict[str, Any] | None:
     """读指定那一本账，不看当前下拉框。"""
     from src.account.workspace import book_file
 
-    path = book_file(root, account_id)
-    with _LOCK:
-        return read_book_file(path)
+    return _read_deduped_book(root, book_file(root, account_id))
 
 
 def load_book(root: str | Path) -> dict[str, Any] | None:
     """读账本。还没有文件、或文件坏了，就返回空，调用方不要当成已经开始记账。"""
-    path = book_path(root)
-    with _LOCK:
-        return read_book_file(path)
+    return _read_deduped_book(root, book_path(root))
 
 
 def save_named_book(root: str | Path, account_id: Any, book: dict[str, Any]) -> Path:
@@ -605,7 +619,13 @@ def find_recorded_fill(
                 return row
         return None
 
-    return _match(True) or _match(False)
+    found = _match(True) or _match(False)
+    if found is not None:
+        return found
+    # 同一笔常先用「报单号」记一笔（当时还没有成交时间，用的是本机现在），
+    # 柜台 TradeID 随后再到，时间相差几秒到一两分钟。指纹把时间写死就认不出，
+    # 账本会多出一手。只在「报单号键」和「TradeID 键」这一对之间放宽时间。
+    return _match_same_fill_with_clock_skew(trades, mark, symbol, direction, offset, price, volume, when)
 
 
 def merge_ctp_trade_fields(
@@ -654,6 +674,104 @@ def merge_ctp_trade_fields(
             row["commission"] = fee
             changed = True
     return changed
+
+
+# 报单号键和 TradeID 键认作同一笔时，允许的成交时间差。
+# 先记的那笔经常没有柜台时间，用的是本机「现在」，和柜台时间差十几秒。
+_CTP_CLOCK_SKEW_SEC = 180.0
+
+
+def _fill_moment(text: object) -> datetime | None:
+    """把账本里的成交时间读成时刻。读不出来就不当同一笔。"""
+    raw = str(text or "").strip().replace("T", " ")
+    if len(raw) < 19:
+        return None
+    try:
+        return datetime.strptime(raw[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _fill_times_close(left: object, right: object, *, limit_sec: float = _CTP_CLOCK_SKEW_SEC) -> bool:
+    """两笔成交时间是否近到可以当成同一笔柜台回报。"""
+    a = _fill_moment(left)
+    b = _fill_moment(right)
+    if a is None or b is None:
+        return False
+    return abs((a - b).total_seconds()) <= float(limit_sec)
+
+
+def _as_float(value: object) -> float:
+    """把价格读成小数。空值当 0，读不出来的交给调用方处理。"""
+    if value is None or isinstance(value, bool):
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    return float(str(value).strip() or "0")
+
+
+def _as_int(value: object) -> int:
+    """把手数读成整数。空值当 0。"""
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    return int(str(value).strip() or "0")
+
+
+def _same_fill_body(
+    row: dict[str, Any],
+    *,
+    symbol: object,
+    direction: object,
+    offset: object,
+    price: object,
+    volume: object,
+) -> bool:
+    """合约、买卖、开平、价格、手数都一样，才可能是同一笔。"""
+    if str(row.get("symbol") or "").strip().lower() != str(symbol or "").strip().lower():
+        return False
+    if _norm_buy_sell(row.get("direction")) != _norm_buy_sell(direction):
+        return False
+    if _norm_offset(row.get("offset")) != _norm_offset(offset):
+        return False
+    try:
+        same_px = abs(_as_float(row.get("price")) - _as_float(price)) < 0.0001
+        same_vol = _as_int(row.get("volume")) == _as_int(volume)
+    except (TypeError, ValueError):
+        return False
+    return same_px and same_vol
+
+
+def _match_same_fill_with_clock_skew(
+    trades: list[Any],
+    mark: str,
+    symbol: object,
+    direction: object,
+    offset: object,
+    price: object,
+    volume: object,
+    when: object,
+) -> dict[str, Any] | None:
+    """报单号键和 TradeID 键、内容相同、时间差在三分钟内，视为同一笔。"""
+    if not mark or not str(symbol or "").strip() or not str(when or "").strip():
+        return None
+    for row in trades:
+        if not isinstance(row, dict):
+            continue
+        if not _ctp_fill_keys_compatible(mark, row.get("fill_key")):
+            continue
+        if str(row.get("fill_key") or "").strip() == mark:
+            continue
+        if not _same_fill_body(
+            row, symbol=symbol, direction=direction, offset=offset, price=price, volume=volume
+        ):
+            continue
+        if _fill_times_close(when, row.get("time")):
+            return row
+    return None
 
 
 def dedupe_identical_fills(book: dict[str, Any]) -> int:
@@ -723,6 +841,51 @@ def dedupe_identical_fills(book: dict[str, Any]) -> int:
                 fill_key=cur_key,
                 commission=row.get("commission"),
             )
+    # 时间不完全相同的那一对（本机「现在」和柜台成交时间差十几秒）上面的指纹对不上。
+    # 再按内容加三分钟时间窗扫一遍，只合并「报单号键 + TradeID 键」。
+    survivors = [i for i in range(len(trades)) if i not in remove and isinstance(trades[i], dict)]
+    for pos, index in enumerate(survivors):
+        row = trades[index]
+        for prev in survivors[:pos]:
+            if prev in remove:
+                continue
+            prev_row = trades[prev]
+            if not _ctp_fill_keys_compatible(prev_row.get("fill_key"), row.get("fill_key")):
+                continue
+            if not _same_fill_body(
+                row,
+                symbol=prev_row.get("symbol"),
+                direction=prev_row.get("direction"),
+                offset=prev_row.get("offset"),
+                price=prev_row.get("price"),
+                volume=prev_row.get("volume"),
+            ):
+                continue
+            if not _fill_times_close(prev_row.get("time"), row.get("time")):
+                continue
+            prev_key = str(prev_row.get("fill_key") or "")
+            cur_key = str(row.get("fill_key") or "")
+            prefer_current = cur_key.startswith("ctp:tid:") and not prev_key.startswith("ctp:tid:")
+            if prefer_current:
+                remove.add(prev)
+                # 留下带成交号的那一行，不拿本机时间盖掉柜台时间。
+                merge_ctp_trade_fields(
+                    row,
+                    offset=prev_row.get("offset"),
+                    direction=prev_row.get("direction"),
+                    fill_key=cur_key,
+                    commission=row.get("commission"),
+                )
+            else:
+                remove.add(index)
+                merge_ctp_trade_fields(
+                    prev_row,
+                    offset=row.get("offset"),
+                    direction=row.get("direction"),
+                    fill_key=cur_key,
+                    commission=row.get("commission"),
+                )
+            break
     if not remove:
         return 0
     book["trades"] = [row for index, row in enumerate(trades) if index not in remove]

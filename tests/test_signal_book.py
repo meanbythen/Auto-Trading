@@ -657,6 +657,91 @@ def test_dedupe_identical_fills_keeps_tid_key():
     assert book["trades"][0]["fill_key"] == "ctp:tid:4965634"
 
 
+def test_dedupe_collapses_order_ref_and_tid_when_clock_differs():
+    """先用报单号、本机时间入账，十几秒后柜台成交号再到，只能留一行。"""
+    book = new_book(10000, version="1.9.0", started_at="2026-12-11 09:00:00")
+    assert append_trade(
+        book,
+        symbol="fu2703",
+        offset="开仓",
+        direction="卖",
+        price=3656,
+        volume=1,
+        multiplier=10,
+        when="2026-12-11 11:15:18",
+        fill_key="ctp:6:1",
+        commission=1.94,
+    )
+    assert not append_trade(
+        book,
+        symbol="fu2703",
+        offset="开仓",
+        direction="卖",
+        price=3656,
+        volume=1,
+        multiplier=10,
+        when="2026-12-11 11:15:08",
+        fill_key="ctp:tid:6575764",
+        commission=1.94,
+    )
+    assert len(book["trades"]) == 1
+    assert book["trades"][0]["fill_key"] == "ctp:tid:6575764"
+    assert book["trades"][0]["time"] == "2026-12-11 11:15:08"
+
+
+def test_dedupe_existing_rows_with_clock_skew():
+    """账本里已经躺着这两行时，读入去重会删掉报单号那一行。"""
+    book = new_book(10000, version="1.9.0", started_at="2026-12-11 09:00:00")
+    book["trades"] = [
+        {
+            "time": "2026-12-11 11:15:18",
+            "symbol": "fu2703",
+            "offset": "开仓",
+            "direction": "卖",
+            "price": 3656.0,
+            "volume": 1,
+            "multiplier": 10.0,
+            "commission": 1.94,
+            "fill_key": "ctp:6:1",
+            "reason": "策略",
+            "bar_id": "2026-12-11 11:15:00",
+            "stop_price": 3776.92,
+        },
+        {
+            "time": "2026-12-11 11:15:08",
+            "symbol": "fu2703",
+            "offset": "开仓",
+            "direction": "卖",
+            "price": 3656.0,
+            "volume": 1,
+            "multiplier": 10.0,
+            "commission": 1.94,
+            "fill_key": "ctp:tid:6575764",
+            "reason": "CTP成交回报",
+            "bar_id": "2026-12-11 11:15:00",
+            "stop_price": 3776.92,
+        },
+        {
+            "time": "2026-12-11 11:25:37",
+            "symbol": "fu2703",
+            "offset": "平今",
+            "direction": "买",
+            "price": 3653.0,
+            "volume": 1,
+            "multiplier": 10.0,
+            "commission": 0.0,
+            "fill_key": "ctp:tid:6690928",
+            "reason": "CTP成交回报",
+            "bar_id": "",
+            "stop_price": 0.0,
+        },
+    ]
+    assert dedupe_identical_fills(book) == 1
+    assert len(book["trades"]) == 2
+    assert book["trades"][0]["fill_key"] == "ctp:tid:6575764"
+    assert open_position_rows(book) == []
+
+
 def test_trade_records_carry_actual_pnl_and_fee_on_close():
     """交易记录里每笔平仓都带实际盈亏，手续费按先开先平分摊。"""
     book = new_book(10000, version="1.9.0", started_at="2026-10-22 18:00:00")

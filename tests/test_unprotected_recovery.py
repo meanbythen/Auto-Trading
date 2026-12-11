@@ -1,6 +1,11 @@
-"""退出保护：上次退出还有持仓时，重启先对账再恢复报单；有仓退出要留标记。"""
+"""退出保护：上次退出还有持仓时，重启先对账再恢复报单；有仓退出要留标记。
+
+休市中的隔夜仓（例如生猪没有夜盘）不暂停报单。
+正在交易时段的仓，或还有未完成委托，仍先对账再报单。
+"""
 
 import json
+from datetime import datetime
 
 from src.domain.position import PositionState
 from src.scheduler.runner import TradingBot
@@ -28,17 +33,56 @@ def _flag_path(root):
     return root / "data" / "unprotected_positions.json"
 
 
-def _write_marker(root, *, reason: str = "clean_exit") -> None:
+def _write_marker(root, *, reason: str = "clean_exit", working_orders: bool = False, symbol: str = "bu2612") -> None:
     """铺一份「上次退出还有仓」的标记。"""
     path = _flag_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(
-            {"reason": reason, "positions": {"bu2612": {"side": "long", "volume": 1}}},
+            {
+                "reason": reason,
+                "positions": {symbol: {"side": "short", "volume": 1}},
+                "working_orders": working_orders,
+            },
             ensure_ascii=False,
         ),
         encoding="utf-8",
     )
+
+
+def _write_overnight_state(root, symbol: str = "lh2703") -> None:
+    """磁盘上留一笔日盘品种的持仓，启动时会灌回策略。"""
+    path = root / "data" / "bot_state.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "positions": {
+                    symbol: {
+                        "side": "short",
+                        "volume": 1,
+                        "entry_price": 8885,
+                        "symbol": symbol,
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _cfg_day_only(root, symbol: str = "lh2703") -> dict:
+    """日盘 09:00–15:00，没有夜盘。用来代表生猪这种品种。"""
+    cfg = _cfg(root)
+    cfg["trade"]["symbol"] = symbol
+    cfg["strategy"]["symbols"] = [symbol]
+    return cfg
+
+
+def _freeze_clock(monkeypatch, moment: datetime) -> None:
+    """把退出保护用的钟固定住，白天和夜里的判断不跟电脑时间走。"""
+    monkeypatch.setattr("src.scheduler.exit_protect._now", lambda: moment)
 
 
 def _ready_bot(tmp_path, monkeypatch, *, queried: bool) -> TradingBot:
@@ -103,3 +147,79 @@ def test_exit_flag_written_only_with_open_risk(tmp_path) -> None:
 
     assert path.exists() is False
     assert bot._has_open_risk() is False
+
+
+def test_overnight_hold_does_not_pause_at_startup(tmp_path, monkeypatch) -> None:
+    """夜里拿着没有夜盘的仓，启动不暂停报单，标记也清掉。"""
+    _write_overnight_state(tmp_path)
+    _write_marker(tmp_path, symbol="lh2703")
+    _freeze_clock(monkeypatch, datetime(2026, 12, 10, 21, 30))
+
+    bot = TradingBot(_cfg_day_only(tmp_path))
+
+    assert bot._unprotected_resume is False
+    assert bot._orders_paused is False
+    assert _flag_path(tmp_path).exists() is False
+    assert "lh2703" in bot._open_position_symbols()
+
+
+def test_in_session_hold_still_pauses_at_startup(tmp_path, monkeypatch) -> None:
+    """同一笔仓若正在交易时段，启动仍先暂停，等扫描对完账。"""
+    _write_overnight_state(tmp_path)
+    _write_marker(tmp_path, symbol="lh2703")
+    _freeze_clock(monkeypatch, datetime(2026, 12, 10, 10, 0))
+
+    bot = TradingBot(_cfg_day_only(tmp_path))
+
+    assert bot._unprotected_resume is True
+    assert bot._orders_paused is True
+    assert _flag_path(tmp_path).exists() is True
+
+
+def test_overnight_working_order_still_pauses(tmp_path, monkeypatch) -> None:
+    """休市但上次退出还有未完成委托，仍然暂停报单。"""
+    _write_overnight_state(tmp_path)
+    _write_marker(tmp_path, symbol="lh2703", working_orders=True)
+    _freeze_clock(monkeypatch, datetime(2026, 12, 10, 21, 30))
+
+    bot = TradingBot(_cfg_day_only(tmp_path))
+
+    assert bot._unprotected_resume is True
+    assert bot._orders_paused is True
+
+
+def test_scan_once_releases_overnight_hold_when_session_closed(tmp_path, monkeypatch) -> None:
+    """白天启动先暂停；休市后这一轮扫不了，正常隔夜仓要放开报单。"""
+    _write_overnight_state(tmp_path)
+    _write_marker(tmp_path, symbol="lh2703")
+    _freeze_clock(monkeypatch, datetime(2026, 12, 10, 10, 0))
+    bot = TradingBot(_cfg_day_only(tmp_path))
+    assert bot._orders_paused is True
+
+    _freeze_clock(monkeypatch, datetime(2026, 12, 10, 21, 30))
+    monkeypatch.setattr(bot, "_scan_session_active", lambda: False)
+    monkeypatch.setattr(bot, "_maybe_broker_heartbeat", lambda: None)
+
+    bot.scan_once()
+
+    assert bot._unprotected_resume is False
+    assert bot._orders_paused is False
+    assert _flag_path(tmp_path).exists() is False
+
+
+def test_scan_once_keeps_pause_when_working_order_outside_session(tmp_path, monkeypatch) -> None:
+    """休市了但柜台还有未完成委托，扫描跳过时继续暂停。"""
+    _write_overnight_state(tmp_path)
+    _write_marker(tmp_path, symbol="lh2703")
+    _freeze_clock(monkeypatch, datetime(2026, 12, 10, 10, 0))
+    bot = TradingBot(_cfg_day_only(tmp_path))
+    monkeypatch.setattr(bot.trader, "has_working_order", lambda symbol=None: True)
+    _freeze_clock(monkeypatch, datetime(2026, 12, 10, 21, 30))
+    monkeypatch.setattr(bot, "_scan_session_active", lambda: False)
+    monkeypatch.setattr(bot, "_maybe_broker_heartbeat", lambda: None)
+
+    bot.scan_once()
+
+    assert bot._unprotected_resume is True
+    assert bot._orders_paused is True
+    assert _flag_path(tmp_path).exists() is True

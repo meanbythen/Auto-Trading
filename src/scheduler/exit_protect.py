@@ -16,6 +16,11 @@ from loguru import logger
 from src.utils.state_store import snapshot_positions
 
 
+def _now() -> datetime:
+    """当前时间。单独放一个函数，测试可以换成固定钟点。"""
+    return datetime.now()
+
+
 class ExitProtectMixin:
     """退出保护：标记文件读写、是否还有敞口、冷备守护动作提醒。"""
 
@@ -44,6 +49,77 @@ class ExitProtectMixin:
             self._unprotected_flag_path().unlink(missing_ok=True)
         except OSError as exc:  # noqa: BLE001
             logger.warning("清除退出保护标记失败: {}", exc)
+
+    def _open_position_symbols(self) -> list[str]:
+        """程序账上还拿着的品种。空仓不在里面。"""
+        names: list[str] = []
+        for name, pos in (getattr(self.strategy, "positions", {}) or {}).items():
+            side = str(getattr(pos, "side", "flat") or "flat")
+            volume = int(getattr(pos, "volume", 0) or 0)
+            if side != "flat" and volume > 0:
+                names.append(str(name))
+        return names
+
+    def _held_symbols_all_outside_session(self, now: datetime | None = None) -> bool:
+        """每一笔持仓都在自己的休市里。
+
+        生猪没有夜盘，晚上拿着隔夜空仓是正常的，不应当成「退出时没收拾干净」。
+        没有持仓，或其中一笔正在交易时段，都返回 False，仍走原来的先对账再报单。
+        """
+        from src.scheduler.session import in_trading_session
+        from src.utils.session_clock import sessions_for_symbol
+
+        names = self._open_position_symbols()
+        if not names:
+            return False
+        moment = now or _now()
+        cfg = getattr(self, "cfg", None) or {}
+        for name in names:
+            sessions = sessions_for_symbol(cfg, name)
+            # 时段没写出来时，不敢当成休市。
+            if not sessions or in_trading_session(sessions, moment):
+                return False
+        return True
+
+    def _closed_market_hold_is_normal(self, *, working_orders: bool, now: datetime | None = None) -> bool:
+        """只有休市中的持仓、没有未完成委托：这是正常隔夜，不暂停报单。"""
+        if working_orders:
+            return False
+        return self._held_symbols_all_outside_session(now)
+
+    def _release_closed_market_hold(self) -> None:
+        """休市扫不了止损时，正常隔夜仓放开报单。
+
+        启动时若品种正在交易，会先暂停，等一轮扫描对完账再恢复。
+        若这一轮因为休市直接返回，暂停就会留到下一交易时段。
+        这里在「确认没有未完成委托、每笔仓都在自己的休市里」时清掉暂停。
+        查询委托失败，或还有正在交易时段的仓，继续暂停。
+        """
+        if not getattr(self, "_unprotected_resume", False):
+            return
+        live_working = False
+        check = getattr(self.trader, "has_working_order", None)
+        if callable(check):
+            try:
+                live_working = bool(check())
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("查询未完成委托失败，休市也不放开报单: {}", exc)
+                live_working = True
+        gateway = getattr(self.trader, "gateway", None)
+        if gateway is not None and getattr(gateway, "unknown_working", False):
+            live_working = True
+        if not self._closed_market_hold_is_normal(working_orders=live_working):
+            return
+        held = "、".join(self._open_position_symbols())
+        self._unprotected_resume = False
+        if getattr(self, "_orders_paused", False):
+            self.set_orders_paused(False)
+        self._clear_unprotected_flag()
+        self._record_event("unprotected_released_closed_market", symbols=held)
+        logger.warning(
+            "持仓 {} 正在休市，这是正常隔夜，恢复报单。回到交易时段再评估止损",
+            held,
+        )
 
     def _has_open_position(self) -> bool:
         """程序账上还有没有非空仓。"""

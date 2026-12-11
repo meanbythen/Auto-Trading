@@ -26,7 +26,7 @@ from typing import Any
 import pandas as pd
 from loguru import logger
 
-from src.data.periods import canonical_period
+from src.data.periods import canonical_period, period_label
 from src.kernel.commands import EXECUTE
 from src.kernel.events import INTRADAY_STOP
 from src.strategy import StrategyAction, StrategyDecision
@@ -372,6 +372,30 @@ class StrategyDispatcherMixin:
         except Exception as exc:  # noqa: BLE001 - MTM 失败不影响主流程
             logger.debug("本地 MTM 展示盈亏失败（熔断仍跟柜台/账本）: {}", exc)
 
+    def _closed_trend_bars(self, symbol: str, leg: Any) -> Any:
+        """策略另外要的那档 K 线。最后一根还在走的去掉；拉不到就返回空。"""
+        trend_tf = getattr(leg, "trend_timeframe", None)
+        signal_tf = getattr(leg, "timeframe", "")
+        if not (
+            getattr(leg, "uses_trend_bars", False)
+            and trend_tf
+            and str(trend_tf) != str(signal_tf)
+        ):
+            return None
+        try:
+            from src.data.periods import drop_forming_bar
+
+            trend_bars = self.kline.fetch(symbol, period=str(trend_tf))
+            return drop_forming_bar(trend_bars, period=str(trend_tf))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "{} 的{}没拿到，这一轮看不清方向，不开新仓: {}",
+                symbol,
+                period_label(str(trend_tf)),
+                exc,
+            )
+            return None
+
     def _on_bar_closed_handler(self, event) -> None:
         """
         BAR_CLOSED handler：K 线收盘立即触发 → evaluate → 开仓/平仓。
@@ -432,7 +456,11 @@ class StrategyDispatcherMixin:
 
         # 钩子没给信号 → 走通用 evaluate（绝大多数策略的路径）
         if decision is None:
-            decision = self._evaluate_symbol(symbol, closed)
+            decision = self._evaluate_symbol(
+                symbol,
+                closed,
+                trend_bars=self._closed_trend_bars(symbol, leg),
+            )
 
         if decision is None:
             self._bar_closed_this_scan.add(bar_key)

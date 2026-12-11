@@ -377,6 +377,7 @@ PARAM_LABELS_CN: dict[str, str] = {
     "bias_quantile_window": "乖离率分位回看根数",
     # ADX 趋势过滤
     "use_adx_filter": "开仓：ADX趋势过滤",
+    "adx_timeframe": "ADX的K线周期",
     "adx_period": "ADX周期",
     "adx_mode": "ADX口径",
     "adx_flat": "震荡阈值",
@@ -550,6 +551,7 @@ PARAM_HINTS_CN: dict[str, str] = {
     "exit_on_sig": "信号三线排列破坏就平",
     "exit_on_sar": "SAR 翻向就平",
     "use_adx_filter": "ADX<震荡阈值=无趋势（震荡），不开新仓；关=完全不看 ADX",
+    "adx_timeframe": "算 ADX 用哪档 K 线。跟信号周期=和开仓 K 线一样；改成日线只影响拦不拦，不改开仓和止损",
     "adx_period": "ADX 计算周期，经典 14",
     "adx_mode": "Wilder=国际通用 TA-Lib 口径；tdx=同花顺/通达信",
     "adx_flat": "ADX<此值判定为震荡，不开新仓；经典 20",

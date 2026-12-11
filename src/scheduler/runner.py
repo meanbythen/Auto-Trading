@@ -627,7 +627,18 @@ class TradingBot(
         self._watchdog: Any = None
         self._protective_state = "none"
         marker = self._load_unprotected_flag()
-        if marker is not None:
+        if marker is not None and self._closed_market_hold_is_normal(
+            working_orders=bool(marker.get("working_orders"))
+        ):
+            # 生猪这类没有夜盘的品种，收盘后还拿着仓是正常隔夜。
+            # 以前会因此暂停全部报单，又因为休市扫不了，这句提示就一直留着。
+            held = "、".join(self._open_position_symbols())
+            logger.warning(
+                "持仓 {} 正在休市，这是正常隔夜，不暂停报单。回到交易时段再评估止损",
+                held,
+            )
+            self._clear_unprotected_flag()
+        elif marker is not None:
             self._unprotected_resume = True
             self.set_orders_paused(True)
             self._record_event(
@@ -2079,16 +2090,8 @@ class TradingBot(
             trail_bars = self.kline.fetch(symbol, period=str(trail_tf))
             trail_closed = drop_forming_bar(trail_bars, period=str(trail_tf))
 
-        # 有的策略会另外要日线。拉不到就不开新仓，不用分钟线自己拼日线，也不改用别的策略。
-        trend_closed = None
-        trend_tf = getattr(leg, "trend_timeframe", None)
-        if getattr(leg, "uses_trend_bars", False) and trend_tf and str(trend_tf) != str(signal_tf):
-            try:
-                trend_bars = self.kline.fetch(symbol, period=str(trend_tf))
-                # 最后一根日线可能还在走，先拿掉。策略还会再核对一次是不是已经走完。
-                trend_closed = drop_forming_bar(trend_bars, period=str(trend_tf))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("{} 的日线没拿到，这一轮看不清方向，不开新仓: {}", symbol, e)
+        # 有的策略会另外要日线或 ADX 那档 K 线。拉不到就不开新仓，不用分钟线自己拼。
+        trend_closed = self._closed_trend_bars(symbol, leg)
 
         self._last_bars[str(symbol).lower()] = (closed, trail_closed, trend_closed)
 
@@ -2726,6 +2729,8 @@ class TradingBot(
         if not force and not self._scan_session_active():
             # 非交易时段也要刷新柜台权益快照和当日盈亏（心跳已由独立线程每秒刷）。
             self._maybe_broker_heartbeat()
+            # 休市期间扫不了止损。若只是正常隔夜仓，别把报单一直暂停到下一交易时段。
+            self._release_closed_market_hold()
             # 同一段连续暂停只记一次，避免每分钟刷屏；重新进入交易时段后才再记。
             if not self._session_skip_active:
                 if self._multi_symbol_enabled():

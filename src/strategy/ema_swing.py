@@ -53,6 +53,43 @@ from .types import (
 )
 
 
+def _align_adx_to_signal(
+    signal_index: pd.Index,
+    adx_values: pd.Series | None,
+    period: str,
+) -> list[float | None]:
+    """把另一档 K 线上的 ADX 对齐到每根信号 K 线。
+
+    日线、周线的标签是交易日 00:00。夜盘 21:00 之后才算当天这根日线走完，
+    和回测看大周期的规则一样：信号所属的期货交易日之前的日线才能用。
+    分钟线则用结束时间不晚于这根信号的最后一根。还没算稳的空值保持空，不能拿更早的数凑。
+    """
+    from src.data.periods import canonical_period
+
+    n = len(signal_index)
+    if adx_values is None or len(adx_values) == 0 or n == 0:
+        return [None] * n
+    idx = pd.DatetimeIndex(pd.to_datetime(adx_values.index))
+    vals = pd.to_numeric(adx_values, errors="coerce").to_numpy(dtype=float, copy=False)
+    daily = canonical_period(period) in {"D", "W"}
+    out: list[float | None] = []
+    for raw_ts in signal_index:
+        moment = pd.Timestamp(raw_ts).to_pydatetime()
+        if getattr(moment, "tzinfo", None) is not None:
+            moment = moment.replace(tzinfo=None)
+        if daily:
+            cutoff = pd.Timestamp(futures_trading_day(moment))
+            pos = int(idx.searchsorted(cutoff, side="left")) - 1
+        else:
+            pos = int(idx.searchsorted(pd.Timestamp(moment), side="right")) - 1
+        if pos < 0 or pos >= len(vals):
+            out.append(None)
+            continue
+        value = float(vals[pos])
+        out.append(None if math.isnan(value) else value)
+    return out
+
+
 class EmaSwingStrategy(StrategyBase):
     """均线波段：方向均线定多空，信号均线排好 + SAR 确认就开，开仓后用固定止损。
 
@@ -174,6 +211,8 @@ class EmaSwingStrategy(StrategyBase):
         self.adx_quantile_window = _period(
             box.get("adx_quantile_window", 500), 500, 30, 5000
         )
+        # 空着或写「跟信号周期」时，ADX 仍用信号 K 线。填日线、60 分钟等才另拉一串。
+        self.adx_timeframe = str(box.get("adx_timeframe", "") or "").strip()
         # —— EMA 缠绕度过滤（ema_spread_filter）——
         # 三根信号 EMA 挤得太近 = 排列本身就是噪声（震荡），不开新仓。
         # 阈值：spread < ema_spread_atr_mult × ATR 时判定为缠绕。
@@ -231,6 +270,33 @@ class EmaSwingStrategy(StrategyBase):
     def adx_gate_on(self) -> bool:
         """ADX 过滤器是否真的生效。"""
         return self.use_adx_filter and self.adx_flat > 0
+
+    def adx_bar_period(self) -> str:
+        """ADX 单独用的 K 线代码。
+
+        空着、写「跟信号周期」、或选成和信号一样时，返回空字符串，
+        计算仍用手里这串信号 K 线，哪根会开仓不变。
+        """
+        raw = str(getattr(self, "adx_timeframe", "") or "").strip()
+        if not raw or raw in {"signal", "same", "跟信号周期"}:
+            return ""
+        from src.data.periods import canonical_period
+
+        code = canonical_period(raw)
+        signal = canonical_period(str(self.timeframe or "15"))
+        if code == signal:
+            return ""
+        return code
+
+    @property
+    def uses_trend_bars(self) -> bool:
+        """ADX 开着并且指定了另一档 K 线时，调度和回测才去拉那一串。"""
+        return bool(self.adx_gate_on and self.adx_bar_period())
+
+    @property
+    def trend_timeframe(self) -> str:
+        """给拉 K 线用的周期代码。没单独指定时是空的。"""
+        return self.adx_bar_period()
 
     @property
     def spread_gate_on(self) -> bool:
@@ -385,17 +451,24 @@ class EmaSwingStrategy(StrategyBase):
         sd_v = ema_side.to_numpy(dtype=float, copy=False)
         sar_v = None if sar_s is None else sar_s.to_numpy(dtype=float, copy=False)
         bull_v = None if sar_bull_s is None else sar_bull_s.to_numpy(dtype=bool, copy=False)
-        # ADX 趋势过滤（只在开关开时预计算，节省 CPU）
+        # ADX 趋势过滤（只在开关开时预计算，节省 CPU）。
+        # 指定了另一档 K 线时，用那一串算完再对齐到信号 K 线，不能直接按下标取。
         adx_s_for_bind = None
+        adx_mapped: list[float | None] | None = None
         if self.adx_gate_on:
-            from .market_state import adx_series
+            own_period = self.adx_bar_period()
+            if own_period:
+                series = self._adx_series_on(trend_bars)
+                adx_mapped = _align_adx_to_signal(bars.index, series, own_period)
+            else:
+                from .market_state import adx_series
 
-            _adx_s, _, _ = adx_series(
-                high, low, close, period=self.adx_period, mode=self.adx_mode
-            )
-            adx_s_for_bind = (
-                None if _adx_s is None else _adx_s.to_numpy(dtype=float, copy=False)
-            )
+                _adx_s, _, _ = adx_series(
+                    high, low, close, period=self.adx_period, mode=self.adx_mode
+                )
+                adx_s_for_bind = (
+                    None if _adx_s is None else _adx_s.to_numpy(dtype=float, copy=False)
+                )
 
         prep: list[dict[str, Any] | None] = [None] * n
         for i in range(self.required_bars - 1, n):
@@ -424,9 +497,15 @@ class EmaSwingStrategy(StrategyBase):
                 "slope_deg": None if slope_deg_v is None else float(slope_deg_v[i]),
                 "slope_limit": None if slope_thr_v is None else float(slope_thr_v[i]),
                 "slope_t": None if slope_t_v is None else float(slope_t_v[i]),
-                "adx_now": None
-                if adx_s_for_bind is None
-                else (None if math.isnan(adx_s_for_bind[i]) else float(adx_s_for_bind[i])),
+                "adx_now": (
+                    adx_mapped[i]
+                    if adx_mapped is not None
+                    else (
+                        None
+                        if adx_s_for_bind is None or math.isnan(adx_s_for_bind[i])
+                        else float(adx_s_for_bind[i])
+                    )
+                ),
                 # 三根信号 EMA 相对 ATR 的缠绕度：(max-min) / ATR。
                 # 缠在一起时这个值 < 0.5 左右（和 ema_spread_atr_mult 对比）。
                 "spread_atr": (
@@ -563,16 +642,44 @@ class EmaSwingStrategy(StrategyBase):
             self._close_side.pop(symbol, None)
             self._close_entry.pop(symbol, None)
 
+    def _adx_series_on(self, frame: pd.DataFrame | None) -> pd.Series | None:
+        """在给定的 K 线上算 ADX。列不全或太短时返回空，调用方先不开新仓。"""
+        if frame is None or len(frame) == 0:
+            return None
+        if not {"high", "low", "close"}.issubset(set(frame.columns)):
+            return None
+        from .market_state import adx_series
+
+        adx_s, _, _ = adx_series(
+            frame["high"],
+            frame["low"],
+            frame["close"],
+            period=self.adx_period,
+            mode=self.adx_mode,
+        )
+        if adx_s is None or len(adx_s) == 0:
+            return None
+        # 对齐函数按时间找「当时已经走完的那根」，索引必须是这串 K 线自己的时间。
+        out = pd.Series(pd.to_numeric(adx_s, errors="coerce").to_numpy(dtype=float, copy=False))
+        out.index = pd.DatetimeIndex(pd.to_datetime(frame.index))
+        return out
+
     def evaluate(
         self,
         symbol: str,
         bars: pd.DataFrame,
         now: datetime | None = None,
         trail_bars: pd.DataFrame | None = None,
+        trend_bars: pd.DataFrame | None = None,
     ) -> StrategyDecision:
-        """空仓看信号排列 + SAR 红绿点 + 乖离率；有仓时止损跟止损均线，方向反向交叉则平。"""
+        """空仓看信号排列 + SAR 红绿点 + 乖离率；有仓时止损跟止损均线，方向反向交叉则平。
+
+        trend_bars 只在 ADX 另选了 K 线周期时使用，开仓和止损仍看 bars。
+        """
         _ = trail_bars
         now = now or datetime.now()
+        # 上一笔留下的「日线没拿到」不能带到这一笔。有仓时仍要先看止损，缺数据只拦新开仓。
+        self._adx_block_reason = ""
         pos = self.positions.setdefault(symbol, PositionState(symbol=symbol))
         need = self.required_bars
         if bars is None or len(bars) < need:
@@ -685,34 +792,47 @@ class EmaSwingStrategy(StrategyBase):
                     )
             adx_now: float | None = None
             if self.adx_gate_on:
-                if "high" not in bars.columns or "low" not in bars.columns:
-                    return StrategyDecision(
-                        StrategyAction.HOLD, symbol, "K线没有高低价，算不出 ADX"
-                    )
-                from .market_state import adx_series
+                own_period = self.adx_bar_period()
+                adx_frame = trend_bars if own_period else bars
+                if own_period and (adx_frame is None or len(adx_frame) == 0):
+                    from src.data.periods import period_label
 
-                adx_s, _, _ = adx_series(
-                    bars["high"],
-                    bars["low"],
-                    bars["close"],
-                    period=self.adx_period,
-                    mode=self.adx_mode,
-                )
-                if adx_s is None or len(adx_s) == 0 or pd.isna(adx_s.iloc[-1]):
-                    return StrategyDecision(StrategyAction.HOLD, symbol, "ADX 还没算稳")
-                adx_now = float(adx_s.iloc[-1])
-                if self.adx_threshold_mode == "percentile":
-                    q_flat = min(0.95, max(0.01, float(self.adx_flat) / 100.0))
-                    roll = adx_s.rolling(
-                        self.adx_quantile_window, min_periods=max(30, self.adx_quantile_window // 2)
+                    self._adx_block_reason = (
+                        f"{period_label(own_period)}还没拿到，ADX 算不了，先不开新仓"
                     )
-                    flat_q = roll.quantile(q_flat).iloc[-1]
-                    if not pd.isna(flat_q):
-                        self.adx_flat_abs = float(flat_q)
+                elif adx_frame is None or "high" not in adx_frame.columns or "low" not in adx_frame.columns:
+                    if own_period:
+                        self._adx_block_reason = "K线没有高低价，算不出 ADX，先不开新仓"
                     else:
-                        self.adx_flat_abs = float(self.adx_flat)
+                        return StrategyDecision(
+                            StrategyAction.HOLD, symbol, "K线没有高低价，算不出 ADX"
+                        )
                 else:
-                    self.adx_flat_abs = float(self.adx_flat)
+                    adx_s = self._adx_series_on(adx_frame)
+                    if adx_s is None or len(adx_s) == 0 or pd.isna(adx_s.iloc[-1]):
+                        if own_period:
+                            from src.data.periods import period_label
+
+                            self._adx_block_reason = (
+                                f"{period_label(own_period)} ADX 还没算稳，先不开新仓"
+                            )
+                        else:
+                            return StrategyDecision(StrategyAction.HOLD, symbol, "ADX 还没算稳")
+                    else:
+                        adx_now = float(adx_s.iloc[-1])
+                        if self.adx_threshold_mode == "percentile":
+                            q_flat = min(0.95, max(0.01, float(self.adx_flat) / 100.0))
+                            roll = adx_s.rolling(
+                                self.adx_quantile_window,
+                                min_periods=max(30, self.adx_quantile_window // 2),
+                            )
+                            flat_q = roll.quantile(q_flat).iloc[-1]
+                            if not pd.isna(flat_q):
+                                self.adx_flat_abs = float(flat_q)
+                            else:
+                                self.adx_flat_abs = float(self.adx_flat)
+                        else:
+                            self.adx_flat_abs = float(self.adx_flat)
 
         # —— EMA 缠绕度：只在开关开时算，和 bind_history 分支的 spread_atr_now 变量同名 ——
         if prep is not None:
@@ -979,10 +1099,23 @@ class EmaSwingStrategy(StrategyBase):
                     symbol, bar_id, "slope_filter", slope_msg, side, close, entry_stop(side), atr=atr_v,
                     slope_deg=slope_deg,
                 )
+        if self.adx_gate_on and self.adx_bar_period() and adx_now is None:
+            from src.data.periods import period_label
+
+            label = period_label(self.adx_bar_period())
+            atr_v = self._ensure_atr(bars, atr_now)
+            return self._hold_filter_block(
+                symbol, bar_id, "adx_filter",
+                self._adx_block_reason or f"{label} ADX 还没算稳，先不开新仓",
+                side, close, entry_stop(side), atr=atr_v,
+            )
         if self.adx_gate_on and adx_now is not None:
+            from src.data.periods import period_label
+
             flat_v = getattr(self, "adx_flat_abs", self.adx_flat)
             if adx_now < flat_v:
-                msg = f"ADX={adx_now:.1f}<{flat_v:.1f}，市场无趋势（震荡），不开新仓"
+                label = period_label(self.adx_bar_period() or self.timeframe)
+                msg = f"{label} ADX={adx_now:.1f}<{flat_v:.1f}，市场无趋势（震荡），不开新仓"
                 atr_v = self._ensure_atr(bars, atr_now)
                 return self._hold_filter_block(
                     symbol, bar_id, "adx_filter", msg, side, close, entry_stop(side), atr=atr_v,

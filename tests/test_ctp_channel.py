@@ -240,6 +240,41 @@ def test_position_rows_for_shfe_and_dce() -> None:
     assert corn.net == -4
 
 
+def test_dce_flat_after_close_ignores_leftover_yesterday() -> None:
+    """平掉隔夜仓后，大商所昨仓数字经常还不归零，总持仓已经是 0 就算空仓。"""
+    closed = PositionView()
+    absorb_position_row(
+        closed,
+        {
+            "symbol": "lh2703",
+            "exchange": "DCE",
+            "direction": "3",
+            "position": 0,
+            "today": 0,
+            "yesterday": 1,
+            "open_cost": 144560.0,
+        },
+    )
+    assert closed.short_lots == 0
+    assert closed.short_yesterday == 0
+    assert closed.net == 0
+    # 空仓行上残留的开仓成本不能再被拿去算均价。
+    assert closed.short_open_cost == 0.0
+
+
+def test_dce_yesterday_left_is_position_minus_today() -> None:
+    """昨仓字段是昨收时的数。平掉一部分后它不减少，剩余昨仓用总持仓减今仓。"""
+    view = PositionView()
+    # 昨收空 3 手，今天平掉 2 手，又新开 1 手。现在还剩 2 手，今仓 1，昨仓字段仍是 3。
+    absorb_position_row(
+        view,
+        {"symbol": "c2511", "exchange": "DCE", "direction": "3", "position": 2, "today": 1, "yesterday": 3},
+    )
+    assert view.short_today == 1
+    assert view.short_yesterday == 1
+    assert view.net == -2
+
+
 def test_position_avg_and_profit_come_from_counter() -> None:
     """均价用开仓成本反推，浮盈直接用柜台持仓盈亏，不必自己记成交。"""
     assert position_avg_price(40310.0, 1, 10.0) == 4031.0

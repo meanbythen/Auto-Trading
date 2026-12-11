@@ -71,7 +71,7 @@ SECTION_GROUPS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
         ),
         (
             "ADX趋势过滤",
-            ("adx_period", "adx_mode", "adx_flat", "adx_trend",
+            ("adx_timeframe", "adx_period", "adx_mode", "adx_flat", "adx_trend",
              "adx_threshold_mode", "adx_quantile_window"),
         ),
         # 信号均线（ATR 倍）与方向均线（%）缠绕阈值同组；开关跟在阈值右侧。
@@ -495,6 +495,21 @@ class ParamForm(QWidget):
             return widget
         if isinstance(value, float):
             return self._make_float_widget(value)
+        if key == "adx_timeframe" and isinstance(value, str):
+            # 复用配置页、回测页那只周期下拉，最上面加「跟信号周期」。
+            from src.data.periods import canonical_period, period_label
+            from src.qt_ui.models.catalog import PeriodComboBox
+
+            combo = PeriodComboBox("15")
+            combo.setObjectName("adx_timeframe")
+            combo.insertItem(0, "跟信号周期")
+            raw = str(value or "").strip()
+            if not raw or raw in {"signal", "same", "跟信号周期"}:
+                combo.setCurrentText("跟信号周期")
+            else:
+                combo.setCurrentText(period_label(canonical_period(raw)))
+            combo.setFixedWidth(160)
+            return combo
         if isinstance(value, str):
             choices = PARAM_VALUE_LABELS_CN.get(dotted) or PARAM_VALUE_LABELS_CN.get(key)
             if choices:
@@ -555,6 +570,14 @@ class ParamForm(QWidget):
         if isinstance(widget, QDoubleSpinBox):
             return float(widget.value())
         if isinstance(widget, QComboBox):
+            if widget.objectName() == "adx_timeframe":
+                from src.data.periods import canonical_period
+
+                text = widget.currentText().strip()
+                if text in {"", "跟信号周期"}:
+                    return ""
+                # 存周期代码（D、60），不存「日线」这两个字，旧配置读得出。
+                return canonical_period(text)
             data = widget.currentData()
             return str(data) if data is not None else widget.currentText()
         if isinstance(widget, QLineEdit):
