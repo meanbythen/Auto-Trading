@@ -56,7 +56,7 @@ from src.trader.ctp_orders import (
     prepare_self_test_cfg,
     reverse_order_steps,
 )
-from src.trader.ctp_symbols import ctp_instrument_id
+from src.trader.ctp_symbols import ctp_instrument_id, program_symbol, symbol_key as program_symbol_key
 from src.trader.ctp_trader import CtpTrader
 from src.utils.config_assemble import load_runtime_config
 
@@ -89,7 +89,10 @@ ACTION_BUTTONS: tuple[tuple[str, str], ...] = (
 
 
 def watch_seed(cfg: dict[str, Any]) -> list[str]:
-    """盘口初始清单：当前交易合约排第一，后面跟「品种与合约.xlsx」启用的合约，去重保序。"""
+    """盘口清单：当前交易合约排第一，后面跟策略腿里的合约，去重保序。
+
+    策略腿改了合约名并保存后，交易台下次打开会按这份新名单重填，不再沿用打开程序时的旧代码。
+    """
     trade = cfg.get("trade") or {}
     strategy = cfg.get("strategy") or {}
     first = str(trade.get("symbol") or "").strip()
@@ -98,10 +101,12 @@ def watch_seed(cfg: dict[str, Any]) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
     for item in items:
-        key = symbol_key(item)
+        shown = program_symbol(item) or item
+        key = symbol_key(shown)
         if key and key not in seen:
             seen.add(key)
-            result.append(item)
+            # 盘口写程序用的四位代码。策略腿里若填了柜台的三位，这里补成四位。
+            result.append(shown)
     return result or ["fu2701"]
 
 
@@ -323,12 +328,16 @@ class DeskPage(QWidget):
 
     # ---------- 定时刷新 / 页面生命周期 ----------
     def on_show(self) -> None:
+        # 策略腿页切走时会先保存。这里再读一遍配置，把改过的合约名填进盘口。
+        changed = self._sync_watch_from_cfg()
         self._try_attach_resident()
         self._refresh_hint()
         self._paint_status()
         self._refresh_quote()
         self.local_time.setText(time.strftime("%H:%M:%S"))
         self._timer.start()
+        if changed:
+            self._resub_if_ready()
 
     def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
         self._timer.stop()
@@ -722,18 +731,20 @@ class DeskPage(QWidget):
         status = dict(getattr(self.md, "sub_status", {}) or {})
         lines = [f"订阅诊断（{len(symbols)} 个合约）："]
         for symbol in symbols:
-            code = ctp_instrument_id(symbol)
-            state = status.get(code.upper())
+            shown = program_symbol(symbol) or symbol
+            wire = ctp_instrument_id(symbol)
+            label = shown if shown.upper() == wire.upper() else f"{shown}（柜台 {wire}）"
+            state = status.get(program_symbol_key(symbol))
             if state is None:
-                lines.append(f"{code}：柜台还没回应")
+                lines.append(f"{label}：柜台还没回应")
                 continue
             ok, message = state
             if not ok:
-                lines.append(f"{code}：被拒绝，{message or '柜台没有说明原因'}")
+                lines.append(f"{label}：被拒绝，{message or '柜台没有说明原因'}")
                 continue
             stale = float(self.md.stale_seconds_for(symbol))
             age = "还没收到行情" if stale >= 9999 else f"{stale:.0f} 秒前有行情"
-            lines.append(f"{code}：已接受，{age}")
+            lines.append(f"{label}：已接受，{age}")
         self._say("\n".join(lines))
 
     def _watch_symbols(self) -> list[str]:
@@ -845,9 +856,53 @@ class DeskPage(QWidget):
         else:
             self.quote_hint.setText("点蓝色的最新/买一/卖一/涨停/跌停，会把这一行的合约和价格填进上面的框。")
 
+    def _sync_watch_from_cfg(self) -> bool:
+        """按最新策略腿重填盘口合约。没变化就不动，避免把正在跳的价格擦掉。"""
+        new = watch_seed(self.context.cfg)
+        old = list(self._watch)
+        old_keys = [symbol_key(item) for item in old]
+        new_keys = [symbol_key(item) for item in new]
+        row_keys = [symbol_key(self._row_symbol(row)) for row in range(QUOTE_ROWS)]
+        seeded = row_keys[: len(old_keys)] == old_keys and not any(row_keys[len(old_keys) :])
+        if new_keys == old_keys and seeded:
+            return False
+        self._watch = list(new)
+        for row in range(QUOTE_ROWS):
+            want = new[row] if row < len(new) else ""
+            # 只改还停在旧名单上的格子。用户另手填的合约留着。
+            current = self._row_symbol(row)
+            current_key = symbol_key(current)
+            if seeded or current_key in old_keys or not current_key:
+                if current_key != symbol_key(want):
+                    self._set_row_symbol(row, want)
+        self._paint_watch_line()
+        current = self.symbol_edit.currentText().strip()
+        current_key = symbol_key(current)
+        if current_key in old_keys and current_key not in set(new_keys):
+            for index, item in enumerate(old):
+                if symbol_key(item) == current_key and index < len(new):
+                    self.symbol_edit.setCurrentText(new[index])
+                    break
+        return True
+
+    def _resub_if_ready(self) -> None:
+        """盘口合约变了且行情已经连上时，按新合约再订一次。"""
+        trader = self.trader
+        session = getattr(getattr(trader, "gateway", None), "session", None) if trader else None
+        if self.md is None or session is None or not bool(getattr(session, "ready", False)):
+            return
+        symbols = self._watch_symbols()
+        symbol = self.symbol_edit.currentText().strip()
+
+        def work() -> None:
+            self._follow_symbols_list(trader, symbols)
+            self._load_price_band(trader, symbol)
+
+        self._run_bg("策略腿合约已变，正在重新订阅行情。", work)
+
     def _paint_watch_line(self) -> None:
         shown = min(len(self._watch), QUOTE_ROWS)
-        line = f"盘口 {shown} 行来自「品种与合约.xlsx」启用的合约（当前交易合约排第一）。"
+        line = f"盘口 {shown} 行来自策略腿里的合约（当前交易合约排第一）。"
         if len(self._watch) > QUOTE_ROWS:
             line += (
                 f"配置关注共 {len(self._watch)} 个，其余 {len(self._watch) - QUOTE_ROWS} 个未订阅；"

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -81,6 +82,142 @@ def _checked_codes(widget: QListWidget) -> list[str]:
     return codes
 
 
+# 每个自然日大概有多少根K线。日盘大约 225 分钟，夜盘按常见的 2 小时估算。
+# 用来在点「开始」之前估耗时，不是精确根数。周线按五个交易日一根。
+_BARS_PER_DAY = {"5": 69, "15": 23, "30": 12, "60": 6, "D": 1, "W": 0.2}
+# 逐根扫描的保守速度：每根大约 1.5 毫秒。宁可比实际稍慢，避免勾很多却显示「一两分钟」。
+_SEC_PER_BAR = 0.0015
+# 每一段回测固定要花的准备时间（读K线、建策略）。换月时每一段都要再准备一次。
+_CHUNK_OVERHEAD_SEC = 0.6
+# 没填起止日期时，库存可长可短，按两年估，避免把空白日期当成 0 天。
+_OPEN_ENDED_DAYS = 730
+# 组数或预计时间超过这里，就提醒先少勾一些。60 组大约是 10 个品种 × 1 套策略 × 6 档周期。
+_BUSY_COMBOS = 36
+_BUSY_SECONDS = 8 * 60
+
+
+def preview_span_days(start: str, end: str) -> tuple[int, str]:
+    """把页面上的起止日期换成估算用的天数。
+
+    全部可用时起止是空的，库存长短不固定，按两年估，并在句子里说明这个假设。
+    填了日期就用结束日减开始日，至少算 1 天。
+    """
+    if not start or not end:
+        return _OPEN_ENDED_DAYS, "日期不限，按大约 2 年估算。"
+    try:
+        start_day = datetime.fromisoformat(str(start)[:10])
+        end_day = datetime.fromisoformat(str(end)[:10])
+    except ValueError:
+        return _OPEN_ENDED_DAYS, "日期不限，按大约 2 年估算。"
+    return max(1, (end_day - start_day).days), ""
+
+
+def estimate_cross_seconds(
+    symbols: int,
+    engines: int,
+    periods: list[str],
+    *,
+    span_days: int,
+    rollover: bool,
+    workers: int,
+) -> float:
+    """估算这一轮交叉测试的计算时间，单位是秒。
+
+    原理：同一品种、同一周期的几套策略放在一个进程里连着跑，K线只读一次。
+    不同品种、不同周期分成多块，按进程数同时跑。所以墙上时间看的是
+    「品种数 ÷ 进程数」要排几轮，再乘上每一轮里最慢的那一档周期。
+    换月不把K线乘几倍（各段加起来还是这一段行情），但每一段都要重新准备一次。
+    第一次从网上把K线下载下来的时间不算在这里，界面上另写一句。
+    """
+    if symbols < 1 or engines < 1 or not periods:
+        return 0.0
+    slots = max(1, int(workers))
+    days = max(1, int(span_days))
+    # 大约 55 个自然日换一次主力。一年大概 6 段，和烧碱 2026 年那张表一致。
+    segments = 1
+    if rollover:
+        segments = min(12, max(1, int(round(days / 55)) or 1))
+    waves = math.ceil(symbols / slots)
+    total = 0.0
+    for period in periods:
+        bars = _BARS_PER_DAY.get(str(period), 23) * days
+        chunk = segments * _CHUNK_OVERHEAD_SEC + engines * bars * _SEC_PER_BAR
+        total += waves * chunk
+    return total
+
+
+def format_cross_duration(seconds: float) -> str:
+    """把秒数说成「大约 N 秒 / 分钟 / 小时」。不到 1 分钟按秒，避免写成 0 分钟。"""
+    total = max(1, int(round(max(0.0, seconds))))
+    if total < 60:
+        return f"大约 {total} 秒"
+    minutes = max(1, int(round(total / 60)))
+    if minutes < 90:
+        return f"大约 {minutes} 分钟"
+    hours, mins = divmod(minutes, 60)
+    if mins == 0:
+        return f"大约 {hours} 小时"
+    return f"大约 {hours} 小时 {mins} 分钟"
+
+
+def cross_plan_preview(
+    *,
+    symbols: int,
+    engines: int,
+    periods: list[str],
+    span_days: int,
+    span_note: str,
+    rollover: bool,
+    rollover_from_config: bool,
+    workers: int,
+) -> str:
+    """勾选变化时给用户看的两行字：组数，以及预计要多久。
+
+    组数 = 品种 × 策略 × 周期，和点「开始」之后日志里的算法相同。
+    三样里有一样没勾，组数就是 0，并写明还缺哪一样。
+    """
+    period_codes = [str(item) for item in periods if str(item)]
+    missing: list[str] = []
+    if symbols <= 0:
+        missing.append("品种")
+    if engines <= 0:
+        missing.append("策略")
+    if not period_codes:
+        missing.append("周期")
+    if missing:
+        return (
+            f"现在是 0 组，还没勾{'、'.join(missing)}。"
+            "品种、策略、周期都勾上才会开测。"
+        )
+    combos = symbols * engines * len(period_codes)
+    seconds = estimate_cross_seconds(
+        symbols,
+        engines,
+        period_codes,
+        span_days=span_days,
+        rollover=rollover,
+        workers=workers,
+    )
+    slots = max(1, int(workers))
+    if rollover and rollover_from_config:
+        roll = "页面没勾换月，配置里仍开着，所以按换月估算。"
+    elif rollover:
+        roll = "这次按主力换月估算，会比只跑一张合约更久。"
+    else:
+        roll = "每个品种只跑勾选的那张合约。"
+    lines = [
+        f"{symbols} 个品种 × {engines} 套策略 × {len(period_codes)} 档周期 = {combos} 组",
+        (
+            f"预计{format_cross_duration(seconds)}。"
+            f"{slots} 个进程一起算。{span_note}{roll}"
+            "行情已经在电脑里时按这个数；第一次下载会更久。"
+        ),
+    ]
+    if combos >= _BUSY_COMBOS or seconds >= _BUSY_SECONDS:
+        lines.append("组数比较多，可以先少勾几档周期或几个品种。")
+    return "\n".join(lines)
+
+
 class _ResultView(QPlainTextEdit):
     """结果框：双击某一行时把行号发出去，用来打开这一行的K线。"""
 
@@ -105,6 +242,8 @@ class CrossTestPage(QWidget):
         # 有用户保存过的页面配置就用它恢复（品种/策略/周期勾选、日期、行情源等）。
         # 文件不存在就跳过，不强制弹消息。
         self._load_page_state(show_message=False)
+        # 恢复勾选之后再算一次。加载过程里每次勾选都会算，这里兜住「文件不存在」的情况。
+        self._refresh_plan()
         # 因子挖掘页识别完市场状态后，把可用引擎勾进这里；只勾选，不自动开始。
         self.context.events.subscribe(CROSS_PREFILL_EVENT, self._on_prefill_engines)
 
@@ -131,6 +270,7 @@ class CrossTestPage(QWidget):
         splitter.setStretchFactor(1, 3)
         splitter.setSizes([450, 700])
         root.addWidget(splitter, 1)
+        self._refresh_plan()
 
     def _build_form_card(self) -> Card:
         card = Card(
@@ -152,6 +292,13 @@ class CrossTestPage(QWidget):
         self.period_list.setFixedHeight(130)
         form.add("周期", self._with_select_buttons(self.period_list, "period"))
         self._fill_periods(self._default_period())
+
+        # 放在三份名单正下方：勾选时不用滚到「开始」按钮，就能看见组数和预计时间。
+        self.plan_label = QLabel("正在计算勾选组合…")
+        self.plan_label.setObjectName("CrossPlan")
+        self.plan_label.setWordWrap(True)
+        self.plan_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        form.add_full(self.plan_label)
 
         self.date_range = QComboBox()
         for preset in DATE_PRESETS:
@@ -231,6 +378,11 @@ class CrossTestPage(QWidget):
         form.add("行情源", self.source, "K线按这里选的来源下载；同一品种、周期下载一次后，后面的策略接着用")
 
         card.body().addWidget(form)
+        # 勾选、换日期、切换换月都会重算组数。建完这些控件再连，避免半成品界面去读还不存在的日期框。
+        for widget in (self.symbol_list, self.engine_list, self.period_list):
+            widget.itemChanged.connect(lambda _item: self._refresh_plan())
+        self.date_range.currentTextChanged.connect(lambda _text: self._refresh_plan())
+        self.rollover.toggled.connect(lambda _on: self._refresh_plan())
 
         row = QHBoxLayout()
         self.start_btn = QPushButton("开始交叉测试")
@@ -406,6 +558,7 @@ class CrossTestPage(QWidget):
         self.max_orders.setValue(max(1, _as_int(limits.max_orders_per_day, 1)))
         self.flatten.setChecked(bool(strategy.get("flatten_at_close")))
         self._fill_symbols()
+        self._refresh_plan()
         self.status.setText("已按配置页填入周期、行情、手数、风险、开仓次数与账户权益。")
         self.context.emit_log(
             f"已按配置页填好交叉测试条件，周期 {period}，行情 {self.source.currentText()}"
@@ -422,6 +575,43 @@ class CrossTestPage(QWidget):
         self.symbol_list.clear()
         for code in symbols:
             _add_check_item(self.symbol_list, code, code, True if code not in previous else code in checked)
+        self._refresh_plan()
+
+    def _refresh_plan(self) -> None:
+        """按当前勾选重写「多少组、预计多久」。测试进行中不改右侧进度条。"""
+        if not hasattr(self, "plan_label"):
+            return
+        try:
+            start, end = self._date_range()
+        except ValueError as exc:
+            self._show_plan(str(exc))
+            return
+        from src.screen.picker import contracts_for_cross, cross_worker_count, engines_from_codes
+
+        symbols = len(contracts_for_cross(_checked_codes(self.symbol_list)))
+        engines = len(engines_from_codes(_checked_codes(self.engine_list)))
+        periods = _checked_codes(self.period_list)
+        span_days, span_note = preview_span_days(start, end)
+        # 页面没勾时，配置里的 rollover_main 仍会让这一轮换月。预计时间要跟真正会跑的路径一致。
+        config_roll = bool((self.context.cfg.get("backtest") or {}).get("rollover_main"))
+        checkbox = bool(self.rollover.isChecked())
+        text = cross_plan_preview(
+            symbols=symbols,
+            engines=engines,
+            periods=periods,
+            span_days=span_days,
+            span_note=span_note,
+            rollover=checkbox or config_roll,
+            rollover_from_config=config_roll and not checkbox,
+            workers=cross_worker_count(self.context.cfg),
+        )
+        self._show_plan(text)
+
+    def _show_plan(self, text: str) -> None:
+        """左侧名单下面和右侧结果区各放一份，滚动条件区时右边仍能看见。"""
+        self.plan_label.setText(text)
+        if hasattr(self, "progress_label") and not self._running:
+            self.progress_label.setText(text)
 
     # ---------- 页面生命周期 ----------
     def on_show(self) -> None:
@@ -442,11 +632,13 @@ class CrossTestPage(QWidget):
             hit += int(chosen)
         self.status.setText(f"已预填交叉测试引擎 {hit} 个（只勾选，不会自动开始）")
         self.context.emit_log(f"已预填交叉测试引擎 {hit} 个（只勾选，不会自动开始）")
+        self._refresh_plan()
 
     def _on_date_edited(self, _value: Any) -> None:
-        """手动改日期就说明要自定义区间，跟着切换预设。"""
+        """手动改日期就说明要自定义区间，跟着切换预设，并重算预计时间。"""
         if self.date_range.currentText() != "自定义":
             self.date_range.setCurrentText("自定义")
+        self._refresh_plan()
 
     # ---------- 运行 ----------
     @wrap_slot

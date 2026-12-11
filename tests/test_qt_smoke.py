@@ -1749,6 +1749,74 @@ def test_review_page_keeps_old_page_features(qapp, tmp_path) -> None:
     assert page.trail.currentText().strip()
 
 
+def test_cross_plan_preview_counts_before_start() -> None:
+    """组数在点开始之前就算好：品种 × 策略 × 周期。缺一项就是 0 组。"""
+    from src.qt_ui.pages.research_cross_page import (
+        cross_plan_preview,
+        estimate_cross_seconds,
+        preview_span_days,
+    )
+
+    empty = cross_plan_preview(
+        symbols=12,
+        engines=0,
+        periods=["15"],
+        span_days=30,
+        span_note="",
+        rollover=False,
+        rollover_from_config=False,
+        workers=4,
+    )
+    assert "0 组" in empty
+    assert "策略" in empty
+
+    text = cross_plan_preview(
+        symbols=12,
+        engines=2,
+        periods=["5", "15", "30", "60", "D", "W"],
+        span_days=344,
+        span_note="",
+        rollover=True,
+        rollover_from_config=False,
+        workers=4,
+    )
+    assert "12 个品种 × 2 套策略 × 6 档周期 = 144 组" in text
+    assert "预计大约" in text
+    assert "换月" in text
+    assert "组数比较多" in text
+
+    fine = estimate_cross_seconds(1, 1, ["15"], span_days=30, rollover=False, workers=4)
+    coarse = estimate_cross_seconds(1, 1, ["D"], span_days=30, rollover=False, workers=4)
+    rolled = estimate_cross_seconds(1, 1, ["15"], span_days=344, rollover=True, workers=4)
+    single = estimate_cross_seconds(1, 1, ["15"], span_days=344, rollover=False, workers=4)
+    assert fine > coarse
+    assert rolled > single
+    assert preview_span_days("", "")[0] == 730
+    assert preview_span_days("2026-01-01", "2026-12-11")[0] == 344
+
+
+def test_cross_page_shows_combo_count_while_selecting(qapp, tmp_path) -> None:
+    """勾选变化时，名单下面和右侧进度条同时改组数，不必先点开始。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.research_cross_page import CrossTestPage
+
+    page = CrossTestPage(AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG)))
+    page.on_show()
+    assert "1 个品种" in page.plan_label.text()
+    assert page.progress_label.text() == page.plan_label.text()
+
+    page._check_all(False)
+    assert "0 组" in page.plan_label.text()
+
+    from PySide6.QtCore import Qt
+
+    page.symbol_list.item(0).setCheckState(Qt.CheckState.Checked)
+    page.engine_list.item(0).setCheckState(Qt.CheckState.Checked)
+    page.period_list.item(0).setCheckState(Qt.CheckState.Checked)
+    assert "1 个品种 × 1 套策略 × 1 档周期 = 1 组" in page.plan_label.text()
+    assert page._running is False
+
+
 def test_cross_page_dates_are_pickers(qapp, tmp_path) -> None:
     """交叉测试页的起止日期用日历选择器；只有「自定义」时可用。"""
     from PySide6.QtWidgets import QDateEdit
@@ -2160,6 +2228,35 @@ def test_desk_page_busy_keeps_session_for_resident(qapp, tmp_path) -> None:
     assert desk._drop_session() == ""
     assert closed == [1]
     assert desk.trader is None
+
+
+def test_desk_quote_follows_renamed_strategy_leg(qapp, tmp_path) -> None:
+    """策略腿改了合约后，再打开交易台，盘口换成新代码。郑商所三位显示成四位。"""
+    import copy
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.desk_page import DeskPage
+
+    cfg = copy.deepcopy(MIN_CFG)
+    cfg["trade"]["symbol"] = "fu2703"
+    cfg["strategy"]["symbols"] = ["fu2703", "SH2703"]
+    context = AppContext(root=tmp_path, cfg=cfg)
+    desk = DeskPage(context)
+    assert desk.quote_table.item(0, 0).text() == "fu2703"
+    assert desk.quote_table.item(1, 0).text() == "SH2703"
+
+    cfg["strategy"]["symbols"] = ["fu2703", "SH703"]
+    context.cfg = cfg
+    desk.on_show()
+    desk._timer.stop()
+    assert desk.quote_table.item(1, 0).text() == "SH2703"
+
+    cfg["strategy"]["symbols"] = ["fu2703", "MA2701"]
+    context.cfg = cfg
+    desk.on_show()
+    desk._timer.stop()
+    assert desk.quote_table.item(1, 0).text() == "MA2701"
+    assert desk.quote_table.item(0, 0).text() == "fu2703"
 
 
 def test_desk_page_registers_desk_session_closer(qapp, tmp_path) -> None:

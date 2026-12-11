@@ -11,6 +11,8 @@ from typing import Any
 
 from loguru import logger
 
+from src.trader.ctp_symbols import symbol_key
+
 # 这些状态必须跨腿共享；否则 A 腿开的仓，B 腿的信号去重和持仓检查都看不见。
 SHARED_STATE_ATTRS = (
     "_signaled_bar",
@@ -71,15 +73,29 @@ class LegStrategyRouter:
             for strategy in self.__dict__.get("_strategies", {}).values():
                 setattr(strategy, name, value)
 
+    def _match_name(self, symbol: str, table: dict[str, Any]) -> Any | None:
+        """按程序合约名找腿。郑商所 SH703 和 SH2703 算同一条。"""
+        key = symbol_key(symbol)
+        if not key:
+            return None
+        found = table.get(key)
+        if found is not None:
+            return found
+        for name, item in table.items():
+            if symbol_key(name) == key:
+                return item
+        return None
+
     def strategy_for(self, symbol: str) -> Any:
         """取这个品种对应的腿；没配腿的品种退回第一条腿。"""
-        key = str(symbol or "").strip().lower()
-        return self._strategies.get(key) or self._primary
+        return self._match_name(symbol, self._strategies) or self._primary
 
     def cfg_for(self, symbol: str) -> dict[str, Any] | None:
         """这个品种的腿配置。回溯补开仓要用它另建临时实例，别污染实盘状态。"""
-        key = str(symbol or "").strip().lower()
-        return self._cfgs.get(key) or self._cfgs.get(next(iter(self._cfgs), ""))
+        found = self._match_name(symbol, self._cfgs)
+        if found is not None:
+            return found
+        return self._cfgs.get(next(iter(self._cfgs), ""))
 
     # ── Runner 状态持久化接口（60.22.13：补 LegStrategyRouter 缺失的代理方法）──
 
@@ -88,7 +104,7 @@ class LegStrategyRouter:
         if not isinstance(bars, dict) or not bars:
             return
         for symbol, bar_id in bars.items():
-            leg = self._strategies.get(str(symbol).strip().lower())
+            leg = self._match_name(symbol, self._strategies)
             if leg is None:
                 continue
             hook = getattr(leg, "restore_last_entry_bars", None)
@@ -100,8 +116,8 @@ class LegStrategyRouter:
 
     def get_last_entry_bar(self, symbol: str) -> str:
         """按 symbol 取单品种最近开仓 K 线；未命中返回空串。Runner L841/L847 用。"""
-        key = str(symbol or "").strip().lower()
-        leg = self._strategies.get(key)
+        key = symbol_key(symbol)
+        leg = self._match_name(symbol, self._strategies)
         if leg is not None:
             hook = getattr(leg, "get_last_entry_bar", None)
             if callable(hook):
@@ -113,7 +129,7 @@ class LegStrategyRouter:
                     logger.exception("策略腿 {} get_last_entry_bar 失败", symbol)
         # fallback: 从合并 map 里按名字精确找一次
         merged = self.get_last_entry_bars()
-        return str(merged.get(key) or merged.get(str(symbol or "").strip()) or "")
+        return str(merged.get(key) or merged.get(symbol_key(symbol)) or merged.get(str(symbol or "").strip()) or "")
 
     def get_last_entry_bars(self) -> dict[str, str]:
         """合并所有腿的 last_entry_bar 为一个 dict[symbol → bar_id]。"""
@@ -129,14 +145,14 @@ class LegStrategyRouter:
 
     def set_signaled_bar(self, symbol: str, bar_id: Any) -> None:
         """按 symbol 路由到对应腿设信号标记；找不到腿就写到 primary。"""
-        leg = self._strategies.get(str(symbol).strip().lower()) or self._primary
+        leg = self._match_name(symbol, self._strategies) or self._primary
         hook = getattr(leg, "set_signaled_bar", None)
         if callable(hook):
             hook(symbol, bar_id)
 
     def get_signaled_bar(self, symbol: str) -> str:
         """按 symbol 路由到对应腿读信号标记；找不到腿就从 primary 读。"""
-        leg = self._strategies.get(str(symbol).strip().lower()) or self._primary
+        leg = self._match_name(symbol, self._strategies) or self._primary
         hook = getattr(leg, "get_signaled_bar", None)
         if callable(hook):
             return str(hook(symbol) or "")
@@ -144,7 +160,7 @@ class LegStrategyRouter:
 
     def clear_signaled_bar(self, symbol: str, expected_bar_id: Any = None) -> bool:
         """按 symbol 路由到对应腿清信号标记；找不到腿就从 primary 清。"""
-        leg = self._strategies.get(str(symbol).strip().lower()) or self._primary
+        leg = self._match_name(symbol, self._strategies) or self._primary
         hook = getattr(leg, "clear_signaled_bar", None)
         if callable(hook):
             return bool(hook(symbol, expected_bar_id=expected_bar_id))
@@ -152,7 +168,7 @@ class LegStrategyRouter:
 
     def set_last_entry_bar(self, symbol: str, bar_id: Any) -> None:
         """按 symbol 路由到对应腿记最近开仓 K 线；找不到腿就写到 primary。"""
-        leg = self._strategies.get(str(symbol).strip().lower()) or self._primary
+        leg = self._match_name(symbol, self._strategies) or self._primary
         hook = getattr(leg, "set_last_entry_bar", None)
         if callable(hook):
             hook(symbol, bar_id)

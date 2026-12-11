@@ -18,6 +18,7 @@ from typing import Any
 from loguru import logger
 
 from src.trader.ctp_logic import ctp_depth_row, ctp_exchange_id, ctp_field_symbol, ctp_instrument_id, keep_order_sys_id
+from src.trader.ctp_symbols import program_symbol
 
 
 # 新目录优先；旧目录 ctp/api 继续可读，升级时不用先搬文件。
@@ -483,7 +484,7 @@ def build_spi(tdapi: Any, client: OpenctpClient) -> Any:
                 int(getattr(data, "FrontID", 0) or 0),
                 int(getattr(data, "SessionID", 0) or 0),
                 {
-                    "symbol": str(getattr(data, "InstrumentID", "") or ""),
+                    "symbol": ctp_field_symbol(data),
                     "direction": str(getattr(data, "Direction", "") or ""),
                     "offset": str(getattr(data, "CombOffsetFlag", "") or ""),
                     "price": float(getattr(data, "LimitPrice", 0) or 0),
@@ -513,7 +514,7 @@ def build_spi(tdapi: Any, client: OpenctpClient) -> Any:
                 float(getattr(data, "Price", 0) or 0),
                 int(getattr(data, "Volume", 0) or 0),
                 {
-                    "symbol": str(getattr(data, "InstrumentID", "") or ""),
+                    "symbol": ctp_field_symbol(data),
                     "trade_id": str(getattr(data, "TradeID", "") or "").strip(),
                     "direction": str(getattr(data, "Direction", "") or ""),
                     "offset": str(getattr(data, "OffsetFlag", "") or ""),
@@ -533,7 +534,7 @@ def build_spi(tdapi: Any, client: OpenctpClient) -> Any:
             if data is not None and ok:
                 row = {
                     "order_ref": str(getattr(data, "OrderRef", "") or ""),
-                    "symbol": str(getattr(data, "InstrumentID", "") or ""),
+                    "symbol": ctp_field_symbol(data),
                     "trade_id": str(getattr(data, "TradeID", "") or "").strip(),
                     "direction": str(getattr(data, "Direction", "") or ""),
                     "offset": str(getattr(data, "OffsetFlag", "") or ""),
@@ -558,7 +559,7 @@ def build_spi(tdapi: Any, client: OpenctpClient) -> Any:
                     str(getattr(data, "OrderRef", "") or ""),
                     str(getattr(data, "OrderStatus", "") or ""),
                     int(getattr(data, "VolumeTraded", 0) or 0),
-                    str(getattr(data, "InstrumentID", "") or ""),
+                    ctp_field_symbol(data),
                     bool(last),
                     str(getattr(data, "ExchangeID", "") or ""),
                     str(getattr(data, "OrderSysID", "") or ""),
@@ -585,7 +586,7 @@ def build_spi(tdapi: Any, client: OpenctpClient) -> Any:
             row = None
             if data is not None and ok:
                 row = {
-                    "symbol": getattr(data, "InstrumentID", ""),
+                    "symbol": ctp_field_symbol(data),
                     "exchange": getattr(data, "ExchangeID", ""),
                     "direction": str(getattr(data, "PosiDirection", "") or ""),
                     "position": int(getattr(data, "Position", 0) or 0),
@@ -636,7 +637,7 @@ def build_spi(tdapi: Any, client: OpenctpClient) -> Any:
             row = None
             if data is not None and ok:
                 row = {
-                    "symbol": str(getattr(data, "InstrumentID", "") or ""),
+                    "symbol": ctp_field_symbol(data),
                     "name": str(getattr(data, "InstrumentName", "") or ""),
                     "exchange": str(getattr(data, "ExchangeID", "") or ""),
                     "product_class": str(getattr(data, "ProductClass", "") or ""),
@@ -647,7 +648,9 @@ def build_spi(tdapi: Any, client: OpenctpClient) -> Any:
                     # 期权静态信息：柜台一次查询就带回来了，落表时用得上。
                     "strike_price": float(getattr(data, "StrikePrice", 0) or 0),
                     "options_type": str(getattr(data, "OptionsType", "") or ""),
-                    "underlying_instr_id": str(getattr(data, "UnderlyingInstrID", "") or ""),
+                    "underlying_instr_id": program_symbol(
+                        str(getattr(data, "UnderlyingInstrID", "") or "")
+                    ),
                 }
             client.listener.on_contract_row(row, bool(last))
             if not ok and message:
@@ -658,7 +661,7 @@ def build_spi(tdapi: Any, client: OpenctpClient) -> Any:
             row = None
             if data is not None and ok:
                 row = {
-                    "symbol": str(getattr(data, "InstrumentID", "") or ""),
+                    "symbol": ctp_field_symbol(data),
                     "long_margin_money": float(getattr(data, "LongMarginRatioByMoney", 0) or 0),
                     "short_margin_money": float(getattr(data, "ShortMarginRatioByMoney", 0) or 0),
                     "long_margin_volume": float(getattr(data, "LongMarginRatioByVolume", 0) or 0),
@@ -673,7 +676,7 @@ def build_spi(tdapi: Any, client: OpenctpClient) -> Any:
             row = None
             if data is not None and ok:
                 row = {
-                    "symbol": str(getattr(data, "InstrumentID", "") or ""),
+                    "symbol": ctp_field_symbol(data),
                     "open_money": float(getattr(data, "OpenRatioByMoney", 0) or 0),
                     "open_volume": float(getattr(data, "OpenRatioByVolume", 0) or 0),
                     "close_money": float(getattr(data, "CloseRatioByMoney", 0) or 0),

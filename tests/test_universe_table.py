@@ -217,6 +217,18 @@ def test_sync_ctp_contract_updates_same_product(tmp_path: Path) -> None:
     assert "21:00" in (rows[0].get("trading_sessions") or "")
 
 
+def test_product_code_name_is_filled_from_dictionary() -> None:
+    """中文名空着或只写了品种代码时，用对照表；已经写了别的字就不动。"""
+    from tools.refresh_universe import resolved_product_name
+
+    assert resolved_product_name("c", "c") == "玉米"
+    assert resolved_product_name("sr", "SR") == "白糖"
+    assert resolved_product_name("jr", "") == "粳稻"
+    assert resolved_product_name("ho", "ho") == "上证50股指期权"
+    assert resolved_product_name("fu", "燃油") == "燃油"
+    assert resolved_product_name("zz", "自定义") == "自定义"
+
+
 def test_old_table_without_rate_is_rejected(tmp_path: Path) -> None:
     """只有「每手保证金」旧列、没有比例的表直接拒读，提示补保证金比例。"""
     import openpyxl

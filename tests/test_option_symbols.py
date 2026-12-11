@@ -1,5 +1,7 @@
 """期权合约代码解析：四家交易所写法、天勤代码、CTP 代码。"""
 
+from datetime import date
+
 from src.data.quote_check import product_code as quote_product
 from src.data.tq_source import tq_symbol
 from src.domain.options import (
@@ -10,7 +12,7 @@ from src.domain.options import (
     option_strike,
     parse_option_symbol,
 )
-from src.trader.ctp_symbols import ctp_instrument_id
+from src.trader.ctp_symbols import ctp_instrument_id, program_symbol
 
 
 def test_parse_four_exchange_styles() -> None:
@@ -21,8 +23,10 @@ def test_parse_four_exchange_styles() -> None:
         "SR605C6000": ("sr", "2605", "C", 6000.0, "CZCE"),
         "IO2512-C-4000": ("io", "2512", "C", 4000.0, "CFFEX"),
     }
+    # 钉住 2026 年，避免跑到 2030 年以后三位年月被补成另一个十年。
+    day = date(2026, 12, 11)
     for text, expected in cases.items():
-        parsed = parse_option_symbol(text)
+        parsed = parse_option_symbol(text, as_of=day)
         assert parsed is not None, text
         assert (parsed.product, parsed.month, parsed.kind, parsed.strike, parsed.exchange) == expected
 
@@ -54,6 +58,12 @@ def test_normalize_option_code_by_exchange() -> None:
     assert ctp_instrument_id("rb2601C3500") == "rb2601C3500"
     assert ctp_instrument_id("SR605C6000") == "SR605C6000"
     assert ctp_instrument_id("m2601-C-3000") == "m2601-C-3000"
+    # 2030 年不能再写死补 2：四位 3005 出去是 005，三位 005 回来是 3005。
+    later = date(2030, 6, 1)
+    assert normalize_option_code("SR3005C6000") == "SR005C6000"
+    assert ctp_instrument_id("SR3005C6000") == "SR005C6000"
+    assert program_symbol("SR005C6000", as_of=later) == "SR3005C6000"
+    assert parse_option_symbol("AP003C4400", as_of=later).month == "3003"
 
 
 def test_tq_symbol_option() -> None:
@@ -61,4 +71,5 @@ def test_tq_symbol_option() -> None:
     assert tq_symbol("rb2601C3500") == "SHFE.rb2601C3500"
     assert tq_symbol("m2601-C-3000") == "DCE.m2601-C-3000"
     assert tq_symbol("SR605C6000") == "CZCE.SR605C6000"
+    assert tq_symbol("SR3005C6000") == "CZCE.SR005C6000"
     assert tq_symbol("IO2512-C-4000") == "CFFEX.IO2512-C-4000"

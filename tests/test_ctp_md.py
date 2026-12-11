@@ -170,6 +170,25 @@ def test_login_success_resubscribes_wanted_symbols() -> None:
     assert normalized == {"FU2701", "LH2701"}
 
 
+def test_czce_subscribe_sends_three_digits_and_stores_four() -> None:
+    """郑商所订阅发给柜台的是三位，行情回来后按四位对上交易台。"""
+    client = CtpMdClient(_settings())
+    client.ready = True
+    api = _MdApi()
+    client._api = api
+    ok, message = client.subscribe_many(["SH2703", "fu2703"])
+    assert ok, message
+    sent = [str(code).replace("b'", "").replace("'", "") for code in api.calls[0][0]]
+    assert sent == ["SH703", "fu2703"]
+    assert "SH2703" in message
+    assert "SH703" in message
+    assert client.wanted_symbols == {"SH2703", "fu2703"}
+    assert client.apply_tick({"symbol": "SH703", "last": 1489, "bid": 1487, "ask": 1489})
+    assert client.latest_for("SH2703")["last"] == 1489
+    assert client.latest_for("SH703")["last"] == 1489
+    assert client.latest_for("SH2703")["symbol"] == "SH2703"
+
+
 def test_login_success_without_wanted_does_not_subscribe() -> None:
     """首次登录时尚无订阅集合时，不要空调 Subscribe。"""
     client = CtpMdClient(_settings())

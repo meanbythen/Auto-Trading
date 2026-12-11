@@ -72,10 +72,10 @@ _DEFAULT_NAME_MULT_TICK: dict[str, tuple[str, float, float]] = {
     "ru": ("橡胶", 10, 5.0),
     "sp": ("纸浆", 10, 2.0),
     "fu": ("燃油", 10, 1.0),
-    "ao": ("原油期权", 1000, 0.01),
-    "br": ("二十号胶", 10, 5.0),
-    "ad": ("铝期权", 5, 1.0),
-    "op": ("原油期权", 1000, 0.01),
+    "ao": ("氧化铝", 20, 1.0),
+    "br": ("丁二烯橡胶", 5, 5.0),
+    "ad": ("铸造铝合金", 10, 5.0),
+    "op": ("胶版印刷纸", 40, 2.0),
 
     # 能源所 INE
     "sc": ("原油", 1000, 0.1),
@@ -106,8 +106,8 @@ _DEFAULT_NAME_MULT_TICK: dict[str, tuple[str, float, float]] = {
     "rr": ("粳米", 10, 1.0),
     "fb": ("纤维板", 500, 1.0),
     "bb": ("胶合板", 500, 1.0),
-    "bz": ("豆粕期权", 10, 0.5),
-    "lg": ("塑料期权", 5, 0.5),
+    "bz": ("纯苯", 30, 1.0),
+    "lg": ("原木", 90, 0.5),
 
     # 郑商所 CZCE
     "sr": ("白糖", 10, 1.0),
@@ -128,8 +128,15 @@ _DEFAULT_NAME_MULT_TICK: dict[str, tuple[str, float, float]] = {
     "cy": ("棉纱", 5, 5.0),
     "sh": ("烧碱", 30, 1.0),
     "px": ("对二甲苯", 5, 2.0),
-    "pl": ("液化石油气", 20, 1.0),
+    "pl": ("丙烯", 20, 1.0),
     "pr": ("瓶片", 15, 2.0),
+    "jr": ("粳稻", 20, 1.0),
+    "lr": ("晚籼稻", 20, 1.0),
+    "pm": ("普麦", 50, 1.0),
+    "ri": ("早籼稻", 20, 1.0),
+    "rs": ("菜籽", 10, 1.0),
+    "wh": ("强麦", 20, 1.0),
+    "zc": ("动力煤", 100, 0.2),
 
     # 中金所 CFFEX
     "if": ("沪深300股指", 300, 0.2),
@@ -140,11 +147,14 @@ _DEFAULT_NAME_MULT_TICK: dict[str, tuple[str, float, float]] = {
     "tf": ("5年国债", 10000, 0.005),
     "ts": ("2年国债", 10000, 0.005),
     "tl": ("30年国债", 10000, 0.01),
+    "io": ("沪深300股指期权", 100, 0.2),
+    "ho": ("上证50股指期权", 100, 0.2),
+    "mo": ("中证1000股指期权", 100, 0.2),
 
     # 广期所 GFEX
     "si": ("工业硅", 5, 5.0),
     "lc": ("碳酸锂", 1, 50.0),
-    "ps": ("合成橡胶", 5, 2.0),
+    "ps": ("多晶硅", 3, 5.0),
     "pt": ("铂", 1000, 0.1),
     "pd": ("钯", 1000, 0.1),
 }
@@ -152,6 +162,25 @@ _DEFAULT_NAME_MULT_TICK: dict[str, tuple[str, float, float]] = {
 
 def _product_of_symbol(symbol: str) -> str:
     return product_key(symbol)
+
+
+def resolved_product_name(product: str, current: object) -> str:
+    """
+    决定写进「中文名」的字。
+
+    功能：刷新主力时补上缺的中文名。
+    原理：格子里已经是中文（比如你改成了简称）就原样留下。
+    只有空着、或者写的就是品种代码（c、SR 这种），才到对照表里取中文名。
+    对照表也没有的品种，空的就先留品种代码，避免把格子刷成空白。
+    """
+    text = str(current or "").strip()
+    code = str(product or "").strip().lower()
+    known = _DEFAULT_NAME_MULT_TICK.get(code)
+    if known is None:
+        return text or code
+    if not text or text.lower() == code:
+        return known[0]
+    return text
 
 
 def _main_bars_contract_old_to_new(old_sym: str, new_sym: str) -> bool:
@@ -259,7 +288,7 @@ def refresh_universe_table(
             commission = max(0.0, _as_float(old.get("commission"), 0.0))
             today = old.get("commission_close_today")
             price_tick = old.get("price_tick")
-            name = str(old.get("name") or product)
+            name = resolved_product_name(product, old.get("name"))
             enabled = bool(old.get("enabled", True))
             trading_sessions = str(old.get("trading_sessions") or "")
             flatten_times = str(old.get("flatten_times") or "")
@@ -267,6 +296,8 @@ def refresh_universe_table(
             name, multiplier, price_tick = _DEFAULT_NAME_MULT_TICK.get(
                 product, (product, 10.0, 1.0)
             )
+            # 对照表没有这个品种时，上面会把中文名先写成代码；有对照时这里再收成中文。
+            name = resolved_product_name(product, name)
             margin = 0.0
             rate = 0.0
             commission = 0.0

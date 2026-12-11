@@ -39,7 +39,7 @@ from src.trader.ctp_logic import (
     apply_trade,
     foreign_report_notice,
     ctp_exchange_id,
-    ctp_instrument_id,
+    program_symbol,
     is_terminal,
     keep_order_sys_id,
     symbol_key,
@@ -1362,7 +1362,8 @@ class CtpGateway:
         self._instrument = None
         self._instrument_error = ""
         # 行情查询会把同名前缀的期权也带回。只认和窗口里完全一样的合约。
-        self._instrument_symbol = ctp_instrument_id(symbol)
+        # 回报进程序时已经补成四位，这里用同一套名字来对，不能拿柜台的三位去比。
+        self._instrument_symbol = program_symbol(symbol)
         try:
             self.client.query_depth(self.settings, symbol)
         except Exception as exc:  # noqa: BLE001

@@ -24,6 +24,7 @@ from src.trader.ctp_logic import (
     ctp_instrument_id,
     normalize_ctp_kind,
 )
+from src.trader.ctp_symbols import program_symbol, symbol_key
 from src.trader.ctp_td import prepare_ctp_dll_search
 
 
@@ -132,6 +133,17 @@ def quote_line(row: dict[str, Any], *, channel: str = "") -> str:
     )
 
 
+def _subscribe_names(programs: list[str], wires: list[str]) -> str:
+    """订阅结果里写程序用的合约名。郑商所额外带上柜台的三位代码。"""
+    parts: list[str] = []
+    for program, wire in zip(programs, wires):
+        if program.upper() == wire.upper():
+            parts.append(program)
+        else:
+            parts.append(f"{program}（柜台 {wire}）")
+    return ", ".join(parts)
+
+
 class CtpMdClient:
     """连行情前置，订阅一个或多个合约。仿真、真实同一套。
 
@@ -224,39 +236,44 @@ class CtpMdClient:
         replace=True 时替换当前订阅集合；replace=False 时在原有基础上追加。
         一次调用把整个列表交给柜台，避免单合约与多合约两套代码。
         """
-        codes: list[str] = []
+        programs: list[str] = []
+        wires: list[str] = []
         seen: set[str] = set()
         for symbol in symbols:
-            code = ctp_instrument_id(symbol)
-            key = code.upper()
-            if code and key not in seen:
+            program = program_symbol(symbol)
+            wire = ctp_instrument_id(symbol)
+            key = symbol_key(program)
+            if wire and key and key not in seen:
                 seen.add(key)
-                codes.append(code)
-        if not codes:
+                programs.append(program)
+                wires.append(wire)
+        if not wires:
             return False, "请先填写合约"
         if not self.ready or self._api is None:
             return False, f"{self._md_name()}还没登录"
         if replace:
             self.wanted_symbols = set()
             self.sub_status.clear()
-        self.wanted_symbols.update(codes)
+        # 程序里记四位代码；真正发给柜台的是三位（仅郑商所会不一样）。
+        self.wanted_symbols.update(programs)
         if replace:
-            self.wanted = codes[0]
+            self.wanted = programs[0]
         elif not self.wanted:
-            self.wanted = codes[0]
+            self.wanted = programs[0]
         try:
-            result = self._subscribe(codes)
+            result = self._subscribe(wires)
         except Exception as exc:  # noqa: BLE001
             text = f"订阅{self._md_name()}失败：{exc}"
             logger.warning(text)
             return False, text
+        shown = _subscribe_names(programs, wires)
         if int(result or 0) != 0:
-            return False, f"订阅 {', '.join(codes)} 没有成功，返回码 {result}"
-        if len(codes) == 1:
-            logger.info("已订阅{} {}。报价看交易台数字，不再写入运行日志。", self._md_name(), codes[0])
-            return True, f"已订阅{self._md_name()} {codes[0]}。报价看交易台上面的数字，不再写入运行日志。"
-        logger.info("已订阅{} {} 个合约：{}", self._md_name(), len(codes), ", ".join(codes))
-        return True, f"已订阅{self._md_name()} {len(codes)} 个合约：{', '.join(codes)}"
+            return False, f"订阅 {shown} 没有成功，返回码 {result}"
+        if len(wires) == 1:
+            logger.info("已订阅{} {}。报价看交易台数字，不再写入运行日志。", self._md_name(), shown)
+            return True, f"已订阅{self._md_name()} {shown}。报价看交易台上面的数字，不再写入运行日志。"
+        logger.info("已订阅{} {} 个合约：{}", self._md_name(), len(wires), shown)
+        return True, f"已订阅{self._md_name()} {len(wires)} 个合约：{shown}"
 
     def _subscribe(self, codes: str | Iterable[str]) -> int:
         """6.7 封装要合约列表和个数。单合约也走这里，只是列表长度为 1。"""
@@ -275,14 +292,17 @@ class CtpMdClient:
         没有 wanted_symbols 时保持旧行为：只认 wanted 那一个。
         """
         got = str(row.get("symbol") or "").strip()
-        if not got:
+        key = symbol_key(got)
+        if not key:
             return False
-        key = got.upper()
         if self.wanted_symbols:
-            if key not in {item.upper() for item in self.wanted_symbols}:
+            if key not in {symbol_key(item) for item in self.wanted_symbols}:
                 return False
-        elif self.wanted and got.lower() != self.wanted.lower():
+        elif self.wanted and symbol_key(self.wanted) != key:
             return False
+        # 存进去的合约名用程序的四位写法，交易台按 SH2703 也能对上柜台的 SH703。
+        row = dict(row)
+        row["symbol"] = program_symbol(got)
         merged = merge_quote(self.latest_by_symbol.get(key), row, replace_empty=replace_empty)
         self.latest_by_symbol[key] = merged
         self.latest = merged
@@ -293,17 +313,17 @@ class CtpMdClient:
 
     def latest_for(self, symbol: str) -> dict[str, Any] | None:
         """按合约取最近一条行情。非订阅合约返回 None，不拿别的合约顶替。"""
-        code = ctp_instrument_id(symbol)
-        if not code:
+        key = symbol_key(symbol)
+        if not key:
             return None
-        return self.latest_by_symbol.get(code.upper())
+        return self.latest_by_symbol.get(key)
 
     def stale_seconds_for(self, symbol: str) -> float:
         """某个合约距离上一笔行情过了几秒。"""
-        code = ctp_instrument_id(symbol)
-        if not code:
+        key = symbol_key(symbol)
+        if not key:
             return 9999.0
-        at = self.last_tick_at_by_symbol.get(code.upper(), 0.0)
+        at = self.last_tick_at_by_symbol.get(key, 0.0)
         if at <= 0:
             return 9999.0
         return time.time() - at
@@ -316,9 +336,9 @@ class CtpMdClient:
 
     def on_sub_result(self, symbol: str, ok: bool, message: str = "") -> None:
         """记录柜台对每个合约的订阅应答，供诊断工具判断配额与权限。"""
-        code = ctp_instrument_id(symbol)
-        if code:
-            self.sub_status[code.upper()] = (bool(ok), str(message or ""))
+        key = symbol_key(symbol)
+        if key:
+            self.sub_status[key] = (bool(ok), str(message or ""))
 
     def on_connected(self) -> None:
         """行情前置连上之后登录。行情登录不需要交易那一步的认证码。"""
@@ -359,7 +379,8 @@ class CtpMdClient:
         """
         if not self.ready or self._api is None:
             return
-        codes = sorted(self.wanted_symbols)
+        codes = [ctp_instrument_id(item) for item in sorted(self.wanted_symbols)]
+        codes = [item for item in codes if item]
         if not codes:
             return
         try:
@@ -387,8 +408,8 @@ class CtpMdClient:
         if applied and self.tick_callback is not None:
             # 调用方：(symbol, merged_row) —— merge_quote 后的标准格式
             try:
-                symbol = str(row.get("symbol") or "").strip()
-                self.tick_callback(symbol, self.latest_by_symbol.get(symbol.upper()) or row)
+                symbol = program_symbol(str(row.get("symbol") or ""))
+                self.tick_callback(symbol, self.latest_by_symbol.get(symbol_key(symbol)) or row)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("tick_callback 异常（忽略，不影响行情接收）: {}", exc)
 

@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from src.trader.ctp_symbols import ctp_exchange_id, ctp_instrument_id, product_code
+from src.trader.ctp_symbols import ctp_exchange_id, product_code, program_symbol
 
 SERVICE_NAME = "auto-trading-program-self-test-counter"
 PROTOCOL_VERSION = 1
@@ -61,7 +61,8 @@ def _integer(value: Any, default: int = 0) -> int:
 
 
 def _symbol(value: Any) -> str:
-    return ctp_instrument_id(str(value or "").strip())
+    """仿真柜台内部用程序的四位代码。三位只在真正发给 CTP 时才出现。"""
+    return program_symbol(str(value or "").strip())
 
 
 def _exchange(symbol: str) -> str:

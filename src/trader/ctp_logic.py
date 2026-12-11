@@ -22,6 +22,7 @@ from src.trader.ctp_symbols import (
     ctp_exchange_id,
     ctp_instrument_id as ctp_instrument_id,
     product_code,
+    program_symbol,
     symbol_key,
 )
 
@@ -133,7 +134,8 @@ def ctp_field_symbol(data: Any) -> str:
     for name in ("InstrumentID", "reserve1"):
         text = str(getattr(data, name, "") or "").strip()
         if text:
-            return text
+            # 郑商所柜台是 3 位，一进程序就补成品种表用的 4 位。
+            return program_symbol(text)
     return ""
 
 

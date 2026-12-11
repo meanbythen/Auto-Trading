@@ -1113,7 +1113,7 @@ def test_shfe_contract_is_sent_in_lowercase() -> None:
     assert ctp_instrument_id("bu2612") == "bu2612"
     assert ctp_instrument_id("BU2612") == "bu2612"
     assert ctp_exchange_id("bu2612") == "SHFE"
-    assert ctp_instrument_id("SA2701") == "SA2701"
+    assert ctp_instrument_id("SA2701") == "SA701"
     assert ctp_exchange_id("c2511") == "DCE"
 
 
