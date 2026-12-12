@@ -1,7 +1,7 @@
-"""策略腿页：每条腿 = 合约 + 策略 + 周期，可再加独立风控、策略外止损与清仓。
+"""策略腿页：每条腿一行。
 
-左侧是列表；右侧跟着当前选中的腿或字段切换：
-策略参数 / 这条腿的仓位覆盖 / 这条腿的策略外止损 / 这条腿的清仓时刻。
+启用、合约、策略、策略参数、周期、过滤器、头寸规模、风险层、清仓、移除。
+行情源不在这条腿上选，仍用交易配置里的全局数据源。信号过滤器每条腿都有，不能删。
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import copy
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -37,6 +38,7 @@ from src.qt_ui.models.config_model import STOP_MODE_LABELS, validate_legs
 from src.qt_ui.models.param_form import ParamForm
 from src.qt_ui.widgets.card import FormGrid
 from src.qt_ui.widgets.dialogs import confirm, wrap_slot
+from src.strategy.entry_filters import filters_for_leg
 from src.strategy.generic_stop import GENERIC_STOP_LABELS
 from src.strategy.leg_config import (
     LEG_PARAMS_VERSION,
@@ -49,32 +51,88 @@ from src.strategy.leg_config import (
 )
 
 # 按钮/确认框用短名；右侧标题用更完整的 _FIELD_TITLES。
-_FIELD_LABELS = {"risk": "仓位覆盖", "stop": "止损", "flatten": "清仓时刻"}
-_FIELD_TITLES = {"risk": "仓位覆盖", "stop": "策略外止损", "flatten": "清仓时刻"}
+# filters 每条腿都有，不能点「移除」。
+_FIELD_LABELS = {
+    "risk": "头寸规模",
+    "stop": "风险层",
+    "flatten": "清仓时刻",
+    "filters": "信号过滤器",
+}
+_FIELD_TITLES = {
+    "risk": "头寸规模",
+    "stop": "风险层",
+    "flatten": "清仓时刻",
+    "filters": "信号过滤器",
+}
+_OPTIONAL_FIELDS = ("risk", "stop", "flatten")
 
-# 列表列宽：表头和每一行共用，保证纵向对齐（顺序必须与 LegRow / 表头一致）。
-_COL_ENABLE = 44
-_COL_SYMBOL = 112  # 含下拉箭头；大写合约如 SH2703 在 84 宽时左侧会被裁掉
-_COL_ENGINE = 140
-_COL_PARAM = 76
-_COL_PERIOD = 84
-_COL_RISK = 84
-_COL_STOP = 90
-_COL_FLATTEN = 104
-_COL_OPS = 60
-
-# 表头文案与列宽；和下面每一行控件一一对应。
-_HEADER_COLS: tuple[tuple[str, int], ...] = (
-    ("启用", _COL_ENABLE),
-    ("合约", _COL_SYMBOL),
-    ("策略", _COL_ENGINE),
-    ("策略参数", _COL_PARAM),
-    ("周期", _COL_PERIOD),
-    ("仓位覆盖", _COL_RISK),
-    ("止损", _COL_STOP),
-    ("清仓", _COL_FLATTEN),
-    ("操作", _COL_OPS),
+# 列的最小宽度。除「策略」外，实际宽度还会按表头和这一列里最长的内容再撑开。
+# 策略列固定六个汉字，不按最长的策略名把整列撑开。行情源不占列，仍读交易配置。
+_ENGINE_COL = 2
+_ENGINE_VISIBLE_CHARS = 6
+_COL_FLOORS: tuple[int, ...] = (44, 112, 1, 76, 84, 88, 84, 90, 104, 52)
+_HEADER_TITLES: tuple[str, ...] = (
+    "启用",
+    "合约",
+    "策略",
+    "策略参数",
+    "周期",
+    "过滤器",
+    "头寸规模",
+    "风险层",
+    "清仓",
+    "移除",
 )
+# 按钮样式左右各 14px 内边距、各 1px 边框，再留 8px，粗体和圆角不会把字裁到边上。
+_BUTTON_CHROME = 14 + 14 + 2 + 8
+# 下拉框：左右各 8px 内边距、箭头 22px、边框各 1px，再留 4px。
+_COMBO_CHROME = 8 + 8 + 22 + 2 + 4
+
+
+def _text_px(widget: QWidget, text: str, *, bold: bool = False) -> int:
+    """按控件当前字体量这段字有多宽。粗体用于蓝色主按钮。"""
+    widget.ensurePolished()
+    font = QFont(widget.font())
+    if bold:
+        font.setWeight(QFont.Weight.DemiBold)
+    return QFontMetrics(font).horizontalAdvance(text or "")
+
+
+def _button_need(button: QPushButton) -> int:
+    """按钮要能放下整段字，左右内边距算在里面。"""
+    bold = str(button.objectName() or "") == "Primary"
+    return _text_px(button, button.text(), bold=bold) + _BUTTON_CHROME
+
+
+def _combo_need(combo: QComboBox, *, extra: int = 0) -> int:
+    """下拉框按最长的一项来，换选项时字不会被箭头挡住。"""
+    texts = [combo.itemText(i) for i in range(combo.count())]
+    texts.append(combo.currentText())
+    line = combo.lineEdit()
+    if line is not None:
+        texts.append(line.placeholderText())
+    longest = max((_text_px(combo, text) for text in texts), default=0)
+    return longest + _COMBO_CHROME + extra
+
+
+def _engine_column_width(combo: QComboBox) -> int:
+    """策略框固定能显示六个汉字，加上箭头和内边距。长名字在下拉里看全称。"""
+    sample = "国" * _ENGINE_VISIBLE_CHARS
+    return _text_px(combo, sample) + _COMBO_CHROME
+
+# 方向和入场是同一次突破的策略，参数面板上说明这一点，不再拆一个假的长窗口方向。
+_BREAKOUT_ENGINES = frozenset({"turtle", "keltner", "dual_thrust", "bollinger", "daily_body"})
+
+
+def _fixed_host(widget: QWidget, width: int) -> QWidget:
+    """固定列宽并把控件居中，表头文字才能和下面的勾选框对齐。"""
+    host = QWidget()
+    host.setFixedWidth(width)
+    lay = QHBoxLayout(host)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(0)
+    lay.addWidget(widget, 0, Qt.AlignCenter)
+    return host
 
 
 def _double(value: Any, default: float, *, decimals: int = 4) -> QDoubleSpinBox:
@@ -226,14 +284,22 @@ class StopEditor(_Editor):
         self.sar_max = _double(generic.get("sar_af_max"), 0.2)
         form.add("SAR加速上限", self.sar_max, "SAR 用，默认 0.2")
         self.be_mult = _double(generic.get("be_atr_mult"), 1.0, decimals=2)
-        form.add("浮盈触发倍数", self.be_mult, "盈利1ATR后保本用，单位 ATR；出厂 1")
+        form.add("浮盈触发倍数", self.be_mult, "上面选「盈利1ATR后保本」时用，单位 ATR；出厂 1")
+
+        self.breakeven = QCheckBox("浮盈达到初始风险后，止损收到成本价")
+        self.breakeven.setChecked(bool(base.get("breakeven")))
+        self.breakeven_r = _double(base.get("breakeven_r"), 1.0, decimals=2)
+        self.breakeven_r.setRange(0.1, 20.0)
+        form.add("收到成本价", self.breakeven, "默认不勾。勾上后叠在现有止损上面，只会收紧，不会放宽")
+        form.add("初始风险倍数", self.breakeven_r, "1 表示赚到开仓时那笔风险的 1 倍，才把止损收到成本价")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(form)
         note = QLabel(
             "本字段只覆盖这条腿：止损周期、触发方式和策略外止损都优先于全局。\n"
-            "策略自己的止损仍按策略参数执行，两者谁先触发就平。"
+            "策略自己的止损仍按策略参数执行，两者谁先触发就平。\n"
+            "「收到成本价」默认关闭。账户亏到一半减仓、再亏停开新仓，在「风控管理」，这条腿不能改。"
         )
         note.setObjectName("CardNote")
         note.setWordWrap(True)
@@ -250,8 +316,10 @@ class StopEditor(_Editor):
             self.sar_step,
             self.sar_max,
             self.be_mult,
+            self.breakeven_r,
         ):
             self._connect(widget)
+        self.breakeven.toggled.connect(self.changed)
 
     def _connect(self, widget: QWidget) -> None:
         if isinstance(widget, QComboBox):
@@ -285,6 +353,8 @@ class StopEditor(_Editor):
                 "sar_af_max": float(self.sar_max.value()),
                 "be_atr_mult": float(self.be_mult.value()),
             },
+            "breakeven": bool(self.breakeven.isChecked()),
+            "breakeven_r": float(self.breakeven_r.value()),
         }
 
 
@@ -331,6 +401,258 @@ class FlattenEditor(_Editor):
         }
 
 
+class FilterEditor(_Editor):
+    """开仓过滤器。策略已经给出多空之后，这里决定还开不开。平仓不受影响。"""
+
+    def __init__(
+        self,
+        value: dict[str, Any],
+        *,
+        engine: str,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        data = filters_for_leg({"engine": engine, "modules": {"filters": value}, "params": {}})
+        # 已保存的 filters 优先。上面这行在 value 为空时会按引擎给默认，空字典也算已保存，
+        # filters_for_leg 看到 modules.filters 是 {} 会当成有内容再补默认。调用方应传入完整结构。
+        if value:
+            from src.strategy.entry_filters import prune_filters
+
+            data = prune_filters(value)
+        self._engine = engine
+        # 均线波段的长短均线根数就是方向/信号本身，过滤器不再另给一套，避免两处各改各的。
+        self._own_lengths = engine != "ema_swing"
+        sar = data["sar"]
+        bias = data["bias"]
+        slope = data["slope"]
+        adx = data["adx"]
+        spread = data["spread"]
+        gap = data["dir_gap"]
+        di = data["di"]
+        volume = data["volume"]
+
+        form = FormGrid()
+        form.add_full(self._group_header("SAR"))
+        self.sar_on = QCheckBox("开仓要和 SAR 同向")
+        self.sar_on.setChecked(bool(sar.get("enabled")))
+        form.add("SAR确认", self.sar_on, "翻向止损仍在出场逻辑里，和这个开关不是一回事")
+        self.sar_step = _double(sar.get("af_step"), 0.02)
+        self.sar_max = _double(sar.get("af_max"), 0.2)
+        if self._own_lengths:
+            form.add("SAR步长", self.sar_step, "这套过滤器自己算 SAR，不读策略参数；出厂 0.02")
+            form.add("SAR上限", self.sar_max, "出厂 0.2")
+
+        form.add_full(self._group_header("乖离"))
+        self.bias_on = QCheckBox("离止损价太远就不追")
+        self.bias_on.setChecked(bool(bias.get("enabled")))
+        self.bias_max = _double(bias.get("max_atr"), 2.5, decimals=2)
+        self.bias_period = _int(bias.get("atr_period"), 20, low=2, high=500)
+        form.add("乖离", self.bias_on, "用止损价和 ATR 比。均线波段内部仍用自己的止损均线，保存时写回原开关")
+        form.add("乖离上限", self.bias_max, "单位是 ATR 倍数，出厂 2.5")
+        form.add("乖离ATR根数", self.bias_period, "出厂 20。均线波段里这也是止损 ATR 的根数")
+
+        form.add_full(self._group_header("斜率"))
+        self.slope_on = QCheckBox("均线太平或方向相反就不开")
+        self.slope_on.setChecked(bool(slope.get("enabled")))
+        self.slope_ema = _int(slope.get("ema"), 120, low=2, high=10000)
+        self.slope_deg = _double(slope.get("min_deg"), 3.0, decimals=2)
+        self.slope_look = _int(slope.get("lookback"), 20, low=2, high=500)
+        form.add("斜率门", self.slope_on, "默认关")
+        form.add("斜率均线", self.slope_ema, "过滤器自己的均线根数")
+        form.add("最小倾角", self.slope_deg, "单位度，出厂 3")
+        form.add("斜率回看", self.slope_look, "出厂 20 根")
+
+        form.add_full(self._group_header("ADX"))
+        self.adx_mode = QComboBox()
+        self.adx_mode.addItem("关", "off")
+        self.adx_mode.addItem("太低不开（当没趋势）", "low")
+        self.adx_mode.addItem("太高不开（当已经单边）", "high")
+        index = self.adx_mode.findData(str(adx.get("mode") or "off"))
+        self.adx_mode.setCurrentIndex(max(0, index))
+        self.adx_period = _int(adx.get("period"), 14, low=2, high=500)
+        self.adx_threshold = _double(adx.get("threshold"), 20.0, decimals=1)
+        form.add("ADX", self.adx_mode, "突破策略里原来的趋势过滤不要搬到这里再开一次，会拦两次")
+        form.add("ADX周期", self.adx_period, "出厂 14")
+        form.add("ADX门槛", self.adx_threshold, "出厂 20")
+
+        form.add_full(self._group_header("均线缠绕"))
+        self.spread_on = QCheckBox("短均线缠在一起就不开")
+        self.spread_on.setChecked(bool(spread.get("enabled")))
+        self.spread_mult = _double(spread.get("atr_mult"), 0.5, decimals=2)
+        self.spread_a = _int(spread.get("a"), 5, low=2, high=10000)
+        self.spread_b = _int(spread.get("b"), 10, low=2, high=10000)
+        self.spread_c = _int(spread.get("c"), 30, low=2, high=10000)
+        form.add("短均线缠绕", self.spread_on, "三根线挤在一起才拦；线本身怎么排列仍是信号")
+        form.add("缠绕ATR倍数", self.spread_mult, "小于这个倍数就当缠住，出厂 0.5")
+        if self._own_lengths:
+            form.add("短均线", self._triple(self.spread_a, self.spread_b, self.spread_c), "出厂 5 / 10 / 30，和信号均线互不覆盖")
+
+        self.gap_on = QCheckBox("长均线贴得太近就不开")
+        self.gap_on.setChecked(bool(gap.get("enabled")))
+        self.gap_pct = _double(gap.get("min_pct"), 0.1, decimals=3)
+        self.gap_fast = _int(gap.get("fast"), 60, low=2, high=10000)
+        self.gap_slow = _int(gap.get("slow"), 120, low=2, high=10000)
+        gap_hint = "出厂相差 0.1%"
+        if not self._own_lengths:
+            gap_hint += "。两根长度用方向选择器里的，这里只改相差多少"
+        form.add("长均线缠绕", self.gap_on, gap_hint)
+        form.add("最小相差%", self.gap_pct, "0 表示不拦")
+        if self._own_lengths:
+            form.add("长均线", self._pair(self.gap_fast, self.gap_slow), "出厂 60 / 120")
+
+        form.add_full(self._group_header("DI"))
+        self.di_on = QCheckBox("DI 方向要和开仓一致")
+        self.di_on.setChecked(bool(di.get("enabled")))
+        self.di_period = _int(di.get("period"), 14, low=2, high=500)
+        form.add("DI", self.di_on, "默认关")
+        form.add("DI周期", self.di_period, "出厂 14")
+
+        form.add_full(self._group_header("量能"))
+        self.vol_mult = _double(volume.get("mult"), 0.0, decimals=2)
+        self.vol_look = _int(volume.get("lookback"), 20, low=2, high=500)
+        form.add("量能倍数", self.vol_mult, "0=不看量。大于 0 时，这根成交量低于均量×倍数就不开")
+        form.add("量能回看", self.vol_look, "出厂 20 根")
+
+        form.add_full(self._group_header("收盘前"))
+        self.close_guard = _int(data.get("close_guard_min"), 0 if engine != "ema_swing" else 30, low=0, high=240)
+        form.add("收盘前停开", self.close_guard, "分钟。0=不拦。只挡新开仓，不平仓")
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(form)
+        note = QLabel(
+            "这些闸门只挡新开仓。时段、跳空、追价、涨跌停、交割月仍按交易配置，这条腿不能把它们放宽。\n"
+            "SAR、乖离、斜率、ADX、缠绕、DI、量能都用这条腿的信号周期 K 线，这里不能另选级别。"
+            "收盘前停开看的是钟点，不是另取一根更长或更短的 K 线。\n"
+            "账户回撤在「风控管理」。均线波段原来已经开着的开关会抄到这里，不改数字时开仓结果不变。"
+        )
+        note.setObjectName("CardNote")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        layout.addStretch(1)
+        for widget in (
+            self.sar_on,
+            self.bias_on,
+            self.slope_on,
+            self.spread_on,
+            self.gap_on,
+            self.di_on,
+            self.adx_mode,
+        ):
+            if isinstance(widget, QCheckBox):
+                widget.toggled.connect(self.changed)
+            else:
+                widget.currentIndexChanged.connect(self.changed)
+        for widget in (
+            self.sar_step,
+            self.sar_max,
+            self.bias_max,
+            self.bias_period,
+            self.slope_ema,
+            self.slope_deg,
+            self.slope_look,
+            self.adx_period,
+            self.adx_threshold,
+            self.spread_mult,
+            self.spread_a,
+            self.spread_b,
+            self.spread_c,
+            self.gap_pct,
+            self.gap_fast,
+            self.gap_slow,
+            self.di_period,
+            self.vol_mult,
+            self.vol_look,
+            self.close_guard,
+        ):
+            widget.valueChanged.connect(self.changed)
+
+    @staticmethod
+    def _pair(fast: QSpinBox, slow: QSpinBox) -> QWidget:
+        host = QWidget()
+        row = QHBoxLayout(host)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        row.addWidget(fast)
+        row.addWidget(QLabel("/"))
+        row.addWidget(slow)
+        row.addStretch(1)
+        return host
+
+    @staticmethod
+    def _triple(a: QSpinBox, b: QSpinBox, c: QSpinBox) -> QWidget:
+        host = QWidget()
+        row = QHBoxLayout(host)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        row.addWidget(a)
+        row.addWidget(QLabel("/"))
+        row.addWidget(b)
+        row.addWidget(QLabel("/"))
+        row.addWidget(c)
+        row.addStretch(1)
+        return host
+
+    @staticmethod
+    def _group_header(title: str) -> QWidget:
+        """和策略参数一样：一条细分隔线加小标题，把同一组闸门收在一起。"""
+        box = QWidget()
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(0, 6, 0, 2)
+        layout.setSpacing(3)
+        line = QFrame()
+        line.setFrameShape(QFrame.HLine)
+        line.setFrameShadow(QFrame.Plain)
+        line.setStyleSheet("color: #2A3444;")
+        layout.addWidget(line)
+        label = QLabel(title)
+        label.setStyleSheet("color: #B8C4D4; font-weight: 600; font-size: 12px;")
+        layout.addWidget(label)
+        return box
+
+    def collect(self) -> dict[str, Any]:
+        return {
+            "sar": {
+                "enabled": bool(self.sar_on.isChecked()),
+                "af_start": 0.02,
+                "af_step": float(self.sar_step.value()),
+                "af_max": float(self.sar_max.value()),
+            },
+            "bias": {
+                "enabled": bool(self.bias_on.isChecked()),
+                "max_atr": float(self.bias_max.value()),
+                "atr_period": int(self.bias_period.value()),
+            },
+            "slope": {
+                "enabled": bool(self.slope_on.isChecked()),
+                "ema": int(self.slope_ema.value()),
+                "min_deg": float(self.slope_deg.value()),
+                "lookback": int(self.slope_look.value()),
+            },
+            "adx": {
+                "mode": str(self.adx_mode.currentData() or "off"),
+                "period": int(self.adx_period.value()),
+                "threshold": float(self.adx_threshold.value()),
+            },
+            "spread": {
+                "enabled": bool(self.spread_on.isChecked()),
+                "a": int(self.spread_a.value()),
+                "b": int(self.spread_b.value()),
+                "c": int(self.spread_c.value()),
+                "atr_mult": float(self.spread_mult.value()),
+            },
+            "dir_gap": {
+                "enabled": bool(self.gap_on.isChecked()),
+                "fast": int(self.gap_fast.value()),
+                "slow": int(self.gap_slow.value()),
+                "min_pct": float(self.gap_pct.value()),
+            },
+            "di": {"enabled": bool(self.di_on.isChecked()), "period": int(self.di_period.value())},
+            "volume": {"mult": float(self.vol_mult.value()), "lookback": int(self.vol_look.value())},
+            "close_guard_min": int(self.close_guard.value()),
+        }
+
+
 class LegRow(QFrame):
     """列表里的一条策略腿：固定三字段 + 可添加字段 + 操作。"""
 
@@ -353,7 +675,6 @@ class LegRow(QFrame):
 
         cfg = getattr(getattr(self.page, "context", None), "cfg", None)
         # 行首「启用」：勾选才进常驻扫行情/开仓/止损；不勾仍可历史回测。
-        # 外包一层固定宽容器并居中，才能和表头「启用」竖着对齐。
         self.enabled = QCheckBox()
         self.enabled.setChecked(leg_is_enabled(leg))
         self.enabled.setToolTip(
@@ -361,19 +682,14 @@ class LegRow(QFrame):
             "不勾：不进实盘交易；历史回测、交叉测试仍可用这条腿的参数。"
         )
         self.enabled.toggled.connect(self._on_changed)
-        enable_host = QWidget()
-        enable_host.setFixedWidth(_COL_ENABLE)
-        enable_lay = QHBoxLayout(enable_host)
-        enable_lay.setContentsMargins(0, 0, 0, 0)
-        enable_lay.setSpacing(0)
-        enable_lay.addWidget(self.enabled, 0, Qt.AlignCenter)
-        row.addWidget(enable_host)
+        self._enable_host = _fixed_host(self.enabled, _COL_FLOORS[0])
+        row.addWidget(self._enable_host)
 
         self.symbol = _symbol_combo(
             str(leg.get("symbol") or ""),
             cfg,
             extra=[item.symbol_text() for item in getattr(self.page, "rows", [])],
-            width=_COL_SYMBOL,
+            width=_COL_FLOORS[1],
         )
         # 可编辑下拉在窄宽度时，左侧大写字母容易被边框裁掉；给输入框多留一点左边距。
         symbol_line = self.symbol.lineEdit()
@@ -382,7 +698,7 @@ class LegRow(QFrame):
         row.addWidget(self.symbol)
 
         self.engine = QComboBox()
-        self.engine.setFixedWidth(_COL_ENGINE)
+        self.engine.setFixedWidth(_COL_FLOORS[2])
         for label, code in self._engine_choices:
             self.engine.addItem(label, code)
         engine = str(leg.get("engine") or (self._engine_choices[0][1] if self._engine_choices else "daily_body"))
@@ -391,41 +707,55 @@ class LegRow(QFrame):
             self.engine.addItem(engine, engine)
             index = self.engine.count() - 1
         self.engine.setCurrentIndex(index)
+        self.engine.setToolTip(self.engine.currentText())
+        # 框本身只留六个字。下拉列表仍按最长的名字展开，点开能看全称。
+        longest = max(
+            (_text_px(self.engine, self.engine.itemText(i)) for i in range(self.engine.count())),
+            default=0,
+        )
+        self.engine.view().setMinimumWidth(longest + _COMBO_CHROME)
         row.addWidget(self.engine)
 
         self.param_btn = QPushButton("策略参数")
         self.param_btn.setObjectName("Primary")
-        self.param_btn.setFixedWidth(_COL_PARAM)
-        self.param_btn.setToolTip("选中后右侧显示这条腿的策略参数")
+        self.param_btn.setFixedWidth(_COL_FLOORS[3])
+        self.param_btn.setToolTip("方向、信号、出场。右侧打开后按这三块排")
         self.param_btn.clicked.connect(lambda: self.page.select(self, "params"))
         row.addWidget(self.param_btn)
 
         self.timeframe = _period_combo(str(leg.get("timeframe") or "15"))
-        self.timeframe.setFixedWidth(_COL_PERIOD)
+        self.timeframe.setFixedWidth(_COL_FLOORS[4])
         row.addWidget(self.timeframe)
+
+        self.filter_btn = QPushButton("过滤器")
+        self.filter_btn.setObjectName("Ghost")
+        self.filter_btn.setFixedWidth(_COL_FLOORS[5])
+        self.filter_btn.setToolTip("策略给出多空之后还开不开。每条腿都有，不能删")
+        self.filter_btn.clicked.connect(lambda: self.page.select(self, "filters"))
+        row.addWidget(self.filter_btn)
 
         self.risk_btn = QPushButton()
         self.risk_btn.setObjectName("Ghost")
-        self.risk_btn.setFixedWidth(_COL_RISK)
+        self.risk_btn.setFixedWidth(_COL_FLOORS[6])
         self.risk_btn.clicked.connect(lambda: self._on_field_clicked("risk"))
         row.addWidget(self.risk_btn)
 
         self.stop_btn = QPushButton()
         self.stop_btn.setObjectName("Ghost")
-        self.stop_btn.setFixedWidth(_COL_STOP)
+        self.stop_btn.setFixedWidth(_COL_FLOORS[7])
         self.stop_btn.clicked.connect(lambda: self._on_field_clicked("stop"))
         row.addWidget(self.stop_btn)
 
         self.flatten_btn = QPushButton()
         self.flatten_btn.setObjectName("Ghost")
-        self.flatten_btn.setFixedWidth(_COL_FLATTEN)
+        self.flatten_btn.setFixedWidth(_COL_FLOORS[8])
         self.flatten_btn.clicked.connect(lambda: self._on_field_clicked("flatten"))
         row.addWidget(self.flatten_btn)
 
         self.remove_btn = QPushButton("移除")
         self.remove_btn.setObjectName("Ghost")
         self.remove_btn.setToolTip("删除这条策略腿")
-        self.remove_btn.setFixedWidth(_COL_OPS)
+        self.remove_btn.setFixedWidth(_COL_FLOORS[9])
         self.remove_btn.clicked.connect(lambda: self.page.remove_row(self))
         row.addWidget(self.remove_btn)
 
@@ -438,6 +768,15 @@ class LegRow(QFrame):
             if key in _FIELD_LABELS and isinstance(value, dict):
                 editor = self.page.create_editor(self, key, value, trail_timeframe=trail)
                 self.modules[key] = editor
+        if "filters" not in self.modules:
+            # 旧配置没有这一格时，按引擎补一份。均线波段抄现有开关，其它策略全关。
+            editor = self.page.create_editor(
+                self,
+                "filters",
+                filters_for_leg(leg),
+                trail_timeframe=trail,
+            )
+            self.modules["filters"] = editor
         self._refresh_buttons()
 
     # ---------- 字段读写 ----------
@@ -451,11 +790,49 @@ class LegRow(QFrame):
     def timeframe_text(self) -> str:
         return _read_period(self.timeframe)
 
+    def column_content_widths(self) -> list[int]:
+        """这一行每一列按当前文字需要多宽。表头会取所有行里的最大值。"""
+        # 合约框左侧多留了字距，避免大写字母贴边被裁掉。
+        return [
+            _COL_FLOORS[0],
+            _combo_need(self.symbol, extra=8),
+            _engine_column_width(self.engine),
+            _button_need(self.param_btn),
+            _combo_need(self.timeframe),
+            _button_need(self.filter_btn),
+            _button_need(self.risk_btn),
+            _button_need(self.stop_btn),
+            _button_need(self.flatten_btn),
+            _button_need(self.remove_btn),
+        ]
+
+    def apply_column_widths(self, widths: list[int]) -> None:
+        """表头算完后写回这一行，各行同一列左右对齐。"""
+        cells = (
+            self._enable_host,
+            self.symbol,
+            self.engine,
+            self.param_btn,
+            self.timeframe,
+            self.filter_btn,
+            self.risk_btn,
+            self.stop_btn,
+            self.flatten_btn,
+            self.remove_btn,
+        )
+        for cell, width in zip(cells, widths):
+            cell.setFixedWidth(width)
+
     def _on_changed(self, *_args: object) -> None:
         self.changed.emit()
         self.page.mark_dirty()
+        # 合约名变长时这一列跟着加宽，其它行和表头一起对齐。
+        sync = getattr(self.page, "_sync_column_widths", None)
+        if callable(sync) and self in getattr(self.page, "rows", []):
+            sync()
 
     def _on_engine_changed(self, *_args: object) -> None:
+        self.engine.setToolTip(self.engine.currentText())
         self._on_changed()
         self.page.on_row_engine_changed(self)
 
@@ -475,12 +852,11 @@ class LegRow(QFrame):
         self.page.select(self, key)
 
     def _refresh_buttons(self) -> None:
-        """未添加的字段显示「＋ xxx」，添加后直接显示这条腿自己的取值。"""
-        # 空状态短名要和表头一致：「仓位覆盖」不是组合风控页的日亏/间隔。
-        empty = {"risk": "＋ 仓位", "stop": "＋ 止损", "flatten": "＋ 清仓"}
+        """头寸、风险、清仓没添加时显示加号；过滤器始终显示开了几项。"""
+        empty = {"risk": "＋ 头寸", "stop": "＋ 风险", "flatten": "＋ 清仓"}
         tips = {
-            "risk": "点一下添加这条腿的仓位覆盖（手数算法）；已添加时显示当前取值",
-            "stop": "点一下添加这条腿的策略外止损；已添加时显示止损周期",
+            "risk": "点一下添加这条腿的头寸规模（手数算法）；已添加时显示当前取值",
+            "stop": "点一下添加这条腿的止损和保本；已添加时显示止损周期",
             "flatten": "点一下添加这条腿的清仓时刻；已添加时显示当前取值",
         }
         for key, button in (
@@ -495,6 +871,14 @@ class LegRow(QFrame):
             summary = self._summary(key)
             button.setText(summary)
             button.setToolTip(f"{tips[key]}\n当前：{summary}")
+        filt = self.modules.get("filters")
+        if isinstance(filt, FilterEditor):
+            summary = self._filter_summary(filt.collect())
+            self.filter_btn.setText(summary)
+            self.filter_btn.setToolTip(f"信号过滤器\n当前：{summary}")
+        sync = getattr(self.page, "_sync_column_widths", None)
+        if callable(sync) and self in getattr(self.page, "rows", []):
+            sync()
 
     def _summary(self, key: str) -> str:
         editor = self.modules.get(key)
@@ -507,7 +891,12 @@ class LegRow(QFrame):
             pct = float(data.get("risk_per_trade_pct") or 0.0)
             return f"风险{pct:g}%"
         if key == "stop":
-            return period_label(str(data.get("trail_timeframe") or self.timeframe_text()))
+            text = period_label(str(data.get("trail_timeframe") or self.timeframe_text()))
+            if data.get("breakeven"):
+                text = f"{text}·保本"
+            return text
+        if key == "filters":
+            return self._filter_summary(data)
         if not data.get("flatten_at_close"):
             return "隔夜"
         times = [str(x) for x in (data.get("flatten_times") or [])]
@@ -524,6 +913,30 @@ class LegRow(QFrame):
             except Exception:  # noqa: BLE001 - 界面显示失败不影响保存
                 times = []
         return "、".join(times) if times else "按品种表"
+
+    def _filter_summary(self, data: dict[str, Any]) -> str:
+        """数开了几项，按钮上不把每个闸门的名字挤成一行。"""
+        count = 0
+        for key in ("sar", "bias", "slope", "spread", "dir_gap", "di"):
+            box = data.get(key)
+            if isinstance(box, dict) and box.get("enabled"):
+                count += 1
+        adx = data.get("adx")
+        if isinstance(adx, dict) and str(adx.get("mode") or "off") != "off":
+            count += 1
+        volume = data.get("volume")
+        if isinstance(volume, dict):
+            try:
+                if float(volume.get("mult") or 0) > 0:
+                    count += 1
+            except (TypeError, ValueError):
+                pass
+        try:
+            if int(data.get("close_guard_min") or 0) > 0:
+                count += 1
+        except (TypeError, ValueError):
+            pass
+        return f"过滤{count}项" if count else "过滤未开"
 
     def refresh_field_summaries(self) -> None:
         self._refresh_buttons()
@@ -543,6 +956,8 @@ class LegRow(QFrame):
         return editor
 
     def remove_field(self, key: str) -> None:
+        if key == "filters":
+            return
         editor = self.modules.pop(key, None)
         if editor is not None:
             if key == "stop" and isinstance(editor, StopEditor):
@@ -565,13 +980,19 @@ class LegRow(QFrame):
             if key == "stop":
                 trail = str(data.pop("trail_timeframe", timeframe) or timeframe)
             modules[key] = data
+        params = copy.deepcopy(self.params)
+        # 均线波段的开仓闸门仍由策略自己执行，所以把过滤器写回原参数，两处不会各算一遍。
+        if self.engine_code() == "ema_swing" and isinstance(modules.get("filters"), dict):
+            from src.strategy.entry_filters import sync_ema_params
+
+            params = sync_ema_params(params, modules.get("filters"))
         return {
             "symbol": self.symbol_text(),
             "engine": self.engine_code(),
             "timeframe": timeframe,
             "trail_timeframe": trail,
             "enabled": bool(self.enabled.isChecked()),
-            "params": copy.deepcopy(self.params),
+            "params": params,
             "params_version": LEG_PARAMS_VERSION,
             "modules": modules,
         }
@@ -640,12 +1061,14 @@ class StrategyLegsPage(QWidget):
         # 与 LegRow 同一套左右边距和列间距，表头才能和下面的勾选/输入框竖着对齐。
         head_row.setContentsMargins(10, 0, 10, 4)
         head_row.setSpacing(6)
-        for text, width in _HEADER_COLS:
+        self._header_labels: list[QLabel] = []
+        for text, floor in zip(_HEADER_TITLES, _COL_FLOORS):
             label = QLabel(text)
             label.setObjectName("CardNote")
-            label.setFixedWidth(width)
+            label.setFixedWidth(floor)
             label.setAlignment(Qt.AlignCenter)
             head_row.addWidget(label)
+            self._header_labels.append(label)
         left_layout.addWidget(head)
 
         self.rows_host = QWidget()
@@ -662,9 +1085,9 @@ class StrategyLegsPage(QWidget):
         add_row.addStretch(1)
         left_layout.addLayout(add_row)
         note = QLabel(
-            "一条腿最少要填合约、策略、周期。行首「启用」勾上才进常驻实盘；不勾只做历史回测等研究。\n"
-            "「仓位覆盖」只改本腿怎么算手数（不是风控页的日亏/间隔）；点「＋ 仓位 / ＋ 止损 / ＋ 清仓」添加，再点回到右侧编辑。「操作」删除整条腿。\n"
-            "同一合约只能有一条腿；腿里的合约保存时会写进「品种与合约.xlsx」的启用列。"
+            "一条腿一行。行情从哪家来，在「交易配置」里选，这条腿不再单独设数据源。\n"
+            "「头寸规模」只改本腿怎么算手数。「过滤器」每条腿都有。「风险层」「清仓」可以不添加。\n"
+            "合约按你填的那一张交易，不会自动换月。同一合约只能有一条腿。"
         )
         note.setObjectName("CardNote")
         note.setWordWrap(True)
@@ -782,6 +1205,8 @@ class StrategyLegsPage(QWidget):
             )
         elif key == "flatten":
             editor = FlattenEditor(value, defaults)
+        elif key == "filters":
+            editor = FilterEditor(value, engine=row.engine_code())
         else:
             raise ValueError(f"未知策略腿字段: {key}")
         editor.changed.connect(self.mark_dirty)
@@ -821,24 +1246,57 @@ class StrategyLegsPage(QWidget):
             self.stack.setCurrentWidget(editor)
             symbol = row.symbol_text() or "未填合约"
             self.panel_title.setText(f"{_FIELD_TITLES[section]} · {symbol}")
-            self.remove_field_btn.show()
+            if section in _OPTIONAL_FIELDS:
+                self.remove_field_btn.show()
+            else:
+                self.remove_field_btn.hide()
             notes = {
                 "risk": "只改本腿怎么算手数（仓位模式/单笔风险%/固定手数）；日亏、开仓间隔、每天次数仍在「交易→风控管理」页，对每条腿都生效。",
-                "stop": "策略外止损叠加在策略自身止损之外；止损周期、触发方式和通用止损只覆盖本腿。",
-                "flatten": "只覆盖这条腿；留空时按「品种与合约.xlsx」的清仓时刻。",
+                "stop": "硬止损和可选的保本叠在一起，谁先碰到用谁。账户回撤不在这里改。",
+                "flatten": "只覆盖这条腿；留空时按「品种与合约.xlsx」的清仓时刻。到点平仓和策略离场是两回事。",
+                "filters": "策略给出做多或做空之后才看这里。平仓不受影响。没开过的闸门默认关。指标用这条腿的信号周期，不能另选 K 线级别。",
             }
             self.panel_note.setText(notes.get(section, ""))
             return
         self.param_form.load(row.engine_code(), row.params)
         self.stack.setCurrentWidget(self.param_form)
         self.panel_title.setText(f"策略参数 · {row.symbol_text() or '未填合约'}")
-        self.panel_note.setText("只写入这条腿；切走前会自动暂存。")
+        self._set_param_note(row)
         self.remove_field_btn.hide()
 
     def on_row_engine_changed(self, row: LegRow) -> None:
         if row is self.active_row and self.active_section == "params":
             self._flush()
             self.param_form.load(row.engine_code(), row.params)
+            self._set_param_note(row)
+        self._retarget_filters(row)
+
+    def _set_param_note(self, row: LegRow) -> None:
+        if row.engine_code() in _BREAKOUT_ENGINES:
+            self.panel_note.setText("这套策略的方向和入场是同一次突破，没有单独的长窗口方向。只写入这条腿。")
+        elif row.engine_code() in {"ema_swing", "multi_factor", "multi_tf", "dual_fractal"}:
+            self.panel_note.setText("分成方向、信号、出场三块。开仓闸门在「信号过滤器」，不在这里重复。只写入这条腿。")
+        else:
+            self.panel_note.setText("只写入这条腿；切走前会自动暂存。")
+
+    def _retarget_filters(self, row: LegRow) -> None:
+        """换策略后，过滤器按新引擎决定哪些根数可以单独填。已勾的开关保留。"""
+        old = row.modules.get("filters")
+        data = old.collect() if isinstance(old, FilterEditor) else filters_for_leg(
+            {"engine": row.engine_code(), "params": row.params}
+        )
+        if old is not None:
+            self.drop_editor(old)
+        editor = self.create_editor(
+            row,
+            "filters",
+            data,
+            trail_timeframe=row._trail or row.timeframe_text(),
+        )
+        row.modules["filters"] = editor
+        row._refresh_buttons()
+        if row is self.active_row and self.active_section == "filters":
+            self.stack.setCurrentWidget(editor)
 
     def _flush(self) -> None:
         if self.active_row is None or self.active_section != "params":
@@ -888,10 +1346,42 @@ class StrategyLegsPage(QWidget):
             self.active_row = None
             self.active_section = None
             self.select(None)
+            self._sync_column_widths()
             return
         if row is self.active_row:
             self.active_row = None
             self.select(self.rows[min(index, len(self.rows) - 1)], "params")
+        self._sync_column_widths()
+
+    def _sync_column_widths(self) -> None:
+        """按表头和每一行里最长的内容撑开列宽，所有行同一列对齐。
+
+        原理：按钮有左右内边距，写死像素时「策略参数」四个字会被裁掉。
+        这里用字体量出文字宽度，再加上内边距，取这一列的最大值写回表头和每一行。
+        策略列除外：固定六个汉字，长名字只在点开下拉时看全称。
+        """
+        labels = getattr(self, "_header_labels", None) or []
+        if len(labels) != len(_COL_FLOORS) or getattr(self, "_fitting_columns", False):
+            return
+        self._fitting_columns = True
+        try:
+            widths = [
+                max(floor, _text_px(label, label.text()) + 12)
+                for floor, label in zip(_COL_FLOORS, labels)
+            ]
+            for row in self.rows:
+                for index, need in enumerate(row.column_content_widths()):
+                    # 策略列固定六个字，不取各行里更长的那个名字。
+                    if index == _ENGINE_COL:
+                        widths[index] = need
+                    else:
+                        widths[index] = max(widths[index], need)
+            for label, width in zip(labels, widths):
+                label.setFixedWidth(width)
+            for row in self.rows:
+                row.apply_column_widths(widths)
+        finally:
+            self._fitting_columns = False
 
     @wrap_slot
     def remove_active_field(self) -> None:
@@ -972,6 +1462,7 @@ class StrategyLegsPage(QWidget):
         row.changed.connect(self.mark_dirty)
         self.rows_layout.addWidget(row)
         self.rows.append(row)
+        self._sync_column_widths()
         return row
 
     def mark_dirty(self) -> None:

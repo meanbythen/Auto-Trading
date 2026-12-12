@@ -281,8 +281,9 @@ def clip_periods(
 
 
 # 换月时旧主力段末仍持仓，引擎会先按「回测结束强平」记账；
-# 拼完整条连续后，中间段改写成这句，最后一段才保留「回测结束强平」。
+# 拼完整条连续后，中间段改写成下面两句里的一句，最后一段才保留「回测结束强平」。
 ROLLOVER_FLAT_REASON = "换月平仓：旧合约按收盘平掉，仓位映射到新主力"
+ROLLOVER_SIGNAL_REASON = "换月平仓：不接仓，新主力按策略重新开"
 
 
 def _is_segment_end_flatten(reason: str) -> bool:
@@ -296,17 +297,18 @@ def _is_segment_end_flatten(reason: str) -> bool:
     )
 
 
-def _relabel_rollover_exits(trades: list[TradeRecord]) -> None:
+def _relabel_rollover_exits(trades: list[TradeRecord], map_mode: str = "notional") -> None:
     """
     中间段的「回测结束强平」改成换月平仓。
 
     原理：每一段回测自己收尾，引擎不知道后面还有新主力。后面还有成交，
     就说明这不是整个回测结束，只是换合约。最后一笔如果还是强平，才是测到头了。
-    新主力的开仓由下一段第一根的映射单完成，这里只改旧段的平仓说明。
+    映射模式把仓搬到新合约；不接仓则等新主力自己出信号。这里只改旧段的平仓说明。
     """
+    reason = ROLLOVER_SIGNAL_REASON if str(map_mode) == "signal" else ROLLOVER_FLAT_REASON
     for trade in trades[:-1]:
         if _is_segment_end_flatten(trade.reason_exit):
-            trade.reason_exit = ROLLOVER_FLAT_REASON
+            trade.reason_exit = reason
 
 
 def _fallback(
@@ -649,7 +651,7 @@ def run_backtest_rollover(
         return _fallback(cfg, symbol, note, **common)
 
     # 先改平仓原因再算绩效：只改文字，盈亏和曲线不变。
-    _relabel_rollover_exits(trades)
+    _relabel_rollover_exits(trades, map_mode)
     min_trades = 3 if len(trades) >= 3 else 2
     # 合并段必须带时间轴，Sharpe/Sortino 才与单合约一样按年化
     perf = calc_performance(

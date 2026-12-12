@@ -21,7 +21,7 @@ from src.strategy.types import config_flag
 LEG_PARAMS_VERSION = 1
 
 # 腿级可选模块：缺省表示继承组合全局，出现才覆盖这一条腿。
-LEG_MODULE_NAMES = ("risk", "stop", "flatten")
+LEG_MODULE_NAMES = ("risk", "stop", "flatten", "filters")
 
 # 腿级风控只允许覆盖这些字段；capital / max_daily_loss / contracts 永远取组合级。
 LEG_RISK_KEYS = {
@@ -34,7 +34,7 @@ LEG_RISK_KEYS = {
     "fixed_volume",
 }
 
-LEG_STOP_KEYS = {"stop_mode", "generic_stop"}
+LEG_STOP_KEYS = {"stop_mode", "generic_stop", "breakeven", "breakeven_r"}
 LEG_FLATTEN_KEYS = {"flatten_at_close", "flatten_times"}
 GENERIC_STOP_KEYS = {
     "kind",
@@ -54,7 +54,7 @@ def _box(value: Any) -> dict[str, Any]:
 
 
 def prune_leg_modules(modules: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
-    """保存前清理腿级模块：只留 risk/stop/flatten，并按已知字段白名单收窄。"""
+    """保存前清理腿级模块：只留 risk/stop/flatten/filters，并按已知字段白名单收窄。"""
     out: dict[str, dict[str, Any]] = {}
     box = _box(modules)
     risk = box.get("risk")
@@ -72,8 +72,20 @@ def prune_leg_modules(modules: dict[str, Any] | None) -> dict[str, dict[str, Any
             cleaned["generic_stop"] = {
                 key: copy.deepcopy(generic[key]) for key in GENERIC_STOP_KEYS if key in generic
             }
+        if "breakeven" in stop:
+            cleaned["breakeven"] = bool(stop.get("breakeven"))
+        if "breakeven_r" in stop:
+            try:
+                cleaned["breakeven_r"] = float(stop.get("breakeven_r") or 1.0)
+            except (TypeError, ValueError):
+                cleaned["breakeven_r"] = 1.0
         if cleaned:
             out["stop"] = cleaned
+    filters = box.get("filters")
+    if isinstance(filters, dict) and filters:
+        from src.strategy.entry_filters import prune_filters
+
+        out["filters"] = prune_filters(filters)
     flatten = box.get("flatten")
     if isinstance(flatten, dict):
         cleaned = {}
@@ -94,11 +106,14 @@ def prune_leg_modules(modules: dict[str, Any] | None) -> dict[str, dict[str, Any
 
 
 def _apply_leg_modules(cfg: dict[str, Any], leg: dict[str, Any], symbol: str) -> None:
-    """把腿级 risk/stop/flatten 覆盖到单腿 cfg；缺省模块保持组合级。"""
+    """把腿级 risk/stop/flatten/filters 覆盖到单腿 cfg；缺省模块保持组合级。"""
     modules = prune_leg_modules(_box(leg.get("modules")))
+    st = cfg.setdefault("strategy", {})
+    if not isinstance(st, dict):
+        st = {}
+        cfg["strategy"] = st
     if not modules:
         return
-    st = cfg.setdefault("strategy", {})
     risk_mod = modules.get("risk")
     if risk_mod:
         risk = cfg.setdefault("risk", {})
@@ -125,6 +140,16 @@ def _apply_leg_modules(cfg: dict[str, Any], leg: dict[str, Any], symbol: str) ->
             merged = copy.deepcopy(base) if isinstance(base, dict) else {}
             merged.update(copy.deepcopy(generic))
             st["generic_stop"] = merged
+        # 保本是额外一层，不替换上面选中的那种止损。没写就是关。
+        if "breakeven" in stop_mod:
+            st["breakeven_enabled"] = bool(stop_mod.get("breakeven"))
+            try:
+                st["breakeven_r"] = float(stop_mod.get("breakeven_r") or 1.0)
+            except (TypeError, ValueError):
+                st["breakeven_r"] = 1.0
+    filters = modules.get("filters")
+    if isinstance(filters, dict) and filters:
+        st["entry_filters"] = copy.deepcopy(filters)
     flatten_mod = modules.get("flatten")
     if flatten_mod:
         if "flatten_at_close" in flatten_mod:

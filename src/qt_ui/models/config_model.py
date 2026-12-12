@@ -29,6 +29,13 @@ def _as_float(value: Any, fallback: float) -> float:
         return float(fallback)
 
 
+def _rollover_choice(cfg: dict[str, Any]) -> str:
+    """界面只有两项：不接仓，或把旧仓映射到新合约。"""
+    from src.backtest.rollover_map import rollover_map_mode
+
+    return "signal" if rollover_map_mode(cfg) == "signal" else "notional"
+
+
 def read_combo(cfg: dict[str, Any]) -> dict[str, Any]:
     schedule = cfg.get("schedule") or {}
     strategy = cfg.get("strategy") or {}
@@ -60,6 +67,8 @@ def read_combo(cfg: dict[str, Any]) -> dict[str, Any]:
         "flatten_times": [str(x) for x in (strategy.get("flatten_times") or [])],
         "flatten_at_close": bool(strategy.get("flatten_at_close")),
         "auto_shutdown": bool(runtime.get("auto_shutdown_after_close")),
+        # 没写、或写成等手数/等风险时，界面仍显示「旧仓映射」。只有 signal 才是不接仓。
+        "rollover_map": _rollover_choice(cfg),
         "max_entry_slip_atr": _as_float(trade.get("max_entry_slip_atr"), 0.5),
         "max_entry_slip_points": _as_float(trade.get("max_entry_slip_points"), 0.0),
         # 开盘闸门：默认不等硬性K、跳空 2 倍开盘前 ATR；0=关掉对应项。
@@ -126,6 +135,11 @@ def apply_combo(cfg: dict[str, Any], values: dict[str, Any]) -> None:
                 times = []
             strategy["flatten_times"] = times
         strategy["flatten_at_close"] = bool(values.get("flatten_at_close"))
+    backtest = cfg.setdefault("backtest", {})
+    if isinstance(backtest, dict) and "rollover_map" in values:
+        # 只改这一项，回测页自己的日期、滑点、是否换月都留着。
+        mode = str(values.get("rollover_map") or "notional").strip().lower()
+        backtest["rollover_map"] = "signal" if mode == "signal" else "notional"
     risk = cfg.setdefault("risk", {})
     if isinstance(risk, dict):
         if "sizing_mode" in values:

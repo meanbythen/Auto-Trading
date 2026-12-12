@@ -33,7 +33,7 @@ KNOWN_DELIVERY_MONTHS: dict[str, tuple[int, ...]] = {
     "au": tuple(range(1, 13)),
 }
 
-# 离最后可持仓日还有这么多天，配置页就用黄条提醒。
+# 离最后可持仓日还有这么多天，运行提示这行用黄字。
 WARN_WITHIN_DAYS = 14
 DAY_CLOSE = dtime(15, 0)
 NIGHT_OPEN = dtime(21, 0)
@@ -181,9 +181,10 @@ def contract_gate(symbol: str, now: datetime | date | None = None) -> ContractGa
 
 def live_hint(symbol: str, now: datetime | date | None = None) -> tuple[str, bool]:
     """
-    配置页关注合约下面的交割提示。
+    运行提示里的交割说明。
 
-    返回 (文字, 要不要黄条)。认不出合约年月时文字为空。
+    返回 (文字, 要不要黄字)。认不出合约年月时文字为空。
+    离最后可持仓日不到两周，或者已经进入交割月，第二项为 True。
     """
     stamp = now if now is not None else datetime.now()
     as_of = stamp.date() if isinstance(stamp, datetime) else stamp
@@ -196,7 +197,7 @@ def live_hint(symbol: str, now: datetime | date | None = None) -> tuple[str, boo
     gate = contract_gate(symbol, stamp)
     if gate.flatten:
         return (
-            f"{gate.reason}。{nxt_txt}请把关注品种改成下一手，并自己平旧开新。",
+            f"{gate.reason}。{nxt_txt}请到策略腿把这张合约改成下一手，并自己平旧开新。",
             True,
         )
     remain = (last - futures_trading_day(stamp)).days

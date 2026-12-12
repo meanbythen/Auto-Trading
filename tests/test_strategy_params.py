@@ -93,6 +93,16 @@ def test_example_includes_cross_periods() -> None:
     assert "strategy.cross_periods" not in unknown
 
 
+def test_example_includes_rollover_map() -> None:
+    """交易配置会把换月接仓写进 backtest.rollover_map，示例里必须有，否则启动误报废弃。"""
+    import yaml
+
+    data = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8")) or {}
+    assert (data.get("backtest") or {}).get("rollover_map") == "notional"
+    unknown, _missing = diff_config_keys({"backtest": {"rollover_map": "signal"}}, data)
+    assert "backtest.rollover_map" not in unknown
+
+
 def test_diff_config_keys_skips_runtime_and_dynamic_sections() -> None:
     example = {
         "strategy": {"engine": "daily_body", "unknown": 1},

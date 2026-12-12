@@ -491,9 +491,9 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     )
     assert run_page._cards["risk"][0].text() == "待命"
     risk_text = run_page._cards["risk"][1].text()
-    assert "资金 10.0 万" in risk_text
-    # 亏损上限跟风控页刚保存的数，不再读这次函数参数里的旧字段。
-    assert "单日最大亏损 6,000" in risk_text
+    assert "资金 10.0 万 · 单日最大亏损 6,000" in risk_text
+    assert "单日最大亏损" in risk_text.splitlines()[0]
+    assert "单笔风险" in risk_text.splitlines()[1]
     assert "单笔风险 0.8%" in risk_text and "保证金 80%" in risk_text
     run_page._refresh_risk_card(
         {"risk": {"capital": 100_000, "max_daily_loss": 5_000}},
@@ -824,6 +824,48 @@ def test_click_second_leg_selects_it(qapp, tmp_path) -> None:
     qapp.processEvents()
 
 
+def test_leg_columns_fit_button_text(qapp, tmp_path) -> None:
+    """策略腿列宽按内容撑开，「策略参数」左右内边距不会把字裁掉，各行同一列对齐。"""
+    import copy
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.strategy_legs_page import (
+        _BUTTON_CHROME,
+        StrategyLegsPage,
+        _text_px,
+    )
+
+    cfg = copy.deepcopy(MIN_CFG)
+    second = copy.deepcopy(cfg["strategy"]["legs"][0])
+    second["symbol"] = "fu2703"
+    cfg["strategy"]["legs"].append(second)
+    page = StrategyLegsPage(AppContext(root=tmp_path, cfg=cfg))
+    page.show()
+    qapp.processEvents()
+    row = page.rows[0]
+    need = _text_px(row.param_btn, "策略参数", bold=True) + _BUTTON_CHROME
+    assert row.param_btn.width() >= need
+    assert page._header_labels[3].width() == row.param_btn.width()
+    assert page.rows[1].param_btn.width() == row.param_btn.width()
+    # 清仓时刻比「＋ 清仓」长时，这一列跟着变宽，另一行也对齐。
+    row.flatten_btn.setText("14:55、22:55、02:30")
+    page._sync_column_widths()
+    assert row.flatten_btn.width() >= _text_px(row.flatten_btn, row.flatten_btn.text()) + _BUTTON_CHROME
+    assert page.rows[1].flatten_btn.width() == row.flatten_btn.width()
+    assert page._header_labels[8].width() == row.flatten_btn.width()
+    # 策略列固定六个汉字，不按最长的策略名把整列撑开。
+    from src.qt_ui.pages.strategy_legs_page import _engine_column_width
+
+    row.engine.addItem("这是一个特别特别长的策略名字", "very_long_engine")
+    page._sync_column_widths()
+    assert row.engine.width() == _engine_column_width(row.engine)
+    assert row.engine.width() < _text_px(row.engine, "这是一个特别特别长的策略名字") + 8
+    assert page._header_labels[2].width() == row.engine.width()
+    assert page.rows[1].engine.width() == row.engine.width()
+    page.close()
+    qapp.processEvents()
+
+
 def test_leg_independent_risk_and_stop_panels(qapp, tmp_path) -> None:
     """选中腿的风控管理 / 止损时，右侧切到该腿自己的字段编辑器并独立保存。"""
     import copy
@@ -842,7 +884,7 @@ def test_leg_independent_risk_and_stop_panels(qapp, tmp_path) -> None:
     page.select(row, "risk")
     qapp.processEvents()
     assert page.stack.currentWidget() is row.modules["risk"]
-    assert "仓位覆盖" in page.panel_title.text()
+    assert "头寸规模" in page.panel_title.text()
     row.modules["risk"].risk_pct.setValue(1.25)
     assert page._dirty
 
@@ -851,7 +893,7 @@ def test_leg_independent_risk_and_stop_panels(qapp, tmp_path) -> None:
     editor = row.modules["stop"]
     assert isinstance(editor, StopEditor)
     assert page.stack.currentWidget() is editor
-    assert "策略外止损" in page.panel_title.text()
+    assert "风险层" in page.panel_title.text()
     editor.trail.setCurrentText("60分钟")
     editor.kind.setCurrentIndex(editor.kind.findData("chandelier"))
     editor.atr_mult.setValue(3.5)
@@ -1017,16 +1059,38 @@ def test_run_page_keeps_engine_legs_when_window_short(qapp, tmp_path) -> None:
 
 
 def test_run_page_limits_engine_legs_height(qapp, tmp_path) -> None:
-    """腿多了在卡内滚动：卡片最高只到 5 条，不再把同排卡一起撑高。"""
+    """腿多了在卡内滚动：默认只露出两条，再多也不把下面的卡挤出屏幕。"""
     import copy
 
     from src.qt_ui.context import AppContext
-    from src.qt_ui.pages.run_page import ENGINE_LEGS_MAX_VISIBLE, RunPage
+    from src.qt_ui.pages.run_page import RunPage
 
     page = RunPage(AppContext(root=tmp_path, cfg=MIN_CFG))
     page.resize(1440, 900)
     page.show()
     qapp.processEvents()
+
+    def risk_detail_height() -> int:
+        page._risk_detail_fit_width = -1
+        page._fit_risk_detail_height()
+        qapp.processEvents()
+        return page._cards["risk"][1].height()
+
+    page._refresh_risk_card(page.context.cfg, {}, False)
+    qapp.processEvents()
+    detail = page._cards["risk"][1]
+    assert detail.text().splitlines() == [
+        "资金 10.0 万 · 单日最大亏损 5,000",
+        "单笔风险 0.8% · 保证金 80%",
+    ]
+    two_lines = risk_detail_height()
+    assert two_lines <= detail.fontMetrics().lineSpacing() * 2 + 8
+    detail.setText(detail.text().replace(" · 单日最大亏损", "\n单日最大亏损", 1))
+    three_lines = risk_detail_height()
+    assert three_lines > two_lines
+    page._refresh_risk_card(page.context.cfg, {}, False)
+    qapp.processEvents()
+    assert risk_detail_height() == two_lines
 
     def show_legs(count: int) -> None:
         cfg = copy.deepcopy(MIN_CFG)
@@ -1040,19 +1104,62 @@ def test_run_page_limits_engine_legs_height(qapp, tmp_path) -> None:
         for _ in range(3):
             qapp.processEvents()
 
-    show_legs(3)
-    three = page._cards["engine"][0].parentWidget().height()
+    show_legs(1)
+    one = page.engine_legs_scroll.height()
     assert not page.engine_legs_scroll.verticalScrollBar().isVisible()
 
-    show_legs(ENGINE_LEGS_MAX_VISIBLE)
-    capped = page._cards["engine"][0].parentWidget().height()
-    assert capped > three
+    show_legs(2)
+    two = page.engine_legs_scroll.height()
+    assert two > one
     assert not page.engine_legs_scroll.verticalScrollBar().isVisible()
+    # 「N 条腿」跟标题同一行，并且在腿列表上方，不再单独占一行。
+    card = page._cards["engine"][0].parentWidget()
+    count = page._cards["engine"][0]
+    assert count.text() == "2 条腿"
+    assert count.x() > card.title_label.x()
+    assert count.y() < page.engine_legs_scroll.y()
+    assert page._cards["engine"][1].text() == ""
+    count_x = count.x()
+
+    changed = copy.deepcopy(MIN_CFG)
+    changed["strategy"]["legs"] = [
+        {"symbol": "fu0000", "engine": "ema_swing", "timeframe": "5"},
+        {"symbol": "fu0001", "engine": "ema_swing", "timeframe": "15"},
+    ]
+    page._engine_signature = None
+    page._refresh_engine_card(
+        changed,
+        {"legs": [
+            {"symbol": "fu0000", "timeframe": "15"},
+            {"symbol": "fu0001", "timeframe": "15"},
+        ]},
+    )
+    qapp.processEvents()
+    hint = page._cards["engine"][1]
+    assert "常驻仍用启动时的策略腿" in hint.text()
+    assert hint.isVisible()
+    assert hint.y() < page.engine_legs_scroll.y()
+    # 提示出现时条数停在原位，提示从条数右边开始。
+    assert abs(count.x() - count_x) <= 2
+    assert hint.x() >= count.x() + count.width() - 2
+
+    same = copy.deepcopy(MIN_CFG)
+    same["strategy"]["legs"] = [
+        {"symbol": "fu0000", "engine": "ema_swing", "timeframe": "15"},
+        {"symbol": "fu0001", "engine": "ema_swing", "timeframe": "15"},
+    ]
+    page._engine_signature = None
+    page._refresh_engine_card(same, {})
+    qapp.processEvents()
+    assert hint.text() == ""
+    assert abs(count.x() - count_x) <= 2
+
+    show_legs(4)
+    assert page.engine_legs_scroll.height() == two
+    assert page.engine_legs_scroll.verticalScrollBar().isVisible()
 
     show_legs(12)
-    card = page._cards["engine"][0].parentWidget()
-    # 超过上限后卡片高度不再增长，多出来的腿靠卡内滚动条查看。
-    assert card.height() == capped
+    assert page.engine_legs_scroll.height() == two
     assert page.engine_legs_scroll.verticalScrollBar().isVisible()
     for label in page._engine_leg_labels:
         assert label.height() >= label.heightForWidth(max(1, label.width()))
@@ -1197,15 +1304,34 @@ def test_log_center_category_filters_and_history(qapp, tmp_path) -> None:
     window.close()
 
 
-def test_run_page_notice_card(qapp, tmp_path) -> None:
-    """运行提示卡：有异常才显示，空快照隐藏。"""
+def test_run_page_notice_card(qapp, tmp_path, monkeypatch) -> None:
+    """运行提示：启用的腿写出交割日；临近交割变黄。没有腿、也没有异常时整卡隐藏。"""
     from src.qt_ui.context import AppContext
-    from src.qt_ui.pages.run_page import RunPage
+    from src.qt_ui.pages.run_page import NOTICE_MAX_HEIGHT, RunPage
+    from src.qt_ui.theme import tokens
 
-    page = RunPage(AppContext(root=tmp_path, cfg=MIN_CFG))
+    page = RunPage(AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG)))
+    page._refresh_notices({}, False)
+    quiet = page.notice_label.text()
+    assert "交割月" in quiet
+    assert "最晚" in quiet
+    assert not page.notice_card.isHidden()
+    assert page.notice_scroll.height() <= NOTICE_MAX_HEIGHT
+
+    def near(symbol, now=None):
+        return (f"{symbol} 交割月是 2027年1月，最晚 2026-12-31 日盘收盘前换月", True)
+
+    monkeypatch.setattr("src.risk.delivery.live_hint", near)
+    page._refresh_notices({}, False)
+    assert tokens.WARN in page.notice_label.text()
+    assert "2026-12-31" in page.notice_label.text()
+
+    page.context.cfg = {"strategy": {"legs": []}}
     page._refresh_notices({}, False)
     assert page.notice_card.isHidden()
 
+    page.context.cfg = copy.deepcopy(MIN_CFG)
+    monkeypatch.setattr("src.risk.delivery.live_hint", lambda symbol, now=None: ("", False))
     page._refresh_notices(
         {
             "halted": True,
@@ -1519,16 +1645,13 @@ def test_param_hints_show_factory_defaults(qapp) -> None:
     form = ParamForm()
     form.load("ema_swing", {"ema_swing": {}})
     texts = [item.text() for item in form.findChildren(QLabel)]
-    # 斜率 t 值门槛：说明原本没有默认值，补上出厂 0。
-    assert any("斜率 t 值低于这个数当震荡" in text and "出厂 0" in text for text in texts)
-    # 方向选择器 / 信号发生器很常用，后面不加说明。
-    assert not any("出厂 60/120" in text for text in texts)
-    assert not any("出厂 5/10/30" in text for text in texts)
-    assert any("出厂 3" in text for text in texts)
+    # 斜率参数改到信号过滤器后，策略参数里仍要带出厂值，方便改坏后对照。
+    assert form.values()["slope_min_t"] == 0
+    assert any("0.2~10" in text and "出厂 2.5" in text for text in texts)
 
 
 def test_ema_swing_params_grouped_by_series(qapp) -> None:
-    """均线波段参数按系列分组，乖离率设置集中在一起。"""
+    """均线波段参数分成方向、信号、出场。开仓闸门改到策略腿的过滤器，不在这里再排一遍。"""
     from PySide6.QtWidgets import QLabel
 
     from src.qt_ui.models.param_form import ParamForm
@@ -1536,16 +1659,10 @@ def test_ema_swing_params_grouped_by_series(qapp) -> None:
     form = ParamForm()
     form.load("ema_swing", {"ema_swing": {}})
     texts = [item.text() for item in form.findChildren(QLabel)]
-    for title in ("均线", "乖离率过滤", "斜率门", "止损与离场"):
+    for title in ("方向选择器", "信号发生器", "出场逻辑"):
         assert title in texts
-    bias_labels = [text for text in texts if text.startswith("乖离率") and text != "乖离率过滤"]
-    assert bias_labels == [
-        "乖离率上限(×ATR)",
-        "乖离率ATR根数",
-        "乖离率阈值口径",
-        "乖离率分位",
-        "乖离率分位回看根数",
-    ]
+    assert "乖离率过滤" not in texts
+    assert not any(text.startswith("乖离率") for text in texts)
 
 
 def test_symbol_combo_reads_enabled_universe_contracts(qapp, tmp_path) -> None:
@@ -1580,18 +1697,13 @@ def test_symbol_combo_reads_enabled_universe_contracts(qapp, tmp_path) -> None:
 
 
 def test_slope_gate_has_inline_toggle(qapp) -> None:
-    """斜率门和乖离率一样，在阈值行右边有「开仓」开关。"""
-    from PySide6.QtWidgets import QCheckBox
-
+    """斜率门改到信号过滤器后，策略参数里仍保留原来的开关，避免保存时被丢掉。"""
     from src.qt_ui.models.param_form import ParamForm
 
     form = ParamForm()
     form.load("ema_swing", {"ema_swing": {"use_slope_filter": True}})
-    gate = [box for box in form.findChildren(QCheckBox) if "斜率门" in box.toolTip()]
-    assert len(gate) == 1
-    assert gate[0].isChecked()
-    gate[0].setChecked(False)
-    assert form.values()["use_slope_filter"] is False
+    assert "use_slope_filter" not in form._flag_boxes
+    assert form.values()["use_slope_filter"] is True
 
 
 def test_ema_swing_panel_hides_legacy_param_keys(qapp) -> None:
@@ -1663,11 +1775,13 @@ def test_ema_swing_ema_editors_are_free_numbers(qapp) -> None:
     assert "use_sar" not in form._widgets
     # 收盘清仓只在「交易配置」总开关 / 策略腿「清仓」字段里调，参数面板不再重复。
     assert ("flatten_at_close",) not in form._widgets
-    # SAR 确认单独一行，不和加速因子混在一起。
+    # SAR 翻向止损单独一行。开仓确认改到信号过滤器，保存时开关不丢。
     labels = [item.text() for item in form.findChildren(QLabel)]
-    assert "启用SAR确认" in labels
-    assert "use_sar" in form._flag_boxes
+    assert "SAR翻向止损" in labels
+    assert "启用SAR确认" not in labels
+    assert "use_sar" not in form._flag_boxes
     assert "exit_on_sar" in form._flag_boxes
+    assert form.values()["use_sar"] is True
     assert form.values()["use_dir_filter"] is True
     form._flag_boxes["use_dir_filter"].setChecked(False)
     form._flag_boxes["exit_on_sig"].setChecked(False)
@@ -1692,6 +1806,21 @@ def test_combo_entry_slip_limits_keep_zero_and_round_trip() -> None:
     apply_combo(out, values)
     assert out["trade"]["max_entry_slip_atr"] == 0.0
     assert out["trade"]["max_entry_slip_points"] == 3.0
+
+
+def test_rollover_choice_round_trip() -> None:
+    """换月接仓只有两项。没写时仍是旧仓映射；选不接仓会写进 backtest.rollover_map。"""
+    from src.qt_ui.models.config_model import apply_combo, read_combo
+
+    assert read_combo({})["rollover_map"] == "notional"
+    assert read_combo({"backtest": {"rollover_map": "重新信号"}})["rollover_map"] == "signal"
+
+    out: dict = {"backtest": {"rollover_main": True, "slippage_ticks": 1}}
+    apply_combo(out, {"rollover_map": "signal", "flatten_at_close": False})
+    assert out["backtest"]["rollover_map"] == "signal"
+    assert out["backtest"]["rollover_main"] is True
+    assert out["backtest"]["slippage_ticks"] == 1
+
 
 
 def test_factor_page_keeps_old_page_features(qapp, tmp_path, monkeypatch) -> None:
@@ -2480,5 +2609,20 @@ def test_data_page_keeps_old_features(qapp, tmp_path) -> None:
     start, end = page._dm_range()
     assert start < end
     page.shutdown()
+
+
+def test_filter_editor_groups_related_gates(qapp) -> None:
+    """信号过滤器按闸门分组，并写明指标跟这条腿的信号周期，不能另选 K 线级别。"""
+    from PySide6.QtWidgets import QLabel
+
+    from src.qt_ui.pages.strategy_legs_page import FilterEditor
+
+    editor = FilterEditor({}, engine="ema_swing")
+    titles = [label.text() for label in editor.findChildren(QLabel)]
+    for name in ("SAR", "乖离", "斜率", "ADX", "均线缠绕", "DI", "量能", "收盘前"):
+        assert name in titles
+    note = next(text for text in titles if "信号周期" in text)
+    assert "不能另选级别" in note
+    assert editor.collect()["bias"]["atr_period"] == 20
 
 

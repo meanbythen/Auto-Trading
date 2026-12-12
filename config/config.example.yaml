@@ -668,6 +668,9 @@ backtest:
   allowed_slip_ticks: 2.0
   # 主力换月：品种在「主力合约表」里时按各期主力分段；关掉或表里没有该品种则固定单合约。
   rollover_main: true
+  # 换月接仓。notional=旧仓映射到新合约（没写也是这个）；signal=不接仓，新主力等策略重新开。
+  # 只在勾了上面这项的回测、优化、交叉测试里用。实盘按策略腿上的合约，不会自动换月。
+  rollover_map: notional
   # 打开后回测开仓再套挂机的过期K和追价上限。
   # 历史回测/策略优化研究页：配置没写时界面默认勾上；挂机配置可显式写 false。
   mirror_live_gates: false

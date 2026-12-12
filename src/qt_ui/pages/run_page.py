@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -32,8 +33,10 @@ from src.qt_ui.widgets.app_common import format_exec_card
 
 LOG_MAX_BLOCKS = 4000
 LOG_HINT_HEIGHT = 180
-# 策略引擎卡最多露出几条腿，再多就在卡内滚动，避免把同排状态卡一起撑高。
-ENGINE_LEGS_MAX_VISIBLE = 5
+# 策略引擎卡默认只露出两条腿。再多就在这张卡里滚动，不把下面的卡挤出屏幕。
+ENGINE_LEGS_MAX_VISIBLE = 2
+# 运行提示最多大约四行。再多就在这张卡里滚动，不把整页撑出滚动条。
+NOTICE_MAX_HEIGHT = 88
 
 
 class LogView(QPlainTextEdit):
@@ -224,9 +227,21 @@ class RunPage(QWidget):
             detail.setObjectName("CardNote")
             detail.setWordWrap(True)
             if key == "engine":
-                # 汇总只做小字提示，卡片主体留给每条腿的「合约·策略·周期」。
+                # 「N 条腿」固定贴在标题右侧。常驻提示在条数右边，出现或消失都不把条数顶走。
+                # 卡片自带的空说明带着拉伸，会把条数挤到空白区中间，先拿掉。
                 value.setStyleSheet(f"font-size: 9pt; color: {tokens.TEXT_MUTED};")
-                card.body().addWidget(value)
+                value.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                value.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+                # 标题默认会把多余宽度吃掉，条数就被顶到右边；改成按文字宽度，位置才固定。
+                card.title_label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+                card.header.removeWidget(card.note_label)
+                card.note_label.hide()
+                card.header.addWidget(value, 0, Qt.AlignVCenter)
+                detail.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                detail.setMinimumWidth(0)
+                detail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                # 这句提示一直占着条数右边的位置。没有内容时是空白，条数不会左右跳。
+                card.header.addWidget(detail, 1, Qt.AlignVCenter)
                 self.engine_legs_box = QWidget()
                 self.engine_legs_layout = QVBoxLayout(self.engine_legs_box)
                 self.engine_legs_layout.setContentsMargins(0, 0, 0, 0)
@@ -253,19 +268,37 @@ class RunPage(QWidget):
                         f"font-size: 14pt; color: {tokens.TEXT_MUTED};"
                     )
                     card.body().addWidget(self.channel_data_label)
-            card.body().addWidget(detail)
+            if key != "engine":
+                card.body().addWidget(detail)
+            if key == "risk":
+                # 小字少一行时要把标签高度收回来，否则卡片仍按三行留白。
+                self._risk_card = card
+                self._risk_detail_fit_width = -1
+                card.installEventFilter(self)
             card.body().addStretch(1)
             self._cards[key] = (value, detail)
             cards[key] = card
         return cards
 
     def _build_notice_card(self) -> Card:
-        card = Card("运行提示", "只在有异常或提醒时出现")
+        card = Card("运行提示", "交割日平时灰色，临近或已进交割月变黄")
         self.notice_label = QLabel("")
         self.notice_label.setTextFormat(Qt.RichText)
         self.notice_label.setWordWrap(True)
+        self.notice_label.setAlignment(Qt.AlignTop)
         self.notice_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        card.body().addWidget(self.notice_label)
+        host = QWidget()
+        host_layout = QVBoxLayout(host)
+        host_layout.setContentsMargins(0, 0, 0, 0)
+        host_layout.addWidget(self.notice_label)
+        self.notice_scroll = QScrollArea()
+        self.notice_scroll.setWidgetResizable(True)
+        self.notice_scroll.setFrameShape(QFrame.NoFrame)
+        self.notice_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.notice_scroll.setWidget(host)
+        self._notice_fit_width = -1
+        self.notice_scroll.installEventFilter(self)
+        card.body().addWidget(self.notice_scroll)
         card.hide()
         return card
 
@@ -524,17 +557,21 @@ class RunPage(QWidget):
             return
         self._engine_signature = signature
         value.setText(headline)
+        # 条数宽度按「99 条腿」留死，1 条和 12 条都不带动后面那句提示挪位置。
+        value.ensurePolished()
+        value.setFixedWidth(value.fontMetrics().horizontalAdvance("99 条腿") + 16)
+        detail.setText(hint)
+        detail.show()
         self._clear_engine_legs()
         if not lines:
             self._add_engine_leg("配置里还没有策略腿", muted=True)
         else:
             for line in lines:
                 self._add_engine_leg(line)
-        detail.setText(hint)
         self._fit_engine_legs_height()
 
     def _fit_engine_legs_height(self) -> None:
-        """腿多时只露出前几条，超出在卡内滚动；腿少时按实际条数贴合。"""
+        """两条及以内按实际高度贴合；超过两条就停在两条的高度，其余在卡里滚动。"""
         if not self._engine_leg_labels:
             self.engine_legs_scroll.setFixedHeight(0)
             return
@@ -550,11 +587,9 @@ class RunPage(QWidget):
             label.heightForWidth(width) if width > 0 else label.sizeHint().height()
             for label in self._engine_leg_labels
         ]
-        # 每条腿可能折成两行，高度不一样；按前 N 条实际高度累加，不留多余空白。
         visible = heights[:ENGINE_LEGS_MAX_VISIBLE]
-        self.engine_legs_scroll.setFixedHeight(
-            sum(visible) + (len(visible) - 1) * spacing
-        )
+        content = sum(visible) + max(0, len(visible) - 1) * spacing
+        self.engine_legs_scroll.setFixedHeight(max(int(content), 1))
 
     def eventFilter(self, watched: Any, event: Any) -> bool:  # noqa: N802 - Qt 命名
         # 刷新时滚动区还是默认宽度，算出的一行高度会在真正排版后被折行推翻，
@@ -564,6 +599,13 @@ class RunPage(QWidget):
             if width != self._engine_legs_fit_width:
                 self._engine_legs_fit_width = width
                 self._fit_engine_legs_height()
+        if watched is getattr(self, "_risk_card", None) and event.type() == QEvent.Resize:
+            self._fit_risk_detail_height()
+        if watched is getattr(self, "notice_scroll", None) and event.type() == QEvent.Resize:
+            width = self.notice_scroll.width()
+            if width != self._notice_fit_width:
+                self._notice_fit_width = width
+                self._fit_notice_height()
         return super().eventFilter(watched, event)
 
     def _clear_engine_legs(self) -> None:
@@ -706,15 +748,16 @@ class RunPage(QWidget):
         if running and status.get("halted"):
             reason = str(status.get("halt_reason") or "").strip() or "达到风控上限"
             lines.append(f"已熔断：{reason}")
-        lines.append(f"资金 {self._money_short(capital)}")
         detail.setToolTip(
             "实盘按柜台动态权益（资金同步柜台），不是配置页的初始本金"
             if runtime_capital > 0
             else ""
         )
-        lines.append(
+        # 资金和单日亏损同一行，单笔风险那一组单独一行。少一行，卡片就矮一行。
+        loss_text = (
             f"单日最大亏损 {loss_limit:,.0f}" if loss_limit > 0 else "单日最大亏损 不限"
         )
+        lines.append(f"资金 {self._money_short(capital)} · {loss_text}")
 
         parts: list[str] = []
         if risk_pct is not None:
@@ -738,6 +781,36 @@ class RunPage(QWidget):
             shown = "、".join(frozen[:3]) + ("…" if len(frozen) > 3 else "")
             lines.append(f"冻结品种 {shown}")
         detail.setText("\n".join(lines))
+        self._risk_detail_fit_width = -1
+        self._fit_risk_detail_height()
+
+    def _fit_risk_detail_height(self) -> None:
+        """按小字实际行数定高。两行就两行高，卡片不再留出第三行的空白。"""
+        if getattr(self, "_risk_detail_fitting", False):
+            return
+        detail = self._cards["risk"][1]
+        width = detail.width()
+        if width <= 0:
+            card = getattr(self, "_risk_card", None)
+            if card is not None and card.width() > 0:
+                margins = card.contentsMargins()
+                width = card.width() - margins.left() - margins.right()
+        if width <= 0 or width == self._risk_detail_fit_width:
+            return
+        self._risk_detail_fitting = True
+        try:
+            # 上次锁过高度的话，heightForWidth 会一直报旧行数，卡片只能变高不能变矮。
+            detail.setMinimumHeight(0)
+            detail.setMaximumHeight(16777215)
+            height = detail.heightForWidth(width)
+            if height <= 0:
+                height = detail.sizeHint().height()
+            height = max(int(height), 1)
+            self._risk_detail_fit_width = width
+            if detail.height() != height:
+                detail.setFixedHeight(height)
+        finally:
+            self._risk_detail_fitting = False
 
     def _sync_runtime_capital(self, capital: float) -> None:
         """把柜台动态权益写回界面这份配置，风控页与实际算手数用同一个数。"""
@@ -770,12 +843,25 @@ class RunPage(QWidget):
         {"pending_intent", "order_dispatch_unknown", "risk_sync_failed", "risk_state_migration_conflict"}
     )
 
+    def _add_delivery_lines(self, add) -> None:
+        """每条启用的腿写交割月和最晚换月日。临近或已进交割月时用黄字。"""
+        from src.risk.delivery import live_hint
+        from src.strategy.leg_config import live_legs
+
+        for leg in live_legs(self.context.cfg or {}):
+            symbol = str(leg.get("symbol") or "").strip()
+            if not symbol:
+                continue
+            try:
+                text, warn = live_hint(symbol)
+            except Exception:  # noqa: BLE001 - 认不出合约不能把整张提示卡刷掉
+                continue
+            if not text:
+                continue
+            add(text, tokens.WARN if warn else tokens.TEXT_MUTED)
+
     def _refresh_notices(self, status: dict[str, Any], running: bool) -> None:
-        """把运行中的异常收在一张卡里；没有内容就整卡隐藏。"""
-        if not running:
-            self.notice_card.hide()
-            self.review_btn.setVisible(False)
-            return
+        """交割日和运行中的异常收在一张卡里；一行都没有就整卡隐藏。"""
         from html import escape
 
         lines: list[tuple[str, str]] = []
@@ -785,6 +871,45 @@ class RunPage(QWidget):
             if text and all(text != item[0] for item in lines):
                 lines.append((text, color))
 
+        # 没启动也能看交割日，免得开常驻之后才发现这张合约快到期。
+        self._add_delivery_lines(add)
+        if not running:
+            self.review_btn.setVisible(False)
+        else:
+            self._add_runtime_notices(status, add)
+
+        if not lines:
+            self.notice_card.hide()
+            return
+        self.notice_label.setText(
+            "<br>".join(
+                f'<span style="color:{color}">{escape(text)}</span>'
+                for text, color in lines
+            )
+        )
+        self.notice_label.setToolTip("\n".join(text for text, _color in lines))
+        self._fit_notice_height()
+        self.notice_card.show()
+
+    def _fit_notice_height(self) -> None:
+        """提示短就贴着文字；超过大约四行就停住，多出来的在这张卡里滚动。"""
+        scroll = getattr(self, "notice_scroll", None)
+        label = getattr(self, "notice_label", None)
+        if scroll is None or label is None:
+            return
+        if not label.text():
+            scroll.setFixedHeight(0)
+            return
+        width = scroll.width() - 2 * scroll.frameWidth()
+        if width > 0:
+            width -= scroll.verticalScrollBar().sizeHint().width()
+        height = label.heightForWidth(width) if width > 0 else label.sizeHint().height()
+        if height <= 0:
+            height = label.sizeHint().height()
+        scroll.setFixedHeight(min(max(int(height), 1), NOTICE_MAX_HEIGHT))
+
+    def _add_runtime_notices(self, status: dict[str, Any], add) -> None:
+        """常驻跑起来之后才有的熔断、对账、冻结。没启动时这些行不出现。"""
         if status.get("unprotected_resume"):
             add(
                 "上次退出时仍有持仓/挂单：本轮先对账评估止损，恢复前不报单",
@@ -840,18 +965,6 @@ class RunPage(QWidget):
             else:
                 color = tokens.DANGER if str(alert.get("level")) == "error" else tokens.WARN
                 add(f"最近告警：{message}", color)
-
-        if not lines:
-            self.notice_card.hide()
-            return
-        self.notice_label.setText(
-            "<br>".join(
-                f'<span style="color:{color}">{escape(text)}</span>'
-                for text, color in lines
-            )
-        )
-        self.notice_label.setToolTip("\n".join(text for text, _color in lines))
-        self.notice_card.show()
 
     def _refresh_positions_card(self) -> None:
         value, detail = self._cards["positions"]

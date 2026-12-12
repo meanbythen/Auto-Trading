@@ -930,7 +930,7 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             kind = ((cfg.get("trade") or {}).get("ctp") or {}).get("account_kind")
         return str(kind or "").strip().lower() in {"live", "real", "prod"}
 
-    def _size_open(self, decision: StrategyDecision) -> tuple[int, str]:
+    def _size_open(self, decision: StrategyDecision, release_symbol: str = "") -> tuple[int, str]:
         """
         开仓手数：先按资金管理算，策略指定的手数只能往下压。
 
@@ -987,6 +987,20 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
         sizer = sizer_for(self, decision.symbol)
         if sizer is None:
             return 0, "没有可用的手数计算器"
+        # 反手前先按「旧仓会平掉」来算新开仓手数，避免旧仓保证金把新仓压成 0，
+        # 也避免还没确认能开就把旧仓先平掉。
+        positions = self.risk.positions
+        current_abs = self.risk.total_abs_position()
+        if release_symbol:
+            positions = dict(positions or {})
+            released = 0
+            for key in list(positions):
+                if str(key).lower() == str(release_symbol).strip().lower():
+                    try:
+                        released += abs(int(positions.pop(key) or 0))
+                    except (TypeError, ValueError):
+                        positions.pop(key, None)
+            current_abs = max(0, int(current_abs or 0) - released)
         # 波动预算默认关。关掉时不读各品种 K 线，calc_open 的手数与原来一致。
         volatilities = None
         if getattr(sizer, "vol_margin_budget", False):
@@ -1001,8 +1015,8 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             decision.symbol,
             decision.entry_price,
             decision.stop_price,
-            current_abs_position=self.risk.total_abs_position(),
-            positions=self.risk.positions,
+            current_abs_position=current_abs,
+            positions=positions,
             max_per_order=order_volume_cap(getattr(self, "trader", None)),
             kelly_rows=kelly_rows,
             side=side,
@@ -1406,8 +1420,21 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             self._reject_gate(decision, early.code, early.reason, bar_key)
             return False
 
+        # 开仓顺序：先按头寸和风险算出手数，通过之后才看信号过滤器。
+        # 收盘快速路径不经过扫描里的那一步，所以这里没筛过的开仓也要补一次。
+        # 过滤器没过就不开，也不先平掉旧仓。日亏和未完成委托仍在真正发单前检查一次。
+        if decision.action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN) and not (
+            decision.meta or {}
+        ).get("open_screened"):
+            bars = (getattr(self, "_last_signal_bars", {}) or {}).get(decision.symbol)
+            decision = self._screen_open(decision, bars)
+        if decision.action == StrategyAction.HOLD:
+            logger.info("{} {}", decision.symbol, decision.reason)
+            self._release_signal_mark(decision)
+            return False
+
         # 均线/SuperTrend 等策略报了「反手」时，先平掉原来的仓，再开新方向。平仓没完成就不再开。
-        # 这是执行器「怎么做」，不放进风控链。
+        # 这是执行器「怎么做」，不放进风控链。过滤和手数已经通过，这里才真正平旧仓。
         pos_now = self._position_for(decision.symbol)
         want = None
         if decision.action == StrategyAction.BUY_OPEN:
@@ -1456,8 +1483,16 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             else:
                 vol = held
         else:
-            # 开仓/加仓：策略手数作为上限，实际手数不能超过资金管理算出的值。
-            vol, size_note = self._size_open(decision)
+            # 扫描里已经算过手数并通过过滤时，沿用那个手数，不再按还没平掉的旧仓重算。
+            screened_vol = (decision.meta or {}).get("screened_volume")
+            if (decision.meta or {}).get("open_screened") and screened_vol is not None:
+                try:
+                    vol = int(screened_vol)
+                except (TypeError, ValueError):
+                    vol = 0
+                size_note = str((decision.meta or {}).get("screened_note") or "")
+            else:
+                vol, size_note = self._size_open(decision)
 
         send = run_send_gates(
             self._trade_intent(decision, volume=int(vol or 0), detail=size_note),

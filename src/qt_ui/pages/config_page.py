@@ -313,6 +313,23 @@ class ConfigPage(QWidget):
         flatten_close.setToolTip("组合级总开关；策略参数里的 flatten_at_close 是策略自己收盘离场")
         form.add("收盘清仓", flatten_close, "开=到点强平（除非策略写死关闭）；关=仓可留过清仓时刻，只靠止损")
 
+        # 换月接仓是全账户一条规则。实盘腿是具体合约，不会自动换月；
+        # 回测、优化勾了「按主力合约换月」时按这里决定旧仓要不要搬到新合约。
+        self._combo_widgets["rollover_map"] = rollover_map = QComboBox()
+        rollover_map.addItem("旧仓映射到新合约", "notional")
+        rollover_map.addItem("不接仓，新主力重新开", "signal")
+        rollover_map.setToolTip(
+            "只在勾了「按主力合约换月」的回测、优化、交叉测试里生效。\n"
+            "旧仓映射：换月时旧合约平掉，同一方向按价差搬到新主力。\n"
+            "不接仓：旧合约平掉，新主力等策略自己再出信号。\n"
+            "实盘按策略腿上填的那张合约交易，不会自动换月。"
+        )
+        form.add(
+            "换月接仓",
+            rollover_map,
+            "回测勾了主力换月才用；实盘不自动换月。默认把旧仓映射到新合约",
+        )
+
         self._combo_widgets["option_live_enabled"] = option_live = QCheckBox("允许期权实盘")
         option_live.setToolTip("关=真实账户只平不开期权，仿真账户不受影响")
         form.add("允许期权实盘", option_live, "账户开通期权权限后再打开；仿真账户不受影响")
@@ -835,6 +852,9 @@ class ConfigPage(QWidget):
         self.universe_path.setText(table)
         self._combo_widgets["flatten_times"].setText(", ".join(values["flatten_times"]))  # type: ignore[attr-defined]
         self._combo_widgets["flatten_at_close"].setChecked(bool(values["flatten_at_close"]))  # type: ignore[attr-defined]
+        rollover_map = self._combo_widgets["rollover_map"]
+        index = rollover_map.findData(str(values.get("rollover_map") or "notional"))  # type: ignore[attr-defined]
+        rollover_map.setCurrentIndex(max(0, index))  # type: ignore[attr-defined]
         self._combo_widgets["option_live_enabled"].setChecked(bool(values["option_live_enabled"]))  # type: ignore[attr-defined]
         self._combo_widgets["auto_shutdown"].setChecked(bool(values["auto_shutdown"]))  # type: ignore[attr-defined]
 
@@ -885,6 +905,7 @@ class ConfigPage(QWidget):
             "trade_volume": int(self._combo_widgets["trade_volume"].value()),  # type: ignore[attr-defined]
             "flatten_times": text_to_clocks(self._combo_widgets["flatten_times"].text()),  # type: ignore[attr-defined]
             "flatten_at_close": self._combo_widgets["flatten_at_close"].isChecked(),  # type: ignore[attr-defined]
+            "rollover_map": str(self._combo_widgets["rollover_map"].currentData() or "notional"),  # type: ignore[attr-defined]
             "auto_shutdown": self._combo_widgets["auto_shutdown"].isChecked(),  # type: ignore[attr-defined]
             "stop_mode": str(stop_mode.currentData() or "close"),  # type: ignore[attr-defined]
             "generic_stop_kind": kind_code,

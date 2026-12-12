@@ -1091,6 +1091,22 @@ def _decide_bar(run: _BacktestRun, i: int, view: Any) -> _BarContext:
             decision = strategy.evaluate(
                 symbol, signal_df, now=now, trail_bars=trail_df, **extra
             )
+    # 先记方向，并按需把止损收到成本价。开仓过滤要等手数和风险通过之后，在真正下单前再拦。
+    _st = run.cfg.get("strategy") if isinstance(run.cfg.get("strategy"), dict) else {}
+    from src.strategy.entry_filters import apply_after_signal, bar_high_low
+
+    _hi, _lo = bar_high_low(signal_df)
+    decision = apply_after_signal(
+        decision,
+        signal_df,
+        engine=str(_st.get("engine") or ""),
+        filters=None,
+        pos=strategy.positions.get(symbol),
+        high=_hi,
+        low=_lo,
+        breakeven=bool(_st.get("breakeven_enabled")),
+        breakeven_r=float(_st.get("breakeven_r") or 1.0),
+    )
     # 先按现金+浮动权益更新峰值，再决定这一根能不能开，回撤才跟得上浮亏。
     _pos_eq = strategy.positions.get(symbol)
     _upnl = 0.0
@@ -1654,6 +1670,32 @@ def _open_position(run: _BacktestRun, ctx: _BarContext) -> bool | None:
             key=skip_reason_key(block_reason),
         )
         return None
+    # 手数和开仓限制都过了，才用信号过滤器决定这根还开不开。换月接仓不是新信号。
+    if not meta.get("rollover_carry"):
+        from src.strategy.entry_filters import apply_entry_filters
+
+        _st = run.cfg.get("strategy") if isinstance(run.cfg.get("strategy"), dict) else {}
+        filtered = apply_entry_filters(
+            decision,
+            signal_df,
+            _st.get("entry_filters"),
+            engine=str(_st.get("engine") or ""),
+            cfg=run.cfg,
+            when=now,
+            timeframe=str(_st.get("timeframe") or ""),
+        )
+        if filtered.action not in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
+            run.note_reject(
+                "信号过滤",
+                filtered.reason,
+                "多" if want == "long" else "空",
+                at=now,
+                price=entry,
+                stop=stop,
+                key="信号过滤",
+            )
+            return None
+        decision = filtered
     strategy.on_filled(
         symbol,
         decision.action,

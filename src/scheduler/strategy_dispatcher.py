@@ -461,6 +461,11 @@ class StrategyDispatcherMixin:
                 closed,
                 trend_bars=self._closed_trend_bars(symbol, leg),
             )
+        # 让后面的开仓筛选用上这根已收盘 K 线。过滤在算出手数和风控之后才拦。
+        if closed is not None:
+            book = getattr(self, "_last_signal_bars", None)
+            if isinstance(book, dict):
+                book[symbol] = closed
 
         if decision is None:
             self._bar_closed_this_scan.add(bar_key)

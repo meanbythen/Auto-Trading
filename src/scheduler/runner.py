@@ -1974,6 +1974,134 @@ class TradingBot(
             logger.warning("SIGNAL 事件订阅者异常，已忽略: {}", exc)
         return trace_id
 
+    def _leg_cfg_for(self, symbol: str | None) -> dict[str, Any]:
+        """这条腿自己的配置。没有就退回全账户配置。
+
+        参数允许空：和风控那一层的同名方法对齐，空合约也退回全账户，不返回空。
+        """
+        name = str(symbol or "").strip()
+        boxes = getattr(self, "_leg_cfgs", {}) or {}
+        leg_cfg = None
+        if name:
+            leg_cfg = boxes.get(name) or boxes.get(name.lower())
+            if leg_cfg is None:
+                for key, value in boxes.items():
+                    if str(key).lower() == name.lower():
+                        leg_cfg = value
+                        break
+        if not isinstance(leg_cfg, dict):
+            leg_cfg = self.cfg if isinstance(getattr(self, "cfg", None), dict) else {}
+        return leg_cfg
+
+    @staticmethod
+    def _strategy_box(leg_cfg: dict[str, Any]) -> dict[str, Any]:
+        """取出这条腿的 strategy 小节。不是字典时当成空，避免后面取键报错。"""
+        raw = leg_cfg.get("strategy")
+        return raw if isinstance(raw, dict) else {}
+
+    def _apply_leg_overlays(
+        self,
+        symbol: str,
+        decision: StrategyDecision,
+        bars: Any,
+        forming: Any,
+        pos: Any,
+    ) -> StrategyDecision:
+        """只补方向记录，并按需把止损收到成本价。开仓过滤不在这里做。
+
+        过滤要等手数和风控算完再拦，否则会在还不知道能不能开的时候先把信号掐掉，
+        或者收盘快速下单那条路根本走不到这里，等于过滤器被放行。
+        """
+        from src.strategy.entry_filters import apply_after_signal, bar_high_low
+
+        leg_cfg = self._leg_cfg_for(symbol)
+        st = self._strategy_box(leg_cfg)
+        extreme = forming if forming is not None and len(forming) else bars
+        high, low = bar_high_low(extreme)
+        return apply_after_signal(
+            decision,
+            bars,
+            engine=str(st.get("engine") or ""),
+            filters=None,
+            pos=pos,
+            high=high,
+            low=low,
+            breakeven=bool(st.get("breakeven_enabled")),
+            breakeven_r=float(st.get("breakeven_r") or 1.0),
+        )
+
+    def _screen_open(self, decision: StrategyDecision, bars: Any = None) -> StrategyDecision:
+        """开仓闸门：先按头寸和账户风险算出手数，通过之后才用信号过滤器拦。
+
+        手数为 0 或过滤器不让开，都改成观望，也不会在这里平掉旧仓。
+        日亏、未完成委托仍在真正发单前检查一次。
+        均线波段自己已经做过的那些闸门，这里不再做第二次。
+        """
+        if decision.action not in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
+            return decision
+        if (decision.meta or {}).get("open_screened"):
+            return decision
+        from src.strategy.entry_filters import apply_entry_filters
+
+        symbol = decision.symbol
+        pos = self._position_for(symbol) if hasattr(self, "_position_for") else None
+        want = "long" if decision.action == StrategyAction.BUY_OPEN else "short"
+        release = ""
+        if (
+            (decision.meta or {}).get("reverse")
+            and pos is not None
+            and str(getattr(pos, "side", "flat") or "flat") not in {"flat", want}
+        ):
+            release = symbol
+        vol, note = self._size_open(decision, release_symbol=release)
+        meta = dict(decision.meta or {})
+        meta.setdefault("side", want)
+        if int(vol or 0) <= 0:
+            meta["open_screened"] = True
+            meta["size_block"] = True
+            logger.info("{} 手数没有通过，不开仓：{}", symbol, note)
+            blocked = StrategyDecision(
+                StrategyAction.HOLD,
+                symbol,
+                note or "手数为 0，不开仓",
+                stop_price=decision.stop_price,
+                entry_price=decision.entry_price,
+                meta=meta,
+            )
+            releaser = getattr(self, "_release_signal_mark", None)
+            if callable(releaser):
+                releaser(blocked)
+            return blocked
+        # 日亏、未完成委托这些发单检查留在真正下单前做一次。
+        # 放在这里会在反手平仓之前先记账，同一笔风险可能被记两次，或者平仓单还在路上就放行新开仓。
+        leg_cfg = self._leg_cfg_for(symbol)
+        st = self._strategy_box(leg_cfg)
+        screened = apply_entry_filters(
+            decision,
+            bars,
+            st.get("entry_filters"),
+            engine=str(st.get("engine") or ""),
+            cfg=leg_cfg,
+            when=datetime.now().astimezone(),
+            timeframe=str(st.get("timeframe") or ""),
+        )
+        if screened.action != decision.action:
+            kept = dict(screened.meta or {})
+            kept["open_screened"] = True
+            screened.meta = kept
+            logger.info("{} 信号过滤器拦住开仓：{}", symbol, screened.reason)
+            releaser = getattr(self, "_release_signal_mark", None)
+            if callable(releaser):
+                releaser(screened)
+            return screened
+        kept = dict(screened.meta or {})
+        kept["open_screened"] = True
+        kept["screened_volume"] = int(vol)
+        kept["screened_note"] = note
+        kept.setdefault("side", want)
+        screened.meta = kept
+        return screened
+
     def scan_symbol(self, symbol: str, force: bool = False) -> None:
         """对单个品种：拉信号周期 + 止损周期K线 → 策略评估 → 执行。"""
         key = symbol.strip().lower()
@@ -2194,6 +2322,8 @@ class TradingBot(
 
         # 柜台对账补进来的仓：不让策略加仓、反手，只保留通用止损。
         pos_now = self._position_for(symbol)
+        # 先记下方向，并按需把止损收到成本价。开仓过滤要等手数和风控之后。
+        decision = self._apply_leg_overlays(symbol, decision, eval_bars, forming, pos_now)
         if (
             str(getattr(pos_now, "origin", "") or "") == "broker"
             and decision.action != StrategyAction.HOLD
@@ -2213,6 +2343,12 @@ class TradingBot(
             decision = StrategyDecision(
                 StrategyAction.HOLD, symbol, "柜台对账持仓，策略不接管，保留通用止损"
             )
+
+        # 方向和信号已经在策略里定完。这里先算手数和风险，通过了才用过滤器拦。
+        # 拦住之后动作变成观望，后面的止损仍会看这张仓。
+        if decision.action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
+            self._last_signal_bars[symbol] = eval_bars
+            decision = self._screen_open(decision, eval_bars)
 
         # 通用止损：和策略自身止损相互独立，策略没让平仓时由公共止损补一刀。
         # 策略要反手/开仓时不抢，它本身也会先平掉旧仓；谁先触发都算平仓。

@@ -33,7 +33,8 @@ from src.strategy.params import ENGINE_SECTION_DEFAULTS, section_default
 _NUMBER_INT = (int,)
 _NUMBER_FLOAT = (float,)
 
-# 旧版兼容键：配置里继续保留，面板上不再显示，改由「方向选择器 / 信号发生器」两个中文框控制。
+# 旧版兼容键：配置里继续保留，面板上不再显示。
+# 开仓闸门（乖离、斜率、ADX、缠绕、收盘前几分钟）改到策略腿的「信号过滤器」，这里不再排第二遍。
 HIDDEN_KEYS: dict[str, frozenset[str]] = {
     "ema_swing": frozenset(
         {
@@ -46,38 +47,79 @@ HIDDEN_KEYS: dict[str, frozenset[str]] = {
             "sig_ema_c",
             # 收盘清仓统一在「交易配置」总开关 / 策略腿「清仓」字段里调，这里不再重复。
             "flatten_at_close",
+            "max_entry_bias_atr",
+            "bias_atr_period",
+            "bias_mode",
+            "bias_quantile",
+            "bias_quantile_window",
+            "slope_ema",
+            "slope_min_deg",
+            "slope_min_t",
+            "slope_lookback",
+            "slope_method",
+            "slope_adaptive",
+            "slope_adaptive_quantile",
+            "slope_adaptive_window",
+            "slope_adaptive_daily",
+            "adx_timeframe",
+            "adx_period",
+            "adx_mode",
+            "adx_flat",
+            "adx_trend",
+            "adx_threshold_mode",
+            "adx_quantile_window",
+            "ema_spread_atr_mult",
+            "dir_gap_min_pct",
+            "no_open_before_close_min",
         }
     ),
 }
 
-# 均线波段：参数按系列分组显示，同系列的设置放在一起，组间用细分隔线隔开。
+# 方向 / 信号 / 出场分成三块。突破类策略没有单独的长窗口方向，不硬拆。
 SECTION_GROUPS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
     "ema_swing": (
+        ("方向选择器", ("dir_ema_pair",)),
+        ("信号发生器", ("sig_ema_triple",)),
         (
-            "均线",
-            ("dir_ema_pair", "sig_ema_triple", "stop_ema", "side_ema",
-             "sar_af_start", "sar_af_step", "sar_af_max"),
+            "出场逻辑",
+            (
+                "stop_ema",
+                "side_ema",
+                "sar_af_start",
+                "sar_af_step",
+                "sar_af_max",
+                "stop_style",
+                "price_stop",
+                "stop_atr_mult",
+                "slope_exit",
+            ),
         ),
+    ),
+    "multi_factor": (
+        ("方向选择器", ("trend_timeframe", "bias_ma")),
         (
-            "乖离率过滤",
-            ("max_entry_bias_atr", "bias_atr_period", "bias_mode",
-             "bias_quantile", "bias_quantile_window"),
+            "信号发生器",
+            (
+                "ma_short",
+                "ma_long",
+                "channel",
+                "boll_window",
+                "boll_dev",
+                "threshold",
+                "use_sar",
+                "disagree_max",
+            ),
         ),
-        (
-            "斜率门",
-            ("slope_ema", "slope_min_deg", "slope_min_t", "slope_lookback",
-             "slope_method", "slope_adaptive", "slope_adaptive_quantile",
-             "slope_adaptive_window", "slope_adaptive_daily", "slope_exit"),
-        ),
-        (
-            "ADX趋势过滤",
-            ("adx_timeframe", "adx_period", "adx_mode", "adx_flat", "adx_trend",
-             "adx_threshold_mode", "adx_quantile_window"),
-        ),
-        # 信号均线（ATR 倍）与方向均线（%）缠绕阈值同组；开关跟在阈值右侧。
-        ("EMA缠绕过滤", ("ema_spread_atr_mult", "dir_gap_min_pct")),
-        ("止损与离场", ("stop_style", "price_stop", "stop_atr_mult")),
-        ("其他", ("no_open_before_close_min",)),
+        ("出场逻辑", ("atr_period", "atr_stop_mult")),
+    ),
+    "multi_tf": (
+        ("方向选择器", ("slow_window",)),
+        ("信号发生器", ("fast_window", "rsi_window", "rsi_signal")),
+    ),
+    "dual_fractal": (
+        ("方向选择器", ("trend_timeframe", "trend_mode", "trend_ema", "htf_donchian")),
+        ("信号发生器", ("macd_fast", "macd_slow", "macd_signal", "adx_period", "adx_min")),
+        ("出场逻辑", ("atr_period", "atr_mult")),
     ),
 }
 
@@ -255,11 +297,6 @@ class ParamForm(QWidget):
             flags_map = {
                 "dir_ema_pair": [("use_dir_filter", "开仓"), ("exit_on_dir", "止损")],
                 "sig_ema_triple": [("use_sig_filter", "开仓"), ("exit_on_sig", "止损")],
-                "max_entry_bias_atr": [("use_bias_filter", "开仓")],
-                "slope_min_deg": [("use_slope_filter", "开仓")],
-                "adx_period": [("use_adx_filter", "开仓")],
-                "ema_spread_atr_mult": [("use_ema_spread_filter", "开仓")],
-                "dir_gap_min_pct": [("use_dir_gap_filter", "开仓")],
                 "side_ema": [("logical_exit_boundary", "破线也平")],
             }
         ordered_keys = [str(key) for key in values]
@@ -285,11 +322,11 @@ class ParamForm(QWidget):
                 and not prefix
                 and str(key) == "sar_af_start"
             ):
-                # SAR 参数之前先单独给「启用SAR确认」一行开关：开仓确认 / 翻向止损。
+                # SAR 翻向止损单独一行。开仓确认改到策略腿的信号过滤器，避免和加速因子挤在一起。
                 form.addRow(
-                    self._plain_label("启用SAR确认"),
+                    self._plain_label("SAR翻向止损"),
                     self._flags_only_row(
-                        [("use_sar", "开仓"), ("exit_on_sar", "止损")],
+                        [("exit_on_sar", "止损")],
                         values,
                     ),
                 )
@@ -305,7 +342,7 @@ class ParamForm(QWidget):
                 wrapper = self._row_with_flags(editor, flags_map.get(str(key), []), values, None)
                 form.addRow(self._form_label(path), wrapper)
                 continue
-            if not prefix and str(key) in ("sar_af_start", "max_entry_bias_atr", "side_ema"):
+            if not prefix and str(key) in ("sar_af_start", "side_ema"):
                 widget = self._make_widget(path, value)
                 self._widgets[path] = widget
                 self._connect_changed(widget)
