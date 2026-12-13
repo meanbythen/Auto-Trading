@@ -2120,6 +2120,60 @@ def test_backtest_panel_keeps_old_page_features(qapp, tmp_path) -> None:
     assert panel.range.count() == 5
 
 
+def test_ofat_header_lines_up_with_rows(qapp, tmp_path) -> None:
+    """全选对准勾选框，控制变量对准变量名，测试挡位对准第一格。点全选会全选或取消。"""
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QCheckBox, QLabel, QLineEdit
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.backtest_page import BacktestPanel
+
+    panel = BacktestPanel(AppContext(root=tmp_path))
+    panel.on_show()
+    seen: dict[str, bool] = {}
+
+    def _left(widget, dlg):
+        return widget.mapTo(dlg, widget.rect().topLeft()).x()
+
+    def _inspect() -> None:
+        dlg = qapp.activeModalWidget()
+        try:
+            assert dlg is not None
+            dlg.resize(980, 640)
+            qapp.processEvents()
+            header_box = next(w for w in dlg.findChildren(QCheckBox) if w.text() == "全选")
+            header_name = next(w for w in dlg.findChildren(QLabel) if w.text() == "控制变量")
+            header_levels = next(w for w in dlg.findChildren(QLabel) if w.text() == "测试挡位")
+            row_boxes = [w for w in dlg.findChildren(QCheckBox) if w.text() == ""]
+            names = [
+                w
+                for w in dlg.findChildren(QLabel)
+                if "（" in w.text() and w.width() == header_name.width()
+            ]
+            assert row_boxes and names
+            assert abs(_left(header_box, dlg) - _left(row_boxes[0], dlg)) <= 2
+            assert abs(_left(header_name, dlg) - _left(names[0], dlg)) <= 2
+            edits = row_boxes[0].parentWidget().findChildren(QLineEdit)
+            assert edits
+            assert abs(_left(header_levels, dlg) - _left(edits[0], dlg)) <= 2
+            header_box.click()
+            qapp.processEvents()
+            assert all(box.isChecked() for box in row_boxes)
+            header_box.click()
+            qapp.processEvents()
+            assert not any(box.isChecked() for box in row_boxes)
+            seen["ok"] = True
+        finally:
+            if dlg is not None:
+                dlg.reject()
+
+    QTimer.singleShot(100, _inspect)
+    panel._pick_ofat_factors("multi_factor")
+    assert seen.get("ok") is True
+    panel.deleteLater()
+    qapp.processEvents()
+
+
 def _legs_cfg(tmp_path) -> dict:
     cfg = copy.deepcopy(MIN_CFG)
     cfg["strategy"]["symbols"] = ["fu2701", "rb2701"]

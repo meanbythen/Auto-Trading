@@ -122,8 +122,14 @@ def test_catalog_includes_trade_and_risk() -> None:
     assert "kelly_enabled" in cat
     assert "stop_mode" in cat
     assert "entry_mode" in cat
-    builtin = {f.id for f in builtin_factors(engine="turtle")}
+    builtin_list = builtin_factors(engine="turtle")
+    assert builtin_list[0].id == "timeframe"
+    assert builtin_list[0].label == "信号周期"
+    builtin = {f.id for f in builtin_list}
     assert {"flatten_at_close", "timeframe", "slippage_ticks"} <= builtin
+    ema_list = builtin_factors(engine="ema_swing")
+    assert ema_list[0].id == "timeframe"
+    assert ema_list[0].label == "信号周期"
     assert "turtle.entry_window" in builtin
     assert "flt_sar_enabled" in builtin
     assert "flt_close_guard_min" in builtin

@@ -270,6 +270,21 @@ def sync_after_config_write(window: Any) -> str:
     return "、".join(blocked)
 
 
+class _OfatNameLabel(QLabel):
+    """变量名。点名字和点左边的勾选框效果一样。"""
+
+    def __init__(self, text: str, checkbox: QCheckBox) -> None:
+        super().__init__(text)
+        self._checkbox = checkbox
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._checkbox.toggle()
+            return
+        super().mousePressEvent(event)
+
+
 class BacktestPanel(QWidget):
     """单品种/换月历史回测，条件与结果对齐旧版历史回测页。"""
 
@@ -1393,23 +1408,43 @@ class BacktestPanel(QWidget):
         tool_row.addStretch(1)
         lay.addLayout(tool_row)
 
-        # 表头：控制变量 | 测试挡位（与下方每行左勾选、右档位对齐）
+        # 表头三列跟下面的行对齐：全选对勾选框，控制变量对变量名，测试挡位对档位格。
+        # 勾选框列宽按「全选」本身来，变量名列按最长的名字来，这样档位起点不用另挪。
+        fm = dlg.fontMetrics()
+        select_all = QCheckBox("全选")
+        select_all.setStyleSheet("font-weight: bold;")
+        select_all.setToolTip("点一次全选下面的变量，再点一次全部取消")
+        dlg.style().polish(select_all)
+        select_w = max(
+            select_all.sizeHint().width() + 2,
+            16 + 8 + fm.horizontalAdvance("全选") + 8,
+        )
+        select_all.setFixedWidth(select_w)
+        name_w = 180
+        for fac in catalog.values():
+            name_w = max(name_w, fm.horizontalAdvance(f"{fac.label}（{fac.group}）") + 12)
         header = QWidget()
         header_lay = QHBoxLayout(header)
         header_lay.setContentsMargins(0, 4, 0, 4)
+        header_lay.setSpacing(8)
         col_var = QLabel("控制变量")
-        col_var.setMinimumWidth(220)
+        col_var.setFixedWidth(name_w)
         col_var.setStyleSheet("font-weight: bold;")
         col_levels = QLabel("测试挡位")
         col_levels.setStyleSheet("font-weight: bold;")
+        header_lay.addWidget(select_all, 0)
         header_lay.addWidget(col_var, 0)
-        header_lay.addWidget(col_levels, 1)
+        header_lay.addWidget(col_levels, 0)
+        header_lay.addStretch(1)
         lay.addWidget(header)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         body = QWidget()
         body_lay = QVBoxLayout(body)
+        body_lay.setContentsMargins(0, 0, 0, 0)
+        body_lay.setSpacing(6)
         default_on = {
             "use_slope_filter",
             "use_dir_gap_filter",
@@ -1421,6 +1456,28 @@ class BacktestPanel(QWidget):
         # (勾选框, 档位框们, 因素, 行容器) —— 行容器便于整行删除
         rows: list[tuple[QCheckBox, list[QLineEdit], Any, QWidget]] = []
         extra_ids: list[str] = [x for x in page_ids if x not in builtin_ids]
+        select_busy = {"on": False}
+
+        def _refresh_select_all() -> None:
+            """只有下面每一行都勾上时，「全选」才勾上。勾了一部分时保持空框。"""
+            if select_busy["on"]:
+                return
+            flags = [box.isChecked() for box, _edits, _fac, _row in rows]
+            select_all.blockSignals(True)
+            select_all.setChecked(bool(flags) and all(flags))
+            select_all.blockSignals(False)
+
+        def _toggle_all(*_args: object) -> None:
+            """没全选就全部勾上；已经全选就全部取消。"""
+            flags = [box.isChecked() for box, _edits, _fac, _row in rows]
+            want = not (bool(flags) and all(flags))
+            select_busy["on"] = True
+            for box, _edits, _fac, _row in rows:
+                box.setChecked(want)
+            select_busy["on"] = False
+            _refresh_select_all()
+
+        select_all.clicked.connect(_toggle_all)
 
         def _remove_extra_row(fac_id: str) -> None:
             """只允许删「从清单添加」的项；策略默认因素不动。"""
@@ -1435,6 +1492,7 @@ class BacktestPanel(QWidget):
                 body_lay.removeWidget(row_w)
                 row_w.setParent(None)
                 row_w.deleteLater()
+                _refresh_select_all()
                 break
 
         def _make_row(fac: Any, *, checked: bool) -> None:
@@ -1442,8 +1500,9 @@ class BacktestPanel(QWidget):
             row_w = QWidget()
             row = QHBoxLayout(row_w)
             row.setContentsMargins(0, 0, 0, 0)
-            box = QCheckBox(f"{fac.label}（{fac.group}）")
-            box.setMinimumWidth(220)
+            row.setSpacing(8)
+            box = QCheckBox()
+            box.setFixedWidth(select_w)
             tip_bits = []
             if fac.note:
                 tip_bits.append(fac.note)
@@ -1452,9 +1511,16 @@ class BacktestPanel(QWidget):
                 tip_bits.append("此项从清单添加，可点「删除」从本页去掉")
             else:
                 tip_bits.append("策略默认对照项，不可从本页删除")
-            box.setToolTip("\n".join(tip_bits))
+            tip = "\n".join(tip_bits)
+            box.setToolTip(tip)
             box.setChecked(checked)
+            box.toggled.connect(lambda *_a: _refresh_select_all())
             row.addWidget(box, 0)
+            # 名字单独一列，和表头「控制变量」同一宽度，点名字也能勾选。
+            name = _OfatNameLabel(f"{fac.label}（{fac.group}）", box)
+            name.setFixedWidth(name_w)
+            name.setToolTip(tip)
+            row.addWidget(name, 0)
             slot_n = 2 if fac.kind == "bool" else MAX_OFAT_LEVELS
             slot_edits: list[QLineEdit] = []
             presets = level_slot_texts(fac.levels, slots=slot_n)
@@ -1501,6 +1567,7 @@ class BacktestPanel(QWidget):
             else:
                 checked = fac.id in default_on
             _make_row(fac, checked=checked)
+        _refresh_select_all()
         body_lay.addStretch(1)
         scroll.setWidget(body)
         lay.addWidget(scroll, 1)
@@ -1566,6 +1633,7 @@ class BacktestPanel(QWidget):
                 if fid not in builtin_ids and fid not in extra_ids:
                     extra_ids.append(fid)
                 added += 1
+            _refresh_select_all()
             if added:
                 info(dlg, "已加入", f"新加了 {added} 个对照变量，可改档位后点「运行」。")
 

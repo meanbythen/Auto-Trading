@@ -298,7 +298,7 @@ EMA_SWING_FACTORS: tuple[OfatFactor, ...] = (
     ),
     OfatFactor(
         "timeframe",
-        "信号周期(分)",
+        "信号周期",
         "周期",
         ("strategy", "timeframe"),
         ("5", "15", "30"),
@@ -330,7 +330,7 @@ COMMON_TRADE_FACTORS: tuple[OfatFactor, ...] = (
     ),
     OfatFactor(
         "timeframe",
-        "信号周期(分)",
+        "信号周期",
         "交易",
         ("strategy", "timeframe"),
         ("5", "15", "30"),
@@ -636,18 +636,26 @@ def _strategy_param_factors(engine: str) -> list[OfatFactor]:
     return found
 
 
+def _signal_timeframe_factor(engine: str) -> OfatFactor:
+    """信号周期。对照时会连止损周期一起改成同一档。"""
+    pool = EMA_SWING_FACTORS if engine in {"", "ema_swing", "macd_swing"} else COMMON_TRADE_FACTORS
+    return next(fac for fac in pool if fac.id == "timeframe")
+
+
 def builtin_factors(*, engine: str | None = None) -> list[OfatFactor]:
-    """对话框默认列出的因素。
+    """对话框默认列出的因素。信号周期固定排在第一条。
 
     均线波段继续用原来那份（策略参数和它自己的过滤器已经在里面）。
-    其它策略列出自己的参数、信号过滤器，再加收盘清仓、周期、滑点。
+    其它策略先列信号周期，再列自己的参数、信号过滤器，以及收盘清仓、滑点。
     """
     eng = str(engine or "").strip().lower()
     if eng in {"", "ema_swing", "macd_swing"}:
-        return list(EMA_SWING_FACTORS)
-    want = {"flatten_at_close", "timeframe", "slippage_ticks"}
-    trade = [f for f in COMMON_TRADE_FACTORS if f.id in want]
-    return _dedupe_factors([*_strategy_param_factors(eng), *_filter_factors(), *trade])
+        rest = [fac for fac in EMA_SWING_FACTORS if fac.id != "timeframe"]
+    else:
+        want = {"flatten_at_close", "slippage_ticks"}
+        trade = [fac for fac in COMMON_TRADE_FACTORS if fac.id in want]
+        rest = [*_strategy_param_factors(eng), *_filter_factors(), *trade]
+    return _dedupe_factors([_signal_timeframe_factor(eng), *rest])
 
 
 def catalog_factors(*, engine: str | None = None) -> list[OfatFactor]:
