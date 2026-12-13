@@ -455,14 +455,199 @@ def _dedupe_factors(items: Sequence[OfatFactor]) -> list[OfatFactor]:
     return out
 
 
+def _filter_factors() -> list[OfatFactor]:
+    """信号过滤器的开关和数字。路径写在 strategy.entry_filters，回测开仓前会读。
+
+    均线波段的这些闸门在策略自己的参数里，不走这份清单，避免改了过滤器却不生效。
+    """
+    group = "过滤器"
+    root = ("strategy", "entry_filters")
+
+    def item(
+        fid: str,
+        label: str,
+        path: tuple[str, ...],
+        levels: tuple[Any, ...],
+        kind: str,
+        note: str = "",
+    ) -> OfatFactor:
+        return OfatFactor(fid, label, group, root + path, levels, kind, note)
+
+    return [
+        item("flt_sar_enabled", "SAR确认", ("sar", "enabled"), (False, True), "bool", "红点才做多，绿点才做空"),
+        item("flt_sar_af_step", "SAR加速步长", ("sar", "af_step"), (0.01, 0.02, 0.04), "number", "改数字时会打开 SAR 确认"),
+        item("flt_sar_af_max", "SAR速度上限", ("sar", "af_max"), (0.1, 0.2, 0.3), "number", "改数字时会打开 SAR 确认"),
+        item("flt_bias_enabled", "乖离过滤", ("bias", "enabled"), (False, True), "bool", "离止损太远不追"),
+        item(
+            "flt_bias_max_atr",
+            "乖离上限×ATR",
+            ("bias", "max_atr"),
+            (0.0, 2.5, 3.5, 5.0),
+            "number",
+            "大于 0 时会打开乖离过滤；0 表示不按距离拦",
+        ),
+        item("flt_bias_atr_period", "乖离ATR根数", ("bias", "atr_period"), (14, 20, 60), "number", "改数字时会打开乖离过滤"),
+        item("flt_slope_enabled", "斜率门", ("slope", "enabled"), (False, True), "bool", "均线太平或方向相反就不开"),
+        item("flt_slope_ema", "斜率均线根数", ("slope", "ema"), (20, 60, 120), "number", "改数字时会打开斜率门"),
+        item("flt_slope_min_deg", "斜率最小倾角°", ("slope", "min_deg"), (3.0, 5.0, 8.0), "number", "改数字时会打开斜率门"),
+        item("flt_slope_lookback", "斜率回看根数", ("slope", "lookback"), (10, 20, 40), "number", "改数字时会打开斜率门"),
+        item(
+            "flt_adx_mode",
+            "ADX过滤",
+            ("adx", "mode"),
+            ("off", "low", "high"),
+            "enum",
+            "off=不拦；low=低于阈值不开；high=高于阈值不开",
+        ),
+        item("flt_adx_period", "ADX周期", ("adx", "period"), (10, 14, 20), "number", "模式还关着时，改数字会改成低于阈值不开"),
+        item("flt_adx_threshold", "ADX阈值", ("adx", "threshold"), (20.0, 25.0, 30.0), "number", "模式还关着时，改数字会改成低于阈值不开"),
+        item("flt_spread_enabled", "短均线缠绕", ("spread", "enabled"), (False, True), "bool", "三根短均线挤在一起就不开"),
+        item("flt_spread_atr_mult", "缠绕ATR倍数", ("spread", "atr_mult"), (0.3, 0.5, 0.8), "number", "改数字时会打开短均线缠绕"),
+        item("flt_spread_a", "缠绕均线A", ("spread", "a"), (5, 8, 10), "number", "改数字时会打开短均线缠绕"),
+        item("flt_spread_b", "缠绕均线B", ("spread", "b"), (10, 20, 30), "number", "改数字时会打开短均线缠绕"),
+        item("flt_spread_c", "缠绕均线C", ("spread", "c"), (20, 30, 60), "number", "改数字时会打开短均线缠绕"),
+        item("flt_dir_gap_enabled", "长均线缠绕", ("dir_gap", "enabled"), (False, True), "bool", "两根长均线贴太近就不开"),
+        item("flt_dir_gap_min_pct", "长均线最小相差%", ("dir_gap", "min_pct"), (0.05, 0.1, 0.2), "number", "改数字时会打开长均线缠绕"),
+        item("flt_dir_gap_fast", "长均线快线", ("dir_gap", "fast"), (20, 60, 120), "number", "改数字时会打开长均线缠绕"),
+        item("flt_dir_gap_slow", "长均线慢线", ("dir_gap", "slow"), (60, 120, 200), "number", "改数字时会打开长均线缠绕"),
+        item("flt_di_enabled", "DI方向", ("di", "enabled"), (False, True), "bool", "DI 要和开仓方向一致"),
+        item("flt_di_period", "DI周期", ("di", "period"), (10, 14, 20), "number", "改数字时会打开 DI"),
+        item("flt_volume_mult", "量能倍数", ("volume", "mult"), (0.0, 0.8, 1.0, 1.2), "number", "0=不看量；大于 0 时成交量低于均量×倍数就不开"),
+        item("flt_volume_lookback", "量能回看", ("volume", "lookback"), (10, 20, 40), "number", "倍数仍是 0 时，只改回看不会开始看量"),
+        item("flt_close_guard_min", "收盘前停开分钟", ("close_guard_min",), (0, 15, 30), "number", "0=不拦。只挡新开仓"),
+    ]
+
+
+# 改过滤器里的数字时，顺手把对应开关打开，否则这一档回测看不出差别。
+# 值是 (闸门名, 要写入的键, 写入的值)。ADX 用 mode=low，其它用 enabled=True。
+_FILTER_ARM: dict[str, tuple[str, str, Any]] = {
+    "flt_sar_af_step": ("sar", "enabled", True),
+    "flt_sar_af_max": ("sar", "enabled", True),
+    "flt_bias_atr_period": ("bias", "enabled", True),
+    "flt_slope_ema": ("slope", "enabled", True),
+    "flt_slope_min_deg": ("slope", "enabled", True),
+    "flt_slope_lookback": ("slope", "enabled", True),
+    "flt_adx_period": ("adx", "mode", "low"),
+    "flt_adx_threshold": ("adx", "mode", "low"),
+    "flt_spread_atr_mult": ("spread", "enabled", True),
+    "flt_spread_a": ("spread", "enabled", True),
+    "flt_spread_b": ("spread", "enabled", True),
+    "flt_spread_c": ("spread", "enabled", True),
+    "flt_dir_gap_min_pct": ("dir_gap", "enabled", True),
+    "flt_dir_gap_fast": ("dir_gap", "enabled", True),
+    "flt_dir_gap_slow": ("dir_gap", "enabled", True),
+    "flt_di_period": ("di", "enabled", True),
+}
+
+
+def _number_levels(value: int | float) -> tuple[Any, ...]:
+    """没有优化网格时，在出厂值附近给三档，方便对照变大变小。"""
+    if isinstance(value, bool):
+        return (False, True)
+    if isinstance(value, int):
+        if value <= 0:
+            return (0, 1, 2)
+        low = max(1, value // 2)
+        high = value + max(1, value // 2)
+        return tuple(dict.fromkeys((low, value, high)))
+    number = float(value)
+    if abs(number) < 1e-9:
+        return (0.0, 0.5, 1.0)
+    raw = (number * 0.5, number, number * 1.5)
+    rounded = tuple(dict.fromkeys(round(item, 4) for item in raw))
+    return rounded
+
+
+def _enum_levels(key: str, value: str) -> tuple[str, ...] | None:
+    """字符串能对上已知选项时返回这些选项；只有一个取值就没法对照。"""
+    from src.backtest.param_meta import PARAM_VALUE_LABELS_CN
+
+    labels = PARAM_VALUE_LABELS_CN.get(key)
+    if isinstance(labels, dict) and len(labels) >= 2:
+        keys = tuple(str(item) for item in labels)
+        if str(value) not in keys:
+            return (str(value),) + keys
+        return keys
+    return None
+
+
+def _strategy_param_factors(engine: str) -> list[OfatFactor]:
+    """把这套策略参数小节里的开关和数字收成对照变量。
+
+    优化网格里有的键，档位用网格；没有的在出厂值附近取三档。
+    长文本、列表不收，因为改一个字对不上「档位」。
+    """
+    from src.backtest.param_meta import PARAM_LABELS_CN, default_grid_for_engine
+    from src.strategy.factory import param_section
+    from src.strategy.params import ENGINE_SECTION_DEFAULTS
+
+    section = param_section(engine)
+    box = ENGINE_SECTION_DEFAULTS.get(section)
+    if not isinstance(box, dict) or not box:
+        return []
+    grid = default_grid_for_engine(section, "标准")
+    found: list[OfatFactor] = []
+
+    def walk(node: dict[str, Any], keys: tuple[str, ...]) -> None:
+        for name, value in node.items():
+            path_keys = keys + (str(name),)
+            if isinstance(value, dict):
+                walk(value, path_keys)
+                continue
+            if isinstance(value, (list, tuple)) or value is None:
+                continue
+            if isinstance(value, str) and (len(value) > 24 or "\n" in value):
+                continue
+            leaf = path_keys[-1]
+            dotted = ".".join(path_keys)
+            levels: tuple[Any, ...] | None = None
+            kind = "enum"
+            grid_levels = grid.get(leaf) or grid.get(dotted)
+            if isinstance(grid_levels, list) and len(grid_levels) >= 2:
+                levels = tuple(grid_levels[:MAX_OFAT_LEVELS])
+                sample = levels[0]
+                if isinstance(sample, bool):
+                    kind = "bool"
+                elif isinstance(sample, (int, float)):
+                    kind = "number"
+            elif isinstance(value, bool):
+                levels, kind = (False, True), "bool"
+            elif isinstance(value, (int, float)):
+                levels, kind = _number_levels(value), "number"
+            elif isinstance(value, str):
+                levels = _enum_levels(dotted, value) or _enum_levels(leaf, value)
+                kind = "enum"
+            if not levels or len(levels) < 2:
+                continue
+            label = str(PARAM_LABELS_CN.get(dotted) or PARAM_LABELS_CN.get(leaf) or leaf)
+            found.append(
+                OfatFactor(
+                    f"{section}.{dotted}",
+                    label,
+                    "策略参数",
+                    ("strategy", section) + path_keys,
+                    levels,
+                    kind,
+                    "这套策略自己的参数",
+                )
+            )
+
+    walk(box, ())
+    return found
+
+
 def builtin_factors(*, engine: str | None = None) -> list[OfatFactor]:
-    """对话框默认列出的因素（策略专有 + 少量通用交易项）。"""
+    """对话框默认列出的因素。
+
+    均线波段继续用原来那份（策略参数和它自己的过滤器已经在里面）。
+    其它策略列出自己的参数、信号过滤器，再加收盘清仓、周期、滑点。
+    """
     eng = str(engine or "").strip().lower()
     if eng in {"", "ema_swing", "macd_swing"}:
         return list(EMA_SWING_FACTORS)
-    # 其它引擎：通用交易三项（与旧行为一致）
     want = {"flatten_at_close", "timeframe", "slippage_ticks"}
-    return [f for f in COMMON_TRADE_FACTORS if f.id in want]
+    trade = [f for f in COMMON_TRADE_FACTORS if f.id in want]
+    return _dedupe_factors([*_strategy_param_factors(eng), *_filter_factors(), *trade])
 
 
 def catalog_factors(*, engine: str | None = None) -> list[OfatFactor]:
@@ -550,7 +735,37 @@ def apply_factor(cfg: dict[str, Any], factor: OfatFactor, value: Any) -> dict[st
                     box["max_entry_bias_atr"] = 2.5
             except (TypeError, ValueError):
                 box["max_entry_bias_atr"] = 2.5
+    # 过滤器只改数字、开关仍关着时，这一档和基线一样。顺手打开对应闸门。
+    _arm_filter(out, factor, value)
     return out
+
+
+def _arm_filter(cfg: dict[str, Any], factor: OfatFactor, value: Any) -> None:
+    """改过滤器数字时打开对应闸门。乖离上限为 0 时不打开。"""
+    gate_key: tuple[str, str, Any] | None = None
+    if factor.id == "flt_bias_max_atr":
+        try:
+            if float(value) > 0:
+                gate_key = ("bias", "enabled", True)
+        except (TypeError, ValueError):
+            return
+    else:
+        gate_key = _FILTER_ARM.get(factor.id)
+    if gate_key is None:
+        return
+    strategy = cfg.get("strategy")
+    if not isinstance(strategy, dict):
+        return
+    filters = strategy.setdefault("entry_filters", {})
+    if not isinstance(filters, dict):
+        return
+    gate, key, armed = gate_key
+    box = filters.setdefault(gate, {})
+    if not isinstance(box, dict):
+        return
+    if key == "mode" and str(box.get("mode") or "off") not in {"", "off"}:
+        return
+    box[key] = armed
 
 
 def _values_equal(a: Any, b: Any) -> bool:

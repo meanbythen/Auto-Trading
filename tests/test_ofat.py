@@ -115,7 +115,7 @@ def test_ofat_ui_prefs_roundtrip(tmp_path) -> None:
 
 
 def test_catalog_includes_trade_and_risk() -> None:
-    """白名单：交易/风控项并入完整目录；其它引擎默认行仍少。"""
+    """白名单：交易/风控项并入完整目录；其它引擎默认行含自己的参数和过滤器。"""
     cat = {f.id for f in catalog_factors(engine="turtle")}
     assert "risk_per_trade_pct" in cat
     assert "margin_usage_pct" in cat
@@ -123,13 +123,34 @@ def test_catalog_includes_trade_and_risk() -> None:
     assert "stop_mode" in cat
     assert "entry_mode" in cat
     builtin = {f.id for f in builtin_factors(engine="turtle")}
-    assert builtin == {"flatten_at_close", "timeframe", "slippage_ticks"}
+    assert {"flatten_at_close", "timeframe", "slippage_ticks"} <= builtin
+    assert "turtle.entry_window" in builtin
+    assert "flt_sar_enabled" in builtin
+    assert "flt_close_guard_min" in builtin
     groups = catalog_groups(engine="turtle")
     assert "交易" in groups and "风控" in groups
-    # 均线波段完整目录含策略专有 + 风控
+    assert "策略参数" in groups and "过滤器" in groups
+    # 均线波段完整目录含策略专有 + 风控；过滤器写在它自己的参数里，不重复列共享闸门
     ema_ids = {f.id for f in list_factors(engine="ema_swing")}
     assert "use_slope_filter" in ema_ids
     assert "risk_per_trade_pct" in ema_ids
+    assert "flt_sar_enabled" not in ema_ids
+
+
+def test_apply_filter_factor_writes_and_arms() -> None:
+    """改过滤器数字会写到共享闸门，并在开关还关着时打开，否则这一档没有差别。"""
+    cfg = {"strategy": {"engine": "turtle", "entry_filters": {"adx": {"mode": "off", "threshold": 20}}}}
+    sar = next(f for f in builtin_factors(engine="turtle") if f.id == "flt_sar_enabled")
+    opened = apply_factor(cfg, sar, True)
+    assert opened["strategy"]["entry_filters"]["sar"]["enabled"] is True
+    assert cfg["strategy"]["entry_filters"].get("sar") is None
+    adx = next(f for f in builtin_factors(engine="turtle") if f.id == "flt_adx_threshold")
+    armed = apply_factor(cfg, adx, 25)
+    assert armed["strategy"]["entry_filters"]["adx"]["threshold"] == 25
+    assert armed["strategy"]["entry_filters"]["adx"]["mode"] == "low"
+    window = next(f for f in builtin_factors(engine="turtle") if f.id == "turtle.entry_window")
+    tuned = apply_factor(cfg, window, 48)
+    assert tuned["strategy"]["turtle"]["entry_window"] == 48
 
 
 def test_apply_factor_risk_path_isolated() -> None:
