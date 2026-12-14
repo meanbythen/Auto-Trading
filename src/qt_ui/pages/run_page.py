@@ -347,7 +347,7 @@ class RunPage(QWidget):
         self._refresh_controls(cfg, running)
         self._refresh_run_card(status, running)
         self._refresh_channel_card(cfg, status, running)
-        self._refresh_engine_card(cfg, status)
+        self._refresh_engine_card(cfg, status, running)
         self._refresh_account_card()
         self._refresh_risk_card(cfg, status, running)
         self._refresh_notices(status, running)
@@ -523,10 +523,15 @@ class RunPage(QWidget):
             detail += f" · 下载 {float(download):.0f}ms"
         return f"{prefix} 正常", tokens.OK, detail
 
-    def _refresh_engine_card(self, cfg: dict[str, Any], status: dict[str, Any]) -> None:
+    def _refresh_engine_card(
+        self,
+        cfg: dict[str, Any],
+        status: dict[str, Any],
+        running: bool = False,
+    ) -> None:
         value, detail = self._cards["engine"]
         legs = self._legs(cfg, status)
-        lines: list[str] = []
+        rows: list[tuple[str, str, str]] = []
         configured = {
             str(item.get("symbol") or "").strip().lower(): item
             for item in ((cfg.get("strategy") or {}).get("legs") or [])
@@ -534,7 +539,8 @@ class RunPage(QWidget):
         }
         for leg in legs:
             symbol = str(leg.get("symbol") or "-")
-            current = configured.get(symbol.strip().lower()) or {}
+            # 勾选以策略腿页为准。常驻快照里的腿没有「启用」这一项。
+            current = configured.get(symbol.strip().lower()) or leg
             engine = str(current.get("engine") or leg.get("engine") or "")
             timeframe = str(current.get("timeframe") or leg.get("timeframe") or "")
             trail = str(
@@ -542,17 +548,19 @@ class RunPage(QWidget):
                 or leg.get("trail_timeframe")
                 or timeframe
             )
-            lines.append(
+            text = (
                 f"{symbol} · {self._engine_label(engine)} · "
                 f"信号 {self._timeframe_label(timeframe) or '-'} · "
                 f"止损 {self._timeframe_label(trail) or '-'}"
             )
+            color, tip = self._engine_leg_color(current, status, running)
+            rows.append((text, color, tip))
         headline = f"{len(legs)} 条腿"
         if self._legs_changed_after_start(cfg, status):
             hint = "常驻仍用启动时的策略腿；停止后重新启动才会用新配置"
         else:
             hint = ""
-        signature = (headline, tuple(lines), hint)
+        signature = (headline, tuple((text, color) for text, color, _tip in rows), hint)
         if signature == self._engine_signature:
             return
         self._engine_signature = signature
@@ -563,12 +571,73 @@ class RunPage(QWidget):
         detail.setText(hint)
         detail.show()
         self._clear_engine_legs()
-        if not lines:
+        if not rows:
             self._add_engine_leg("配置里还没有策略腿", muted=True)
         else:
-            for line in lines:
-                self._add_engine_leg(line)
+            for text, color, tip in rows:
+                self._add_engine_leg(text, color=color, tip=tip)
         self._fit_engine_legs_height()
+
+    @staticmethod
+    def _engine_leg_color(
+        leg: dict[str, Any],
+        status: dict[str, Any],
+        running: bool,
+    ) -> tuple[str, str]:
+        """策略腿一行的颜色，和运行状态、执行通道用同一套绿/红。
+
+        策略腿页勾了「启用」：绿色，和「运行中」「CTP 已连接」「行情正常」相同。
+        启用之后这条腿自己出了故障（冻结，或它的行情明确报错）：红色。
+        没勾启用：灰色。没启动时常驻还没有故障可报，只按勾选分绿和灰。
+        旧配置没写启用时当成启用，避免以前的腿突然变成灰色。
+        """
+        from src.strategy.leg_config import leg_is_enabled
+
+        if not leg_is_enabled(leg):
+            return tokens.TEXT_MUTED, "未启用，不参与实盘扫描"
+        if not running:
+            return tokens.OK, "已启用"
+        fault = RunPage._engine_leg_fault(str(leg.get("symbol") or ""), status)
+        if fault:
+            return tokens.DANGER, fault
+        return tokens.OK, "已启用"
+
+    @staticmethod
+    def _engine_leg_fault(symbol: str, status: dict[str, Any]) -> str:
+        """这条腿自己的故障说明。没有就返回空串，调用方保持绿色。
+
+        只认两类：品种被冻结，或这块行情被标成错误。
+        延迟、偏慢、备用源仍算能用，不把整行打成红色。
+        """
+        key = str(symbol or "").strip().lower()
+        if not key:
+            return ""
+        frozen = {
+            str(item).strip().lower()
+            for item in (status.get("frozen_symbols") or [])
+            if str(item).strip()
+        }
+        if key in frozen:
+            return "已冻结，自动交易暂停"
+        book = status.get("market_health") or {}
+        if not isinstance(book, dict):
+            return ""
+        for name, row in book.items():
+            if not isinstance(row, dict):
+                continue
+            head = str(name).split("|", 1)[0].strip().lower()
+            marked = str(row.get("symbol") or "").strip().lower()
+            if head != key and marked != key:
+                continue
+            state = str(row.get("status") or "").strip().lower()
+            reason = str(row.get("error") or row.get("issue") or "").strip()
+            hard_error = state == "error" or (
+                bool(reason)
+                and state not in {"ok", "slow", "cache", "stale", "fallback"}
+            )
+            if hard_error:
+                return reason or "行情异常"
+        return ""
 
     def _fit_engine_legs_height(self) -> None:
         """两条及以内按实际高度贴合；超过两条就停在两条的高度，其余在卡里滚动。"""
@@ -616,16 +685,27 @@ class RunPage(QWidget):
                 widget.deleteLater()
         self._engine_leg_labels = []
 
-    def _add_engine_leg(self, text: str, *, muted: bool = False) -> None:
+    def _add_engine_leg(
+        self,
+        text: str,
+        *,
+        muted: bool = False,
+        color: str = "",
+        tip: str = "",
+    ) -> None:
         label = QLabel(text)
         label.setTextFormat(Qt.PlainText)
         label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         # 左列只有一卡宽，长策略名要折行而不是被横向裁掉。
         label.setWordWrap(True)
+        if tip:
+            label.setToolTip(tip)
         if muted:
             label.setObjectName("CardNote")
         else:
-            label.setStyleSheet(f"font-size: 10.5pt; color: {tokens.TEXT};")
+            # 启用绿、故障红、未启用灰，字号仍是原来的小字，避免把卡片撑高。
+            paint = color or tokens.TEXT
+            label.setStyleSheet(f"font-size: 10.5pt; color: {paint};")
         # 行高按样式解析后的字体算，否则会拿到全局 9pt 的高度、把卡内限高算小。
         label.ensurePolished()
         self.engine_legs_layout.addWidget(label)

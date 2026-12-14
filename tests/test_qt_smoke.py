@@ -1010,6 +1010,63 @@ def test_wheel_guard_scrolls_page_not_setting(qapp) -> None:
     qapp.processEvents()
 
 
+def test_run_page_colors_enabled_legs(qapp, tmp_path) -> None:
+    """启用的腿用运行状态同款绿色，故障红色，未启用灰色。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.run_page import RunPage
+    from src.qt_ui.theme import tokens
+
+    page = RunPage(AppContext(root=tmp_path, cfg=MIN_CFG))
+    cfg = {
+        "strategy": {
+            "legs": [
+                {"symbol": "fu2703", "engine": "ema_swing", "timeframe": "15", "enabled": True},
+                {"symbol": "ag2702", "engine": "multi_factor", "timeframe": "15", "enabled": False},
+                {"symbol": "lh2703", "engine": "ema_swing", "timeframe": "15", "enabled": True},
+                {"symbol": "cu2703", "engine": "keltner", "timeframe": "15"},
+            ]
+        }
+    }
+    page._refresh_engine_card(
+        cfg,
+        {
+            "frozen_symbols": ["lh2703"],
+            "market_health": {
+                "fu2703|15": {"symbol": "fu2703", "status": "error", "error": "天勤断开"},
+                "cu2703|15": {"symbol": "cu2703", "status": "ok"},
+                "ag2702|15": {"symbol": "ag2702", "status": "error", "error": "不该盖过未启用"},
+            },
+        },
+        running=True,
+    )
+    paints = {
+        label.text().split(" · ")[0]: label.styleSheet()
+        for label in page._engine_leg_labels
+    }
+    tips = {
+        label.text().split(" · ")[0]: label.toolTip()
+        for label in page._engine_leg_labels
+    }
+    assert tokens.DANGER in paints["fu2703"]
+    assert "天勤断开" in tips["fu2703"]
+    assert tokens.TEXT_MUTED in paints["ag2702"]
+    assert tokens.DANGER not in paints["ag2702"]
+    assert tokens.DANGER in paints["lh2703"]
+    assert "冻结" in tips["lh2703"]
+    assert tokens.OK in paints["cu2703"]
+
+    page._engine_signature = None
+    page._refresh_engine_card(cfg, {}, running=False)
+    parked = {
+        label.text().split(" · ")[0]: label.styleSheet()
+        for label in page._engine_leg_labels
+    }
+    assert tokens.OK in parked["fu2703"]
+    assert tokens.OK in parked["lh2703"]
+    assert tokens.TEXT_MUTED in parked["ag2702"]
+    page.close()
+
+
 def test_run_page_engine_shows_trail_period(qapp, tmp_path) -> None:
     """策略腿同时显示信号周期和止损周期。"""
     from src.qt_ui.context import AppContext
