@@ -568,11 +568,12 @@ data:
   min_bars: 80
   live_max_bars: 200   # 实盘扫描只看最近这些根；库里更早的不删
   max_stale_minutes: 90  # 缓存K线超过该分钟数则禁止开仓（仍可平仓）
-  # 天勤要账号密码。账号写在这里，密码建议放 config/secrets.local.yaml 的 tq_password，
-  # 或设环境变量 TQ_PASSWORD，不要直接写进这个文件。
+  # 天勤要账号密码。可以在「数据管理」里记下多个账号，下拉选择当前用哪一个。
+  # 账号名单写在 accounts，正在使用的写在 user。密码放本机密钥，不要写进这个文件。
   tq:
     user: ""
     password: ""
+    accounts: []
     # 专业版试用期才打开：批量下载历史 tick（免费账号没有这个权限）。
     # 先单品种单月验证，再按需扩品种和日期。下载原始 csv 会保留，可断点续传。
     history_tick:

@@ -2648,6 +2648,9 @@ def test_data_page_keeps_old_features(qapp, tmp_path) -> None:
         "下载历史 tick",
         "补齐历史 tick",
         "保存行情源",
+        "新增账号",
+        "修改账号",
+        "删除账号",
     ):
         assert text in labels, f"缺少旧版按钮 {text}"
 
