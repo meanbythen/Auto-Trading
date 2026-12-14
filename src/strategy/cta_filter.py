@@ -53,8 +53,8 @@ def default_cta_filter(kind: str) -> dict[str, Any]:
         "adx_rising": False,
         # 抬升判定看几根：1=只看上一根（旧行为）；5=要求高于 5 根前，过滤趋势末端的假抬升。
         "adx_rise_bars": 1,
-        # 开仓要求 +DI/-DI 与方向一致，过滤逆着短周期动量的追单。
-        "require_di_align": False,
+    # 旧键。DI 同向已改到策略腿的过滤器，这里留着只为旧配置还能读，策略不再用它拦开仓。
+    "require_di_align": False,
         "adx_threshold_mode": "fixed",
         "adx_quantile_window": 500,
         "atr_lookback": 60,

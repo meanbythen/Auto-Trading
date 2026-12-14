@@ -505,6 +505,9 @@ class TradingBot(
         # scan_symbol evaluate 前检查，已标记则跳过开仓评估（止损/清仓仍走）。
         # key = (symbol_lower, bar_label)，值不重要，只用 set 查。
         self._bar_closed_this_scan: set[tuple[str, str]] = set()
+        # 这根 K 线为什么没开成。键是 (合约, K线时间)。下一轮若只剩「已经处理过」，把原因接回去。
+        self._why_not_open: dict[tuple[str, str], str] = {}
+        self._why_not_open_warned: set[tuple[str, str, str]] = set()
         # 实时 forming 止损是否开启：默认 True，可用 cfg 关掉（data.realtime_stop_enabled=false）
         self._realtime_stop_enabled: bool = bool(
             (cfg.get("data") or {}).get("realtime_stop_enabled", True)
@@ -2060,6 +2063,11 @@ class TradingBot(
             meta["open_screened"] = True
             meta["size_block"] = True
             logger.info("{} 手数没有通过，不开仓：{}", symbol, note)
+            self._remember_open_refusal(
+                symbol,
+                note or "手数为 0，不开仓",
+                str((decision.meta or {}).get("bar_id") or ""),
+            )
             blocked = StrategyDecision(
                 StrategyAction.HOLD,
                 symbol,
@@ -2090,6 +2098,11 @@ class TradingBot(
             kept["open_screened"] = True
             screened.meta = kept
             logger.info("{} 信号过滤器拦住开仓：{}", symbol, screened.reason)
+            self._remember_open_refusal(
+                symbol,
+                str(screened.reason or "信号过滤器拦住开仓"),
+                str((decision.meta or {}).get("bar_id") or ""),
+            )
             releaser = getattr(self, "_release_signal_mark", None)
             if callable(releaser):
                 releaser(screened)
@@ -2101,6 +2114,72 @@ class TradingBot(
         kept.setdefault("side", want)
         screened.meta = kept
         return screened
+
+    def _remember_open_refusal(self, symbol: str, reason: str, *bar_ids: str) -> None:
+        """记下这根 K 线没开成的原因。
+
+        策略在打出开仓时就会把这根记成「已经处理过」，用来防止同一根每 5 秒下一单。
+        后面的跳空、滑点、乖离若把单子退回，这个记号还在，再扫就只剩那句话。
+        这里把真正的原因按合约和 K 线时间存下来，下一轮解说可以接上。
+        """
+        text = " ".join(str(reason or "").split())
+        key = str(symbol or "").strip().lower()
+        if not text or not key:
+            return
+        book = getattr(self, "_why_not_open", None)
+        if not isinstance(book, dict):
+            book = {}
+            self._why_not_open = book
+        ids = [str(item or "").strip() for item in bar_ids]
+        ids = [item for item in ids if item]
+        if not ids:
+            ids = [""]
+        for bar_id in ids:
+            book[(key, bar_id)] = text
+
+    def _why_not_open_text(self, symbol: str, *bar_ids: str) -> str:
+        """取出这根 K 线上次没开成的原因。对不上这根的时间就当没有。"""
+        book = getattr(self, "_why_not_open", None)
+        if not isinstance(book, dict):
+            return ""
+        key = str(symbol or "").strip().lower()
+        for bar_id in bar_ids:
+            found = book.get((key, str(bar_id or "").strip()))
+            if found:
+                return str(found)
+        return ""
+
+    def _explain_if_already_processed(
+        self,
+        symbol: str,
+        decision: StrategyDecision,
+        bar_label: str,
+    ) -> StrategyDecision:
+        """「已经处理过」本身不是拒绝理由。有上次的原因就写进这轮结论。"""
+        reason = str(getattr(decision, "reason", "") or "")
+        if "已经处理过" not in reason:
+            return decision
+        meta_bar = str((getattr(decision, "meta", None) or {}).get("bar_id") or "")
+        why = self._why_not_open_text(symbol, bar_label, meta_bar)
+        if not why or why in reason:
+            return decision
+        seen = getattr(self, "_why_not_open_warned", None)
+        if not isinstance(seen, set):
+            seen = set()
+            self._why_not_open_warned = seen
+        token = (str(symbol).strip().lower(), str(bar_label or meta_bar), why)
+        if token not in seen:
+            seen.add(token)
+            logger.warning("{} 这根不再重复开仓 | {}", symbol, why)
+        return StrategyDecision(
+            decision.action,
+            symbol,
+            f"{reason}｜不开仓原因：{why}",
+            stop_price=decision.stop_price,
+            entry_price=decision.entry_price,
+            trigger_price=decision.trigger_price,
+            meta=dict(decision.meta or {}),
+        )
 
     def scan_symbol(self, symbol: str, force: bool = False) -> None:
         """对单个品种：拉信号周期 + 止损周期K线 → 策略评估 → 执行。"""
@@ -2178,7 +2257,8 @@ class TradingBot(
                     "symbol": symbol,
                     "bar_label": last_closed_label,
                     "bar_start": last_closed_label,
-                    # ── L3：带上已收盘 K 线序列，让 on_bar_closed 直接 evaluate ──
+                    # 扫描自己马上会评估并走完跳空、滑点、乖离。这里只通知，不再抢先开仓。
+                    "source": "scan",
                     "closed": closed,
                 },
                 suppress_log=True,
@@ -2306,6 +2386,7 @@ class TradingBot(
                     if catch_up_used or entry_mode != ENTRY_MODE_TRIGGER
                     else forming,
                 )
+            decision = self._explain_if_already_processed(symbol, decision, _eval_bar_label)
         except Exception as exc:
             health.update(
                 {
@@ -2440,6 +2521,11 @@ class TradingBot(
         )
         if partial_blocked:
             partial_bar_time = str(closed.index[-1]) if closed is not None and len(closed) else ""
+            self._remember_open_refusal(
+                symbol,
+                str(decision.reason or "尾盘半根不开新仓"),
+                partial_bar_time,
+            )
             logger.info("{} 尾盘半根不开新仓 | {}", symbol, decision.reason)
             self._record_event(
                 "partial_bar_block_open",
@@ -2569,6 +2655,12 @@ class TradingBot(
                 payload={"gate": "stale", "bar_time": signal_bar_time},
                 root=self.cfg.get("_project_root"),
             )
+            self._remember_open_refusal(
+                symbol,
+                f"{period_label(str(signal_tf))}K线过期，拒绝开仓",
+                signal_bar_time,
+                str((decision.meta or {}).get("bar_id") or ""),
+            )
             return
 
         # 回退行情：是不是允许开新仓由配置决定。不允许时仍保留持仓、止损和平仓信号。
@@ -2600,6 +2692,12 @@ class TradingBot(
                 message=str(decision.reason or ""),
                 payload={"gate": "fallback", "bar_time": signal_bar_time},
                 root=self.cfg.get("_project_root"),
+            )
+            self._remember_open_refusal(
+                symbol,
+                "行情已回退到备用源，按配置拒绝开仓",
+                signal_bar_time,
+                str((decision.meta or {}).get("bar_id") or ""),
             )
             return
 
@@ -2653,6 +2751,13 @@ class TradingBot(
                         },
                     },
                     root=self.cfg.get("_project_root"),
+                )
+                self._remember_open_refusal(
+                    symbol,
+                    tip,
+                    signal_bar_time,
+                    str(health.get("bar_id") or ""),
+                    str((decision.meta or {}).get("bar_id") or ""),
                 )
                 return
 
@@ -2710,6 +2815,12 @@ class TradingBot(
                     },
                     root=self.cfg.get("_project_root"),
                 )
+                self._remember_open_refusal(
+                    symbol,
+                    f"现价已越过计划止损，放弃开仓 | 现价 {live_price:.2f} 止损 {stop_px:.2f}",
+                    signal_bar_time,
+                    str((decision.meta or {}).get("bar_id") or ""),
+                )
                 return
             atr = _latest_atr(closed, leg)
             limit_atr = float((self.cfg.get("trade") or {}).get("max_entry_slip_atr", 0.5) or 0)
@@ -2743,12 +2854,31 @@ class TradingBot(
                     payload={"gate": "slippage", "bar_time": signal_bar_time, "chase": chase},
                     root=self.cfg.get("_project_root"),
                 )
+                self._remember_open_refusal(
+                    symbol,
+                    (
+                        f"开仓滑点过大，放弃这一根 | 信号价 {float(decision.entry_price or 0):.2f} "
+                        f"现价 {live_price:.2f} 偏移 {chase:.2f} 点 > 上限 {limit:.2f} 点"
+                    ),
+                    signal_bar_time,
+                    str((decision.meta or {}).get("bar_id") or ""),
+                )
                 return
 
         # ── 组合层风控（vn.py PortfolioManager 最小切片） ──────────────
         # 多腿合计单一品种敞口上限检查。默认关闭（max_position_volume=0）。
         capped = self._portfolio_cap_position(symbol, decision)
         if capped is not None:
+            if (
+                decision.action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN)
+                and capped.action == StrategyAction.HOLD
+            ):
+                self._remember_open_refusal(
+                    symbol,
+                    str(capped.reason or "组合风控拒绝开仓"),
+                    signal_bar_time,
+                    str((decision.meta or {}).get("bar_id") or ""),
+                )
             decision = capped
 
         sent = False
@@ -2769,6 +2899,13 @@ class TradingBot(
             if dispatch_started:
                 self._halt_on_unknown_dispatch(exc)
             raise
+        if sent and decision.action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
+            self._remember_open_refusal(
+                symbol,
+                "这根信号已经报过单，同一根不再重复开仓",
+                signal_bar_time,
+                str((decision.meta or {}).get("bar_id") or ""),
+            )
         if sent and (decision.meta or {}).get("intraday_stop"):
             bar_id = str((decision.meta or {}).get("bar_id") or "")
             self._intraday_stop_sent[symbol] = (bar_id, time.monotonic())

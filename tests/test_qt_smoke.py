@@ -1657,12 +1657,48 @@ def test_multi_factor_params_drop_flatten_switch(qapp) -> None:
     from src.qt_ui.models.param_form import ParamForm
 
     form = ParamForm()
-    form.load("multi_factor", {"multi_factor": {"threshold": 0.6, "flatten_at_close": True}})
+    form.load(
+        "multi_factor",
+        {
+            "multi_factor": {
+                "threshold": 0.6,
+                "flatten_at_close": True,
+                "cta_filter": {"require_di_align": True, "use_adx": True},
+            }
+        },
+    )
     texts = [item.text() for item in form.findChildren(QLabel)]
     assert not any(text.startswith("收盘清仓") for text in texts)
+    assert not any("DI" in text and "同向" in text for text in texts)
     saved = form.values()
     assert "flatten_at_close" not in saved
+    assert "require_di_align" not in saved.get("cta_filter", {})
+    assert saved["cta_filter"]["use_adx"] is True
     assert saved["threshold"] == 0.6
+    assert saved["disagree_max"] == 0.7
+
+
+def test_cta_filter_groups_switch_with_its_settings(qapp) -> None:
+    """行情过滤按 ADX、波动、因子分歧分段，开关紧挨自己的设置，分歧上限不留在信号区。"""
+    from PySide6.QtWidgets import QLabel
+
+    from src.qt_ui.models.param_form import ParamForm
+    from src.strategy.cta_filter import default_cta_filter
+
+    form = ParamForm()
+    form.load("multi_factor", {"multi_factor": {"cta_filter": default_cta_filter("multi_factor")}})
+    texts = [item.text() for item in form.findChildren(QLabel)]
+    adx = texts.index("ADX")
+    vol = texts.index("波动")
+    disagree = texts.index("因子分歧")
+    assert adx < texts.index("启用ADX") < texts.index("ADX周期") < vol
+    assert vol < texts.index("启用波动") < texts.index("波动回看根数") < disagree
+    assert disagree < texts.index("启用分歧") < texts.index("多因子分歧上限")
+    assert texts.index("启用SAR确认（红绿点）") < texts.index("行情过滤")
+    saved = form.values()
+    assert saved["disagree_max"] == 0.7
+    assert saved["cta_filter"]["use_atr"] is True
+    assert "require_di_align" not in saved["cta_filter"]
 
 
 def test_ema_swing_params_grouped_by_series(qapp) -> None:

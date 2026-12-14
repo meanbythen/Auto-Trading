@@ -848,6 +848,114 @@ def test_scan_symbol_skips_open_when_price_already_ran_away(tmp_path) -> None:
     assert not execute.called
 
 
+def test_later_scan_repeats_why_the_open_was_blocked(tmp_path) -> None:
+    """滑点退回之后，下一轮不能只写「已经处理过」，要把刚才的原因接上。"""
+    from datetime import datetime, timedelta
+
+    import pandas as pd
+
+    cfg = {
+        "dry_run": True,
+        "trade": {"symbol": "fu2701", "executor": "sim", "volume": 1, "max_entry_slip_atr": 0.5},
+        "strategy": {
+            "engine": "multi_factor",
+            "timeframe": "5",
+            "trail_timeframe": "5",
+            "symbols": ["fu2701"],
+            "catch_up_on_start": {"enabled": False},
+        },
+        "schedule": {"scan_interval_sec": 30, "trading_sessions": [["09:00", "15:00"]]},
+        "risk": {"sizing_mode": "fixed", "capital": 10000},
+        "data": {},
+        "_project_root": str(tmp_path),
+    }
+    bot = TradingBot(cfg)
+    end = datetime.now() - timedelta(minutes=2)
+    index = pd.DatetimeIndex([end - timedelta(minutes=5 * (39 - i)) for i in range(40)])
+    close = pd.Series(100.0, index=index)
+    bars = pd.DataFrame(
+        {"open": close, "high": close + 1, "low": close - 1, "close": close, "volume": 10}
+    )
+    bar_id = str(bars.index[-1])
+    opened = StrategyDecision(
+        StrategyAction.BUY_OPEN,
+        "fu2701",
+        "假开仓",
+        entry_price=100.0,
+        stop_price=95.0,
+        meta={"bar_id": bar_id},
+    )
+    held = StrategyDecision(StrategyAction.HOLD, "fu2701", "这一根已经处理过")
+    answers = iter((opened, held))
+    reasons: list[str] = []
+
+    def _brief(symbol, frame, decision, leg, signal_tf="5"):
+        reasons.append(str(decision.reason or ""))
+
+    # 这一测试只看滑点退回后原因还在不在。手数另有自己的拒绝句，这里让它放行。
+    bot._screen_open = lambda decision, bars=None: decision  # type: ignore[method-assign]
+    with patch.object(bot.kline, "fetch", return_value=bars):
+        with patch.object(bot.kline, "latest_price", return_value=110.0):
+            with patch.object(bot, "_evaluate_symbol", side_effect=lambda *a, **k: next(answers)):
+                with patch.object(bot, "_execute") as execute:
+                    with patch("src.strategy.explain.log_scan_brief", _brief):
+                        bot.scan_symbol("fu2701")
+                        bot.scan_symbol("fu2701")
+    assert all(
+        call.args[0].action != StrategyAction.BUY_OPEN for call in execute.call_args_list
+    )
+    assert reasons[-1].startswith("这一根已经处理过")
+    assert "开仓滑点过大" in reasons[-1]
+
+
+def test_scan_bar_closed_does_not_evaluate_before_the_scan(tmp_path) -> None:
+    """扫描通知的收盘不能抢先评估。柜台行情通知的收盘仍然评估。"""
+    from datetime import datetime, timedelta
+
+    import pandas as pd
+
+    from src.kernel.events import BAR_CLOSED
+
+    cfg = {
+        "dry_run": True,
+        "trade": {"symbol": "fu2701", "executor": "sim", "volume": 1},
+        "strategy": {
+            "engine": "multi_factor",
+            "timeframe": "5",
+            "trail_timeframe": "5",
+            "symbols": ["fu2701"],
+            "catch_up_on_start": {"enabled": False},
+        },
+        "schedule": {"scan_interval_sec": 30, "trading_sessions": [["09:00", "15:00"]]},
+        "risk": {"sizing_mode": "fixed", "capital": 10000},
+        "data": {},
+        "_project_root": str(tmp_path),
+    }
+    bot = TradingBot(cfg)
+    called: list[str] = []
+
+    def _eval(*_a, **_k):
+        called.append("eval")
+        return StrategyDecision(StrategyAction.HOLD, "fu2701", "观望")
+
+    bot._evaluate_symbol = _eval  # type: ignore[method-assign]
+    end = datetime.now() - timedelta(minutes=10)
+    bars = pd.DataFrame(
+        {"open": [1.0], "high": [1.0], "low": [1.0], "close": [1.0]},
+        index=pd.DatetimeIndex([end]),
+    )
+    bot.events.publish_safe(
+        BAR_CLOSED,
+        {"symbol": "fu2701", "bar_label": str(end), "source": "scan", "closed": bars},
+    )
+    assert called == []
+    bot.events.publish_safe(
+        BAR_CLOSED,
+        {"symbol": "fu2701", "bar_label": str(end), "source": "ctp_md", "closed": bars},
+    )
+    assert called == ["eval"]
+
+
 class _StrategyWithoutNow:
     def evaluate(self, symbol, bars, *, trail_bars=None):
         return "old-signature"

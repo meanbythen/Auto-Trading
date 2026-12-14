@@ -220,10 +220,14 @@ class RiskOrchestratorMixin:
                 decision.reason,
             )
 
+            why = f"组合风控：{symbol} 持仓 {current_vol:.0f} 已达上限 {limit:.0f}"
+            note = getattr(self, "_remember_open_refusal", None)
+            if callable(note):
+                note(symbol, why, str((decision.meta or {}).get("bar_id") or ""))
             return StrategyDecision(
                 StrategyAction.HOLD,
                 symbol,
-                f"组合风控：{symbol} 持仓 {current_vol:.0f} 已达上限 {limit:.0f}",
+                why,
             )
         # 夹仓：把新开仓量夹到 limit - current_vol
         clipped = limit - current_vol

@@ -250,6 +250,34 @@ def test_open_bias_blocked_falls_back_to_bar_atr_without_leg_atr():
     assert pricing.events[0][0] == "bias_block_open"
 
 
+def test_open_bias_blocked_still_logs_when_strategy_switch_is_off():
+    """策略页的乖离开关关掉时，下单仍按保存的上限拦，并且把倍数写进原因。"""
+
+    class _Leg:
+        timeframe = "15"
+        max_entry_bias_atr = 3.5
+        use_bias_filter = False
+
+        @staticmethod
+        def _atr(bars):
+            return 20.0
+
+    notes: list[str] = []
+    pricing = _Pricing(
+        {},
+        kline=_FakeKline(latest=0, df=pd.DataFrame({"close": [100.0]})),
+        strategy=object(),
+    )
+    pricing._strategy_for = lambda symbol: _Leg()
+    pricing._remember_open_refusal = lambda symbol, reason, *bars: notes.append(reason)
+    decision = _decision(StrategyAction.SELL_OPEN, entry=3488.0, stop=3640.9)
+    assert pricing._ctp_open_bias_blocked(decision, 3488.0) is True
+    assert notes
+    assert "开仓乖离过大" in notes[0]
+    assert "3.50×ATR" in notes[0]
+    assert "乖离开关是关的" in notes[0]
+
+
 def test_price_tick_prefers_contract_table_then_ctp_then_trade():
     pricing = _Pricing(
         {"risk": {"contracts": {"bu": {"price_tick": 0.5}}}, "trade": {"price_tick": 0.1}}

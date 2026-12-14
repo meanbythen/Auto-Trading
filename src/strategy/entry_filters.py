@@ -112,16 +112,29 @@ def filters_from_ema(box: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def filters_for_leg(leg: dict[str, Any] | None) -> dict[str, Any]:
-    """已保存的 filters 优先；没有时均线波段从自己的参数抄一份，其它策略全关。"""
-    modules = _box(_box(leg).get("modules"))
+    """已保存的 filters 优先；没有时均线波段从自己的参数抄一份，其它策略全关。
+
+    多因子以前在自己的参数里另有一个「DI 要同向」。那个开关和这里的 DI 是同一件事，
+    策略内部不再判。腿上还没存过过滤器、旧开关却是开的，就抄到这里，避免原来会拦的单突然放行。
+    """
+    raw = _box(leg)
+    modules = _box(raw.get("modules"))
     saved = modules.get("filters")
+    engine = str(raw.get("engine") or "")
     if isinstance(saved, dict) and saved:
-        return _merge_defaults(saved)
-    engine = str(_box(leg).get("engine") or "")
-    if engine == "ema_swing":
-        params = _box(_box(leg).get("params"))
-        return filters_from_ema(_box(params.get("ema_swing")))
-    return empty_filters()
+        out = _merge_defaults(saved)
+    elif engine == "ema_swing":
+        params = _box(raw.get("params"))
+        out = filters_from_ema(_box(params.get("ema_swing")))
+    else:
+        out = empty_filters()
+    if engine == "multi_factor" and not (isinstance(saved, dict) and isinstance(saved.get("di"), dict)):
+        params = _box(_box(raw.get("params")).get("multi_factor"))
+        cta = _box(params.get("cta_filter"))
+        if _flag(cta.get("require_di_align"), False):
+            out["di"]["enabled"] = True
+            out["di"]["period"] = int(_num(cta.get("adx_period"), 14))
+    return out
 
 
 def prune_filters(raw: dict[str, Any] | None) -> dict[str, Any]:

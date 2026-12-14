@@ -397,21 +397,36 @@ class StrategyDispatcherMixin:
             return None
 
     def _on_bar_closed_handler(self, event) -> None:
+        """K 线收盘。扫描自己会评估；只有柜台行情通知的收盘才在这里提前评估。"""
+        source = str(event.data.get("source") or "")
+        # 扫描线程发布的收盘，如果在这里先跑一遍策略，策略会立刻把这根记成已处理。
+        # 同一轮扫描再看这根，就只剩「已经处理过」，跳空、滑点、乖离都来不及写下来。
+        # 柜台逐笔行情不等下一轮扫描，仍走下面的提前评估。
+        if source != "ctp_md":
+            return
+        try:
+            self._on_ctp_bar_closed(event)
+        except Exception as exc:  # noqa: BLE001 - 出错也要把原因留下，不能只剩「已经处理过」
+            symbol = str(event.data.get("symbol") or "")
+            bar_label = str(event.data.get("bar_label") or "")
+            logger.warning(
+                "{} 收盘后检查开仓时出错，原因：{}",
+                symbol or "未知合约",
+                exc,
+            )
+            note = getattr(self, "_remember_open_refusal", None)
+            if callable(note):
+                note(symbol, f"收盘后检查开仓时出错：{exc}", bar_label)
+            clearer = getattr(getattr(self, "strategy", None), "clear_signaled_bar", None)
+            if callable(clearer) and symbol and bar_label:
+                clearer(symbol, expected_bar_id=bar_label)
+
+    def _on_ctp_bar_closed(self, event) -> None:
         """
-        BAR_CLOSED handler：K 线收盘立即触发 → evaluate → 开仓/平仓。
+        柜台行情通知这根 K 线已经收盘：马上评估，开仓放进队列。
 
-        publish_safe 同步调用 → handler 在 publish 栈里立即执行 → 零额外延迟。
-
-        两条触发源：
-          1. scan_interval 轮询：scan_symbol() 里 REST 拉 forming bar，
-             forming bar_id 变化时 publish BAR_CLOSED（带 closed DataFrame）。
-          2. CTP tick 事件：_on_ctp_tick 里 _md_bar_cache 的 bar_id 变化时
-             publish BAR_CLOSED（只带 symbol + bar_label，closed 缺失）。
-             此时 handler 自己调 kline.fetch() 拉历史 → drop_forming_bar →
-             通用 evaluate → _execute，绕过 scan_interval，实现真实时开仓。
-
-        防重：_bar_closed_this_scan 同一个 (symbol, bar_label) 处理过就跳过，
-        防止 tick 触发和 scan_interval 触发对同一根 K 线重复 evaluate + 下单。
+        调度线程再跑下单前的检查（手数、乖离、滑点）。这里不直接报单。
+        同一根在本轮扫描里只评估一次，避免和扫描线程各下一单。
         """
         if self._orders_paused:
             return

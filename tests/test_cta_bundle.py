@@ -499,24 +499,37 @@ def test_gate_weak_mode_block_rejects_middle_adx() -> None:
     assert scaled.ok and scaled.gray and abs(scaled.size_scale - 0.5) < 1e-9
 
 
-def test_di_align_blocks_counter_trend_entry() -> None:
-    """要求 DI 同向时，-DI 占优不允许做多，+DI 占优才放行。"""
+def test_di_align_is_left_to_the_leg_filter() -> None:
+    """策略内部不再因 DI 反向而拒绝开仓。DI 同向改由策略腿的过滤器决定。"""
     from src.strategy.cta_filter import CtaGate
+    from src.strategy.entry_filters import filters_for_leg
 
     cfg = _cfg(
         "multi_factor",
-        cta_filter={"enabled": True, "require_di_align": True},
+        cta_filter={"enabled": True, "require_di_align": True, "adx_period": 18},
     )
     strategy = MultiFactorStrategy(cfg)
     snap = _snap()
-    blocked = strategy._entry_from_snap(
+    opened = strategy._entry_from_snap(
         100.0, snap, CtaGate(True, "", di_diff=-1.0)
     )
-    assert blocked is None
-    opened = strategy._entry_from_snap(
-        100.0, snap, CtaGate(True, "", di_diff=1.0)
-    )
     assert opened is not None and opened[0] == "long"
+    adopted = filters_for_leg(
+        {
+            "engine": "multi_factor",
+            "params": {"multi_factor": cfg["strategy"]["multi_factor"]},
+        }
+    )
+    assert adopted["di"]["enabled"] is True
+    assert adopted["di"]["period"] == 18
+    kept = filters_for_leg(
+        {
+            "engine": "multi_factor",
+            "params": {"multi_factor": cfg["strategy"]["multi_factor"]},
+            "modules": {"filters": {"di": {"enabled": False, "period": 14}}},
+        }
+    )
+    assert kept["di"]["enabled"] is False
 
 
 def test_chase_guard_halves_size_when_far_from_ma() -> None:

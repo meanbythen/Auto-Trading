@@ -31,6 +31,41 @@ def test_zero_volume_is_not_holding() -> None:
     assert _is_holding(_Strategy(_Pos("long", 0)), "bu2612") is False
 
 
+def test_scan_brief_reports_emas_and_skips_pin_shape() -> None:
+    """解说报方向和信号均线。针形线、影线占比不再出现，它们不参与开仓。"""
+    import pandas as pd
+
+    from src.strategy.explain import _bar_headline, _strategy_facts
+
+    close = [100 + i * 0.2 for i in range(80)]
+    bars = pd.DataFrame(
+        {
+            "open": close,
+            "high": [item + 1 for item in close],
+            "low": [item - 1 for item in close],
+            "close": close,
+        }
+    )
+    headline = _bar_headline(bars.iloc[-1])
+    assert "Pin" not in headline
+    assert "上影" not in headline
+    assert headline.startswith("阳线") or headline.startswith("阴线") or headline.startswith("十字星")
+
+    class _Ema:
+        fast_ma = 5
+        slow_ma = 10
+        sig_a = 5
+        sig_b = 8
+        sig_c = 13
+        stop_ema = 10
+
+    facts = _strategy_facts(_Ema(), bars)
+    assert "方向EMA5/10" in facts
+    assert "信号EMA5/8/13" in facts
+    assert "止损EMA10" in facts
+    assert "Pin" not in facts
+
+
 def test_open_position_is_reported_as_holding() -> None:
     """真持仓时，HOLD 才显示已有持仓。"""
     decision = StrategyDecision(StrategyAction.HOLD, "bu2612", "继续持有")

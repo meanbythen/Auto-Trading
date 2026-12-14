@@ -1,7 +1,9 @@
 """
 扫描解说（给人看的白话日志）
-功能：每次拉完K线、策略评估后，用一两句话说明「最新K线长什么样」以及「能不能开仓」。
-原理：只做展示，不改交易决策；形态用通用影线/实体描述，开仓结论直接复用 StrategyDecision。
+
+功能：每次拉完 K 线、策略评估后，说明这根 K 线的开高低收，以及这套策略自己在看的数字。
+原理：只做展示，不参与开仓。影线、针形线曾经给旧的形态策略看，现在的开仓不看它们，
+所以解说里不再写「像不像 Pin」。均线波段改报方向均线、信号排列和止损均线。
 """
 
 from __future__ import annotations
@@ -11,35 +13,73 @@ from typing import Any
 import pandas as pd
 from loguru import logger
 
-from .indicators import detect_pinbar
 from .types import StrategyAction, StrategyDecision
 
 # 同一句话不要每 10 秒刷窗口；文件里每轮都记。键是合约。
 _last_brief: dict[str, str] = {}
 
 
-def _bar_shape(row: pd.Series) -> str:
-    """把一根 OHLC 说成人话：阴阳、影线比例、是否像 Pin。"""
+def _bar_headline(row: pd.Series) -> str:
+    """这根已收盘 K 线的阴阳和开高低收。不判针形线，开仓也不看这个。"""
     o = float(row["open"])
     h = float(row["high"])
     lo = float(row["low"])
     c = float(row["close"])
-    rng = max(h - lo, 1e-9)
-    body = abs(c - o)
-    up = h - max(o, c)
-    dn = min(o, c) - lo
     candle = "阳线" if c > o else ("阴线" if c < o else "十字星")
-    pin = detect_pinbar(o, h, lo, c, wick_body_ratio=2.0, wick_range_ratio=0.55, max_opposite_wick_ratio=0.3)
-    if pin.side == "bull":
-        pin_txt = "形态≈看涨Pin(长下影)"
-    elif pin.side == "bear":
-        pin_txt = "形态≈看跌Pin(长上影)"
-    else:
-        pin_txt = "形态=普通K(非标准Pin)"
-    return (
-        f"{candle} O={o:.0f} H={h:.0f} L={lo:.0f} C={c:.0f} "
-        f"| 上影占{up/rng:.0%} 下影占{dn/rng:.0%} 实体占{body/rng:.0%} | {pin_txt}"
-    )
+    return f"{candle} 开{o:.0f} 高{h:.0f} 低{lo:.0f} 收{c:.0f}"
+
+
+def _ema_last(close: pd.Series, period: int) -> float | None:
+    """取一根均线的最新值。根数不够或算出来是空，就跳过，不影响开仓。"""
+    from .indicators import ema_series
+
+    if len(close) < max(1, int(period)):
+        return None
+    value = float(ema_series(close, int(period)).iloc[-1])
+    if value != value:
+        return None
+    return value
+
+
+def _strategy_facts(strategy: Any, bars: pd.DataFrame) -> str:
+    """均线波段解说：方向哪边、三线排没排好、止损均线在哪。其它策略没有这些数字就不写。"""
+    fast = getattr(strategy, "fast_ma", None)
+    slow = getattr(strategy, "slow_ma", None)
+    if not isinstance(fast, int) or not isinstance(slow, int):
+        return ""
+    close = pd.to_numeric(bars["close"], errors="coerce")
+    parts: list[str] = []
+    fast_now = _ema_last(close, fast)
+    slow_now = _ema_last(close, slow)
+    if fast_now is not None and slow_now is not None:
+        if fast_now > slow_now:
+            side = "多头"
+        elif fast_now < slow_now:
+            side = "空头"
+        else:
+            side = "走平"
+        parts.append(f"方向EMA{fast}/{slow}={fast_now:.2f}/{slow_now:.2f}（{side}）")
+    lengths = [getattr(strategy, name, None) for name in ("sig_a", "sig_b", "sig_c")]
+    if all(isinstance(item, int) for item in lengths):
+        values = [_ema_last(close, int(item)) for item in lengths]
+        if all(item is not None for item in values):
+            first, second, third = values
+            if first > second > third:
+                stack = "多头排列"
+            elif first < second < third:
+                stack = "空头排列"
+            else:
+                stack = "还没排好"
+            parts.append(
+                f"信号EMA{lengths[0]}/{lengths[1]}/{lengths[2]}"
+                f"={first:.2f}/{second:.2f}/{third:.2f}（{stack}）"
+            )
+    stop_len = getattr(strategy, "stop_ema", None)
+    if isinstance(stop_len, int):
+        stop_now = _ema_last(close, stop_len)
+        if stop_now is not None:
+            parts.append(f"止损EMA{stop_len}={stop_now:.2f}")
+    return " | ".join(parts)
 
 
 def _is_holding(strategy: Any, symbol: str) -> bool:
@@ -95,12 +135,16 @@ def log_scan_brief(
 
     last = bars.iloc[-1]
     ts = str(bars.index[-1])
-    shape = _bar_shape(last)
-    verdict = _entry_verdict(decision, _is_holding(strategy, symbol))
-    _emit_scan_brief(
-        symbol,
-        f"{symbol} 扫描解说 | 信号{signal_tf}m 最新已收盘 {ts} | {shape} | {verdict}",
-    )
+    pieces = [
+        f"{symbol} 扫描解说",
+        f"信号{signal_tf}m 最新已收盘 {ts}",
+        _bar_headline(last),
+    ]
+    facts = _strategy_facts(strategy, bars)
+    if facts:
+        pieces.append(facts)
+    pieces.append(_entry_verdict(decision, _is_holding(strategy, symbol)))
+    _emit_scan_brief(symbol, " | ".join(pieces))
 
 
 def _emit_scan_brief(symbol: str, text: str) -> None:

@@ -35,7 +35,7 @@ _NUMBER_FLOAT = (float,)
 
 # 这些键从面板上拿掉，保存时也不再写回。多因子的收盘清仓改由策略腿的「清仓」决定。
 DROPPED_KEYS: dict[str, frozenset[str]] = {
-    "multi_factor": frozenset({"flatten_at_close"}),
+    "multi_factor": frozenset({"flatten_at_close", "cta_filter.require_di_align"}),
 }
 
 # 旧版兼容键：配置里继续保留，面板上不再显示。
@@ -112,6 +112,7 @@ SECTION_GROUPS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
                 "boll_dev",
                 "threshold",
                 "use_sar",
+                # 分歧上限不放这里。有行情过滤时，它跟「因子分歧」开关排在一起。
                 "disagree_max",
             ),
         ),
@@ -127,6 +128,42 @@ SECTION_GROUPS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
         ("出场逻辑", ("atr_period", "atr_mult")),
     ),
 }
+
+# 多因子行情过滤：每个开关和它管的数字放在同一块，块与块之间用分割线隔开。
+# 因子分歧的门槛（disagree_max）写在外层，排版时挪到这个开关下面。
+_CTA_FILTER_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("", ("enabled",)),
+    (
+        "ADX",
+        (
+            "use_adx",
+            "adx_period",
+            "adx_mode",
+            "adx_flat",
+            "adx_trend",
+            "adx_threshold_mode",
+            "adx_quantile_window",
+            "adx_rising",
+            "adx_rise_bars",
+            "weak_mode",
+            "weak_score",
+            "weak_size",
+            "weak_votes",
+        ),
+    ),
+    (
+        "波动",
+        (
+            "use_atr",
+            "atr_lookback",
+            "atr_low_pct",
+            "adx_exempt",
+            "adx_exempt_atr_floor",
+        ),
+    ),
+    ("因子分歧", ("use_disagree",)),
+)
+
 
 # 均线波段：这些开关不再单独占一行，直接跟在对应参数右边。
 INLINE_FLAGS: frozenset[str] = frozenset(
@@ -309,12 +346,24 @@ class ParamForm(QWidget):
         group_titles: dict[str, str] = {}
         if not prefix and self.section in SECTION_GROUPS:
             ordered_keys = []
+            # 分歧上限跟着行情过滤里的开关走，避免信号区再单独露一行。
+            park_disagree = (
+                self.section == "multi_factor"
+                and isinstance(values.get("cta_filter"), dict)
+            )
             for title, keys in SECTION_GROUPS[self.section]:
                 for name in keys:
+                    if park_disagree and name == "disagree_max":
+                        continue
                     if name in values and name not in group_titles:
                         group_titles[name] = title
                         ordered_keys.append(name)
-            ordered_keys += [str(key) for key in values if str(key) not in group_titles]
+            ordered_keys += [
+                str(key)
+                for key in values
+                if str(key) not in group_titles
+                and not (park_disagree and str(key) == "disagree_max")
+            ]
         last_group = ""
         for key in ordered_keys:
             value = values[key]
@@ -355,10 +404,19 @@ class ParamForm(QWidget):
                 wrapper = self._row_with_flags(widget, flags_map.get(str(key), []), values, path)
                 form.addRow(self._form_label(path), wrapper)
                 continue
-            if not prefix and str(key) in dropped:
+            dotted = ".".join((*prefix, str(key)))
+            if dotted in dropped or (not prefix and str(key) in dropped):
                 continue
             if not prefix and str(key) in hidden:
                 self._hidden_values[path] = copy.deepcopy(value)
+                continue
+            if (
+                not prefix
+                and self.section == "multi_factor"
+                and str(key) == "cta_filter"
+                and isinstance(value, dict)
+            ):
+                self._render_cta_filter(form, value, values)
                 continue
             if isinstance(value, dict):
                 group = QWidget()
@@ -379,13 +437,71 @@ class ParamForm(QWidget):
                 group_layout.addWidget(sub)
                 form.addRow(group)
                 continue
-            widget = self._make_widget(path, value)
-            self._widgets[path] = widget
-            self._connect_changed(widget)
-            form.addRow(
-                self._form_label(path),
-                self._row_with_flags(widget, flags_map.get(str(key), []), values, path),
-            )
+            self._add_scalar_row(form, path, value, flags_map.get(str(key), []), values)
+
+    def _add_scalar_row(
+        self,
+        form: QFormLayout,
+        path: tuple[str, ...],
+        value: Any,
+        flags: list[tuple[str, str]],
+        values: dict[str, Any],
+    ) -> None:
+        """普通参数一行：左边名字，中间控件，右边开关或说明。"""
+        widget = self._make_widget(path, value)
+        self._widgets[path] = widget
+        self._connect_changed(widget)
+        form.addRow(self._form_label(path), self._row_with_flags(widget, flags, values, path))
+
+    def _render_cta_filter(
+        self,
+        form: QFormLayout,
+        filt: dict[str, Any],
+        parent: dict[str, Any],
+    ) -> None:
+        """行情过滤按 ADX、波动、因子分歧分段。开关紧挨着自己的数字。"""
+        dropped = DROPPED_KEYS.get(self.section, frozenset())
+        group = QWidget()
+        group_layout = QVBoxLayout(group)
+        group_layout.setContentsMargins(0, 4, 0, 0)
+        group_layout.setSpacing(4)
+        title = QLabel("行情过滤")
+        title.setStyleSheet("color: #EEF4F9; font-weight: 600;")
+        group_layout.addWidget(title)
+        sub = QWidget()
+        sub_layout = QFormLayout(sub)
+        sub_layout.setContentsMargins(10, 0, 0, 0)
+        sub_layout.setHorizontalSpacing(10)
+        sub_layout.setVerticalSpacing(7)
+        sub_layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        sub_layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        used: set[str] = set()
+        grouped = {name for _, keys in _CTA_FILTER_GROUPS for name in keys}
+        for header, keys in _CTA_FILTER_GROUPS:
+            rows = [
+                name
+                for name in keys
+                if name in filt and f"cta_filter.{name}" not in dropped
+            ]
+            show_disagree = header == "因子分歧" and "disagree_max" in parent
+            if not rows and not show_disagree:
+                continue
+            if header:
+                self._add_group_header(sub_layout, header)
+            for name in rows:
+                used.add(name)
+                self._add_scalar_row(sub_layout, ("cta_filter", name), filt[name], [], filt)
+            if show_disagree:
+                self._add_scalar_row(sub_layout, ("disagree_max",), parent["disagree_max"], [], parent)
+        # 以后新加的过滤项没写进分组时，仍显示在最后，避免保存时被丢掉。
+        for name, item in filt.items():
+            if name in used or name in grouped:
+                continue
+            if f"cta_filter.{name}" in dropped or isinstance(item, dict):
+                continue
+            self._add_scalar_row(sub_layout, ("cta_filter", name), item, [], filt)
+        group_layout.addWidget(sub)
+        form.addRow(group)
 
     @staticmethod
     def _add_group_header(form: QFormLayout, title: str) -> None:

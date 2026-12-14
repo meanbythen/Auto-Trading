@@ -737,15 +737,6 @@ class MultiFactorStrategy(CtaFactorStrategy):
             return self.chase_size
         return 1.0
 
-    def _di_allows(self, gate: CtaGate | None, side: str) -> bool:
-        """要求 +DI/-DI 与方向一致；没开这个开关或没算出来时不拦。"""
-        if not self.cta_filter.require_di_align:
-            return True
-        di = None if gate is None else gate.di_diff
-        if di is None:
-            return True
-        return di > 0 if side == "long" else di < 0
-
     def _entry_from_snap(self, close: float, snap: FactorSnapshot, gate: CtaGate | None = None):
         need = max(self.threshold, self._gray_need_score(gate))
         extra = self._merge_size(gate, None)
@@ -759,7 +750,8 @@ class MultiFactorStrategy(CtaFactorStrategy):
         if chase < 1.0:
             notes.append(f"距均线超过{self.chase_atr_mult:g}ATR 仓位{chase:.0%}")
         tag = f" {'；'.join(notes)}" if notes else ""
-        if snap.total >= need and self._di_allows(gate, "long"):
+        # DI 同向只由策略腿的过滤器决定，这里不再用 cta_filter.require_di_align 拦第二次。
+        if snap.total >= need:
             return self._open_pack(
                 "long",
                 close,
@@ -768,7 +760,7 @@ class MultiFactorStrategy(CtaFactorStrategy):
                 f"止损{close - self.atr_stop_mult * snap.atr:.2f}",
                 extra=extra or None,
             )
-        if snap.total <= -need and self._di_allows(gate, "short"):
+        if snap.total <= -need:
             return self._open_pack(
                 "short",
                 close,

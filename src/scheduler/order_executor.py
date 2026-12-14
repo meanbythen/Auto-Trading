@@ -1255,6 +1255,7 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
                 logger.warning("风控拒绝 {}: {}", decision.symbol, reason)
         else:
             logger.warning("{} {}: {}", code, decision.symbol, reason)
+        self._note_open_refusal(decision, str(reason or code or "风控拒绝开仓"))
         extra = {"reason": reason}
         if code in {"order_dedup", "order_wait_next_bar"}:
             extra = {"bar_id": bar_key}
@@ -1327,6 +1328,7 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             leg = legs_for_symbol(getattr(self, "cfg", None) or {}, decision.symbol)
             if leg is not None and not leg_is_enabled(leg):
                 logger.info("{} 策略腿未启用实盘，跳过开仓信号", decision.symbol)
+                self._note_open_refusal(decision, "策略腿未启用实盘，跳过开仓信号")
                 self._release_signal_mark(decision)
                 return False
         # GUI 通道只交易「当前选中」品种：扫描清单里的其它合约（旧仓）只允许平仓，不在这里开新仓。
@@ -1346,6 +1348,10 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
                 symbol=decision.symbol,
                 side=decision.action.value,
                 selected=self.symbols[0],
+            )
+            self._note_open_refusal(
+                decision,
+                f"只交易当前选中品种 {self.symbols[0]}，跳过这个合约的开仓",
             )
             return False
         self._start_decision_timeline(decision)
@@ -1375,6 +1381,7 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
                 risk_at=risk_at,
                 stage_ms=elapsed_ms((decision.meta or {}).get("decided_at"), risk_at),
             )
+            self._note_open_refusal(decision, "现在不在交易时段，本笔不下单")
             return False
         bar_key = str((decision.meta or {}).get("bar_id", "") or "")
         # 手机/同花顺已经把仓平了：柜台是 0，程序还当自己有仓，会反复报平仓被拒。
@@ -1541,6 +1548,7 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             if price is None or price <= 0:
                 logger.error("CTP 没有可用价格，这次不报单 | {}", decision.symbol)
                 self._record_event("order_no_price", symbol=decision.symbol, side=side)
+                self._note_open_refusal(decision, "没有可用价格，这次不报单")
                 self._release_signal_mark(decision)
                 return False
             if decision.action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
@@ -1934,6 +1942,19 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             "{} 已平仓，本根信号 {} 不再开。等下一根已收盘K线再评估，不会因为仓单对不上立刻补仓",
             symbol,
             bid or "（当前）",
+        )
+
+    def _note_open_refusal(self, decision: StrategyDecision, reason: str) -> None:
+        """开仓没发出去时，把原因留给后面的扫描解说。平仓不记。"""
+        if decision.action not in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
+            return
+        note = getattr(self, "_remember_open_refusal", None)
+        if not callable(note):
+            return
+        note(
+            decision.symbol,
+            reason,
+            str((decision.meta or {}).get("bar_id") or ""),
         )
 
     def _release_signal_mark(self, decision: StrategyDecision) -> None:

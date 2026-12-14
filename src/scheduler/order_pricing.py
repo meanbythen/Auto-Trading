@@ -282,15 +282,15 @@ class OrderPricingMixin:
             limit_points=limit_points,
         )
         if blocked:
-            logger.warning(
-                "{} 对手价滑点过大，放弃开仓 | 信号价 {:.2f} 报单价 {:.2f} 追 {:.2f} 点 > 上限 {:.2f}",
-                decision.symbol,
-                float(decision.entry_price or 0),
-                float(order_price or 0),
-                chase,
-                limit,
+            why = (
+                f"对手价滑点过大，放弃开仓 | 信号价 {float(decision.entry_price or 0):.2f} "
+                f"报单价 {float(order_price or 0):.2f} 追 {chase:.2f} 点 > 上限 {limit:.2f}"
             )
+            logger.warning("{} {}", decision.symbol, why)
             self._record_event("slip_block_open", symbol=decision.symbol, reason="对手价滑点过大")
+            note = getattr(self, "_remember_open_refusal", None)
+            if callable(note):
+                note(decision.symbol, why, str((decision.meta or {}).get("bar_id") or ""))
         return blocked
 
     def _ctp_open_bias_blocked(self, decision: StrategyDecision, order_price: float) -> bool:
@@ -316,14 +316,19 @@ class OrderPricingMixin:
             limit_atr=limit_atr,
         )
         if blocked:
-            logger.warning(
-                "{} 开仓乖离过大，放弃开仓 | 限价 {:.2f} 止损 {:.2f} 乖离 {:.2f}×ATR > 上限 {:.2f}×ATR",
-                decision.symbol,
-                float(order_price or 0),
-                float(decision.stop_price or 0),
-                ratio,
-                limit,
+            why = (
+                f"开仓乖离过大，放弃开仓 | 限价 {float(order_price or 0):.2f} "
+                f"止损 {float(decision.stop_price or 0):.2f} "
+                f"乖离 {ratio:.2f}×ATR > 上限 {limit:.2f}×ATR"
             )
+            # 策略页上的乖离开关只决定策略自己查不查。下单这一步仍看这条腿保存的上限。
+            # 上限大于 0 就会拦，避免开关关了、单子却无声消失。
+            if getattr(leg, "use_bias_filter", None) is False:
+                why += "（策略里的乖离开关是关的，下单仍按这条腿保存的乖离上限判断）"
+            logger.warning("{} {}", decision.symbol, why)
             self._record_event("bias_block_open", symbol=decision.symbol, reason="开仓乖离过大")
+            note = getattr(self, "_remember_open_refusal", None)
+            if callable(note):
+                note(decision.symbol, why, str((decision.meta or {}).get("bar_id") or ""))
         return blocked
 
