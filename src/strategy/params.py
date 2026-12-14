@@ -240,8 +240,6 @@ ENGINE_SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "bias_ma": 60,
         "trend_timeframe": "D",
         "weights": {"ma": 0.30, "turtle": 0.25, "boll": 0.25, "sar": 0.20},
-        # 实际听 strategy.flatten_at_close 总开关；缺总开关时才用这一项。
-        "flatten_at_close": True,
     },
     "swing_trend": {
         "scale": "D_60",

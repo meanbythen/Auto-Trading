@@ -415,6 +415,25 @@ def test_multi_factor_follows_public_flatten_switch() -> None:
     assert MultiFactorStrategy(cfg).flatten_at_close is True
 
 
+def test_multi_factor_ignores_its_own_flatten_key() -> None:
+    """策略参数里的旧收盘清仓不再决定到点平不平。没写总开关、也没写策略腿时，默认不平。"""
+    cfg = _cfg("multi_factor")
+    cfg["strategy"].pop("flatten_at_close", None)
+    cfg["strategy"]["multi_factor"]["flatten_at_close"] = True
+    assert MultiFactorStrategy(cfg).flatten_at_close is False
+
+
+def test_multi_factor_leg_flatten_wins_over_its_own_key() -> None:
+    """策略腿写过清仓时，以腿为准，不看策略参数里留下的旧开关。"""
+    cfg = _cfg("multi_factor")
+    cfg["strategy"]["multi_factor"]["flatten_at_close"] = True
+    cfg["strategy"]["flatten_at_close"] = False
+    cfg["strategy"]["_flatten_from_leg"] = True
+    assert MultiFactorStrategy(cfg).flatten_at_close is False
+    cfg["strategy"]["flatten_at_close"] = True
+    assert MultiFactorStrategy(cfg).flatten_at_close is True
+
+
 def test_allocate_all_zero_scores_is_zero() -> None:
     from src.strategy.cta_factors import allocate_factor_pnl, dominant_factor_label
 

@@ -385,7 +385,8 @@ strategy:
       turtle: 0.25
       boll: 0.25
       sar: 0.20
-    flatten_at_close: true  # 多因子听上面的总开关；保存时会把这一项改成和总开关一样
+    # 旧配置里可能还有这一项。程序不再读它，到点平不平只看策略腿的「清仓」。
+    flatten_at_close: true
     # 本策略自己的行情闸门，不走页面底下那张公共过滤。
     cta_filter:
       enabled: true

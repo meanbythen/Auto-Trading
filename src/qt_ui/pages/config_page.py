@@ -310,7 +310,7 @@ class ConfigPage(QWidget):
         form.add("清仓时刻", flatten, "仅当「品种与合约.xlsx」该品种这一行没填时作兜底")
 
         self._combo_widgets["flatten_at_close"] = flatten_close = QCheckBox("到清仓时刻强制平仓")
-        flatten_close.setToolTip("组合级总开关；策略参数里的 flatten_at_close 是策略自己收盘离场")
+        flatten_close.setToolTip("组合级总开关。策略腿单独设了「清仓」时以那一条腿为准")
         form.add("收盘清仓", flatten_close, "开=到点强平（除非策略写死关闭）；关=仓可留过清仓时刻，只靠止损")
 
         # 换月接仓是全账户一条规则。实盘腿是具体合约，不会自动换月；

@@ -33,6 +33,11 @@ from src.strategy.params import ENGINE_SECTION_DEFAULTS, section_default
 _NUMBER_INT = (int,)
 _NUMBER_FLOAT = (float,)
 
+# 这些键从面板上拿掉，保存时也不再写回。多因子的收盘清仓改由策略腿的「清仓」决定。
+DROPPED_KEYS: dict[str, frozenset[str]] = {
+    "multi_factor": frozenset({"flatten_at_close"}),
+}
+
 # 旧版兼容键：配置里继续保留，面板上不再显示。
 # 开仓闸门（乖离、斜率、ADX、缠绕、收盘前几分钟）改到策略腿的「信号过滤器」，这里不再排第二遍。
 HIDDEN_KEYS: dict[str, frozenset[str]] = {
@@ -290,6 +295,7 @@ class ParamForm(QWidget):
 
     def _render_dict(self, form: QFormLayout, values: dict[str, Any], prefix: tuple[str, ...]) -> None:
         hidden = HIDDEN_KEYS.get(self.section, frozenset())
+        dropped = DROPPED_KEYS.get(self.section, frozenset())
         flags_map: dict[str, list[tuple[str, str]]] = {}
         if self.section == "ema_swing":
             # 开关跟参数并排，不单独占一行；SAR 确认自己占一行，不跟加速因子混在一起。
@@ -348,6 +354,8 @@ class ParamForm(QWidget):
                 self._connect_changed(widget)
                 wrapper = self._row_with_flags(widget, flags_map.get(str(key), []), values, path)
                 form.addRow(self._form_label(path), wrapper)
+                continue
+            if not prefix and str(key) in dropped:
                 continue
             if not prefix and str(key) in hidden:
                 self._hidden_values[path] = copy.deepcopy(value)

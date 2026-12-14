@@ -1650,6 +1650,21 @@ def test_param_hints_show_factory_defaults(qapp) -> None:
     assert any("0.2~10" in text and "出厂 2.5" in text for text in texts)
 
 
+def test_multi_factor_params_drop_flatten_switch(qapp) -> None:
+    """多因子策略参数里不再出现收盘清仓，保存时也不把旧开关写回去。"""
+    from PySide6.QtWidgets import QLabel
+
+    from src.qt_ui.models.param_form import ParamForm
+
+    form = ParamForm()
+    form.load("multi_factor", {"multi_factor": {"threshold": 0.6, "flatten_at_close": True}})
+    texts = [item.text() for item in form.findChildren(QLabel)]
+    assert not any(text.startswith("收盘清仓") for text in texts)
+    saved = form.values()
+    assert "flatten_at_close" not in saved
+    assert saved["threshold"] == 0.6
+
+
 def test_ema_swing_params_grouped_by_series(qapp) -> None:
     """均线波段参数分成方向、信号、出场。开仓闸门改到策略腿的过滤器，不在这里再排一遍。"""
     from PySide6.QtWidgets import QLabel

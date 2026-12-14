@@ -33,7 +33,7 @@ from .cta_filter import (
 from .indicators import average_true_range, ema_series, parabolic_sar
 from .market_state import MarketFilter, MarketFilterParams, adx_series
 from .trend_base import TrendStrategyBase
-from .types import PositionState, StrategyAction, config_flag
+from .types import PositionState, StrategyAction, flatten_at_close_from_cfg
 
 
 def _load_cta_box(cfg: dict[str, Any], section: str) -> dict[str, Any]:
@@ -73,14 +73,9 @@ class CtaFactorStrategy(TrendStrategyBase):
         self.max_position_ratio = float(self.box.get("max_position_ratio", 1.0) or 1.0)
         # 日线周期写在策略自己这一节；信号周期仍是配置页公共项 timeframe。
         self.trend_timeframe = str(self.box.get("trend_timeframe", "D") or "D")
-        # 收盘清仓听交易配置总开关。以前燃油为主时写死每天平仓，公共开关关了也不管用。
-        # 总开关写过就用总开关；没写过才看自己那一节，再没有则仍按到点平仓。
-        st = cfg.get("strategy") or {}
-        if "flatten_at_close" in st:
-            flatten_raw = st.get("flatten_at_close")
-        else:
-            flatten_raw = self.box.get("flatten_at_close", True)
-        self.flatten_at_close = config_flag(flatten_raw, default=True)
+        # 到点平不平不看自己这一节。策略腿写过「清仓」就按腿，没写就按交易配置的总开关。
+        # 参数里留下的旧 flatten_at_close 不再参与，避免和腿上的清仓各说各的。
+        self.flatten_at_close = flatten_at_close_from_cfg(cfg, {}, default=False)
         self._open_snap: dict[str, dict[str, Any]] = {}
         self._last_closed_snap: dict[str, dict[str, Any]] = {}
         self._hist_index: pd.DatetimeIndex | None = None
