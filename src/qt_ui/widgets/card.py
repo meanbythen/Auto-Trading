@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStyle,
     QTableWidget,
     QTextEdit,
     QTreeWidget,
@@ -86,6 +87,7 @@ class FormGrid(QWidget):
         *,
         columns: int = 1,
         field_width: int = FIELD_WIDTH,
+        hug: bool = False,
     ) -> None:
         super().__init__(parent)
         self.grid = QGridLayout(self)
@@ -99,6 +101,8 @@ class FormGrid(QWidget):
         self._row = 0
         self._columns = max(1, columns)
         self._field_width = int(field_width)
+        # 过滤器：每个框按自己的文字收窄，说明紧跟在这个框后面，不跟最宽的那一列对齐。
+        self._hug = bool(hug)
 
     def add(self, label: str, widget: QWidget, hint: str = "") -> None:
         col = self._row % self._columns
@@ -124,6 +128,23 @@ class FormGrid(QWidget):
             elif isinstance(widget, self.WIDE_WIDGETS):
                 # 多行文本/列表需要横向铺开，跨过说明列。
                 self.grid.addWidget(widget, self._row, 1, 1, 2)
+            elif self._hug:
+                # 说明跟在这个框右边约 10 像素，不跟其它行里更宽的框对齐。
+                self._fit_hug(widget)
+                host = QWidget()
+                row = QHBoxLayout(host)
+                row.setContentsMargins(0, 0, 0, 0)
+                row.setSpacing(10)
+                row.addWidget(widget, 0, Qt.AlignVCenter)
+                if hint:
+                    note = QLabel(hint)
+                    note.setObjectName("CardNote")
+                    note.setWordWrap(True)
+                    note.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                    row.addWidget(note, 1)
+                else:
+                    row.addStretch(1)
+                self.grid.addWidget(host, self._row, 1, 1, 2)
             else:
                 self._fit_field(widget)
                 self.grid.addWidget(widget, self._row, 1)
@@ -148,6 +169,58 @@ class FormGrid(QWidget):
     def add_full(self, widget: QWidget) -> None:
         self.grid.addWidget(widget, self._row, 0, 1, self._columns * 2 + 1)
         self._row += 1
+
+    def _fit_hug(self, widget: QWidget) -> None:
+        """按当前文字收窄。数字变长时框跟着变宽，说明仍贴在框右边。"""
+        if isinstance(widget, QAbstractSpinBox):
+            self._fit_spin(widget)
+            return
+        if isinstance(widget, QComboBox):
+            self._fit_combo(widget)
+            return
+        for spin in widget.findChildren(QAbstractSpinBox):
+            self._fit_spin(spin)
+        # 两三个数字拼在一起的那一行，不要被表格再拉宽。
+        widget.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+
+    def _fit_spin(self, box: QAbstractSpinBox) -> None:
+        if not box.property("_hug_wired"):
+            box.setProperty("_hug_wired", True)
+            box.valueChanged.connect(lambda *_args, target=box: self._apply_spin_width(target))
+        self._apply_spin_width(box)
+
+    def _apply_spin_width(self, box: QAbstractSpinBox) -> None:
+        box.ensurePolished()
+        text = box.text() or "0"
+        advance = QFontMetrics(box.font()).horizontalAdvance(text)
+        style = box.style()
+        frame = style.pixelMetric(QStyle.PixelMetric.PM_SpinBoxFrameWidth, None, box)
+        button = style.pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent, None, box)
+        # 文字和上下箭头之间留一点，避免数字贴边。下限保证箭头还能点。
+        width = advance + max(button, 18) + frame * 2 + 16
+        box.setFixedWidth(max(64, min(width, FIELD_MAX_WIDTH)))
+
+    def _fit_combo(self, box: QComboBox) -> None:
+        if not box.property("_hug_wired"):
+            box.setProperty("_hug_wired", True)
+            box.currentIndexChanged.connect(lambda *_args, target=box: self._apply_combo_width(target))
+        self._apply_combo_width(box)
+
+    def _apply_combo_width(self, box: QComboBox) -> None:
+        """闭合时只按当前这一项的文字，下拉里的长句子不把框撑宽。"""
+        box.ensurePolished()
+        metrics = QFontMetrics(box.font())
+        advance = metrics.horizontalAdvance(box.currentText())
+        style = box.style()
+        frame = style.pixelMetric(QStyle.PixelMetric.PM_ComboBoxFrameWidth, None, box)
+        arrow = style.pixelMetric(QStyle.PixelMetric.PM_MenuButtonIndicator, None, box)
+        width = advance + max(arrow, 16) + frame * 2 + 20
+        box.setFixedWidth(max(64, min(width, FIELD_MAX_WIDTH)))
+        # 闭合框按当前项收窄后，下拉列表仍要能看全最长的那一项。
+        view = box.view()
+        if view is not None and box.count():
+            longest = max(metrics.horizontalAdvance(box.itemText(i)) for i in range(box.count()))
+            view.setMinimumWidth(longest + 28)
 
     def _fit_field(self, widget: QWidget) -> None:
         """统一初始宽度；下拉项、长路径等按内容放宽，数值框固定统一宽度。"""

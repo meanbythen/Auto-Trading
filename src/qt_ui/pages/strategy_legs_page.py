@@ -431,7 +431,8 @@ class FilterEditor(_Editor):
         di = data["di"]
         volume = data["volume"]
 
-        form = FormGrid()
+        # 数字框按内容收窄，说明贴在框右边，不再跟最宽的下拉框对齐。
+        form = FormGrid(hug=True)
         form.add_full(self._group_header("SAR"))
         self.sar_on = QCheckBox("开仓要和 SAR 同向")
         self.sar_on.setChecked(bool(sar.get("enabled")))

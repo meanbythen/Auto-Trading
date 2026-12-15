@@ -1693,6 +1693,37 @@ def test_form_grid_keeps_uniform_field_width(qapp) -> None:
     assert long_text.minimumWidth() <= 520
 
 
+def test_filter_form_hugs_value_and_hint(qapp) -> None:
+    """过滤器的数字框按文字收窄，说明紧跟在这个框后面，不被更宽的下拉框顶开。"""
+    from PySide6.QtWidgets import QComboBox, QLabel, QSpinBox
+
+    from src.qt_ui.pages.strategy_legs_page import FilterEditor
+    from src.qt_ui.widgets.card import FIELD_WIDTH
+
+    editor = FilterEditor({}, engine="keltner")
+    editor.resize(760, 980)
+    editor.show()
+    qapp.processEvents()
+
+    spin = editor.bias_period
+    note = next(item for item in editor.findChildren(QLabel) if "止损 ATR" in item.text())
+    spin_right = spin.mapTo(editor, spin.rect().topRight()).x()
+    note_left = note.mapTo(editor, note.rect().topLeft()).x()
+    assert isinstance(spin, QSpinBox)
+    assert spin.width() < FIELD_WIDTH - 40
+    assert 8 <= note_left - spin_right <= 16
+
+    combo = editor.adx_mode
+    assert isinstance(combo, QComboBox)
+    assert combo.width() < FIELD_WIDTH
+    assert combo.view().minimumWidth() > combo.width()
+
+    before = spin.width()
+    spin.setValue(10000)
+    qapp.processEvents()
+    assert spin.width() > before
+
+
 def test_param_hints_show_factory_defaults(qapp) -> None:
     """专业参数说明要带出厂参考值，改坏后能照原值改回来。"""
     from PySide6.QtWidgets import QLabel
