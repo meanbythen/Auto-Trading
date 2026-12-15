@@ -294,10 +294,10 @@ class OrderPricingMixin:
         return blocked
 
     def _ctp_open_bias_blocked(self, decision: StrategyDecision, order_price: float) -> bool:
-        """实际限价离初始止损超过策略自己配的乖离上限就不开；0=关闭。
+        """实际限价离初始止损超过这条腿的乖离上限就不开。0=关闭。
 
-        阈值只从策略腿的 max_entry_bias_atr 取，不再读 trade 里的副本，
-        避免界面改了策略参数、下单层却按旧值把单拦掉。策略没有这个属性时沿用 2.5。
+        只看 max_entry_bias_atr 这一个数，和收盘时策略自己用的是同一个上限。
+        策略没有这个属性时沿用 2.5。
         """
         try:
             leg = self._strategy_for(decision.symbol)
@@ -321,10 +321,6 @@ class OrderPricingMixin:
                 f"止损 {float(decision.stop_price or 0):.2f} "
                 f"乖离 {ratio:.2f}×ATR > 上限 {limit:.2f}×ATR"
             )
-            # 策略页上的乖离开关只决定策略自己查不查。下单这一步仍看这条腿保存的上限。
-            # 上限大于 0 就会拦，避免开关关了、单子却无声消失。
-            if getattr(leg, "use_bias_filter", None) is False:
-                why += "（策略里的乖离开关是关的，下单仍按这条腿保存的乖离上限判断）"
             logger.warning("{} {}", decision.symbol, why)
             self._record_event("bias_block_open", symbol=decision.symbol, reason="开仓乖离过大")
             note = getattr(self, "_remember_open_refusal", None)

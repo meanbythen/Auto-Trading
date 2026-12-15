@@ -443,12 +443,14 @@ class FilterEditor(_Editor):
             form.add("SAR上限", self.sar_max, "出厂 0.2")
 
         form.add_full(self._group_header("乖离"))
-        self.bias_on = QCheckBox("离止损价太远就不追")
-        self.bias_on.setChecked(bool(bias.get("enabled")))
-        self.bias_max = _double(bias.get("max_atr"), 2.5, decimals=2)
+        # 不再单设勾选。上限大于 0 就是开，0 就是关。收盘和下单前用同一个数。
+        self.bias_max = _double(bias.get("max_atr"), 0, decimals=2)
         self.bias_period = _int(bias.get("atr_period"), 20, low=2, high=500)
-        form.add("乖离", self.bias_on, "用止损价和 ATR 比。均线波段内部仍用自己的止损均线，保存时写回原开关")
-        form.add("乖离上限", self.bias_max, "单位是 ATR 倍数，出厂 2.5")
+        form.add(
+            "乖离上限",
+            self.bias_max,
+            "0=关闭。大于 0 时，收盘价离止损超过这个倍数就不开；报到柜台前价格又跑远了，也按这个倍数再看一次",
+        )
         form.add("乖离ATR根数", self.bias_period, "出厂 20。均线波段里这也是止损 ATR 的根数")
 
         form.add_full(self._group_header("斜率"))
@@ -524,7 +526,7 @@ class FilterEditor(_Editor):
             "这些闸门只挡新开仓。时段、跳空、追价、涨跌停、交割月仍按交易配置，这条腿不能把它们放宽。\n"
             "SAR、乖离、斜率、ADX、缠绕、DI、量能都用这条腿的信号周期 K 线，这里不能另选级别。"
             "收盘前停开看的是钟点，不是另取一根更长或更短的 K 线。\n"
-            "账户回撤在「风控管理」。均线波段原来已经开着的开关会抄到这里，不改数字时开仓结果不变。"
+            "账户回撤在「风控管理」。均线波段原来已经开着的开关会抄到这里。乖离只看上限，填 0 才是关。"
         )
         note.setObjectName("CardNote")
         note.setWordWrap(True)
@@ -532,7 +534,6 @@ class FilterEditor(_Editor):
         layout.addStretch(1)
         for widget in (
             self.sar_on,
-            self.bias_on,
             self.slope_on,
             self.spread_on,
             self.gap_on,
@@ -619,7 +620,8 @@ class FilterEditor(_Editor):
                 "af_max": float(self.sar_max.value()),
             },
             "bias": {
-                "enabled": bool(self.bias_on.isChecked()),
+                # 上限大于 0 记成开，方便旧逻辑读 enabled；真正起作用的是这个数。
+                "enabled": float(self.bias_max.value()) > 0,
                 "max_atr": float(self.bias_max.value()),
                 "atr_period": int(self.bias_period.value()),
             },
@@ -919,7 +921,17 @@ class LegRow(QFrame):
         count = 0
         for key in ("sar", "bias", "slope", "spread", "dir_gap", "di"):
             box = data.get(key)
-            if isinstance(box, dict) and box.get("enabled"):
+            if not isinstance(box, dict):
+                continue
+            # 乖离的勾选已经去掉，按钮上按上限算开没开。
+            if key == "bias":
+                try:
+                    if float(box.get("max_atr") or 0) > 0:
+                        count += 1
+                except (TypeError, ValueError):
+                    pass
+                continue
+            if box.get("enabled"):
                 count += 1
         adx = data.get("adx")
         if isinstance(adx, dict) and str(adx.get("mode") or "off") != "off":

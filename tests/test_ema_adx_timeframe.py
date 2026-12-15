@@ -19,6 +19,7 @@ def _strategy(**box) -> EmaSwingStrategy:
         "use_dir_filter": False,
         "use_sig_filter": False,
         "use_bias_filter": False,
+        "max_entry_bias_atr": 0,
         "use_slope_filter": False,
         "use_dir_gap_filter": False,
         "use_ema_spread_filter": False,
@@ -49,6 +50,15 @@ def _rising_bars() -> pd.DataFrame:
         {"open": close - 0.2, "high": close + 1.0, "low": close - 1.0, "close": close},
         index=index,
     )
+
+
+def test_saved_bias_limit_turns_the_check_on() -> None:
+    """旧勾选关着、上限仍是 3.5 时，收盘这一步也按 3.5 查。上限 0 才关掉。"""
+    on = _strategy(use_bias_filter=False, max_entry_bias_atr=3.5)
+    assert on.use_bias_filter is True
+    assert on.max_entry_bias_atr == 3.5
+    off = _strategy(use_bias_filter=True, max_entry_bias_atr=0)
+    assert off.use_bias_filter is False
 
 
 def test_blank_timeframe_keeps_signal_bars() -> None:

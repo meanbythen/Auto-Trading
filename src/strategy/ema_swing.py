@@ -142,7 +142,6 @@ class EmaSwingStrategy(StrategyBase):
         # 开仓逻辑开关：勾上才用这一条，全部关掉时只按方向均线兜底。
         self.use_dir_filter = config_flag(box.get("use_dir_filter", True), default=True)
         self.use_sig_filter = config_flag(box.get("use_sig_filter", True), default=True)
-        self.use_bias_filter = config_flag(box.get("use_bias_filter", True), default=True)
         # 逻辑止损开关：勾上才按这一条离场。
         self.exit_on_dir = config_flag(box.get("exit_on_dir", True), default=True)
         self.exit_on_sig = config_flag(box.get("exit_on_sig", True), default=True)
@@ -150,8 +149,10 @@ class EmaSwingStrategy(StrategyBase):
         self.sar_af_start = parse_positive_float(box.get("sar_af_start", 0.02), 0.02)
         self.sar_af_step = parse_positive_float(box.get("sar_af_step", 0.02), 0.02)
         self.sar_af_max = parse_positive_float(box.get("sar_af_max", 0.2), 0.2)
-        # 乖离率过滤：价格离止损均线超过这么多倍 ATR 就不追，等回调。0=关。
+        # 乖离只认这一个数。大于 0：收盘时这里查一次，下单前再用实时价查一次。0：两处都不查。
+        # 旧配置里单独的勾选不再生效，避免开关关着、上限却仍在拦。
         self.max_entry_bias_atr = parse_bias_atr(box.get("max_entry_bias_atr", 2.5), 2.5)
+        self.use_bias_filter = self.max_entry_bias_atr > 0
         self.bias_atr_period = _period(box.get("bias_atr_period", 20), 20, 2, 200)
         # 止损口径：fixed=开仓快照（默认）；trail=旧移动止损，仅用于对照。
         self.stop_style = parse_stop_style(box.get("stop_style", "fixed"))

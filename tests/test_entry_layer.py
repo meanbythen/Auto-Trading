@@ -130,3 +130,45 @@ def test_close_guard_blocks_other_engines_near_session_end() -> None:
         timeframe="15",
     )
     assert owned.action == StrategyAction.BUY_OPEN
+
+
+def test_bias_limit_is_the_only_switch() -> None:
+    """勾选关着但上限是 3.5，仍算打开；上限写成 0 才是关。"""
+    copied = filters_from_ema({"use_bias_filter": False, "max_entry_bias_atr": 3.5})
+    assert copied["bias"]["enabled"] is True
+    assert copied["bias"]["max_atr"] == 3.5
+    off = filters_from_ema({"use_bias_filter": True, "max_entry_bias_atr": 0})
+    assert off["bias"]["enabled"] is False
+    synced = sync_ema_params(
+        {"ema_swing": {}},
+        {"bias": {"enabled": False, "max_atr": 3.5, "atr_period": 20}},
+    )
+    assert synced["ema_swing"]["use_bias_filter"] is True
+    assert synced["ema_swing"]["max_entry_bias_atr"] == 3.5
+
+
+def test_shared_bias_follows_the_number() -> None:
+    """别的策略也只看上限。勾选关着、上限仍大于 0，照样不追。"""
+    bars = pd.DataFrame(
+        {
+            "open": [100.0] * 30,
+            "high": [101.0] * 30,
+            "low": [99.0] * 30,
+            "close": [100.0] * 30,
+        }
+    )
+    blocked = apply_entry_filters(
+        StrategyDecision(StrategyAction.SELL_OPEN, "cu2701", "突破", stop_price=150),
+        bars,
+        {"bias": {"enabled": False, "max_atr": 3.5, "atr_period": 20}},
+        engine="keltner",
+    )
+    assert blocked.action == StrategyAction.HOLD
+    assert "乖离" in blocked.reason
+    opened = apply_entry_filters(
+        StrategyDecision(StrategyAction.SELL_OPEN, "cu2701", "突破", stop_price=150),
+        bars,
+        {"bias": {"enabled": True, "max_atr": 0, "atr_period": 20}},
+        engine="keltner",
+    )
+    assert opened.action == StrategyAction.SELL_OPEN

@@ -34,6 +34,10 @@ def test_apply_factor_opens_bias_when_distance_set() -> None:
     box = out["strategy"]["ema_swing"]
     assert box["max_entry_bias_atr"] == 2.5
     assert box["use_bias_filter"] is True
+    off = next(f for f in list_factors(engine="ema_swing") if f.id == "use_bias_filter")
+    closed = apply_factor(out, off, False)
+    assert closed["strategy"]["ema_swing"]["max_entry_bias_atr"] == 0
+    assert closed["strategy"]["ema_swing"]["use_bias_filter"] is False
 
 
 def test_apply_factor_timeframe_sets_trail() -> None:

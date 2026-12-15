@@ -468,6 +468,15 @@ def merge_symbol_override(cfg: dict[str, Any], symbol: str | None) -> dict[str, 
     if not override:
         return merged
 
+    # 研究页「强制关闭乖离」只写了旧勾选。策略现在只认上限，这里顺手把上限写成 0。
+    ema_ov = override.get("ema_swing")
+    if isinstance(ema_ov, dict) and "use_bias_filter" in ema_ov and "max_entry_bias_atr" not in ema_ov:
+        if ema_ov.get("use_bias_filter") is False:
+            ema_ov = dict(ema_ov)
+            ema_ov["max_entry_bias_atr"] = 0
+            override = dict(override)
+            override["ema_swing"] = ema_ov
+
     # 深合并：override 里的每个顶层键（ema_swing / timeframes / ...）
     # 都覆盖 strategy 下同名键
     for key, ov in override.items():

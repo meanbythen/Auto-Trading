@@ -47,7 +47,7 @@ def empty_filters() -> dict[str, Any]:
     """出厂全关。别的策略不勾时，开仓结果与现在相同。"""
     return {
         "sar": {"enabled": False, "af_start": 0.02, "af_step": 0.02, "af_max": 0.2},
-        "bias": {"enabled": False, "max_atr": 2.5, "atr_period": 20},
+        "bias": {"enabled": False, "max_atr": 0.0, "atr_period": 20},
         "slope": {"enabled": False, "ema": 60, "min_deg": 3.0, "lookback": 20},
         "adx": {"mode": "off", "period": 14, "threshold": 20.0},
         "spread": {"enabled": False, "a": 5, "b": 10, "c": 30, "atr_mult": 0.5},
@@ -82,8 +82,10 @@ def filters_from_ema(box: dict[str, Any] | None) -> dict[str, Any]:
     out["sar"]["af_start"] = _num(src.get("sar_af_start"), 0.02)
     out["sar"]["af_step"] = _num(src.get("sar_af_step"), 0.02)
     out["sar"]["af_max"] = _num(src.get("sar_af_max"), 0.2)
-    out["bias"]["enabled"] = _flag(src.get("use_bias_filter"), True)
-    out["bias"]["max_atr"] = _num(src.get("max_entry_bias_atr"), 2.5)
+    # 乖离没有单独的勾选。上限大于 0 就是开，0 就是关。
+    bias_limit = _num(src.get("max_entry_bias_atr"), 2.5)
+    out["bias"]["enabled"] = bias_limit > 0
+    out["bias"]["max_atr"] = bias_limit
     out["bias"]["atr_period"] = int(_num(src.get("bias_atr_period"), 20))
     out["slope"]["enabled"] = _flag(src.get("use_slope_filter"), False)
     # 0 表示跟止损均线，不能改写成另一根，否则勾上斜率门后参考线会变。
@@ -158,8 +160,9 @@ def sync_ema_params(params: dict[str, Any] | None, filters: dict[str, Any] | Non
     gap = _box(flt.get("dir_gap"))
     # 加速因子仍放在出场逻辑里，入场确认和翻向止损共用，这里只同步开关。
     box["use_sar"] = bool(sar.get("enabled"))
-    box["use_bias_filter"] = bool(bias.get("enabled"))
-    box["max_entry_bias_atr"] = _num(bias.get("max_atr"), 2.5)
+    bias_limit = _num(bias.get("max_atr"), 2.5)
+    box["max_entry_bias_atr"] = bias_limit
+    box["use_bias_filter"] = bias_limit > 0
     box["bias_atr_period"] = int(_num(bias.get("atr_period"), 20))
     box["use_slope_filter"] = bool(slope.get("enabled"))
     if slope.get("enabled"):
@@ -233,11 +236,12 @@ def _reasons(
                 found.append("SAR 仍是红点，过滤器不放行做空")
 
     bias = _box(filters.get("bias"))
-    if "bias" not in owned and bias.get("enabled") and float(stop_price or 0) > 0:
+    # 上限大于 0 就查。旧配置里勾选关着、数字还留着时，以数字为准。
+    limit = _num(bias.get("max_atr"), 0)
+    if "bias" not in owned and limit > 0 and float(stop_price or 0) > 0:
         period = int(_num(bias.get("atr_period"), 20))
         atr = _last_atr(bars, period)
-        limit = _num(bias.get("max_atr"), 2.5)
-        if atr > 0 and limit > 0 and abs(close - float(stop_price)) / atr > limit:
+        if atr > 0 and abs(close - float(stop_price)) / atr > limit:
             found.append(f"乖离超过 {limit:g} 倍 ATR，不追")
 
     slope = _box(filters.get("slope"))

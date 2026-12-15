@@ -735,14 +735,20 @@ def apply_factor(cfg: dict[str, Any], factor: OfatFactor, value: Any) -> dict[st
                 box["use_bias_filter"] = float(value) > 0
             except (TypeError, ValueError):
                 pass
-    if factor.id == "use_bias_filter" and value is True:
+    if factor.id == "use_bias_filter":
+        # 策略只认上限。对照里关掉乖离时把上限写成 0，打开时没有正数就补 2.5。
         box = (out.get("strategy") or {}).get("ema_swing")
         if isinstance(box, dict):
-            try:
-                if float(box.get("max_entry_bias_atr") or 0) <= 0:
+            if value is True:
+                try:
+                    if float(box.get("max_entry_bias_atr") or 0) <= 0:
+                        box["max_entry_bias_atr"] = 2.5
+                except (TypeError, ValueError):
                     box["max_entry_bias_atr"] = 2.5
-            except (TypeError, ValueError):
-                box["max_entry_bias_atr"] = 2.5
+                box["use_bias_filter"] = True
+            else:
+                box["max_entry_bias_atr"] = 0
+                box["use_bias_filter"] = False
     # 过滤器只改数字、开关仍关着时，这一档和基线一样。顺手打开对应闸门。
     _arm_filter(out, factor, value)
     return out

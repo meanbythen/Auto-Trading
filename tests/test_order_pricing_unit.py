@@ -250,8 +250,8 @@ def test_open_bias_blocked_falls_back_to_bar_atr_without_leg_atr():
     assert pricing.events[0][0] == "bias_block_open"
 
 
-def test_open_bias_blocked_still_logs_when_strategy_switch_is_off():
-    """策略页的乖离开关关掉时，下单仍按保存的上限拦，并且把倍数写进原因。"""
+def test_open_bias_blocked_uses_saved_limit():
+    """下单前只看这条腿保存的乖离上限，原因里写出倍数。"""
 
     class _Leg:
         timeframe = "15"
@@ -275,7 +275,7 @@ def test_open_bias_blocked_still_logs_when_strategy_switch_is_off():
     assert notes
     assert "开仓乖离过大" in notes[0]
     assert "3.50×ATR" in notes[0]
-    assert "乖离开关是关的" in notes[0]
+    assert "乖离开关" not in notes[0]
 
 
 def test_price_tick_prefers_contract_table_then_ctp_then_trade():
