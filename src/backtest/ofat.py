@@ -443,6 +443,63 @@ RISK_FACTORS: tuple[OfatFactor, ...] = (
 )
 
 
+# 均线波段（含旧名 macd_swing）的对照。空引擎名沿用原来的均线清单。
+_EMA_ENGINES = {"", "ema_swing", "macd_swing"}
+
+# 方向、信号已经用「60/120」「5/10/20」这种组合生效。再改拆开的单根数不会另外生效。
+# 收盘清仓已经有单独一项，会同时写策略和腿，不再从参数里重复列。
+_EMA_SHADOWED_KEYS = frozenset(
+    {
+        "ema_fast",
+        "ema_slow",
+        "dir_ema_fast",
+        "dir_ema_slow",
+        "sig_ema_a",
+        "sig_ema_b",
+        "sig_ema_c",
+        "flatten_at_close",
+    }
+)
+
+# 策略参数页上能看到、但旧清单没列的键。放进默认对照，不替换已有项。
+_EMA_DEFAULT_EXTRA_KEYS = frozenset(
+    {
+        "dir_ema_pair",
+        "stop_ema",
+        "side_ema",
+        "sar_af_start",
+        "sar_af_step",
+        "sar_af_max",
+        "slope_exit",
+        "use_dir_filter",
+        "use_sig_filter",
+        "logical_exit_boundary",
+        "exit_on_dir",
+        "exit_on_sar",
+    }
+)
+
+# 过滤器面板上的数字。均线波段在自己的参数里判断，不写到共享闸门。
+_EMA_FILTER_KEYS = frozenset(
+    {
+        "bias_atr_period",
+        "slope_ema",
+        "slope_lookback",
+        "adx_period",
+        "ema_spread_atr_mult",
+    }
+)
+
+# 出厂值附近自动取的三档不好用时，改成和过滤器面板同一套档。
+_EMA_LEVEL_OVERRIDE: dict[str, tuple[Any, ...]] = {
+    "slope_ema": (0, 20, 60, 120),
+    "slope_lookback": (10, 20, 40),
+    "adx_period": (10, 14, 20),
+    "bias_atr_period": (14, 20, 60),
+    "ema_spread_atr_mult": (0.3, 0.5, 0.8),
+}
+
+
 def _dedupe_factors(items: Sequence[OfatFactor]) -> list[OfatFactor]:
     """按 id 去重保序。"""
     seen: set[str] = set()
@@ -638,29 +695,73 @@ def _strategy_param_factors(engine: str) -> list[OfatFactor]:
 
 def _signal_timeframe_factor(engine: str) -> OfatFactor:
     """信号周期。对照时会连止损周期一起改成同一档。"""
-    pool = EMA_SWING_FACTORS if engine in {"", "ema_swing", "macd_swing"} else COMMON_TRADE_FACTORS
+    pool = EMA_SWING_FACTORS if engine in _EMA_ENGINES else COMMON_TRADE_FACTORS
     return next(fac for fac in pool if fac.id == "timeframe")
 
 
-def builtin_factors(*, engine: str | None = None) -> list[OfatFactor]:
-    """对话框默认列出的因素。信号周期固定排在第一条。
+def _trail_timeframe_factor() -> OfatFactor:
+    """止损周期。只改跟踪止损用的 K 线，不动信号周期。"""
+    return next(fac for fac in COMMON_TRADE_FACTORS if fac.id == "trail_timeframe")
 
-    均线波段继续用原来那份（策略参数和它自己的过滤器已经在里面）。
-    其它策略先列信号周期，再列自己的参数、信号过滤器，以及收盘清仓、滑点。
+
+def _ema_factor_split(engine: str) -> tuple[list[OfatFactor], list[OfatFactor]]:
+    """均线波段还没进旧清单的参数，拆成默认行和「从清单添加」。
+
+    旧清单里的路径原样保留。方向、信号的拆开根数不列入，避免改了却不生效。
+    """
+    covered = {fac.path for fac in EMA_SWING_FACTORS}
+    default_rows: list[OfatFactor] = []
+    catalog_rows: list[OfatFactor] = []
+    for fac in _strategy_param_factors(engine):
+        leaf = fac.path[-1]
+        if fac.path in covered or leaf in _EMA_SHADOWED_KEYS:
+            continue
+        levels = _EMA_LEVEL_OVERRIDE.get(leaf)
+        if levels is not None:
+            fac = replace(fac, levels=levels)
+        if leaf in _EMA_FILTER_KEYS:
+            fac = replace(
+                fac,
+                group="过滤器",
+                note="写在均线波段自己的参数里。对应开关关着时，这一档和基线一样",
+            )
+        if leaf in _EMA_DEFAULT_EXTRA_KEYS or leaf in _EMA_FILTER_KEYS:
+            default_rows.append(fac)
+        else:
+            catalog_rows.append(fac)
+    # DI 和量能不在均线波段内部，开仓前才看共享闸门。
+    shared_ids = {"flt_di_enabled", "flt_di_period", "flt_volume_mult", "flt_volume_lookback"}
+    default_rows.extend(fac for fac in _filter_factors() if fac.id in shared_ids)
+    return default_rows, catalog_rows
+
+
+def builtin_factors(*, engine: str | None = None) -> list[OfatFactor]:
+    """对话框默认列出的因素。信号周期第一条，止损周期第二条。
+
+    均线波段保留原来那份，后面再补策略参数页和过滤器里还没列的项。
+    其它策略先列两个周期，再列自己的参数、信号过滤器，以及收盘清仓、滑点。
     """
     eng = str(engine or "").strip().lower()
-    if eng in {"", "ema_swing", "macd_swing"}:
+    if eng in _EMA_ENGINES:
         rest = [fac for fac in EMA_SWING_FACTORS if fac.id != "timeframe"]
+        extra, _catalog = _ema_factor_split("ema_swing")
+        rest = [*rest, *extra]
     else:
         want = {"flatten_at_close", "slippage_ticks"}
         trade = [fac for fac in COMMON_TRADE_FACTORS if fac.id in want]
         rest = [*_strategy_param_factors(eng), *_filter_factors(), *trade]
-    return _dedupe_factors([_signal_timeframe_factor(eng), *rest])
+    return _dedupe_factors([_signal_timeframe_factor(eng), _trail_timeframe_factor(), *rest])
 
 
 def catalog_factors(*, engine: str | None = None) -> list[OfatFactor]:
-    """完整可添加清单：默认因素 + 交易/风控白名单。"""
-    return _dedupe_factors([*builtin_factors(engine=engine), *COMMON_TRADE_FACTORS, *RISK_FACTORS])
+    """完整可添加清单：默认因素 + 没放进默认行的策略参数 + 交易/风控白名单。"""
+    eng = str(engine or "").strip().lower()
+    extra: list[OfatFactor] = []
+    if eng in _EMA_ENGINES:
+        _default, extra = _ema_factor_split("ema_swing")
+    return _dedupe_factors(
+        [*builtin_factors(engine=engine), *extra, *COMMON_TRADE_FACTORS, *RISK_FACTORS]
+    )
 
 
 def catalog_groups(*, engine: str | None = None) -> dict[str, list[OfatFactor]]:

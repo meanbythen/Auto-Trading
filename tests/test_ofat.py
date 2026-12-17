@@ -134,17 +134,29 @@ def test_catalog_includes_trade_and_risk() -> None:
     ema_list = builtin_factors(engine="ema_swing")
     assert ema_list[0].id == "timeframe"
     assert ema_list[0].label == "信号周期"
+    assert ema_list[1].id == "trail_timeframe"
+    assert builtin_list[1].id == "trail_timeframe"
     assert "turtle.entry_window" in builtin
     assert "flt_sar_enabled" in builtin
     assert "flt_close_guard_min" in builtin
+    assert "flt_di_enabled" in builtin
+    assert "flt_volume_mult" in builtin
     groups = catalog_groups(engine="turtle")
     assert "交易" in groups and "风控" in groups
     assert "策略参数" in groups and "过滤器" in groups
-    # 均线波段完整目录含策略专有 + 风控；过滤器写在它自己的参数里，不重复列共享闸门
+    # 均线波段保留自己的闸门，不把共享 SAR 再列一次；DI 和量能只在共享层，要单独列。
     ema_ids = {f.id for f in list_factors(engine="ema_swing")}
+    ema_builtin = {f.id for f in ema_list}
     assert "use_slope_filter" in ema_ids
     assert "risk_per_trade_pct" in ema_ids
     assert "flt_sar_enabled" not in ema_ids
+    assert "flt_di_enabled" in ema_builtin
+    assert "flt_volume_mult" in ema_builtin
+    assert "ema_swing.dir_ema_pair" in ema_builtin
+    assert "ema_swing.adx_period" in ema_builtin
+    assert "ema_swing.bias_mode" not in ema_builtin
+    assert "ema_swing.bias_mode" in ema_ids
+    assert "ema_swing.sig_ema_a" not in ema_ids
 
 
 def test_apply_filter_factor_writes_and_arms() -> None:
@@ -161,6 +173,20 @@ def test_apply_filter_factor_writes_and_arms() -> None:
     window = next(f for f in builtin_factors(engine="turtle") if f.id == "turtle.entry_window")
     tuned = apply_factor(cfg, window, 48)
     assert tuned["strategy"]["turtle"]["entry_window"] == 48
+
+
+def test_ema_di_and_direction_pair_write_where_the_strategy_reads() -> None:
+    """DI 写共享闸门；方向组合写均线波段参数。旧的斜率开关仍在。"""
+    cfg = {"strategy": {"engine": "ema_swing", "ema_swing": {}, "entry_filters": {}}}
+    di = next(f for f in builtin_factors(engine="ema_swing") if f.id == "flt_di_enabled")
+    opened = apply_factor(cfg, di, True)
+    assert opened["strategy"]["entry_filters"]["di"]["enabled"] is True
+    pair = next(f for f in builtin_factors(engine="ema_swing") if f.id == "ema_swing.dir_ema_pair")
+    tuned = apply_factor(cfg, pair, "20/60")
+    assert tuned["strategy"]["ema_swing"]["dir_ema_pair"] == "20/60"
+    period = next(f for f in builtin_factors(engine="ema_swing") if f.id == "ema_swing.adx_period")
+    assert period.group == "过滤器"
+    assert period.levels == (10, 14, 20)
 
 
 def test_apply_factor_risk_path_isolated() -> None:
