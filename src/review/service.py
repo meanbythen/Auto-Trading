@@ -20,6 +20,7 @@ from src.review.consistency import build_consistency_lines
 from src.review.diagnose import diagnose
 from src.review.fundamental import collect_fundamentals
 from src.review.gap import build_gap_report
+from src.review.leg_trace import build_leg_trace_lines
 from src.review.live_eval import build_live_vs_backtest, build_replay_eval
 from src.review.quality import build_quality_report, enrich_round_trips
 from src.review.replay import replay_strategy
@@ -151,11 +152,25 @@ def build_review(
     )
     shadow = format_shadow_lines(shadow_report(root_path, symbol=symbol))
 
+    strategy_box = cfg.get("strategy") or {}
+    signal_tf = str(strategy_box.get("timeframe") or "")
+    trail_tf = str(strategy_box.get("trail_timeframe") or "")
+    leg_trace = build_leg_trace_lines(
+        root_path,
+        cfg,
+        symbol=symbol,
+        engine=engine,
+        timeframe=signal_tf,
+        windows=windows,
+        replay_opens=len(getattr(replay, "open_events", []) or []),
+    )
     text = render_report(
         symbol=symbol,
         trade_date=trade_date,
         scope=scope,
         windows=windows,
+        signal_period=signal_tf,
+        trail_period=trail_tf,
         technicals=technicals,
         fundamental=fundamental,
         replay=replay,
@@ -169,10 +184,11 @@ def build_review(
         live_eval=live_eval,
         consistency=consistency,
         shadow=shadow,
+        leg_trace=leg_trace,
         now=now,
     )
     if save:
-        out = _save(root_path, symbol, trade_date, text)
+        out = _save(root_path, symbol, trade_date, text, timeframe=signal_tf)
         try:
             from src.version import read_version
 
@@ -189,6 +205,8 @@ def build_review(
             quality=quality,
             defects=diagnosis.defects,
             version=ver,
+            timeframe=signal_tf,
+            trail_timeframe=trail_tf,
         )
         text = text + f"\n报告已保存：{out}\n成绩单摘要：{summary_path}\n"
         logger.info("复盘已写入 {} / {}", out, summary_path)
@@ -252,10 +270,19 @@ def _review_minutes(
         return None
 
 
-def _save(root: Path, symbol: str, trade_date: date, text: str) -> Path:
-    folder = root / "data" / "reviews"
+def _save(
+    root: Path,
+    symbol: str,
+    trade_date: date,
+    text: str,
+    *,
+    timeframe: str = "",
+) -> Path:
+    """按日期、品种、信号周期归档。同一组合再生成会覆盖这一份。"""
+    from src.review.archive import review_stem, reviews_dir
+
+    folder = reviews_dir(root)
     folder.mkdir(parents=True, exist_ok=True)
-    safe_symbol = "".join(ch for ch in symbol if ch.isalnum() or ch in ("_", "-")) or "symbol"
-    path = folder / f"{trade_date.isoformat()}_{safe_symbol}.txt"
+    path = folder / f"{review_stem(trade_date, symbol, timeframe)}.txt"
     path.write_text(text, encoding="utf-8")
     return path

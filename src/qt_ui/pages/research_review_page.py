@@ -14,16 +14,20 @@ from loguru import logger
 from PySide6.QtCore import QDate, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -157,7 +161,7 @@ class ReviewPage(QWidget):
     def _build_form_card(self) -> Card:
         card = Card(
             "复盘条件",
-            "用当天真实行情检验策略有效性、稳定性与可信度，结果保存在 data/reviews。",
+            "用当天真实行情检验策略。每天按日期、品种、信号周期归档在 data/reviews，可点「查看复盘报告」。",
         )
         form = FormGrid()
         strategy = self.context.cfg.get("strategy") or {}
@@ -218,6 +222,10 @@ class ReviewPage(QWidget):
         self.run_btn.setObjectName("Primary")
         self.run_btn.clicked.connect(self.generate)
         run_row.addWidget(self.run_btn)
+        self.browse_btn = QPushButton("查看复盘报告")
+        self.browse_btn.setObjectName("Ghost")
+        self.browse_btn.clicked.connect(self._browse_review_reports)
+        run_row.addWidget(self.browse_btn)
         self.baseline_btn = QPushButton("保存当天基线")
         self.baseline_btn.setObjectName("Ghost")
         self.baseline_btn.clicked.connect(self.save_baseline)
@@ -267,12 +275,13 @@ class ReviewPage(QWidget):
         return card
 
     def _build_result_card(self) -> Card:
-        card = Card("复盘报告", "最近一次报告也会写入 data/reviews")
+        card = Card("复盘报告", "生成后按日期、品种、信号周期归档，可点「查看复盘报告」")
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
         self.output.setPlaceholderText(
             "报告依次包含：成绩单 → 盘面 → 技术 → 基本面 → 策略对照 → 信号质量(MAE/MFE/R) → "
             "真实记录 → 信号与实盘对照 → 缺陷与改进 → 近几日/回测基准 → 综合。"
+            "合约和信号周期跟策略腿一致时，末尾再按当天运行日志回溯开仓、拦截、成交和止损。"
         )
         card.body().addWidget(self.output, 1)
         return card
@@ -370,6 +379,161 @@ class ReviewPage(QWidget):
         self.status.setText("复盘失败")
         self.context.emit_log(f"复盘失败: {message}")
         error(self, "复盘失败", message)
+
+    @wrap_slot
+    def _browse_review_reports(self) -> None:
+        """弹窗：按日期、品种、信号周期查看已经生成的复盘全文。"""
+        from src.backtest.param_history import strategy_display_name
+        from src.qt_ui.pages.backtest_page import _fit_combo_width, _open_path
+        from src.review.archive import (
+            list_review_reports,
+            load_review_text,
+            review_filter_choices,
+            reviews_dir,
+        )
+        from src.utils.trading_day import futures_trading_day
+
+        root = self.context.root_dir
+        dlg = QDialog(self)
+        dlg.setWindowTitle("复盘报告")
+        dlg.setWindowFlags(
+            Qt.WindowType.Dialog
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
+        dlg.setSizeGripEnabled(True)
+        dlg.setMinimumSize(720, 480)
+        dlg.resize(960, 640)
+        lay = QVBoxLayout(dlg)
+        tip = QLabel("每次点「生成复盘」都会按日期、品种、信号周期归档到 data/reviews。这里可以查以前的全文。")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+
+        filters = QHBoxLayout()
+        today = futures_trading_day()
+        date_from = date_edit(QDate(today.year - 1, today.month, today.day))
+        date_to = date_edit(QDate(today.year, today.month, today.day))
+        filters.addWidget(QLabel("从"))
+        filters.addWidget(date_from)
+        filters.addWidget(QLabel("到"))
+        filters.addWidget(date_to)
+
+        choices = review_filter_choices(root)
+        sym_box = QComboBox()
+        sym_box.setEditable(True)
+        sym_box.addItem("（全部品种）", "")
+        for item in choices["symbols"]:
+            sym_box.addItem(item, item)
+        tf_box = QComboBox()
+        tf_box.addItem("（全部周期）", "")
+        for item in choices["timeframes"]:
+            tf_box.addItem(period_label(item), item)
+        _fit_combo_width(sym_box, pad=48)
+        _fit_combo_width(tf_box)
+        query_btn = QPushButton("查询")
+        query_btn.setObjectName("Primary")
+        filters.addWidget(QLabel("品种"))
+        filters.addWidget(sym_box)
+        filters.addWidget(QLabel("周期"))
+        filters.addWidget(tf_box)
+        filters.addWidget(query_btn)
+        filters.addStretch(1)
+        lay.addLayout(filters)
+
+        columns = ["序号", "日期", "品种", "信号周期", "止损周期", "策略", "看哪段", "有效性", "稳定性", "可信度"]
+        table = QTableWidget(0, len(columns))
+        table.setHorizontalHeaderLabels(columns)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.verticalHeader().setVisible(False)
+        table.setAlternatingRowColors(True)
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setStretchLastSection(True)
+        table.setColumnWidth(0, 48)
+        lay.addWidget(table, 1)
+
+        viewer = QPlainTextEdit()
+        viewer.setReadOnly(True)
+        viewer.setPlaceholderText("选中一行后点「看报告」")
+        lay.addWidget(viewer, 2)
+
+        btn_row = QHBoxLayout()
+        view_btn = QPushButton("看报告")
+        view_btn.setObjectName("Primary")
+        folder_btn = QPushButton("打开归档文件夹")
+        close_btn = QPushButton("关闭")
+        btn_row.addWidget(view_btn)
+        btn_row.addWidget(folder_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(close_btn)
+        lay.addLayout(btn_row)
+
+        rows_cache: list[dict[str, Any]] = []
+
+        def _fill() -> None:
+            rows_cache.clear()
+            try:
+                start = date.fromisoformat(date_text(date_from))
+                end = date.fromisoformat(date_text(date_to))
+            except ValueError:
+                viewer.setPlainText("日期请按 YYYY-MM-DD。")
+                return
+            symbol = str(sym_box.currentData() or sym_box.currentText() or "").strip()
+            if symbol.startswith("（"):
+                symbol = ""
+            period = str(tf_box.currentData() or "")
+            found = list_review_reports(
+                root,
+                date_from=start,
+                date_to=end,
+                symbol=symbol,
+                timeframe=period,
+            )
+            rows_cache.extend(found)
+            table.setRowCount(len(found))
+            for index, row in enumerate(found):
+                day = row.get("date")
+                values = [
+                    str(index + 1),
+                    day.isoformat() if isinstance(day, date) else "",
+                    str(row.get("symbol") or ""),
+                    period_label(str(row.get("timeframe") or "")) if row.get("timeframe") else "（未记录）",
+                    period_label(str(row.get("trail_timeframe") or "")) if row.get("trail_timeframe") else "",
+                    strategy_display_name(str(row.get("engine"))) if row.get("engine") else "只看盘面",
+                    str(row.get("scope") or ""),
+                    str(row.get("effectiveness") or ""),
+                    str(row.get("stability") or ""),
+                    str(row.get("credibility") or ""),
+                ]
+                for col, text in enumerate(values):
+                    item = QTableWidgetItem(text)
+                    table.setItem(index, col, item)
+            if not found:
+                viewer.setPlainText("这个范围里还没有复盘。先在左边点「生成复盘」。")
+            else:
+                viewer.setPlainText(f"共 {len(found)} 篇。选中一行后点「看报告」。")
+
+        def _show_selected() -> None:
+            row_index = table.currentRow()
+            if row_index < 0 or row_index >= len(rows_cache):
+                warn(dlg, "还没选报告", "请先在表里点一行。")
+                return
+            path = rows_cache[row_index].get("path")
+            text = load_review_text(path) if path else ""
+            viewer.setPlainText(text or "这篇报告文件已经不在了。")
+
+        query_btn.clicked.connect(_fill)
+        view_btn.clicked.connect(_show_selected)
+        table.itemDoubleClicked.connect(lambda *_args: _show_selected())
+        folder_btn.clicked.connect(lambda: _open_path(str(reviews_dir(root))))
+        close_btn.clicked.connect(dlg.accept)
+        _fill()
+        dlg.exec()
 
     # ---------- 保存基线 ----------
     @wrap_slot

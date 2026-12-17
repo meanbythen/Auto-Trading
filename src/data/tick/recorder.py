@@ -91,6 +91,39 @@ def tick_settings(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def tick_link_failure_text(exc: BaseException) -> str:
+    """把天勤连不上收成一句人话。
+
+    登录要先解析 auth.shinnytech.com。电脑解析不了这个地址时，
+    requests 会带出很长的网络堆栈；日志只保留原因，方便看出是网络问题。
+    """
+    parts: list[str] = []
+    current: BaseException | None = exc
+    seen = 0
+    while current is not None and seen < 6:
+        parts.append(type(current).__name__)
+        parts.append(str(current))
+        current = current.__cause__ or current.__context__
+        seen += 1
+    blob = " ".join(parts)
+    low = blob.lower()
+    host = "auth.shinnytech.com"
+    if host in blob and any(
+        key in low for key in ("getaddrinfo", "nameresolution", "failed to resolve", "gaierror", "11001")
+    ):
+        return f"连不上天勤登录服务器 {host}，这个地址解析不了（网络或 DNS 不通）"
+    if host in blob and any(key in low for key in ("timed out", "timeout", "超时")):
+        return f"连上天勤登录服务器 {host} 超时（网络不通或对方没响应）"
+    if host in blob:
+        return f"连不上天勤登录服务器 {host}（网络不通）"
+    if any(key in blob for key in ("ConnectionError", "MaxRetryError", "NewConnectionError")):
+        return "连不上天勤，网络中断"
+    text = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+    if len(text) > 160:
+        return text[:160] + "…"
+    return text
+
+
 def read_status(path: str | Path) -> dict[str, Any]:
     """读心跳文件。没跑过或文件坏了都返回空字典。"""
     file = Path(path)
@@ -309,11 +342,13 @@ class TickRecorder:
             except Exception as exc:  # noqa: BLE001
                 if self._stop.is_set():
                     break
-                self._error = str(exc)
+                # 网络断、地址解析失败都还会再连，只留一句原因，不把 urllib 堆栈当崩溃。
+                reason = tick_link_failure_text(exc)
+                self._error = reason
                 self._state = "reconnecting"
                 self._write_status("reconnecting")
                 wait = self._backoff(attempt)
-                logger.warning("tick 采集中断：{}；{:.0f} 秒后重连", exc, wait)
+                logger.warning("tick 采集中断：{}。{:.0f} 秒后再连", reason, wait)
                 attempt += 1
                 if self._stop.wait(wait):
                     break
@@ -597,6 +632,20 @@ class TickRecorder:
                     self._refresh_subscriptions(client, serials)
         finally:
             self._close(client)
+
+    def _backoff(self, attempt: int) -> float:
+        """断线后等多久再连。按起步、翻倍、30 秒、上限这四档往上走。"""
+        base = float(self.reconnect_seconds)
+        if base <= 0:
+            base = 5.0
+        cap = max(base, float(self.max_backoff_seconds))
+        third = min(cap, max(base * 2, 30.0))
+        ladder = (base, min(cap, base * 2), third, cap)
+        try:
+            step = max(0, int(attempt))
+        except (TypeError, ValueError):
+            step = 0
+        return ladder[min(step, len(ladder) - 1)]
 
     def _default_api(self) -> Any:
         if not self.user or not self.password:

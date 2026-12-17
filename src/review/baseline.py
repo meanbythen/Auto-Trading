@@ -135,20 +135,26 @@ def save_review_summary(
     quality: QualityReport,
     defects: list[str],
     version: str,
+    timeframe: str = "",
+    trail_timeframe: str = "",
 ) -> Path:
     """
     把当天成绩单摘要存成 JSON，供以后基准对照。
     长文仍在同名 txt；JSON 只存数字和标签，体积小。
+    文件名带信号周期，和正文归档是同一篇。
     """
-    folder = Path(root) / "data" / "reviews"
+    from src.review.archive import review_stem, reviews_dir
+
+    folder = reviews_dir(root)
     folder.mkdir(parents=True, exist_ok=True)
-    safe = "".join(ch for ch in symbol if ch.isalnum() or ch in ("_", "-")) or "symbol"
-    path = folder / f"{trade_date.isoformat()}_{safe}.json"
+    path = folder / f"{review_stem(trade_date, symbol, timeframe)}.json"
     payload = {
         "date": trade_date.isoformat(),
         "symbol": symbol,
         "engine": engine,
         "scope": scope,
+        "timeframe": str(timeframe or ""),
+        "trail_timeframe": str(trail_timeframe or ""),
         "version": version,
         "effectiveness": scorecard.effectiveness,
         "stability": scorecard.stability,

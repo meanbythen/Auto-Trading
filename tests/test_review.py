@@ -153,7 +153,7 @@ def test_market_only_does_not_invent_a_strategy_order(tmp_path) -> None:
         root=tmp_path,
     )
     assert "没有套用程序里的任何策略" in text
-    saved = tmp_path / "data" / "reviews" / "2026-10-14_c2511.txt"
+    saved = tmp_path / "data" / "reviews" / "2026-10-14_c2511_15.txt"
     assert saved.exists()
 
 

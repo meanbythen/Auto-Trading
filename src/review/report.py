@@ -19,6 +19,18 @@ from src.review.session import SessionWindow, any_still_open, closure_lines
 from src.review.technical import TechnicalView
 
 
+def _period_bits(signal_period: str, trail_period: str) -> str:
+    """标题下的一行：信号周期、止损周期。没选就不写。"""
+    from src.data.periods import period_label
+
+    parts: list[str] = []
+    if str(signal_period or "").strip():
+        parts.append(f"信号周期 {period_label(signal_period)}")
+    if str(trail_period or "").strip():
+        parts.append(f"止损周期 {period_label(trail_period)}")
+    return "    ".join(parts)
+
+
 def render_report(
     *,
     symbol: str,
@@ -38,9 +50,12 @@ def render_report(
     live_eval: list[str] | None = None,
     consistency: list[str] | None = None,
     shadow: list[str] | None = None,
+    leg_trace: list[str] | None = None,
     now: datetime | None = None,
+    signal_period: str = "",
+    trail_period: str = "",
 ) -> str:
-    """拼出完整复盘正文。"""
+    """拼出完整复盘正文。开头写明这次用的信号周期和止损周期。"""
     now = now or datetime.now()
     quality = quality or QualityReport()
     gap = gap or GapReport(lines=["（未生成对照）"])
@@ -50,11 +65,19 @@ def render_report(
 
     lines: list[str] = [
         f"【收盘复盘】{symbol}    {trade_date.isoformat()}    {scope}",
-        "这是盘后回顾：用当天真实行情检验策略稳不稳、有没有效、值不值得信。",
-        "它补充「历史回测 / 策略优化」的训练与检验，不是下单指令，也不构成投资建议。",
-        "",
-        "收盘情况：",
     ]
+    # 周期写在标题下面，以后翻旧报告也能知道这次重放的是哪根K线。
+    period_bits = _period_bits(signal_period, trail_period)
+    if period_bits:
+        lines.append(period_bits)
+    lines.extend(
+        [
+            "这是盘后回顾：用当天真实行情检验策略稳不稳、有没有效、值不值得信。",
+            "它补充「历史回测 / 策略优化」的训练与检验，不是下单指令，也不构成投资建议。",
+            "",
+            "收盘情况：",
+        ]
+    )
     lines.extend(f"  · {x}" for x in closure_lines(windows, now))
     if any_still_open(windows, now):
         lines.append("  · 有盘还在走，下面的综合结论是临时的。")
@@ -133,9 +156,15 @@ def render_report(
     ):
         lines.append(f"  {row}")
 
+    if leg_trace:
+        lines.append("")
+        for row in leg_trace:
+            lines.append(row if row.startswith("十五、") or row.startswith("  ") else f"  {row}")
+
     lines.append("")
     lines.append(
         "验证路径：同一天可到「历史回测」再跑一遍核对信号；"
+        "合约和周期对上策略腿时，最后一节用当天运行日志再对开仓、拦截、成交和止损；"
         "要把参数改得更稳，用「策略优化」的检验段或滚动前进；"
         "真实盈亏以「账户分析」为准。复盘摘要已另存 JSON，供以后几天对照。"
     )

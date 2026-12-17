@@ -740,13 +740,16 @@ def _reviews_frame(root: Path) -> pd.DataFrame:
     import json
 
     folder = root / "data" / "reviews"
-    columns = ["日期", "品种", "有效性", "稳定性", "可信度", "缺陷", "文件", "报告"]
+    columns = ["日期", "品种", "信号周期", "有效性", "稳定性", "可信度", "缺陷", "文件", "报告"]
     if not folder.exists():
         return _empty(columns, "还没有生成过复盘。到「复盘」页点一次生成后再导出。")
+    from src.data.periods import period_label
+    from src.review.archive import parse_review_stem, periods_from_report_text
+
     rows: list[dict[str, object]] = []
     for file in sorted(folder.glob("*.txt")):
         stem = file.stem
-        day, _, symbol = stem.partition("_")
+        day, symbol, timeframe = parse_review_stem(stem)
         text = file.read_text(encoding="utf-8")
         if len(text) > 30000:
             text = text[:30000] + "\n……（报告过长，已截断。全文仍在 data/reviews 的 txt 里）"
@@ -756,6 +759,8 @@ def _reviews_frame(root: Path) -> pd.DataFrame:
             try:
                 meta = json.loads(side.read_text(encoding="utf-8"))
                 if isinstance(meta, dict):
+                    symbol = str(meta.get("symbol") or symbol)
+                    timeframe = str(meta.get("timeframe") or timeframe)
                     eff = meta.get("effectiveness", "")
                     stab = meta.get("stability", "")
                     cred = meta.get("credibility", "")
@@ -764,10 +769,14 @@ def _reviews_frame(root: Path) -> pd.DataFrame:
                         defects = "、".join(str(x) for x in tags)
             except (OSError, json.JSONDecodeError):
                 pass
+        if not timeframe:
+            found, _trail = periods_from_report_text(text)
+            timeframe = found
         rows.append(
             {
                 "日期": day,
                 "品种": symbol,
+                "信号周期": period_label(timeframe) if timeframe else "",
                 "有效性": eff,
                 "稳定性": stab,
                 "可信度": cred,

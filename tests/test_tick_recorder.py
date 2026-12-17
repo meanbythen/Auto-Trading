@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -135,6 +136,51 @@ def test_thread_collects_flushes_and_stops(tmp_path) -> None:
     status = read_status(tmp_path / "data/ticks/recorder_status.json")
     assert status["state"] == "stopped"
     assert status["symbols"] == ["SHFE.fu2701"]
+
+
+def test_backoff_steps_then_caps(tmp_path) -> None:
+    """断线重连按 5、10、30 秒往上走，到上限就停住。"""
+    recorder = TickRecorder(_cfg(tmp_path, ["fu2701"]))
+    recorder.reconnect_seconds = 5
+    recorder.max_backoff_seconds = 60
+    assert recorder._backoff(0) == 5
+    assert recorder._backoff(1) == 10
+    assert recorder._backoff(2) == 30
+    assert recorder._backoff(3) == 60
+    assert recorder._backoff(9) == 60
+
+
+def test_tianqin_dns_failure_logs_one_sentence(tmp_path) -> None:
+    """登录地址解析失败时只写一句原因，并按间隔再连，不当成程序崩溃。"""
+    from loguru import logger
+
+    calls = {"n": 0}
+
+    def factory() -> None:
+        calls["n"] += 1
+        raise ConnectionError(
+            "HTTPSConnectionPool(host='auth.shinnytech.com', port=443): "
+            "Failed to resolve 'auth.shinnytech.com' ([Errno 11001] getaddrinfo failed)"
+        )
+
+    recorder = TickRecorder(_cfg(tmp_path, ["fu2701"]), api_factory=factory)
+    recorder.reconnect_seconds = 0.05
+    recorder.max_backoff_seconds = 0.05
+    notes: list[str] = []
+    sink = logger.add(lambda message: notes.append(str(message)), level="WARNING")
+    try:
+        recorder.start()
+        deadline = time.time() + 3
+        while calls["n"] < 2 and time.time() < deadline:
+            time.sleep(0.05)
+        recorder.stop(timeout=2)
+    finally:
+        logger.remove(sink)
+
+    assert calls["n"] >= 2
+    assert recorder.status()["error"].startswith("连不上天勤登录服务器 auth.shinnytech.com")
+    assert any("这个地址解析不了" in item for item in notes)
+    assert not any("Traceback" in item or "urllib3" in item for item in notes)
 
 
 def test_read_status_missing_returns_empty(tmp_path) -> None:
