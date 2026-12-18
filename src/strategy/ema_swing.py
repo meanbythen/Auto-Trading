@@ -214,6 +214,12 @@ class EmaSwingStrategy(StrategyBase):
         )
         # 空着或写「跟信号周期」时，ADX 仍用信号 K 线。填日线、60 分钟等才另拉一串。
         self.adx_timeframe = str(box.get("adx_timeframe", "") or "").strip()
+        # 慢跌放行：ADX 低于门槛时，方向和信号排列已连续站稳、且 DI 同向，仍允许开仓。
+        # 默认关。关着时下面的拦截和以前一字不差。急跌只要 ADX 过门槛，不用等这几根。
+        self.slow_trend_release = config_flag(
+            box.get("slow_trend_release", False), default=False
+        )
+        self.slow_trend_bars = _period(box.get("slow_trend_bars", 8), 8, 2, 40)
         # —— EMA 缠绕度过滤（ema_spread_filter）——
         # 三根信号 EMA 挤得太近 = 排列本身就是噪声（震荡），不开新仓。
         # 阈值：spread < ema_spread_atr_mult × ATR 时判定为缠绕。
@@ -1110,6 +1116,8 @@ class EmaSwingStrategy(StrategyBase):
                 self._adx_block_reason or f"{label} ADX 还没算稳，先不开新仓",
                 side, close, entry_stop(side), atr=atr_v,
             )
+        # 这根若是靠慢跌放行开的，开仓说明里带一句，方便和普通 ADX 过线区分。
+        slow_note = ""
         if self.adx_gate_on and adx_now is not None:
             from src.data.periods import period_label
 
@@ -1117,11 +1125,24 @@ class EmaSwingStrategy(StrategyBase):
             if adx_now < flat_v:
                 label = period_label(self.adx_bar_period() or self.timeframe)
                 msg = f"{label} ADX={adx_now:.1f}<{flat_v:.1f}，市场无趋势（震荡），不开新仓"
-                atr_v = self._ensure_atr(bars, atr_now)
-                return self._hold_filter_block(
-                    symbol, bar_id, "adx_filter", msg, side, close, entry_stop(side), atr=atr_v,
-                    adx_now=adx_now,
-                )
+                # 开关关着：原样拦截。打开后，连续站稳且 DI 同向才跳过这一道。
+                if self.slow_trend_release:
+                    released, why, run = self._slow_trend_status(bars, side)
+                    if released:
+                        slow_note = f"慢跌放行：方向和排列已连续 {run} 根，DI 同向"
+                    else:
+                        msg = f"{msg}；慢跌放行未满足：{why}"
+                        atr_v = self._ensure_atr(bars, atr_now)
+                        return self._hold_filter_block(
+                            symbol, bar_id, "adx_filter", msg, side, close, entry_stop(side), atr=atr_v,
+                            adx_now=adx_now,
+                        )
+                else:
+                    atr_v = self._ensure_atr(bars, atr_now)
+                    return self._hold_filter_block(
+                        symbol, bar_id, "adx_filter", msg, side, close, entry_stop(side), atr=atr_v,
+                        adx_now=adx_now,
+                    )
         if self.spread_gate_on and spread_atr_now is not None:
             mult = self.ema_spread_atr_mult
             if spread_atr_now < mult:
@@ -1144,7 +1165,88 @@ class EmaSwingStrategy(StrategyBase):
         return self._open(
             symbol, now, bar_id, close, side, entry_stop(side, announce=True), va, vb, vc,
             factor_snapshot=snap,
+            slow_note=slow_note,
         )
+
+    def _slow_trend_status(
+        self, bars: pd.DataFrame, side: str
+    ) -> tuple[bool, str, int]:
+        """ADX 力度不够时，看方向有没有已经慢慢站稳。
+
+        三件一起才放行：方向均线连续站在这一边、信号均线连续排好、当前这根 DI 同向。
+        少一条就继续等。DI 用 ADX 的周期，和过滤器里单独的 DI 开关互不替代。
+        返回 (能不能放行, 不能放行的原因, 已经连续的根数)。
+        """
+        need = int(self.slow_trend_bars)
+        run = self._aligned_run(bars, side)
+        if run < need:
+            return False, f"方向和排列只连续 {run} 根，需要 {need} 根", run
+        agreed, why = self._di_agrees(bars, side)
+        if not agreed:
+            return False, why, run
+        return True, "", run
+
+    def _aligned_run(self, bars: pd.DataFrame, side: str) -> int:
+        """从最新一根往回数，方向均线和信号排列同时成立的连续根数。"""
+        if "close" not in bars.columns or len(bars) == 0:
+            return 0
+        close_s = pd.to_numeric(bars["close"], errors="coerce")
+        fast = ema_series(close_s, self.fast_ma)
+        slow = ema_series(close_s, self.slow_ma)
+        line_a = ema_series(close_s, self.sig_a)
+        line_b = ema_series(close_s, self.sig_b)
+        line_c = ema_series(close_s, self.sig_c)
+        count = 0
+        for i in range(len(close_s) - 1, -1, -1):
+            values = (
+                fast.iloc[i],
+                slow.iloc[i],
+                line_a.iloc[i],
+                line_b.iloc[i],
+                line_c.iloc[i],
+            )
+            if any(pd.isna(item) for item in values):
+                break
+            e_fast, e_slow, va, vb, vc = (float(item) for item in values)
+            # 贴在一起不算站稳，必须快线明确在慢线的趋势一侧。
+            if side == "long" and not (e_fast > e_slow):
+                break
+            if side == "short" and not (e_fast < e_slow):
+                break
+            if side not in {"long", "short"}:
+                break
+            if not _fast_stacked(side, va, vb, vc):
+                break
+            count += 1
+        return count
+
+    def _di_agrees(self, bars: pd.DataFrame, side: str) -> tuple[bool, str]:
+        """当前这根的 DI 是否和开仓方向一致。相等不算同向。算不出来就当没满足。"""
+        if "high" not in bars.columns or "low" not in bars.columns:
+            return False, "没有高低价，DI 算不了"
+        try:
+            import talib
+
+            period = max(2, int(self.adx_period))
+            # 转成数组再取最后一格。直接用带时间的序列时，-1 会被当成时间标签。
+            high = pd.to_numeric(bars["high"], errors="coerce").to_numpy(dtype=float)
+            low = pd.to_numeric(bars["low"], errors="coerce").to_numpy(dtype=float)
+            close = pd.to_numeric(bars["close"], errors="coerce").to_numpy(dtype=float)
+            plus = talib.PLUS_DI(high, low, close, timeperiod=period)
+            minus = talib.MINUS_DI(high, low, close, timeperiod=period)
+        except Exception:
+            return False, "DI 还没算稳"
+        if plus is None or minus is None or len(plus) == 0 or len(minus) == 0:
+            return False, "DI 还没算稳"
+        if np.isnan(plus[-1]) or np.isnan(minus[-1]):
+            return False, "DI 还没算稳"
+        up = float(plus[-1])
+        down = float(minus[-1])
+        if side == "long" and up > down:
+            return True, ""
+        if side == "short" and down > up:
+            return True, ""
+        return False, f"DI 还没同向（+DI {up:.1f}，-DI {down:.1f}）"
 
     def _entry_side(
         self,
@@ -1488,6 +1590,7 @@ class EmaSwingStrategy(StrategyBase):
         rollover: bool = False,
         volume: int | None = None,
         factor_snapshot: dict[str, Any] | None = None,
+        slow_note: str = "",
     ) -> StrategyDecision:
         action = StrategyAction.BUY_OPEN if side == "long" else StrategyAction.SELL_OPEN
         if rollover:
@@ -1512,6 +1615,8 @@ class EmaSwingStrategy(StrategyBase):
                 f"（EMA{self.sig_a}={e_a:.2f} {self.sig_b}={e_b:.2f} {self.sig_c}={e_c:.2f}），"
                 f"止损 {self._stop_label()}={stop:.2f}"
             )
+            if slow_note:
+                text = f"{text}。{slow_note}"
         self._pending[symbol] = {"time": now, "stop": stop, "bar_id": bar_id}
         self._signaled_bar[symbol] = bar_id
         logger.info("{} {}", symbol, text)

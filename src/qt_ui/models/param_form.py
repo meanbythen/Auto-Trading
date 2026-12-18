@@ -67,6 +67,8 @@ HIDDEN_KEYS: dict[str, frozenset[str]] = {
             "slope_adaptive_window",
             "slope_adaptive_daily",
             "adx_timeframe",
+            "slow_trend_release",
+            "slow_trend_bars",
             "adx_period",
             "adx_mode",
             "adx_flat",

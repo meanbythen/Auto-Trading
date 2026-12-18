@@ -2820,5 +2820,8 @@ def test_filter_editor_groups_related_gates(qapp) -> None:
     note = next(text for text in titles if "信号周期" in text)
     assert "不能另选级别" in note
     assert editor.collect()["bias"]["atr_period"] == 20
+    assert editor.collect()["adx"]["slow_release"] is False
+    assert editor.collect()["adx"]["slow_bars"] == 8
+    assert "慢跌放行" in titles
 
 

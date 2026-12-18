@@ -477,6 +477,17 @@ class FilterEditor(_Editor):
         form.add("ADX", self.adx_mode, "突破策略里原来的趋势过滤不要搬到这里再开一次，会拦两次")
         form.add("ADX周期", self.adx_period, "出厂 14")
         form.add("ADX门槛", self.adx_threshold, "出厂 20")
+        # 慢跌放行只在均线波段的 ADX 拦截里生效。其它策略没有这条，面板上不显示。
+        self.slow_on = QCheckBox("方向连续站稳就放行")
+        self.slow_on.setChecked(bool(adx.get("slow_release")))
+        self.slow_bars = _int(adx.get("slow_bars"), 8, low=2, high=40)
+        if engine == "ema_swing":
+            form.add(
+                "慢跌放行",
+                self.slow_on,
+                "默认关。ADX 不到门槛时，方向和信号排列连续这么多根、并且 DI 同向，仍可开。急跌过了门槛不用等",
+            )
+            form.add("连续根数", self.slow_bars, "出厂 8 根。15 分钟大约 2 小时。DI 用上面的 ADX 周期")
 
         form.add_full(self._group_header("均线缠绕"))
         self.spread_on = QCheckBox("短均线缠在一起就不开")
@@ -526,7 +537,8 @@ class FilterEditor(_Editor):
         note = QLabel(
             "这些闸门只挡新开仓。时段、跳空、追价、涨跌停、交割月仍按交易配置，这条腿不能把它们放宽。\n"
             "SAR、乖离、斜率、ADX、缠绕、DI、量能都用这条腿的信号周期 K 线，这里不能另选级别。"
-            "收盘前停开看的是钟点，不是另取一根更长或更短的 K 线。\n"
+            "收盘前停开看的是钟点，不是另取一根更长或更短的 K 线。"
+            "均线波段的慢跌放行也用这串信号 K 线，默认关。\n"
             "账户回撤在「风控管理」。均线波段原来已经开着的开关会抄到这里。乖离只看上限，填 0 才是关。"
         )
         note.setObjectName("CardNote")
@@ -540,6 +552,7 @@ class FilterEditor(_Editor):
             self.gap_on,
             self.di_on,
             self.adx_mode,
+            self.slow_on,
         ):
             if isinstance(widget, QCheckBox):
                 widget.toggled.connect(self.changed)
@@ -555,6 +568,7 @@ class FilterEditor(_Editor):
             self.slope_look,
             self.adx_period,
             self.adx_threshold,
+            self.slow_bars,
             self.spread_mult,
             self.spread_a,
             self.spread_b,
@@ -636,6 +650,8 @@ class FilterEditor(_Editor):
                 "mode": str(self.adx_mode.currentData() or "off"),
                 "period": int(self.adx_period.value()),
                 "threshold": float(self.adx_threshold.value()),
+                "slow_release": bool(self.slow_on.isChecked()),
+                "slow_bars": int(self.slow_bars.value()),
             },
             "spread": {
                 "enabled": bool(self.spread_on.isChecked()),

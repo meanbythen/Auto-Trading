@@ -142,8 +142,8 @@ def test_catalog_includes_trade_and_risk() -> None:
     assert "flt_di_enabled" in builtin
     assert "flt_volume_mult" in builtin
     groups = catalog_groups(engine="turtle")
-    assert "交易" in groups and "风控" in groups
-    assert "策略参数" in groups and "过滤器" in groups
+    assert "周期" in groups and "风控" in groups
+    assert "策略参数" in groups and "ADX" in groups
     # 均线波段保留自己的闸门，不把共享 SAR 再列一次；DI 和量能只在共享层，要单独列。
     ema_ids = {f.id for f in list_factors(engine="ema_swing")}
     ema_builtin = {f.id for f in ema_list}
@@ -173,6 +173,29 @@ def test_apply_filter_factor_writes_and_arms() -> None:
     window = next(f for f in builtin_factors(engine="turtle") if f.id == "turtle.entry_window")
     tuned = apply_factor(cfg, window, 48)
     assert tuned["strategy"]["turtle"]["entry_window"] == 48
+
+
+def test_related_ofat_rows_stay_in_one_block() -> None:
+    """同一类的开关和数字排成连续的一块，不因为后补而散到清单两头。"""
+    from src.backtest.ofat import ofat_section
+
+    factors = builtin_factors(engine="ema_swing")
+    ids = [fac.id for fac in factors]
+    assert len(ids) == len(set(ids))
+
+    def block(section: str) -> list[str]:
+        return [fac.id for fac in factors if ofat_section(fac) == section]
+
+    adx = block("ADX")
+    assert adx[:3] == ["use_adx_filter", "adx_flat", "ema_swing.adx_period"]
+    slope = block("斜率")
+    assert slope[:2] == ["use_slope_filter", "slope_min_deg"]
+    assert "ema_swing.slope_ema" in slope and "ema_swing.slope_lookback" in slope
+    assert block("DI") == ["flt_di_enabled", "flt_di_period"]
+    assert block("量能") == ["flt_volume_mult", "flt_volume_lookback"]
+    # 组与组之间不交叉：ADX 这一块在清单里是连续下标。
+    start = ids.index(adx[0])
+    assert ids[start : start + len(adx)] == adx
 
 
 def test_ema_di_and_direction_pair_write_where_the_strategy_reads() -> None:

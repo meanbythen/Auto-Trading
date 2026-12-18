@@ -167,6 +167,9 @@ ENGINE_SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "adx_period": 14,
         "adx_mode": "wilder",
         "adx_flat": 20.0,
+        # 慢跌放行：ADX 不到门槛时，方向和信号排列连续站稳且 DI 同向仍可开。默认关。
+        "slow_trend_release": False,
+        "slow_trend_bars": 8,
         "adx_trend": 25.0,
         "adx_threshold_mode": "fixed",
         "adx_quantile_window": 500,

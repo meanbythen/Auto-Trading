@@ -1349,13 +1349,16 @@ class BacktestPanel(QWidget):
         from src.backtest.ofat import (
             MAX_OFAT_FACTORS,
             MAX_OFAT_LEVELS,
+            arrange_factors,
             builtin_factors,
             catalog_factors,
             catalog_groups,
             level_slot_texts,
             load_ofat_ui_prefs,
+            ofat_section,
             parse_levels_slots,
             save_ofat_ui_prefs,
+            section_rank,
         )
 
         catalog = {f.id: f for f in catalog_factors(engine=engine)}
@@ -1371,6 +1374,8 @@ class BacktestPanel(QWidget):
         for eid in saved_extra:
             if eid in catalog and eid not in page_ids:
                 page_ids.append(eid)
+        # 同一类（例如 ADX 的开关、门槛、周期）排在一起，不受「后来才补上」的影响。
+        page_ids = [fac.id for fac in arrange_factors([catalog[fid] for fid in page_ids if fid in catalog])]
 
         dlg = QDialog(self)
         dlg.setWindowTitle("控制变量对照 · 选择因素与档位")
@@ -1455,8 +1460,56 @@ class BacktestPanel(QWidget):
         }
         # (勾选框, 档位框们, 因素, 行容器) —— 行容器便于整行删除
         rows: list[tuple[QCheckBox, list[QLineEdit], Any, QWidget]] = []
+        # 每一组前面的分割线和标题。组里的行都删光后，线也去掉。
+        banners: dict[str, QWidget] = {}
         extra_ids: list[str] = [x for x in page_ids if x not in builtin_ids]
         select_busy = {"on": False}
+
+        def _banner(title: str) -> QWidget:
+            """一组对照项前面的分割线和组名。"""
+            host = QWidget()
+            column = QVBoxLayout(host)
+            column.setContentsMargins(0, 14, 0, 2)
+            column.setSpacing(4)
+            line = QFrame()
+            line.setFrameShape(QFrame.Shape.HLine)
+            line.setFrameShadow(QFrame.Shadow.Sunken)
+            caption = QLabel(title)
+            caption.setStyleSheet("font-weight: 600;")
+            column.addWidget(line)
+            column.addWidget(caption)
+            return host
+
+        def _insert_before_stretch(widget: QWidget) -> None:
+            if body_lay.count() and body_lay.itemAt(body_lay.count() - 1).spacerItem():
+                body_lay.insertWidget(body_lay.count() - 1, widget)
+            else:
+                body_lay.addWidget(widget)
+
+        def _place_row(row_w: QWidget, fac: Any, box: QCheckBox, slot_edits: list[QLineEdit]) -> None:
+            """把这一行插进它所属的那一组，组还没有时先补分割线。"""
+            section = ofat_section(fac)
+            rank = section_rank(section)
+            insert_at = len(rows)
+            for index, (_box, _edits, other, _widget) in enumerate(rows):
+                if section_rank(ofat_section(other)) > rank:
+                    insert_at = index
+                    break
+            if section not in banners:
+                banner = _banner(section)
+                banners[section] = banner
+                if insert_at < len(rows):
+                    next_section = ofat_section(rows[insert_at][2])
+                    anchor = banners.get(next_section, rows[insert_at][3])
+                    body_lay.insertWidget(body_lay.indexOf(anchor), banner)
+                else:
+                    _insert_before_stretch(banner)
+            last = banners[section]
+            for _box, _edits, other, widget in rows:
+                if ofat_section(other) == section:
+                    last = widget
+            body_lay.insertWidget(body_lay.indexOf(last) + 1, row_w)
+            rows.insert(insert_at, (box, slot_edits, fac, row_w))
 
         def _refresh_select_all() -> None:
             """只有下面每一行都勾上时，「全选」才勾上。勾了一部分时保持空框。"""
@@ -1486,12 +1539,20 @@ class BacktestPanel(QWidget):
             for i, (box, slot_edits, fac, row_w) in enumerate(rows):
                 if fac.id != fac_id:
                     continue
+                section = ofat_section(fac)
                 rows.pop(i)
                 if fac_id in extra_ids:
                     extra_ids.remove(fac_id)
                 body_lay.removeWidget(row_w)
                 row_w.setParent(None)
                 row_w.deleteLater()
+                still = any(ofat_section(other) == section for _b, _e, other, _w in rows)
+                banner = banners.get(section)
+                if not still and banner is not None:
+                    banners.pop(section, None)
+                    body_lay.removeWidget(banner)
+                    banner.setParent(None)
+                    banner.deleteLater()
                 _refresh_select_all()
                 break
 
@@ -1551,13 +1612,9 @@ class BacktestPanel(QWidget):
                 del_btn.setToolTip("从本页去掉此项（策略默认项不会出现此按钮）")
                 del_btn.clicked.connect(lambda _=False, fid=fac.id: _remove_extra_row(fid))
                 row.addWidget(del_btn, 0)
-            # 插在底部 stretch 之前，保证新加的行仍在列表区
-            if body_lay.count() and body_lay.itemAt(body_lay.count() - 1).spacerItem():
-                body_lay.insertWidget(body_lay.count() - 1, row_w)
-            else:
-                body_lay.addWidget(row_w)
-            rows.append((box, slot_edits, fac, row_w))
+            _place_row(row_w, fac, box, slot_edits)
 
+        body_lay.addStretch(1)
         for fid in page_ids:
             fac = catalog.get(fid)
             if fac is None:
@@ -1568,7 +1625,6 @@ class BacktestPanel(QWidget):
                 checked = fac.id in default_on
             _make_row(fac, checked=checked)
         _refresh_select_all()
-        body_lay.addStretch(1)
         scroll.setWidget(body)
         lay.addWidget(scroll, 1)
 

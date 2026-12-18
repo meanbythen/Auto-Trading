@@ -49,7 +49,14 @@ def empty_filters() -> dict[str, Any]:
         "sar": {"enabled": False, "af_start": 0.02, "af_step": 0.02, "af_max": 0.2},
         "bias": {"enabled": False, "max_atr": 0.0, "atr_period": 20},
         "slope": {"enabled": False, "ema": 60, "min_deg": 3.0, "lookback": 20},
-        "adx": {"mode": "off", "period": 14, "threshold": 20.0},
+        "adx": {
+            "mode": "off",
+            "period": 14,
+            "threshold": 20.0,
+            # 慢跌放行只给均线波段用。默认关，关着时和以前一样。
+            "slow_release": False,
+            "slow_bars": 8,
+        },
         "spread": {"enabled": False, "a": 5, "b": 10, "c": 30, "atr_mult": 0.5},
         "dir_gap": {"enabled": False, "fast": 60, "slow": 120, "min_pct": 0.1},
         "di": {"enabled": False, "period": 14},
@@ -100,6 +107,8 @@ def filters_from_ema(box: dict[str, Any] | None) -> dict[str, Any]:
         out["adx"]["mode"] = "low"
     out["adx"]["period"] = int(_num(src.get("adx_period"), 14))
     out["adx"]["threshold"] = _num(src.get("adx_flat"), 20.0)
+    out["adx"]["slow_release"] = _flag(src.get("slow_trend_release"), False)
+    out["adx"]["slow_bars"] = int(_num(src.get("slow_trend_bars"), 8))
     out["spread"]["enabled"] = _flag(src.get("use_ema_spread_filter"), False)
     out["spread"]["atr_mult"] = _num(src.get("ema_spread_atr_mult"), 0.5)
     out["spread"]["a"] = int(_num(src.get("sig_ema_a"), 5))
@@ -172,6 +181,9 @@ def sync_ema_params(params: dict[str, Any] | None, filters: dict[str, Any] | Non
     box["use_adx_filter"] = str(adx.get("mode") or "off") == "low"
     box["adx_period"] = int(_num(adx.get("period"), 14))
     box["adx_flat"] = _num(adx.get("threshold"), 20.0)
+    # 慢跌放行写回均线波段自己的参数。关着时不改变原来的 ADX 拦截。
+    box["slow_trend_release"] = bool(adx.get("slow_release"))
+    box["slow_trend_bars"] = int(_num(adx.get("slow_bars"), 8))
     box["use_ema_spread_filter"] = bool(spread.get("enabled"))
     box["ema_spread_atr_mult"] = _num(spread.get("atr_mult"), 0.5)
     box["use_dir_gap_filter"] = bool(gap.get("enabled"))

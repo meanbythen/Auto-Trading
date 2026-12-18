@@ -138,6 +138,134 @@ def parse_levels_text(text: str, kind: str, *, max_levels: int = MAX_OFAT_LEVELS
     return parse_levels_slots(slots, kind, max_levels=max_levels)
 
 
+# 对照清单的分组。同一组的开关和数字排在一起，界面在组与组之间画分割线。
+# 没点名的策略参数仍归「策略参数」，避免打散以后认不出。
+_SECTION_ORDER: tuple[str, ...] = (
+    "周期",
+    "方向",
+    "信号",
+    "SAR",
+    "乖离",
+    "斜率",
+    "方向缠绕",
+    "信号缠绕",
+    "ADX",
+    "DI",
+    "量能",
+    "止损",
+    "开仓",
+    "收盘",
+    "成交",
+    "交易",
+    "风控",
+    "策略参数",
+    "过滤器",
+)
+
+_SECTION_BY_LEAF: dict[str, str] = {
+    "timeframe": "周期",
+    "trail_timeframe": "周期",
+    "dir_ema_pair": "方向",
+    "use_dir_filter": "方向",
+    "exit_on_dir": "方向",
+    "side_ema": "方向",
+    "logical_exit_boundary": "方向",
+    "sig_ema_triple": "信号",
+    "use_sig_filter": "信号",
+    "exit_on_sig": "信号",
+    "use_sar": "SAR",
+    "sar_af_start": "SAR",
+    "sar_af_step": "SAR",
+    "sar_af_max": "SAR",
+    "exit_on_sar": "SAR",
+    "use_bias_filter": "乖离",
+    "max_entry_bias_atr": "乖离",
+    "bias_atr_period": "乖离",
+    "bias_mode": "乖离",
+    "bias_quantile": "乖离",
+    "bias_quantile_window": "乖离",
+    "use_slope_filter": "斜率",
+    "slope_min_deg": "斜率",
+    "slope_ema": "斜率",
+    "slope_lookback": "斜率",
+    "slope_exit": "斜率",
+    "slope_min_t": "斜率",
+    "slope_method": "斜率",
+    "slope_adaptive": "斜率",
+    "slope_adaptive_quantile": "斜率",
+    "slope_adaptive_window": "斜率",
+    "slope_adaptive_daily": "斜率",
+    "use_dir_gap_filter": "方向缠绕",
+    "dir_gap_min_pct": "方向缠绕",
+    "dir_gap_fast": "方向缠绕",
+    "dir_gap_slow": "方向缠绕",
+    "use_ema_spread_filter": "信号缠绕",
+    "ema_spread_atr_mult": "信号缠绕",
+    "use_adx_filter": "ADX",
+    "adx_flat": "ADX",
+    "adx_period": "ADX",
+    "slow_trend_release": "ADX",
+    "slow_trend_bars": "ADX",
+    "adx_mode": "ADX",
+    "adx_trend": "ADX",
+    "adx_threshold_mode": "ADX",
+    "adx_quantile_window": "ADX",
+    "adx_timeframe": "ADX",
+    "stop_style": "止损",
+    "price_stop": "止损",
+    "stop_atr_mult": "止损",
+    "stop_ema": "止损",
+    "stop_mode": "止损",
+    "entry_mode": "开仓",
+    "flatten_at_close": "收盘",
+    "no_open_before_close_min": "收盘",
+    "close_guard_min": "收盘",
+    "slippage_ticks": "成交",
+}
+
+_SECTION_BY_PREFIX: tuple[tuple[str, str], ...] = (
+    ("flt_close_guard", "收盘"),
+    ("flt_sar_", "SAR"),
+    ("flt_bias_", "乖离"),
+    ("flt_slope_", "斜率"),
+    ("flt_adx_", "ADX"),
+    ("flt_spread_", "信号缠绕"),
+    ("flt_dir_gap_", "方向缠绕"),
+    ("flt_di_", "DI"),
+    ("flt_volume_", "量能"),
+)
+
+
+def ofat_section(factor: OfatFactor) -> str:
+    """这一行该跟哪一组放在一起。开关和它的数字用同一个组名。"""
+    for prefix, name in _SECTION_BY_PREFIX:
+        if factor.id.startswith(prefix):
+            return name
+    leaf = factor.path[-1] if factor.path else ""
+    named = _SECTION_BY_LEAF.get(str(leaf))
+    if named:
+        return named
+    if factor.group in {"风控", "交易", "成交", "止损", "周期", "策略参数"}:
+        return factor.group
+    return factor.group or "其他"
+
+
+def section_rank(name: str) -> int:
+    """分组在清单里的先后。没点名的组排在最后。"""
+    try:
+        return _SECTION_ORDER.index(name)
+    except ValueError:
+        return len(_SECTION_ORDER)
+
+
+def arrange_factors(items: Sequence[OfatFactor]) -> list[OfatFactor]:
+    """按分组排好，组内保持原来的先后。不删任何一项。"""
+    rank = {name: index for index, name in enumerate(_SECTION_ORDER)}
+    indexed = list(enumerate(items))
+    indexed.sort(key=lambda pair: (rank.get(ofat_section(pair[1]), len(rank)), pair[0]))
+    return [factor for _, factor in indexed]
+
+
 def factor_with_levels(factor: OfatFactor, levels: Sequence[Any]) -> OfatFactor:
     """复制因素并换成自定义档位（仍受上限约束）。"""
     lv = tuple(levels)
@@ -486,6 +614,8 @@ _EMA_FILTER_KEYS = frozenset(
         "slope_ema",
         "slope_lookback",
         "adx_period",
+        "slow_trend_release",
+        "slow_trend_bars",
         "ema_spread_atr_mult",
     }
 )
@@ -495,6 +625,7 @@ _EMA_LEVEL_OVERRIDE: dict[str, tuple[Any, ...]] = {
     "slope_ema": (0, 20, 60, 120),
     "slope_lookback": (10, 20, 40),
     "adx_period": (10, 14, 20),
+    "slow_trend_bars": (4, 8, 16),
     "bias_atr_period": (14, 20, 60),
     "ema_spread_atr_mult": (0.3, 0.5, 0.8),
 }
@@ -750,7 +881,9 @@ def builtin_factors(*, engine: str | None = None) -> list[OfatFactor]:
         want = {"flatten_at_close", "slippage_ticks"}
         trade = [fac for fac in COMMON_TRADE_FACTORS if fac.id in want]
         rest = [*_strategy_param_factors(eng), *_filter_factors(), *trade]
-    return _dedupe_factors([_signal_timeframe_factor(eng), _trail_timeframe_factor(), *rest])
+    return arrange_factors(
+        _dedupe_factors([_signal_timeframe_factor(eng), _trail_timeframe_factor(), *rest])
+    )
 
 
 def catalog_factors(*, engine: str | None = None) -> list[OfatFactor]:
@@ -759,16 +892,18 @@ def catalog_factors(*, engine: str | None = None) -> list[OfatFactor]:
     extra: list[OfatFactor] = []
     if eng in _EMA_ENGINES:
         _default, extra = _ema_factor_split("ema_swing")
-    return _dedupe_factors(
-        [*builtin_factors(engine=engine), *extra, *COMMON_TRADE_FACTORS, *RISK_FACTORS]
+    return arrange_factors(
+        _dedupe_factors(
+            [*builtin_factors(engine=engine), *extra, *COMMON_TRADE_FACTORS, *RISK_FACTORS]
+        )
     )
 
 
 def catalog_groups(*, engine: str | None = None) -> dict[str, list[OfatFactor]]:
-    """按分组整理清单，供「从清单添加」对话框使用。"""
+    """按同一类整理清单，供「从清单添加」使用。组的顺序跟对照页一致。"""
     groups: dict[str, list[OfatFactor]] = {}
     for fac in catalog_factors(engine=engine):
-        groups.setdefault(fac.group, []).append(fac)
+        groups.setdefault(ofat_section(fac), []).append(fac)
     return groups
 
 
@@ -836,6 +971,18 @@ def apply_factor(cfg: dict[str, Any], factor: OfatFactor, value: Any) -> dict[st
                 box["use_bias_filter"] = float(value) > 0
             except (TypeError, ValueError):
                 pass
+    if factor.path and factor.path[-1] in {"slow_trend_release", "slow_trend_bars"}:
+        # 慢跌放行只在 ADX 开着、而且这根不到门槛时才有差别。改根数时把放行也打开。
+        box = (out.get("strategy") or {}).get("ema_swing")
+        if isinstance(box, dict):
+            if factor.path[-1] == "slow_trend_bars":
+                box["slow_trend_release"] = True
+            try:
+                release_on = factor.path[-1] == "slow_trend_bars" or bool(value)
+            except (TypeError, ValueError):
+                release_on = False
+            if release_on and not box.get("use_adx_filter"):
+                box["use_adx_filter"] = True
     if factor.id == "use_bias_filter":
         # 策略只认上限。对照里关掉乖离时把上限写成 0，打开时没有正数就补 2.5。
         box = (out.get("strategy") or {}).get("ema_swing")
