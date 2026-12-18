@@ -486,7 +486,11 @@ def analyze_experiment(payload: dict) -> dict[str, Any]:
     trials_returns = box.get("trials_returns")
 
     if isinstance(trials_returns, list) and trials_returns:
-        pbo = pbo_cscv(trials_returns)
+        # 动态分块：OFAT 可能有几千行 K 线级权益变化 → 用 16 块；
+        # optimizer period_pnls 固定 8 桶 → 只能用 ≤8 块。和 optimizer 内部口径一致。
+        n_rows = len(trials_returns)
+        n_partitions = min(16, max(2, n_rows))
+        pbo = pbo_cscv(trials_returns, n_partitions=n_partitions, seed=42)
     elif trials:
         # 有 trials 但没有逐期收益矩阵：OFAT/optimizer 默认不存这个，PBO 继续跳过
         pbo = _skipped_pbo(
@@ -540,6 +544,69 @@ def adapt_ofat_to_trials(ofat_payload: dict[str, Any]) -> list[dict[str, Any]]:
         else:
             continue
     return out
+
+
+def adapt_optimizer_to_trials(opt_payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """
+    把 optimizer `trials` 转成 plateau_analysis / DSR 能直接用的 trials 列表。
+
+    optimizer 每次改多个参数组合，trials 里原生就有 params(dict) 和 score(float)，
+    error 档（score=-999 + error 字段）自动跳过。比 OFAT 更简单——不需要转译。
+
+    返回空列表的情况：payload 缺 trials、trials 全是 error。
+    """
+    if not isinstance(opt_payload, dict):
+        return []
+    raw = opt_payload.get("trials")
+    if not isinstance(raw, list) or not raw:
+        return []
+    out: list[dict[str, Any]] = []
+    for t in raw:
+        if not isinstance(t, dict):
+            continue
+        if t.get("error"):
+            continue
+        params = t.get("params")
+        if not isinstance(params, dict) or not params:
+            continue
+        try:
+            score = float(t.get("score") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        out.append({"params": params, "score": score})
+    return out
+
+
+def period_pnls_to_matrix(trials: list[dict[str, Any]]) -> list[list[float]]:
+    """
+    把 optimizer trials 里每个 trial 的 period_pnls 列表拼成 trials_returns 矩阵。
+
+    optimizer 原生就有 period_pnls（_bucket_trades_by_period 按 8 桶分桶的 PnL），
+    所以不需要像 OFAT 那样先存 equity 再转收益率——直接取出来 transpose 就行。
+
+    返回空列表的情况：trials 里没有任何 trial 带 period_pnls。
+    """
+    if not isinstance(trials, list) or not trials:
+        return []
+    cols: list[list[float]] = []
+    for t in trials:
+        if not isinstance(t, dict):
+            continue
+        pnls = t.get("period_pnls")
+        if not isinstance(pnls, list) or len(pnls) < 2:
+            continue
+        cols.append([float(x) for x in pnls])
+    if len(cols) < 2:
+        return []
+    # 统一行数 = 最短列长度（optimizer 里 period_pnls 理论上全是 8 桶，
+    # 但某些参数组合期数太少可能被分到更少桶）
+    n_rows = min(len(c) for c in cols)
+    if n_rows < 4:
+        return []
+    matrix: list[list[float]] = []
+    for row_idx in range(n_rows):
+        matrix.append([col[row_idx] for col in cols])
+    return matrix
 
 
 # --------------------------------------------------------------------------- #

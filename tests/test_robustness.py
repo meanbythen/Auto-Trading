@@ -303,5 +303,69 @@ def test_ofat_adapter_and_wire_together():
     assert adapt_ofat_to_trials({"runs": [{"error": "x"}]}) == []  # 全 error 也空
 
 
+def test_optimizer_adapter_and_wire_together():
+    """用真实 optimizer adapter 把 trials + period_pnls 喂进 analyze_experiment，三行全算。"""
+    from src.backtest.robustness import adapt_optimizer_to_trials, period_pnls_to_matrix
+
+    # 模拟 optimizer 输出：6 组参数组合（遗传算法/网格搜索各档）
+    # period_pnls 是 _bucket_trades_by_period(n_periods=8) 的输出
+    opt_payload = {
+        "trials": [
+            {"params": {"short": 10, "mid": 20, "long": 60, "vol_ratio": 1.5}, "score": 5200.0,
+             "period_pnls": [100, 200, -50, 800, 500, 300, 400, 200]},
+            {"params": {"short": 12, "mid": 25, "long": 70, "vol_ratio": 1.8}, "score": 4800.0,
+             "period_pnls": [80, 150, -30, 600, 400, 250, 350, 180]},
+            {"params": {"short": 8,  "mid": 18, "long": 55, "vol_ratio": 1.2}, "score": 3100.0,
+             "period_pnls": [50, 100, -20, 400, 250, 180, 200, 140]},
+            {"params": {"short": 15, "mid": 30, "long": 80, "vol_ratio": 2.0}, "score": 2200.0,
+             "period_pnls": [30, 80, -10, 300, 180, 120, 150, 120]},
+            # 一档 error，adapter 应该跳过
+            {"params": {"short": 99, "mid": 99, "long": 99, "vol_ratio": 9.9}, "score": -999,
+             "error": "boom", "period_pnls": []},
+            {"params": {"short": 14, "mid": 28, "long": 75, "vol_ratio": 1.9}, "score": 4100.0,
+             "period_pnls": [70, 130, -40, 550, 350, 220, 300, 160]},
+        ]
+    }
+    trials = adapt_optimizer_to_trials(opt_payload)
+    assert len(trials) == 5, "error trial 应被跳过"
+    assert all("params" in t and "score" in t for t in trials)
+    assert all("short" in t["params"] and "long" in t["params"] for t in trials)
+
+    # period_pnls_to_matrix：从原始 trials（带 error 也没关系，函数里自己过滤）里组矩阵
+    matrix = period_pnls_to_matrix(opt_payload["trials"])
+    assert len(matrix) == 8, "optimizer period_pnls 固定 8 桶 → 矩阵 8 行"
+    assert all(len(row) == 5 for row in matrix), "5 个有效 trial → 5 列"
+
+    summary = analyze_experiment(
+        {
+            "trades": [{"pnl": x} for x in _pnls()],
+            "trials": trials,
+            "trials_returns": matrix,
+        }
+    )
+    # DSR 真算起来了（n_trials=5）
+    assert summary["dsr"]["skipped"] is False, f"DSR 应该真算，却 skip：{summary['dsr']['skip_reason']}"
+    assert summary["dsr"]["n_trials"] == 5
+    # 参数平原真算起来了（5 个 trials 都带 params/score）
+    assert summary["plateau"]["skipped"] is False, f"平原应该真算，却 skip：{summary['plateau']['skip_reason']}"
+    # PBO 也真算起来了！（有 trials_returns 矩阵 8×5）
+    # optimizer period_pnls 固定 8 桶 → n_partitions = min(16, 8) = 8 块
+    assert summary["pbo"]["skipped"] is False, f"PBO 应该真算，却 skip：{summary['pbo']['skip_reason']}"
+    assert summary["pbo"]["n_obs"] == 8
+    assert summary["pbo"]["n_strategies"] == 5
+    assert summary["pbo"]["n_partitions"] == 8
+
+    # adapter 边界
+    assert adapt_optimizer_to_trials({}) == []
+    assert adapt_optimizer_to_trials(None) == []
+    assert adapt_optimizer_to_trials({"trials": []}) == []
+    assert adapt_optimizer_to_trials({"trials": [{"error": "x"}]}) == []  # 全 error 也空
+    assert period_pnls_to_matrix([]) == []
+    assert period_pnls_to_matrix(None) == []
+    # period_pnls 长度 < 2 或只有 1 列 → 返回空矩阵
+    assert period_pnls_to_matrix([{"period_pnls": [1, 2, 3]}]) == []
+    assert period_pnls_to_matrix([{"period_pnls": [1]}, {"period_pnls": [2]}]) == []  # 两列但每列长度 < 2
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-q"])

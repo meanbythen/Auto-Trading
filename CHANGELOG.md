@@ -4,6 +4,18 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.7.0 — 2026-12-18
+
+功能更新。**不改变哪根 K 线会开仓、止损放哪、会不会反向，也不改变「观察 / 达标」评估结论。**
+让历史回测报告里的过拟合评估三行也能吃策略优化页（optimizer）的参数扫描结果，和 OFAT 同一套接线逻辑。
+
+- **新增 `src.backtest.robustness.adapt_optimizer_to_trials(opt_payload)`。** 把 optimizer `trials` 数组转成 plateau_analysis / DSR 能直接用的 trials 列表。比 OFAT adapter 更简单——optimizer trial 原生就有 `params(dict)` 和 `score(float)`，不需要从 runs 里转译；error 档（score=-999 + error 字段）自动跳过。
+- **新增 `src.backtest.robustness.period_pnls_to_matrix(trials)`。** 把 optimizer trial 里的 `period_pnls`（_bucket_trades_by_period 按 8 桶分桶的 PnL）直接拼成 trials_returns 矩阵。不需要像 OFAT 那样先存 equity 再转收益率——optimizer 原生就有 period_pnls。统一行数 = 最短列长度；列数 < 2 或行数 < 4 返回空矩阵。
+- **`analyze_experiment` 里 PBO 动态分块。** 之前硬写 `pbo_cscv(trials_returns)` 默认 n_partitions=16，optimizer 只有 8 桶（8 行）会导致 "期数 8 少于分区数 16，CSCV 无法分块" skip。现在改成 `pbo_cscv(trials_returns, n_partitions=min(16, max(2, n_rows)), seed=42)`，和 optimizer 内部 `_build_pbo_from_trials` 口径一致。OFAT 矩阵有几千行 → 16 块；optimizer 8 行 → 8 块。
+- **历史回测页自动关联 optimizer 结果。** 在 OFAT 自动关联块后面加一段：读 `data/optimize_last.json` → 校验 symbol/engine/start_date/end_date 四字段对得上 → adapter 转 trials + period_pnls_to_matrix 组 PBO 矩阵 → 一起喂进 analyze_experiment。和 OFAT 共享同页配置，不需要界面复选框。
+- **OFAT 和 optimizer 同时有结果时比时间戳。** OFAT 用 `ran_at`，optimizer 用 `finished_at`，更新的那份覆盖。日志里写清楚用的是哪一份。
+- **旧版本兼容。** 老版本 `optimize_last.json` 如果没有 period_pnls（collect_period_pnls=True 是何时引入的），period_pnls_to_matrix 自然返回空矩阵，PBO 按 "已关联参数扫描结果，但 OFAT/optimizer 默认未存逐期收益矩阵" 口径 skip。
+
 ## 67.6.0 — 2026-12-18
 
 功能更新。**不改变哪根 K 线会开仓、止损放哪、会不会反向，也不改变「观察 / 达标」评估结论。**

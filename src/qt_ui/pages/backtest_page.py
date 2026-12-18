@@ -1105,6 +1105,88 @@ class BacktestPanel(QWidget):
         except Exception as exc:  # noqa: BLE001
             logger.debug("读 ofat_last.json 做过拟合评估失败（可忽略）: {}", exc)
 
+        # 如果策略优化页（optimizer）刚跑过一轮、且品种/引擎/区间对得上，
+        # 把它的 trials（含 period_pnls）转成 trials + PBO 矩阵挂到 result。
+        # optimizer 原生就有 period_pnls（8 桶分桶 PnL），不需要改引擎。
+        # 如果 OFAT 和 optimizer 两份都有，比时间戳用更新的那份覆盖。
+        try:
+            from src.backtest.robustness import adapt_optimizer_to_trials, period_pnls_to_matrix
+
+            opt_path = self.context.root_dir / "data" / "optimize_last.json"
+            if opt_path.is_file():
+                import json as _json
+
+                opt = _json.loads(opt_path.read_text(encoding="utf-8"))
+                if (
+                    str(opt.get("symbol") or "").upper() == str(symbol or "").upper()
+                    and str(opt.get("engine") or "").lower() == str(engine or "").lower()
+                    and str(opt.get("start_date") or "") == str(start or "")
+                    and str(opt.get("end_date") or "") == str(end or "")
+                ):
+                    # 优先级：如果 OFAT 已经关联成功，比时间戳用更新的
+                    opt_finished = str(opt.get("finished_at") or "")
+                    existing_trials = getattr(result, "robustness_trials", None)
+                    if existing_trials and ofat_path.is_file():
+                        try:
+                            existing_payload = _json.loads(
+                                ofat_path.read_text(encoding="utf-8")
+                            )
+                            ofat_ran = str(existing_payload.get("ran_at") or "")
+                            # OFAT 更新 → 跳过 optimizer
+                            if ofat_ran >= opt_finished and len(existing_trials) > 0:
+                                logger.debug(
+                                    "OFAT 结果比 optimizer 新（{} vs {}），跳过 optimizer 关联",
+                                    ofat_ran,
+                                    opt_finished,
+                                )
+                            else:
+                                # optimizer 更新 → 覆盖
+                                trials = adapt_optimizer_to_trials(opt)
+                                pbo_matrix = period_pnls_to_matrix(opt.get("trials") or [])
+                                if trials:
+                                    result.robustness_trials = trials
+                                    if pbo_matrix:
+                                        result.robustness_trials_returns = pbo_matrix
+                                        n_rows = len(pbo_matrix)
+                                        n_cols = max((len(r) for r in pbo_matrix), default=0)
+                                        logger.info(
+                                            "历史回测自动关联 optimizer 结果做过拟合评估：{} 组 trials + PBO 矩阵 {}×{}（覆盖 OFAT）",
+                                            len(trials),
+                                            n_rows,
+                                            n_cols,
+                                        )
+                                    else:
+                                        logger.info(
+                                            "历史回测自动关联 optimizer 结果做过拟合评估：{} 组 trials（无足够 period_pnls 组 PBO 矩阵）",
+                                            len(trials),
+                                        )
+                        except Exception:  # noqa: BLE001
+                            pass  # 比时间戳时出错就跳过覆盖
+
+                    elif not existing_trials:
+                        # OFAT 没关联成功 → 直接用 optimizer
+                        trials = adapt_optimizer_to_trials(opt)
+                        pbo_matrix = period_pnls_to_matrix(opt.get("trials") or [])
+                        if trials:
+                            result.robustness_trials = trials
+                            if pbo_matrix:
+                                result.robustness_trials_returns = pbo_matrix
+                                n_rows = len(pbo_matrix)
+                                n_cols = max((len(r) for r in pbo_matrix), default=0)
+                                logger.info(
+                                    "历史回测自动关联 optimizer 结果做过拟合评估：{} 组 trials + PBO 矩阵 {}×{}",
+                                    len(trials),
+                                    n_rows,
+                                    n_cols,
+                                )
+                            else:
+                                logger.info(
+                                    "历史回测自动关联 optimizer 结果做过拟合评估：{} 组 trials（无足够 period_pnls 组 PBO 矩阵）",
+                                    len(trials),
+                                )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("读 optimize_last.json 做过拟合评估失败（可忽略）: {}", exc)
+
         analyze_backtest(result, cfg=cfg)
         path = self.context.root_dir / "data" / "backtest_last.json"
         save_backtest_report(result, path)
