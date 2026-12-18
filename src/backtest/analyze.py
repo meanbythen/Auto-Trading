@@ -173,10 +173,15 @@ def analyze_backtest(
             from src.backtest.robustness import analyze_experiment
 
             trades = list(getattr(result, "trades", None) or [])
+            # trials 由界面层主动挂到 result.robustness_trials；空列表时 DSR/平原继续跳过
+            trials = getattr(result, "robustness_trials", None) or []
+            # trials_returns 由界面层从 OFAT payload 顶层读出来再挂；OFAT 没存就跳过 PBO
+            trials_returns = getattr(result, "robustness_trials_returns", None) or []
             analysis["robustness"] = analyze_experiment(
                 {
                     "trades": [{"pnl": float(getattr(t, "pnl", 0) or 0)} for t in trades],
-                    "trials": [],
+                    "trials": trials,
+                    "trials_returns": trials_returns,
                 }
             )
         except Exception as exc:  # noqa: BLE001

@@ -1065,6 +1065,46 @@ class BacktestPanel(QWidget):
         # L2/L3：路径风险 + 成交层蒙特卡洛（只展示，不改过关结论）
         from src.backtest.analyze import analyze_backtest
 
+        # 如果控制变量对照（OFAT）刚跑过、且品种/引擎/区间/主力连续对得上，
+        # 把它的 runs 转成 trials 挂到 result，让 DSR / 参数平原 / PBO 真算起来。
+        # OFAT 和历史回测在同一个页面、共用同一份配置——这个关联不需要界面复选框。
+        try:
+            from src.backtest.robustness import adapt_ofat_to_trials
+
+            ofat_path = self.context.root_dir / "data" / "ofat_last.json"
+            if ofat_path.is_file():
+                import json as _json
+
+                ofat = _json.loads(ofat_path.read_text(encoding="utf-8"))
+                if (
+                    str(ofat.get("symbol") or "").upper() == str(symbol or "").upper()
+                    and str(ofat.get("engine") or "").lower() == str(engine or "").lower()
+                    and str(ofat.get("start_date") or "") == str(start or "")
+                    and str(ofat.get("end_date") or "") == str(end or "")
+                    and bool(ofat.get("use_rollover")) == bool(use_rollover)
+                ):
+                    trials = adapt_ofat_to_trials(ofat)
+                    trials_returns = ofat.get("trials_returns") or []
+                    if trials:
+                        result.robustness_trials = trials
+                        if trials_returns:
+                            result.robustness_trials_returns = trials_returns
+                            n_rows = len(trials_returns)
+                            n_cols = max((len(r) for r in trials_returns), default=0)
+                            logger.info(
+                                "历史回测自动关联 OFAT 结果做过拟合评估：{} 组 trials + PBO 矩阵 {}×{}",
+                                len(trials),
+                                n_rows,
+                                n_cols,
+                            )
+                        else:
+                            logger.info(
+                                "历史回测自动关联 OFAT 结果做过拟合评估：{} 组 trials（无 PBO 矩阵）",
+                                len(trials),
+                            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("读 ofat_last.json 做过拟合评估失败（可忽略）: {}", exc)
+
         analyze_backtest(result, cfg=cfg)
         path = self.context.root_dir / "data" / "backtest_last.json"
         save_backtest_report(result, path)

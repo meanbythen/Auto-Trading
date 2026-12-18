@@ -4,6 +4,37 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.6.0 — 2026-12-18
+
+功能更新。**不改变哪根 K 线会开仓、止损放哪、会不会反向，也不改变「观察 / 达标」评估结论。**
+让历史回测报告里的 PBO 过拟合概率终于也能真算起来（之前 OFAT/optimizer 默认未存逐期收益矩阵，PBO 一直 skip）。
+
+- **OFAT 引擎跑每档回测时顺便存 equity 列。** 基线和每个非 baseline trial 跑完后，从 BacktestResult.equity （引擎按根 K 线在每根收盘后追加的浮动权益快照）把完整序列保存下来。error 的 trial 自然跳过，不会进矩阵。
+- **新增 `src.backtest.ofat._build_trials_returns(equity_columns)`。** 把每档 equity 序列转成逐期收益率 ret[r]=eq[r+1]/eq[r]-1（eq[r]≈0 时跳过该列），再按最大长度组装 `trial_returns` 矩阵——行=期（K 线收盘周期），列=trial（参数组合），各列长度允许不同（`_column_means` 会自动跳过缺列的行）。前 5000 行截断避免 JSON 过大。payload 顶层挂 `trials_returns`（矩阵）和 `trials_returns_info`（shape 和 row_grain 说明）。
+- **PBO CSCV 不再永远 skip。** 历史回测页自动关联 OFAT 结果时，除了把 trials（DSR / 参数平原用）挂给 `result.robustness_trials`，也把 OFAT payload 顶层的 `trials_returns` 矩阵挂给 `result.robustness_trials_returns`，一起喂进 `analyze_experiment`。矩阵行数 ≥ 分区数（默认 16）且列数 ≥ 2 时 PBO 真算，返回 PBO ∈ [0,1]、logits 样本等完整结果；行数/列数不够仍按 CSCV 公式语义给出具体 skip_reason。
+- **payload 新增字段，旧消费方不受影响。** `trials_returns` 和 `trials_returns_info` 加在 payload 顶层。`runs` 数组完全不变，Excel 导出、`adapt_ofat_to_trials`、旧的 `ofat_last.json` 反序列化都继续工作。OFAT payload 反序列化缺这两个字段（比如老版本跑出来的 `ofat_last.json`）时，历史回测页的 `trials_returns = ofat.get("trials_returns") or []` 会自动拿到空列表，PBO 按旧口径 skip。
+- **全链路：跑 OFAT → 存 ofat_last.json（含 trials + trials_returns）→ 跑历史回测 → 自动读 ofat_last.json → DSR / 参数平原 / PBO 三行全部真算起来。** bootstrap 置信区间仍然按它原来的逻辑，不动。
+- **三行仍只展示，不碰「观察 / 达标」。** 即使 PBO 真算出了数字，它也只写在报告的「—— 稳健性 ——」分区里，不参与 `evaluation.conclusion`。PBO > 0.5 只说明"如果我选当前最优参数，它在 OOS 排名里有一半概率不如其他参数"，不会自动改历史回测结论。
+
+## 67.5.0 — 2026-12-18
+
+功能更新。**不改变哪根 K 线会开仓、止损放哪、会不会反向，也不改变「观察 / 达标」评估结论。**
+仅让历史回测报告里永远跳过的三行过拟合评估中的两行在「主动关联已保存的控制变量对照（OFAT）结果」时真的算起来。
+
+- **Deflated Sharpe 不再永远 skip。** 之前不管你跑没跑 OFAT，DSR 的 skip_reason 都是"单次回测只有一组参数"。现在只在真的没 trials 时才说这句话；如果 OFAT 已经跑完并让界面把那份结果转成 `{"params": {...}, "score": float}` trials 挂到回测结果上，DSR 会用 N=OFAT 跑完的参数组合数真算起来。DSR 本身只吃试验次数，不需要改回测引擎，纯接线。
+- **参数平原不再永远 skip。** 条件同上。各档位的净盈亏直接当 score，params 就是 `{factor_id: value}`，hamming 距离=1 的邻域比较用原来的逻辑，没改判定口径。基线档的 timeframe=15（净盈亏 5000）旁边挂着 timeframe=30（净盈亏 3200）、timeframe=5（净盈亏 800）等，邻域中位 >= best * 0.7 就判稳定平原，邻域最高 < best * 0.5 就判孤峰塌陷——原来就这么写的，这次没动判定逻辑。
+- **PBO 过拟合概率继续 skip，但 skip_reason 变准了。** OFAT/optimizer 目前只存每档净盈亏，不存逐期收益矩阵（trials_returns），PBO CSCV 公式需要后者。现在分三段：有 trials_returns 真算、有 trials 但没矩阵说"OFAT/optimizer 默认未存逐期收益矩阵，PBO CSCV 暂不计算"、完全没 trials 才说"单次回测只有一组参数"。
+- **新增 `src.backtest.robustness.adapt_ofat_to_trials`。** 把 OFAT 输出的 `runs` 数组（每个 run 含 factor_id/value/net_pnl）转成参数平原 / DSR 能直接吃的 trials 列表。error 档自动跳过；payload 为 None/缺 runs 时返回空列表。纯函数、不读磁盘、不跑新回测。
+- **`analyze_backtest` 检测 `result.robustness_trials`。** 这个属性由上层（界面）主动挂，系统不会为了算过拟合评估偷偷去读 `data/ofat_last.json`——不过历史回测页自己是 OFAT 的生产方，所以它自己在跑历史回测前会自动读一次。空列表或缺省时行为和以前完全一致——三行继续 skip，报告不变。
+- **历史回测页自动关联 OFAT 结果。** 控制变量对照和历史回测本来就在同一个页面、共用同一份 cfg/symbol/start/end/use_rollover，所以 OFAT 跑完自动存 `data/ofat_last.json`，紧接着跑历史回测时，`_run_backtest_work` 会校验品种/引擎/区间/主力连续对得上，把 OFAT 的 runs 转成 `robustness_trials` 挂给 `analyze_backtest`。对不上（换了品种、区间、开了/关了主力连续）或 ofat_last.json 不存在时，行为和以前完全一致。**不需要加复选框**——用户跑完 OFAT 接着跑历史回测就是明确的意图关联。
+- **三行仍只展示，不碰「观察 / 达标」。** 即使 OFAT 结果接进来后 DSR 和参数平原真算出了数字，它们也只写在报告的「—— 稳健性 ——」分区里，不参与 `evaluation.conclusion`。bootstrap 置信区间还是它原来的样子，没动。
+
+## 67.4.1 — 2026-12-18
+
+小更新。不改变哪根 K 线会开仓、止损放哪、会不会反向，也不改变「观察 / 达标」评估结论。
+
+- **历史回测报告里「永远跳过的三行过拟合评估」文案改准了。** Deflated Sharpe、PBO 过拟合概率、参数平原这三行原来分别写「试验次数 0 少于 2，DSR 不计算（N=1 时无需校正）」「当前归档未保存」「有效 trials 只有 0 个」，容易让读报告的人以为系统已经证明"不用校正"或"归档功能坏了"。现在统一改成「单次回测只有一组参数」开头的说明——DSR 需要至少两次试验才能校正 Sharpe；PBO 需要逐期收益矩阵才能算 CSCV；参数平原需要 ≥ 2 组试验才能比较邻域。三行仍只展示，不参与评估结论。下一步是把控制变量对照或策略优化已经跑出的多组参数送进来，那时候这三行才会真的算起来。
+
 ## 67.4.0 — 2026-12-17
 
 功能更新。开关默认关着，不改变哪根 K 线会开仓、止损放哪、会不会反向。

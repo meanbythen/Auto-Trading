@@ -156,7 +156,7 @@ def deflated_sharpe(
         empty["skip_reason"] = f"成交只有 {t_obs} 笔，少于 2 笔，DSR 不计算。"
         return empty
     if trials < 2:
-        empty["skip_reason"] = f"试验次数 {trials} 少于 2，DSR 不计算（N=1 时无需校正）。"
+        empty["skip_reason"] = "单次回测只有一组参数，Deflated Sharpe 需要试验次数 ≥ 2 才能校正。"
         return empty
 
     mean = sum(values) / t_obs
@@ -402,7 +402,7 @@ def plateau_analysis(trials: list[dict], best_idx: int | None = None) -> dict[st
         valid.append((i, params, sc))
 
     if len(valid) < 2:
-        empty["skip_reason"] = f"有效 trials 只有 {len(valid)} 个，少于 2 个，平原判定不计算。"
+        empty["skip_reason"] = "单次回测只有一组参数，参数平原判定需要 ≥ 2 组试验才能比较邻域。"
         return empty
 
     if best_idx is not None and 0 <= int(best_idx) < len(trials):
@@ -470,7 +470,8 @@ def analyze_experiment(payload: dict) -> dict[str, Any]:
 
     payload:
       trades(list, 每项含 pnl) -> pnls
-      trials(list)             -> 试验次数（DSR 的 N）与平原判定
+      trials(list)             -> 试验次数（DSR 的 N）与平原判定；
+                                 每项含 params(dict) 与 score(float) 时，参数平原才有邻域可比
       trials_returns(矩阵)      -> 可选，CSCV 的逐期收益；缺失时 PBO 跳过并说明
     """
     box = dict(payload or {})
@@ -484,20 +485,61 @@ def analyze_experiment(payload: dict) -> dict[str, Any]:
     trials = box.get("trials") or []
     trials_returns = box.get("trials_returns")
 
-    pbo = (
-        pbo_cscv(trials_returns)
-        if isinstance(trials_returns, list) and trials_returns
-        else _skipped_pbo(
-            "缺少每期收益矩阵 trials_returns，CSCV 需要每个参数组合的逐期收益；"
-            "当前归档未保存，PBO 暂不计算。"
+    if isinstance(trials_returns, list) and trials_returns:
+        pbo = pbo_cscv(trials_returns)
+    elif trials:
+        # 有 trials 但没有逐期收益矩阵：OFAT/optimizer 默认不存这个，PBO 继续跳过
+        pbo = _skipped_pbo(
+            "已关联参数扫描结果，但 OFAT/optimizer 默认未存逐期收益矩阵，PBO CSCV 暂不计算。"
         )
-    )
+    else:
+        pbo = _skipped_pbo(
+            "单次回测只有一组参数，缺少逐期收益矩阵 trials_returns，PBO 无法判断过拟合。"
+        )
     return {
         "bootstrap": bootstrap_ci(pnls),
         "dsr": deflated_sharpe(pnls, len(trials)),
         "pbo": pbo,
         "plateau": plateau_analysis(trials),
     }
+
+
+# --------------------------------------------------------------------------- #
+# 5. OFAT / optimizer 结果 → trials adapter
+# --------------------------------------------------------------------------- #
+def adapt_ofat_to_trials(ofat_payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """
+    把 OFAT `runs` 转成 plateau_analysis / DSR 能直接用的 trials 列表。
+
+    OFAT 每次只改一个因素，所以每个 run 的 params = {factor_id: value}，
+    score 直接取净盈亏（OFAT runs 里 net_pnl 已经是浮点数）。
+    baseline 跑和非 baseline 都保留，hamming 距离=1 的档就是邻域。
+
+    返回空列表的情况：payload 缺 runs、runs 全是 error。
+    """
+    if not isinstance(ofat_payload, dict):
+        return []
+    runs = ofat_payload.get("runs")
+    if not isinstance(runs, list) or not runs:
+        return []
+    out: list[dict[str, Any]] = []
+    for r in runs:
+        if not isinstance(r, dict):
+            continue
+        if r.get("error"):
+            continue
+        fid = str(r.get("factor_id") or "")
+        val = r.get("value")
+        try:
+            score = float(r.get("net_pnl") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        # params 必须是 dict；OFAT 一次只改一个因素，所以 dict 里只有一个键
+        if fid:
+            out.append({"params": {fid: val}, "score": score})
+        else:
+            continue
+    return out
 
 
 # --------------------------------------------------------------------------- #

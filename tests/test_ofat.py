@@ -243,3 +243,35 @@ def test_format_levels_slots_pads_to_seven() -> None:
     assert len(parts) == MAX_OFAT_LEVELS
     assert parts[0] == "0"
     assert parts[1] == "2.5"
+
+
+def test_build_trials_returns_converts_equity_to_matrix() -> None:
+    """equity 列 → 每期收益率矩阵；各列长度允许不同；空输入返回空。"""
+    from src.backtest.ofat import _build_trials_returns
+
+    # 三列 equity，长度不同：101、101、51（第三列只跑了一半期）
+    equity_a = [10000 + i * 10 for i in range(101)]    # 101 点，每期 +10
+    equity_b = [10000 - i * 5 for i in range(101)]    # 101 点，每期 -5
+    equity_c = [10000 + i * 20 for i in range(51)]    # 51 点，每期 +20
+
+    matrix, info = _build_trials_returns([equity_a, equity_b, equity_c])
+    assert info["n_rows"] == 100, f"101 equity 点 → 100 期收益率，实际 {info['n_rows']}"
+    assert info["n_cols"] == 3
+    # 前 50 行应该每行都有 3 个值（三列都够长）
+    for r in range(50):
+        assert len(matrix[r]) == 3, f"row {r} 应该有 3 列，实际 {len(matrix[r])}"
+    # 第 51-100 行应该只有 2 个值（第三列到 row 49 就没了，因为 equity_c 只有 51 点 → 50 期收益率）
+    for r in range(50, 100):
+        assert len(matrix[r]) == 2, f"row {r} 应该有 2 列，实际 {len(matrix[r])}"
+    # 前几行值：equity_a 每期 +10 / 期初 ≈ 0.001
+    assert abs(matrix[0][0] - 10 / 10000) < 1e-9
+    assert abs(matrix[0][1] - (-5) / 10000) < 1e-9
+
+    # 边界：空列表
+    assert _build_trials_returns([]) == ([], {"n_rows": 0, "n_cols": 0, "row_grain": "K线周期", "note": "无有效 equity 序列"})
+    # 边界：只有 1 个点（不足以生成收益率）
+    assert _build_trials_returns([[10000.0]])[1]["n_cols"] == 0
+    # 边界：eq[r]==0 时跳过该列
+    matrix2, info2 = _build_trials_returns([[0, 100], [10000, 10010]])
+    assert info2["n_cols"] == 1  # 第一列被跳过
+

@@ -229,7 +229,7 @@ def test_analyze_experiment_runs_all_sections():
     )
     assert set(summary) == {"bootstrap", "dsr", "pbo", "plateau"}
     assert summary["pbo"]["skipped"] is True
-    assert "缺少每期收益矩阵 trials_returns" in summary["pbo"]["skip_reason"]
+    assert "OFAT/optimizer 默认未存逐期收益矩阵" in summary["pbo"]["skip_reason"]
     lines = format_robustness_lines(summary)
     assert any("稳健性" in ln for ln in lines)
 
@@ -256,6 +256,51 @@ def test_format_with_pbo_matrix_renders():
     joined = "\n".join(lines)
     assert "PBO" in joined
     assert "DSR" in joined or "Deflated Sharpe" in joined
+
+
+def test_ofat_adapter_and_wire_together():
+    """用真实 OFAT adapter 把 runs 转成 trials，然后 analyze_experiment 里 DSR/平原真算起来。"""
+    from src.backtest.robustness import adapt_ofat_to_trials
+
+    # 模拟 OFAT 输出：timefactor 扫四档 + baseline
+    ofat_payload = {
+        "runs": [
+            {"factor_id": "timeframe", "value": "15", "net_pnl": 5000.0, "error": "", "is_baseline": True},
+            {"factor_id": "timeframe", "value": "5",  "net_pnl": 800.0,  "error": ""},
+            {"factor_id": "timeframe", "value": "30", "net_pnl": 3200.0, "error": ""},
+            {"factor_id": "timeframe", "value": "60", "net_pnl": 1200.0, "error": ""},
+            {"factor_id": "timeframe", "value": "120","net_pnl": -300.0, "error": ""},
+            # 一档 error，adapter 应该跳过
+            {"factor_id": "timeframe", "value": "bad","net_pnl": 0.0,   "error": "boom"},
+        ]
+    }
+    trials = adapt_ofat_to_trials(ofat_payload)
+    assert len(trials) == 5, "error run 应被跳过"
+    # 每个 trial 都是 {params: {factor_id: value}, score: float}
+    assert all("params" in t and "score" in t for t in trials)
+    assert all("timeframe" in t["params"] for t in trials)
+
+    summary = analyze_experiment(
+        {
+            "trades": [{"pnl": x} for x in _pnls()],
+            "trials": trials,
+        }
+    )
+    # DSR 真算起来了（n_trials=5 >= 2）
+    assert summary["dsr"]["skipped"] is False, f"DSR 应该真算，却 skip：{summary['dsr']['skip_reason']}"
+    assert summary["dsr"]["n_trials"] == 5
+    # 参数平原真算起来了（有 5 个 trials，都带 params/score）
+    assert summary["plateau"]["skipped"] is False, f"平原应该真算，却 skip：{summary['plateau']['skip_reason']}"
+    assert summary["plateau"]["best_idx"] is not None
+    # PBO 仍 skip（OFAT 默认没 trials_returns），但 reason 变成新口径
+    assert summary["pbo"]["skipped"] is True
+    assert "OFAT/optimizer 默认未存逐期收益矩阵" in summary["pbo"]["skip_reason"]
+
+    # adapter 边界
+    assert adapt_ofat_to_trials({}) == []
+    assert adapt_ofat_to_trials(None) == []
+    assert adapt_ofat_to_trials({"runs": []}) == []
+    assert adapt_ofat_to_trials({"runs": [{"error": "x"}]}) == []  # 全 error 也空
 
 
 if __name__ == "__main__":

@@ -1363,6 +1363,11 @@ def run_ofat(
         use_rollover=use_rollover,
         chain_capital=chain_capital,
     )
+    # 为 PBO CSCV 存每期权益列（基线也算一列）。error 的 trial 跳过。
+    equity_columns: list[list[float]] = []
+    _eq = list(getattr(baseline_result, "equity", None) or [])
+    if len(_eq) >= 2:
+        equity_columns.append(_eq)
     base_text = ""
     if include_report_text:
         base_text = backtest_summary_text(
@@ -1408,6 +1413,9 @@ def run_ofat(
                     use_rollover=use_rollover,
                     chain_capital=chain_capital,
                 )
+                _eq = list(getattr(result, "equity", None) or [])
+                if len(_eq) >= 2:
+                    equity_columns.append(_eq)
                 text = ""
                 if include_report_text:
                     text = backtest_summary_text(
@@ -1445,6 +1453,10 @@ def run_ofat(
             "narrative": narrative,
         }
 
+    # 组装 trials_returns 矩阵：行=期（K线收盘周期），列=trial（参数组合），值=当期权益变化率。
+    # 各 trial 的 equity 点数可能不同，_column_means 会自动跳过缺列的行。
+    trials_returns, tr_info = _build_trials_returns(equity_columns)
+
     payload = {
         "ran_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "method": "OFAT",
@@ -1459,8 +1471,56 @@ def run_ofat(
         "runs": [_row_to_dict(r) for r in all_rows],
         "by_factor": by_factor_out,
         "narrative": "\n\n".join(narratives),
+        # PBO CSCV 逐期收益矩阵；只存前 5000 行避免 JSON 过大（后段对 PBO 排名贡献极小）
+        "trials_returns": trials_returns,
+        "trials_returns_info": tr_info,
     }
     return payload
+
+
+def _build_trials_returns(equity_columns: list[list[float]]) -> tuple[list[list[float]], dict[str, Any]]:
+    """
+    把每档回测的 equity 序列转成 trials_returns 矩阵。
+
+    - 先把每列 equity 转成每期收益率 ret[r] = eq[r+1]/eq[r] - 1（eq[r]==0 时跳过该列）
+    - 再按最大长度组装矩阵：行=期，列=trial
+    - 各列长度允许不同，_column_means 会自动跳过缺列的行
+    - 前 5000 行截断，避免 JSON 过大（期数>5000 时后段对 PBO 排名贡献极小）
+    """
+    columns: list[list[float]] = []
+    for eq in equity_columns or []:
+        if not isinstance(eq, list) or len(eq) < 2:
+            continue
+        rets: list[float] = []
+        for i in range(len(eq) - 1):
+            base = float(eq[i])
+            if abs(base) <= 1e-12:
+                continue
+            rets.append(float(eq[i + 1]) / base - 1.0)
+        if rets:
+            columns.append(rets)
+    if not columns:
+        return [], {"n_rows": 0, "n_cols": 0, "row_grain": "K线周期", "note": "无有效 equity 序列"}
+
+    max_len = max(len(c) for c in columns)
+    # 截断避免 JSON 过大；5000 期 ≈ 15 分钟周期下约 52 天，足够 PBO CSCV 分 16 块
+    cap = 5000
+    if max_len > cap:
+        max_len = cap
+    matrix: list[list[float]] = []
+    for r in range(max_len):
+        row: list[float] = []
+        for c in range(len(columns)):
+            if r < len(columns[c]):
+                row.append(columns[c][r])
+        matrix.append(row)
+    info = {
+        "n_rows": max_len,
+        "n_cols": len(columns),
+        "row_grain": "K线周期收益率",
+        "note": "行=每根K线收盘后的权益变化率；各列长度允许不同；前5000行截断",
+    }
+    return matrix, info
 
 
 def _row_to_dict(row: OfatRunMetrics | None) -> dict[str, Any] | None:
