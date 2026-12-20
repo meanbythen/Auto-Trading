@@ -719,14 +719,20 @@ class MainWindow(QMainWindow):
         return bool(self._system_prefs.get("minimize_to_tray"))
 
     def _sync_autostart_from_prefs(self) -> None:
-        """启动时按偏好对齐注册表（路径变更后仍能开机打开）。"""
+        """启动时按偏好双向对齐注册表：偏好 false 也清掉残留项。
+
+        之前的版本在偏好为 false 时故意不清注册表（注释写着「避免误伤用户手改」），
+        但偏好文件就是用户的明确意图，不应该因为注册表残留而违背。
+        """
         if not autostart_supported():
             return
         want = bool(self._system_prefs.get("launch_at_startup"))
         try:
             if want:
                 set_launch_at_startup(True, command=build_autostart_command())
-            # 关着时不在启动时强删注册表，避免误伤用户手改；取消勾选时在设置里删
+            else:
+                # 偏好是 false → 清掉可能残留的注册表项，不让用户关掉后还被开机启动
+                set_launch_at_startup(False)
         except OSError as exc:
             logger.warning("同步开机启动项失败: {}", exc)
 
