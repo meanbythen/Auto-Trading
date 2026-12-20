@@ -94,7 +94,9 @@ def _bars(n: int = 30) -> pd.DataFrame:
 def test_strategy_buys_breakout_then_expiry_close() -> None:
     """权利金突破开多；到期日 evaluate 直接给强平。"""
     strategy = OptionLongStrategy(_cfg())
-    decision = strategy.evaluate("rb2601C3500", _bars())
+    bars = _bars()
+    # 不传时刻时策略用墙上时钟。周末或收盘后会判成非交易时段，和这根 K 线无关。
+    decision = strategy.evaluate("rb2601C3500", bars, now=bars.index[-1].to_pydatetime())
     assert decision.action is StrategyAction.BUY_OPEN
     assert decision.entry_price == 129.0
     assert decision.stop_price < decision.entry_price
@@ -103,7 +105,7 @@ def test_strategy_buys_breakout_then_expiry_close() -> None:
         "rb2601C3500", decision.action, decision.entry_price, 1, decision.stop_price
     )
     closing = strategy.evaluate(
-        "rb2601C3500", _bars(), now=datetime(2027, 1, 15, 10, 0)
+        "rb2601C3500", bars, now=datetime(2027, 1, 15, 10, 0)
     )
     assert closing.action is StrategyAction.CLOSE
     assert "强制平仓" in closing.reason

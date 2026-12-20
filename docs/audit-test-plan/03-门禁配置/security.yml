@@ -1,0 +1,181 @@
+# 安全与供应链审计流水线（P0/P1）
+# 放到 .github/workflows/security.yml
+# 与现有 tests.yml 分工：tests.yml 管行为正确性，本文件管安全隐患与依赖供应链。
+name: security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # 每天 UTC 18:00 = 北京时间次日 02:00，避开交易时段
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write   # 上传 SARIF 到 GitHub Security 面板（可选）
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secrets:
+    name: 密钥泄漏扫描
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # 必须全历史，否则扫不到过去泄露的 key
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 个人仓库免费，无需 license；组织仓库需配 GITLEAKS_LICENSE
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+      - name: 上传报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-report
+          path: results.sarif
+          if-no-files-found: ignore
+
+  sast:
+    name: 静态安全扫描
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装扫描器
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install bandit==1.8.0 semgrep==1.95.0
+
+      - name: bandit（中高危阻断）
+        run: |
+          python -m bandit -r src -c bandit.yaml -ll -f json -o bandit.json
+        continue-on-error: false
+
+      - name: semgrep（python + 安全审计规则）
+        run: |
+          python -m semgrep --config=p/python --config=p/security-audit \
+            --sarif --output=semgrep.sarif --error --metrics=off src || true
+        # 首次运行先观察误报，稳定后去掉 `|| true` 改为强制阻断
+
+      - name: 汇总高危数量
+        run: |
+          python - <<'PY'
+          import json, pathlib, sys
+          p = pathlib.Path("bandit.json")
+          if not p.exists():
+              print("bandit 报告缺失"); sys.exit(1)
+          data = json.loads(p.read_text(encoding="utf-8"))
+          high = [r for r in data.get("results", []) if r["issue_severity"] in ("HIGH",)]
+          med  = [r for r in data.get("results", []) if r["issue_severity"] == "MEDIUM"]
+          print(f"HIGH={len(high)} MEDIUM={len(med)}")
+          for r in high:
+              print(f"  高危: {r['filename']}:{r['line_number']} {r['test_id']} {r['issue_text']}")
+          sys.exit(1 if high else 0)
+          PY
+
+      - name: 上传报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sast-reports
+          path: |
+            bandit.json
+            semgrep.sarif
+          if-no-files-found: ignore
+
+  deps:
+    name: 依赖漏洞与 SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装工具
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pip-audit==2.10.1 cyclonedx-bom==5.2.0
+
+      - name: pip-audit（High/Critical 阻断）
+        run: |
+          python -m pip_audit -r requirements.lock -f json -o pip-audit.json
+          python - <<'PY'
+          import json, pathlib, sys
+          data = json.loads(pathlib.Path("pip-audit.json").read_text(encoding="utf-8"))
+          deps = data.get("dependencies", data if isinstance(data, list) else [])
+          bad = []
+          for d in deps:
+              for v in d.get("vulns", []):
+                  bad.append((d.get("name"), d.get("version"), v.get("id")))
+          print(f"存在漏洞的依赖条目：{len(bad)}")
+          for b in bad:
+              print("  ", b)
+          sys.exit(1 if bad else 0)
+          PY
+
+      - name: 生成 SBOM（CycloneDX）
+        run: |
+          python -m cyclonedx_py requirements requirements.lock -o sbom.json --of json
+          echo "SBOM 组件数："
+          python -c "import json;d=json.load(open('sbom.json',encoding='utf-8'));print(len(d.get('components',[])))"
+
+      - name: 上传报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: supply-chain-reports
+          path: |
+            pip-audit.json
+            sbom.json
+          if-no-files-found: ignore
+
+  licenses:
+    name: 许可证合规
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.lock
+
+      # 许可证检查需要真实安装后的元数据，故复用 lock 安装（Windows 才能装齐 PySide6/TA-Lib 等）
+      - name: 安装依赖与工具
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.lock
+          python -m pip install pip-licenses==5.0.0
+
+      - name: 检查黑名单许可证
+        shell: pwsh
+        run: |
+          python -m piplicenses --format=json --with-system --output-file licenses.json
+          $bad = @('GPL-2.0','GPL-3.0','AGPL-3.0','SSPL-1.0','BUSL-1.1')
+          $data = Get-Content licenses.json -Raw | ConvertFrom-Json
+          $hits = $data | Where-Object { $lic = $_.License; $bad | Where-Object { $lic -like "*$_*" } }
+          if ($hits) {
+            $hits | Select-Object Name,Version,License | Format-Table -AutoSize | Out-String | Write-Host
+            Write-Error "发现分发受限许可证依赖，请人工裁决"
+            exit 1
+          }
+          Write-Host "许可证检查通过"
+
+      - name: 上传报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: license-report
+          path: licenses.json
+          if-no-files-found: ignore

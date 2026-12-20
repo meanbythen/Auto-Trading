@@ -16,6 +16,7 @@ from src.llm.errors import LlmError
 from src.llm.keys import load_provider_key
 from src.llm.settings import settings_from_cfg, skill_enabled
 from src.llm.skills import get_skill
+from src.llm.redact import redact_secrets
 
 
 def run_skill(
@@ -38,7 +39,7 @@ def run_skill(
     settings = settings_from_cfg(cfg)
     if not skill_enabled(settings, skill.skill_id):
         raise LlmError(f"「{skill.title}」现在还没开放调用大模型。")
-    text = str(user_text or "").strip()
+    text = redact_secrets(str(user_text or "").strip())
     if not text:
         raise LlmError("没有要发给模型的内容。")
     key = str(api_key).strip() if api_key is not None else load_provider_key(

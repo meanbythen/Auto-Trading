@@ -23,7 +23,7 @@ from src.llm.errors import LlmError
 from src.llm.service import run_skill
 from src.llm.skills import review_followup
 from src.review.archive import safe_period, safe_symbol
-from src.review.llm_comment import COMMENT_START, redact_for_model, strip_comment
+from src.review.llm_comment import COMMENT_START, redact_for_model, redact_secrets, strip_comment
 
 _SYMBOL_RE = re.compile(r"(?<![A-Za-z])([A-Za-z]{1,3}\d{3,4})(?!\d)")
 _CONTINUE_RE = re.compile(r"继续|再详细|详细说说|展开说说|接着说|上面|刚才")
@@ -149,20 +149,25 @@ def build_user_text(context: dict[str, str], report: str, question: str, turns: 
         if context.get("kind") == "followup"
         else "这句话点了别的合约。不要改讨论对象。"
     )
+    # 报告正文、摘要、价格、上一句意见、历史对话和这次的问题都可能夹带账号。
+    # 出门前逐段隐去，不能只洗报告正文。
     digest = redact_for_model(report)
-    prices = context.get("prices") or "报告里没有单独抽出价格。"
-    opinion = context.get("previous_opinion") or "还没有上一句模型意见。"
+    summary = redact_secrets(context.get("summary") or "报告里没有单独的结论行。")
+    prices = redact_secrets(context.get("prices") or "报告里没有单独抽出价格。")
+    opinion = redact_secrets(context.get("previous_opinion") or "还没有上一句模型意见。")
+    history_text = redact_secrets(history_text)
+    asked = redact_secrets(question.strip())
     return (
         f"会话编号：{context['session_id']}\n"
         f"正在讨论：合约 {context['symbol']}，策略 {context['strategy']}，"
         f"信号周期 {context['timeframe']}，日期 {context['trade_date']}\n"
         f"{kind_note}\n\n"
-        f"结论摘要：\n{context.get('summary') or '报告里没有单独的结论行。'}\n\n"
+        f"结论摘要：\n{summary}\n\n"
         f"报告里的价格：\n{prices}\n\n"
         f"上一句模型意见：\n{opinion}\n\n"
         f"此前对话：\n{history_text}\n\n"
         f"报告正文：\n{digest}\n\n"
-        f"这次的问题：\n{question.strip()}"
+        f"这次的问题：\n{asked}"
     )
 
 

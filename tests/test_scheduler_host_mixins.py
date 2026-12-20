@@ -334,6 +334,7 @@ def test_reject_gate_records_code_specific_event(
 
 
 def test_execute_locked_reverse_closes_old_position_first() -> None:
+    """手数算不出来时，反手也不能先平掉旧仓。手数通过之后才平旧仓再开新方向。"""
     host = LightHost()
     pos = make_position(side="short", volume=2, entry_price=100.0)
     host.strategy.positions["bu2612"] = pos
@@ -346,7 +347,7 @@ def test_execute_locked_reverse_closes_old_position_first() -> None:
         return True
 
     host._execute = fake_execute  # type: ignore[method-assign]
-    host._size_open = lambda decision: (0, "")  # type: ignore[method-assign]
+    host._size_open = lambda decision, **_kw: (0, "")  # type: ignore[method-assign]
 
     ok = host._execute_locked(
         _decision(
@@ -357,8 +358,9 @@ def test_execute_locked_reverse_closes_old_position_first() -> None:
     )
 
     assert ok is False
-    assert [item.action for item in closed] == [StrategyAction.CLOSE]
-    assert "size_skip" in host.event_names()
+    assert closed == []
+    assert pos.side == "short"
+    assert pos.volume == 2
 
 
 def test_dispatch_ctp_without_price_releases_signal_mark() -> None:

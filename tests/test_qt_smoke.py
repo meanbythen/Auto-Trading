@@ -323,13 +323,14 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     row.add_field("flatten")
     qapp.processEvents()
     modules = row.module_values()
-    assert set(modules) == {"risk", "stop", "flatten"}
+    # 信号过滤器每条腿都有，不能删。风险、止损、清仓是后来加上的。
+    assert set(modules) == {"filters", "risk", "stop", "flatten"}
     assert modules["risk"]["sizing_mode"] == "risk_pct"
     assert modules["flatten"]["flatten_at_close"] is False
 
     data = row.collect()
     assert data["params"]["ema_swing"]["stop_atr_mult"] == 3.0
-    assert set(data["modules"]) == {"risk", "stop", "flatten"}
+    assert set(data["modules"]) == {"filters", "risk", "stop", "flatten"}
 
     # 运行页：待命时是「启动常驻」，运行态由 refresh 切成「停止常驻」。
     run_page = window._pages["run"]
@@ -1590,19 +1591,18 @@ def test_accounts_page_stats_tab(qapp, tmp_path) -> None:
 
 
 def test_bias_limit_accepts_decimals_even_if_config_has_int(qapp) -> None:
-    """乖离率上限旧版可填 3.5；配置里临时是 0（整数）时也不能锁成整数框。"""
+    """乖离率上限旧版可填 3.5；现在在信号过滤器里改，0 也不能锁成整数框。"""
     from PySide6.QtWidgets import QDoubleSpinBox, QSpinBox
 
-    from src.qt_ui.models.param_form import ParamForm
+    from src.qt_ui.pages.strategy_legs_page import FilterEditor
 
-    form = ParamForm()
-    form.load("ema_swing", {"ema_swing": {"max_entry_bias_atr": 0, "bias_atr_period": 20}})
-    bias = form._widgets[("max_entry_bias_atr",)]
-    assert isinstance(bias, QDoubleSpinBox)
-    bias.setValue(3.5)
-    assert form.values()["max_entry_bias_atr"] == 3.5
+    _ = qapp
+    editor = FilterEditor({"bias": {"max_atr": 0, "atr_period": 20}}, engine="ema_swing")
+    assert isinstance(editor.bias_max, QDoubleSpinBox)
+    editor.bias_max.setValue(3.5)
+    assert editor.collect()["bias"]["max_atr"] == 3.5
     # ATR 根数仍然只能是整数。
-    assert isinstance(form._widgets[("bias_atr_period",)], QSpinBox)
+    assert isinstance(editor.bias_period, QSpinBox)
 
 
 def test_setting_widgets_keep_old_free_inputs(qapp, tmp_path) -> None:

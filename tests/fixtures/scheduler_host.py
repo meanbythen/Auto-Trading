@@ -522,6 +522,29 @@ class LightHost(LoginFlowMixin, OrderExecutorMixin, FlattenManagerMixin):
         return [name for name, _ in self.events]
 
     # --- runner 里的共享方法（Mixin 会调用）---------------------------------
+    def _leg_cfg_for(self, symbol: str | None) -> dict[str, Any]:
+        """轻量宿主没有分腿配置，过滤器读这一份总配置。"""
+        _ = symbol
+        return self.cfg if isinstance(self.cfg, dict) else {}
+
+    @staticmethod
+    def _strategy_box(leg_cfg: dict[str, Any]) -> dict[str, Any]:
+        """取出 strategy 小节。不是字典时当成空。"""
+        raw = leg_cfg.get("strategy") if isinstance(leg_cfg, dict) else None
+        return raw if isinstance(raw, dict) else {}
+
+    def _remember_open_refusal(self, symbol: str, reason: str, *bar_ids: str) -> None:
+        """记下没开成的原因，供扫描解说读取。"""
+        from src.scheduler.runner import TradingBot
+
+        TradingBot._remember_open_refusal(self, symbol, reason, *bar_ids)
+
+    def _screen_open(self, decision: Any, bars: Any = None) -> Any:
+        """开仓前先算手数，再看过滤器。和正式调度走同一道闸。"""
+        from src.scheduler.runner import TradingBot
+
+        return TradingBot._screen_open(self, decision, bars)
+
     def _position_for(self, symbol: str) -> Any | None:
         positions = getattr(self.strategy, "positions", {}) or {}
         if symbol in positions:

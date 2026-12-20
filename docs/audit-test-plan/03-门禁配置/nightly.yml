@@ -1,0 +1,184 @@
+# 夜间质量流水线（P1）
+# 放到 .github/workflows/nightly.yml
+# 白天跑不起的都在这里：性能基准、长稳、覆盖率趋势、数据质量抽样。
+name: nightly
+
+on:
+  schedule:
+    # 每周一至周六 UTC 18:30 = 北京次日 02:30（周日不跑，给机器留维护时间）
+    - cron: "30 18 * * 1-5"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+env:
+  # 与本地一致：任何测试进程都不登录真实天勤账号
+  AUTO_TRADING_NO_TQ_LOGIN: "1"
+  QT_QPA_PLATFORM: "offscreen"
+
+jobs:
+  full-suite:
+    name: 全量用例 + 覆盖率趋势
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.lock
+            requirements-dev.txt
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+          python -m pip install diff-cover==9.2.0
+
+      - name: 门禁全量（带覆盖率）
+        run: python tools/testkit.py gate --coverage
+
+      - name: 归档覆盖率数据
+        if: always()
+        run: |
+          python -m coverage xml -o coverage.xml
+        continue-on-error: true
+
+      - name: 覆盖率趋势（与上一次对比，只降不升即报警）
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path coverage.xml) {
+            python -m coverage report --format=total | Tee-Object -Variable total
+            $now = [double]($total -replace '[^0-9\.]','')
+            $baselineFile = 'build/testkit/coverage-baseline.txt'
+            if (Test-Path $baselineFile) {
+              $base = [double](Get-Content $baselineFile -Raw).Trim()
+              "基线 $base% → 当前 $now%"
+              if ($now -lt ($base - 0.5)) {
+                Write-Error "覆盖率回退超过 0.5 个百分点（$base → $now）"
+                exit 1
+              }
+            }
+            $now | Set-Content $baselineFile
+          }
+
+      - name: 架构与体量体检
+        shell: pwsh
+        run: |
+          python -m pip install radon==6.0.1
+          python -m radon cc src -s -a --total-average | Tee-Object -FilePath radon.txt
+          python -m radon raw src -s | Tee-Object -FilePath radon-raw.txt -Append
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-full-suite
+          path: |
+            coverage.xml
+            radon.txt
+            radon-raw.txt
+            build/testkit/gate.json
+            build/testkit/baseline.json
+          if-no-files-found: ignore
+
+  perf:
+    name: 性能基准（含回退判定）
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.lock
+            requirements-dev.txt
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      # 基线文件：perf-baseline.json（首次为空则建立基线，不判定）
+      - name: 跑基线用例
+        shell: pwsh
+        run: |
+          python -m pytest -q -m perf -p no:warnings --durations=10 | Tee-Object -FilePath perf-pytest.txt
+
+      - name: 生成性能报告并对比基线
+        shell: pwsh
+        run: |
+          python tools/perf_report.py --out perf-report.json
+          if (Test-Path perf-report.json) {
+            $now  = Get-Content perf-report.json -Raw | ConvertFrom-Json
+            $base = 'build/testkit/perf-baseline.json'
+            if (Test-Path $base) {
+              $old = Get-Content $base -Raw | ConvertFrom-Json
+              foreach ($k in $now.PSObject.Properties.Name) {
+                if ($old.PSObject.Properties.Name -contains $k -and $old.$k -gt 0) {
+                  $ratio = $now.$k / $old.$k
+                  "  $k : $($old.$k) → $($now.$k)  ($([math]::Round($ratio*100,1))%)"
+                  if ($ratio -gt 1.20) { Write-Error "性能回退超过 20%：$k" }
+                }
+              }
+            } else {
+              Copy-Item perf-report.json $base
+              "已建立性能基线 $base"
+            }
+          }
+
+      - name: 上传性能产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-perf
+          path: |
+            perf-report.json
+            perf-pytest.txt
+          if-no-files-found: ignore
+
+  soak:
+    name: 长稳浸泡（30 分钟）
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.lock
+            requirements-dev.txt
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: 执行浸泡（泄漏与句柄增长判定）
+        shell: pwsh
+        run: |
+          python tools/perf_soak.py --minutes 30 --out soak-report.json
+
+      - name: 上传长稳报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-soak
+          path: soak-report.json
+          if-no-files-found: ignore
+
+  # 可选：把每日数据质量抽样也挂在这里（需要历史数据时再启用）
+  # data-quality:
+  #   name: 行情数据质量抽样
+  #   runs-on: self-hosted   # 数据在本机 D:\Auto-Trading\data，云 runner 上没有

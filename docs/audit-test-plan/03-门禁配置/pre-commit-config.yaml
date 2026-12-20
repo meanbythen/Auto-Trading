@@ -1,0 +1,55 @@
+# 增强版提交前检查（替换仓库根的 .pre-commit-config.yaml）
+# 设计沿用现有思路：全部用 local + system，不下载钩子环境，国内网络可用。
+# 安装：python -m pre_commit install && python -m pre_commit install --hook-type pre-push
+repos:
+  - repo: local
+    hooks:
+      # 1) 密钥泄漏：最快的兜底，防密码/密钥被提交
+      - id: gitleaks
+        name: gitleaks (staged secrets)
+        entry: gitleaks protect --staged --redact --no-banner
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+
+      # 2) 语法/未定义名/未使用导入（自动修）
+      - id: ruff
+        name: ruff check
+        entry: python -m ruff check --fix --force-exclude
+        language: system
+        types: [python]
+        require_serial: true
+
+      # 3) 格式化（只对本次改动的文件，避免一次性重排整个仓库）
+      #    若暂不想动手，先注释掉这一条。
+      - id: ruff-format
+        name: ruff format
+        entry: python -m ruff format --force-exclude
+        language: system
+        types: [python]
+        require_serial: true
+
+      # 4) 类型（严格模块表在 pyproject.toml 的 mypy overrides 里）
+      - id: mypy
+        name: mypy
+        entry: python -m mypy
+        language: system
+        types: [python]
+        pass_filenames: false
+        require_serial: true
+
+      # 5) 分层依赖契约（改了 import 才会挂，很快）
+      - id: import-linter
+        name: import-linter contracts
+        entry: python -m importlinter.cli lint-imports
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+
+      # 6) 推送前跑高风险子集（资金/风控/执行/账本），约 20-30 秒
+      - id: pytest-critical
+        name: pytest (critical money path)
+        entry: python -m pytest -q tests/test_layered_risk.py tests/test_fill_accounting_audit.py tests/test_ctp_fill_accounting.py tests/test_ledger_reconcile.py tests/test_order_pricing_unit.py tests/test_flatten_manager_unit.py tests/test_risk_gate.py tests/test_domain_ledger.py
+        language: system
+        pass_filenames: false
+        stages: [pre-push]

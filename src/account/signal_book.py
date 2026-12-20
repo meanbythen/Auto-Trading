@@ -545,6 +545,17 @@ def trade_fill_fingerprint(
     return f"{sym}|{when_text}|{direction_cn}|{offset_cn}|{px}|{vol}"
 
 
+def _ctp_tid_and_ref_pair(left: object, right: object) -> bool:
+    """两个键是不是同一笔 CTP 成交的两套写法：一个成交号，一个报单号。"""
+    a = str(left or "").strip()
+    b = str(right or "").strip()
+    a_tid = a.startswith("ctp:tid:")
+    b_tid = b.startswith("ctp:tid:")
+    a_ref = a.startswith("ctp:") and not a_tid
+    b_ref = b.startswith("ctp:") and not b_tid
+    return (a_tid and b_ref) or (b_tid and a_ref)
+
+
 def _ctp_fill_keys_compatible(left: object, right: object) -> bool:
     """
     两个 fill_key 是否可能是同一笔 CTP 成交的两套写法。
@@ -850,7 +861,9 @@ def dedupe_identical_fills(book: dict[str, Any]) -> int:
             if prev in remove:
                 continue
             prev_row = trades[prev]
-            if not _ctp_fill_keys_compatible(prev_row.get("fill_key"), row.get("fill_key")):
+            # 三分钟窗只合并「报单号键 + 成交号键」。两边都没有键时，
+            # 不能因为价格相同就把一分钟后的另一笔真成交删掉。
+            if not _ctp_tid_and_ref_pair(prev_row.get("fill_key"), row.get("fill_key")):
                 continue
             if not _same_fill_body(
                 row,

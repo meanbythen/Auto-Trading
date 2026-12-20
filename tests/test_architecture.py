@@ -19,26 +19,22 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 
 # 已知豁免：函数里的延迟导入把这些模块绕成环。
-# 主窗口等文件以前带 BOM，语法树读不到，环被漏记。去掉 BOM 后按现在的真实依赖登记。
+# 按现在扫出来的强连通分量登记，不再把互不相干的模块捏成一个大环。
 ALLOWED_CYCLES = {
+    # 参数履历、策略工厂和多因子互相延迟导入。
     frozenset(
         {
-            "src.account.registry",
-            "src.account.session",
-            "src.account.sqlite_ledger",
-            "src.account.sqlite_migrate",
-            "src.account.trading_db",
             "src.backtest.param_history",
-            "src.data.kline",
-            "src.domain.accounts",
-            "src.domain.ledger",
             "src.export.cta_decay",
-            "src.ops.alerts",
             "src.strategy.engine_labels",
             "src.strategy.factory",
-            "src.strategy.leg_config",
             "src.strategy.multi_factor",
-            "src.strategy.rule_dsl",
+        }
+    ),
+    # 行情拉取启动时要装配配置，配置装配又要回头读 K 线缓存和 CTP 资料。
+    frozenset(
+        {
+            "src.data.kline",
             "src.trader.ctp_display",
             "src.trader.ctp_fronts",
             "src.trader.ctp_gateway",
@@ -46,10 +42,16 @@ ALLOWED_CYCLES = {
             "src.trader.ctp_md",
             "src.trader.ctp_profile",
             "src.trader.ctp_td",
-            "src.trader.order_timeline",
-            "src.utils",
-            "src.utils.config_loader",
-            "src.utils.workspace_paths",
+            "src.utils.config_assemble",
+        }
+    ),
+    # 期权月份、交割月和品种表互相查对方的解析函数。
+    frozenset(
+        {
+            "src.domain.contracts",
+            "src.domain.options",
+            "src.risk.delivery",
+            "src.risk.universe_table",
         }
     ),
     # flatten_manager 的时段判断转调 runner，是为了兼容测试对 runner.in_trading_session 的替换。

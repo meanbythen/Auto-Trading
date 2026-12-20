@@ -1,0 +1,43 @@
+# ruff 安全规则片段：合并进 pyproject.toml 的 [tool.ruff] 段
+#
+# 原则：只加“真能抓到资金/安全缺陷”的规则，不加纯风格规则。
+# 分两批上，第一批稳定后再上第二批。
+
+# ============ 第一批（P0，建议直接上） ============
+[tool.ruff.lint]
+select = [
+    "E4", "E7", "E9", "F", "W",   # 原有：语法级错误 + pyflakes
+    "B",                           # bugbear：可变默认参数、循环里闭包捕获、except 里 raise 丢栈
+    "S",                           # bandit：subprocess/shell、eval、pickle、yaml、临时文件、硬编码密码
+]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# ---- 原有例外，保留 ----
+"src/__init__.py" = ["E402"]
+"src/main.py" = ["E402"]
+"src/ui/app.py" = ["E402"]
+"src/login/ths_login.py" = ["E402"]
+"src/trader/gui_trader.py" = ["E402"]
+"src/qt_ui/pages/research_portfolio_page.py" = ["E402"]
+"tools/*" = ["E402"]
+"tools/_fix_*.py" = ["E401", "E701", "E702", "E741", "F541", "F841"]
+"tools/_ml_*.py" = ["E401", "E701", "E702", "E741", "F541", "F841"]
+"tools/_timing_*.py" = ["E401", "E701", "E702", "E741", "F541", "F841"]
+
+# ---- 新增：交易/量化域的正常写法，别当缺陷 ----
+# 策略与指标里大量出现 magic 般的常数下标，S 规则只对“安全”敏感，
+# 真正需要挂账的是 subprocess 与 pickle，其余按实际情况收窄。
+"src/qt_ui/**" = ["S101"]                 # UI 代码里用 assert 做内部断言
+"tests/**" = ["S101", "S105", "S106", "S311"]  # 测试里的 assert、假密码、假 token、随机
+"tools/**" = ["S101", "S311", "S602", "S603", "S607"]  # 内部脚本调用外部程序属预期
+
+# 若某个模块确实需要 subprocess（GUI 自动化），在该行加：
+#   subprocess.run(...)  # noqa: S602 - 参数为固定字符串，无用户输入
+# 不要用全局 ignore 掩盖。
+
+# ============ 第二批（P1，存量清完再上） ============
+# 清完后追加这些，收益是少踩并发/可维护性坑：
+#   "ASYNC"  # async 里阻塞调用（本项目为线程模型，通常不涉及）
+#   "RET"    # 无意义 return、return 后多余 else
+#   "SIM"    # 可简化写法（会带来较多改写，建议最后）

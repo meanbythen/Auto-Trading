@@ -498,6 +498,8 @@ def test_scan_symbol_keeps_signal_mark_when_dispatch_started_raises(tmp_path: Pa
         entry_price=100.0, stop_price=95.0, meta={"bar_id": bar_id},
     )
     bot._order_dispatch_started = True
+    # 这一例看的是发单后断线，不看手数。手数不够会在发单前就退回，标记也会被撤掉。
+    bot._screen_open = lambda decision, bars=None: decision  # type: ignore[method-assign]
 
     with patch.object(bot.kline, "fetch", return_value=bars), \
             patch.object(bot.kline, "latest_price", return_value=0.0), \

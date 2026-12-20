@@ -10,11 +10,11 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from src.llm.errors import LlmError
 from src.llm.keys import has_provider_key, load_provider_key, save_provider_key
+from src.llm.redact import redact_secrets as redact_secrets
 from src.llm.service import run_skill
 from src.llm.settings import settings_from_cfg
 from src.llm.skills import review as review_skill
@@ -26,17 +26,6 @@ COMMENT_END = "======== 解读结束 ========"
 _MAX_CHARS = 24000
 _HEAD_CHARS = 18000
 _TAIL_CHARS = 5000
-
-# 这些词后面如果跟着一串数字或口令，发出去之前换成「已隐去」。
-_SECRET_LINE = re.compile(
-    r"(密码|口令|密钥|password|passwd|api[_-]?key|secret|token)\s*[:：=]?\s*\S+",
-    re.IGNORECASE,
-)
-_ACCOUNT_LINE = re.compile(
-    r"(资金账号|资金号|交易账号|账号|账户)\s*[:：=]?\s*[A-Za-z0-9_-]{4,}",
-)
-_SK_TOKEN = re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b")
-
 
 class ReviewLlmError(LlmError):
     """解读失败。界面把这句话给人看，原来的复盘不动。"""
@@ -57,10 +46,7 @@ def redact_for_model(report: str) -> str:
 
     账号、密码、密钥整段换成「已隐去」。价格数字不在这些词后面，不会被误删。
     """
-    text = strip_comment(report)
-    text = _SECRET_LINE.sub(lambda m: m.group(1) + "：已隐去", text)
-    text = _ACCOUNT_LINE.sub(lambda m: m.group(1) + "：已隐去", text)
-    text = _SK_TOKEN.sub("已隐去", text)
+    text = redact_secrets(strip_comment(report))
     if len(text) <= _MAX_CHARS:
         return text
     # 太长就留开头的成绩单和结尾的对照，中间标明省略了多少字。

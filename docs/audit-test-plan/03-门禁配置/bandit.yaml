@@ -1,0 +1,25 @@
+# bandit 配置：只报中高危，测试与工具脚本排除
+# 用法：python -m bandit -r src -c bandit.yaml -ll
+exclude_dirs:
+  - .git
+  - .venv
+  - build
+  - dist
+  - data
+  - logs
+  - docs
+  - tests
+  - tools
+  - ctp
+  - plugins
+  - src/qt_ui/theme
+
+skips:
+  - B101  # assert 使用：测试与内部不变量校验可接受
+  - B311  # random：回测里的随机取样（蒙特卡洛）不是安全用途
+
+# 说明（不用改配置，但要知道为什么这些会报）：
+# - B605/B602：subprocess 调用。GUI 自动化启动外部程序时会出现，
+#   必须逐条确认参数中没有用户可控字符串拼接，确认后用 # nosec B602 注释并写理由。
+# - B110：try/except/pass。交易系统恢复路径里有意的吞异常，需注释理由。
+# - B301：pickle。禁止用于读取外部文件；内部缓存如确需使用，用 # nosec B301 + 理由。

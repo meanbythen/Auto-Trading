@@ -775,7 +775,8 @@ def test_old_macd_engine_still_falls_back() -> None:
 
 def test_death_cross_flattens_long() -> None:
     """拿着多单时 60/120 死叉，平掉。"""
-    closes = [180 - i * 0.8 for i in range(160)]
+    # 慢线 120 至少要 360 根才算得热。根数不够时策略只会说 K 线不足，看不出平仓。
+    closes = [180 - i * 0.8 for i in range(420)]
     bars = _frame(closes)
     s = EmaSwingStrategy(_cfg())
     s.positions["bu2612"] = PositionState(
@@ -833,12 +834,13 @@ def test_blocked_short_does_not_warn_stop_conflict() -> None:
     一次开空止损冲突，看起来像已经认定要开空。开仓门槛没变，只是被拦住时
     不再把假设止损当成告警喊出来。
     """
-    down = [400 - i * 1.2 for i in range(240)]
+    down = [400 - i * 1.2 for i in range(400)]
     px = down[-1]
     rally = [px + 3.0 * (i + 1) for i in range(50)]
     closes = down + rally
     found = None
-    for i in range(160, len(closes)):
+    # 从指标算得热之后再逐根看，避免前面全是「K线不足」。
+    for i in range(360, len(closes)):
         s = EmaSwingStrategy(
             _cfg(
                 use_sar=False,

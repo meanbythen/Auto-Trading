@@ -742,6 +742,31 @@ def test_dedupe_existing_rows_with_clock_skew():
     assert open_position_rows(book) == []
 
 
+def test_dedupe_keeps_separate_fills_without_ctp_keys():
+    """没有柜台键的两笔开仓，即使价格相同、只隔一分钟，也是两笔，不能并成一笔。"""
+    book = new_book(10000, version="1.9.0", started_at="2026-10-01 08:00:00")
+    book["trades"] = [
+        {
+            "time": "2026-10-01 09:00:00",
+            "symbol": "fu2701",
+            "offset": "开仓",
+            "direction": "多",
+            "price": 3000.0,
+            "volume": 1,
+        },
+        {
+            "time": "2026-10-01 09:01:00",
+            "symbol": "fu2701",
+            "offset": "开仓",
+            "direction": "多",
+            "price": 3000.0,
+            "volume": 1,
+        },
+    ]
+    assert dedupe_identical_fills(book) == 0
+    assert len(book["trades"]) == 2
+
+
 def test_trade_records_carry_actual_pnl_and_fee_on_close():
     """交易记录里每笔平仓都带实际盈亏，手续费按先开先平分摊。"""
     book = new_book(10000, version="1.9.0", started_at="2026-10-22 18:00:00")

@@ -268,7 +268,7 @@ def test_intent_write_failure_blocks_order_and_halts() -> None:
     bot.last_error = ""
     bot.trader = _GuiTrader()  # type: ignore[assignment]
     bot.risk = _Risk()  # type: ignore[assignment]
-    bot._size_open = lambda decision: (1, "固定1手")  # type: ignore[assignment]
+    bot._size_open = lambda decision, **_kw: (1, "固定1手")  # type: ignore[assignment]
     bot._position_for = lambda symbol: None  # type: ignore[assignment]
     bot._record_event = lambda event, **kw: None  # type: ignore[assignment]
 
@@ -317,7 +317,7 @@ def _intent_bot(intent_path: Path) -> TradingBot:
     bot.intent_path = intent_path
     bot._pending_intent = None
     bot.risk = _Risk()
-    bot._size_open = lambda decision: (1, "固定1手")  # type: ignore[assignment]
+    bot._size_open = lambda decision, **_kw: (1, "固定1手")  # type: ignore[assignment]
     bot._position_for = lambda symbol: None  # type: ignore[assignment]
     bot._record_event = lambda event, **kw: None  # type: ignore[assignment]
     bot._apply_fill_accounting = lambda *args, **kwargs: None  # type: ignore[assignment]
@@ -624,7 +624,7 @@ def test_gui_real_order_writes_intent_without_dry_run_attribute() -> None:
     bot._write_order_intent = lambda decision, vol: intents.append(decision.action.value)  # type: ignore[assignment]
     bot._clear_order_intent = lambda: None  # type: ignore[assignment]
     bot._apply_fill_accounting = lambda *args, **kwargs: None  # type: ignore[assignment]
-    bot._size_open = lambda decision: (1, "固定1手")  # type: ignore[assignment]
+    bot._size_open = lambda decision, **_kw: (1, "固定1手")  # type: ignore[assignment]
     bot._position_for = lambda symbol: None  # type: ignore[assignment]
     bot._record_event = lambda event, **kw: None  # type: ignore[assignment]
 
@@ -681,7 +681,7 @@ def test_failed_order_releases_strategy_signal_mark() -> None:
     bot.risk = _Risk()
     bot._write_order_intent = lambda decision, vol: None  # type: ignore[assignment]
     bot._clear_order_intent = lambda: None  # type: ignore[assignment]
-    bot._size_open = lambda decision: (1, "固定1手")  # type: ignore[assignment]
+    bot._size_open = lambda decision, **_kw: (1, "固定1手")  # type: ignore[assignment]
     bot._position_for = lambda symbol: None  # type: ignore[assignment]
     bot._record_event = lambda event, **kw: None  # type: ignore[assignment]
 
@@ -736,7 +736,7 @@ def test_successful_order_keeps_signal_mark() -> None:
     bot._write_order_intent = lambda decision, vol: None  # type: ignore[assignment]
     bot._clear_order_intent = lambda: None  # type: ignore[assignment]
     bot._apply_fill_accounting = lambda *args, **kwargs: None  # type: ignore[assignment]
-    bot._size_open = lambda decision: (1, "固定1手")  # type: ignore[assignment]
+    bot._size_open = lambda decision, **_kw: (1, "固定1手")  # type: ignore[assignment]
     bot._position_for = lambda symbol: None  # type: ignore[assignment]
     bot._record_event = lambda event, **kw: None  # type: ignore[assignment]
 
@@ -839,6 +839,8 @@ def test_scan_symbol_skips_open_when_price_already_ran_away(tmp_path) -> None:
         stop_price=95.0,
         meta={"bar_id": str(bars.index[-1])},
     )
+    # 这一例看滑点，不看手数。手数不够会在追价检查前就退回。
+    bot._screen_open = lambda decision, bars=None: decision  # type: ignore[method-assign]
 
     with patch.object(bot.kline, "fetch", return_value=bars):
         with patch.object(bot.kline, "latest_price", return_value=110.0):
@@ -1075,6 +1077,8 @@ def test_stale_open_is_blocked_with_health_alert_and_throttled_event(tmp_path) -
         entry_price=100.0,
         meta={"bar_id": str(bars.index[-1])},
     )
+    # 这一例看过期 K 线，不看手数。手数不够会在过期检查前就退回。
+    bot._screen_open = lambda decision, bars=None: decision  # type: ignore[method-assign]
     with (
         patch.object(bot.kline, "fetch", return_value=bars),
         patch.object(bot, "_evaluate_symbol", return_value=decision),

@@ -106,7 +106,7 @@ def _bot() -> TradingBot:
     bot.gui_assume_fill = True
     bot._sent_bar = {}
     bot.last_error = ""
-    bot._size_open = lambda decision: (1, "")
+    bot._size_open = lambda decision, **_kw: (1, "")
     events: list[tuple[str, dict]] = []
     bot._record_event = lambda event, **kw: events.append((event, kw))
     bot._events = events  # type: ignore[attr-defined]

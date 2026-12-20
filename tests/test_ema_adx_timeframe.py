@@ -122,16 +122,13 @@ def test_missing_daily_bars_blocks_new_open() -> None:
 
 
 def test_form_reuses_period_menu(qapp) -> None:
-    """下拉里有现成的周期，默认是跟信号周期，选日线存成 D。"""
+    """ADX 周期仍可写在配置里；策略参数表不再单独露出这一项。
+
+    开仓闸门已经挪到策略腿的信号过滤器，过滤器只用这条腿的信号周期。
+    旧配置里的 adx_timeframe 还要能读回来，不能因为表上没有控件就丢掉。
+    """
     _ = qapp
     form = ParamForm()
-    form.load("ema_swing", {})
-    widget = form._widgets[("adx_timeframe",)]
-    texts = [widget.itemText(i) for i in range(widget.count())]
-    assert texts[0] == "跟信号周期"
-    assert "15分钟" in texts
-    assert "日线" in texts
-    assert "周线" in texts
-    assert form.values()["adx_timeframe"] == ""
-    widget.setCurrentText("日线")
+    form.load("ema_swing", {"ema_swing": {"adx_timeframe": "D"}})
+    assert ("adx_timeframe",) not in form._widgets
     assert form.values()["adx_timeframe"] == "D"
