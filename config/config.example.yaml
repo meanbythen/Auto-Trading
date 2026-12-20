@@ -986,6 +986,23 @@ runtime:
 logging:
   level: "INFO"
   dir: "logs"
+review:
+  # 收盘后自动出复盘并推送（默认关）。打开后窗口或常驻要开着。
+  # 日盘收完再等几分钟，给已启用的策略腿生成复盘，摘要发到已打开的通知通道。
+  # 不调用大模型，不改策略，也不下单。
+  auto_push: false
+  auto_push_grace_minutes: 15
+llm:
+  # 大模型只做分析，不改开仓、止损、下单。密钥不写在这里，到复盘页保存。
+  # 可选：deepseek、moonshot、gemini、dashscope、volcengine、openai（第三方中转）。
+  provider: deepseek
+  # 留空则用该服务商的默认模型。
+  model: ""
+  # 留空则用官方地址。第三方中转必须填写，例如 https://你的地址/v1
+  base_url: ""
+  # 复盘打开时，复盘追问和策略优化建议也可以手动调用。模型不改配置，也不下单。
+  enabled_skills:
+    - review
 ui:
   # 交易配置页左右分栏宽度，保存配置时记下，重开按这个比例恢复。
   config_splitter: [900, 460]

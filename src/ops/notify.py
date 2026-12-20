@@ -323,6 +323,36 @@ def set_failure_hook(hook: Callable[[], None] | None) -> None:
     _failure_hook = hook
 
 
+def send_text(text: str, cfg: dict[str, Any] | None = None) -> bool:
+    """
+    把一段普通文字发到已经打开的通知通道。
+
+    复盘推送走这里：它不是熔断告警，所以不受「只发 error」限制。
+    通道没开、地址是空的，就返回 False，不抛错。
+    传入 cfg 时按这份配置现读通道，窗口没启动常驻也能发。
+    """
+    try:
+        parsed = NotifyConfig.from_cfg(cfg) if cfg is not None else _state.cfg
+        if not parsed.enabled or not parsed.channels:
+            return False
+        body = str(text or "").strip()
+        if not body:
+            return False
+        # 飞书/钉钉机器人若设了关键词，正文必须带上 Auto-Trading。
+        if "[Auto-Trading]" not in body:
+            body = "[Auto-Trading] " + body
+        any_ok = False
+        for ch in parsed.channels:
+            if not ch.is_valid():
+                continue
+            if _deliver_one(ch, body):
+                any_ok = True
+        return any_ok
+    except Exception:  # noqa: BLE001 - 推送失败不能打断复盘
+        logger.exception("通知通道发送失败")
+        return False
+
+
 def notify(row: dict[str, Any]) -> bool:
     """
     把一条已写入 alerts.jsonl 的告警放进外发队列。

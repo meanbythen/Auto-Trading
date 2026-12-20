@@ -15,6 +15,7 @@ from PySide6.QtCore import QDate, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFrame,
@@ -131,8 +132,16 @@ class ReviewPage(QWidget):
         super().__init__(parent)
         self.context = context
         self._running = False
+        # 只有刚生成成功的复盘才能解读。失败或还没生成时，按钮保持不可用。
+        self._review_ready = False
+        self._review_symbol = ""
+        self._review_day = ""
+        self._review_tf = ""
+        self._review_strategy = ""
         self._build_ui()
         self._refresh_sources_hint()
+        self._load_llm_fields()
+        self._refresh_llm_key_status()
 
     # ---------- 界面 ----------
     def _build_ui(self) -> None:
@@ -206,7 +215,7 @@ class ReviewPage(QWidget):
 
         self.note = QPlainTextEdit()
         self.note.setFixedHeight(90)
-        self.note.setPlaceholderText("当日仓位、基差、库存、快讯等补充（可选）")
+        self.note.setPlaceholderText("当日仓位、基差、库存、品种资讯等补充（可选）")
         form.add("基本面补充", self.note)
 
         card.body().addWidget(form)
@@ -232,6 +241,90 @@ class ReviewPage(QWidget):
         run_row.addWidget(self.baseline_btn)
         run_row.addStretch(1)
         card.body().addLayout(run_row)
+
+        self.auto_push = QCheckBox("收盘后自动出复盘并推送到飞书")
+        self.auto_push.setToolTip(
+            "打开后，窗口开着就会在日盘收完后，给每条已启用的策略腿生成复盘，"
+            "并把摘要发到交易配置里已经打开的飞书通知。不调用大模型，不改策略，也不下单。"
+        )
+        self.auto_push.toggled.connect(self._save_auto_push)
+        card.body().addWidget(self.auto_push)
+        self.auto_push_hint = QLabel("")
+        self.auto_push_hint.setObjectName("CardNote")
+        self.auto_push_hint.setWordWrap(True)
+        card.body().addWidget(self.auto_push_hint)
+        self._load_auto_push()
+
+        # 大模型只在人点了之后才调用。服务商可以换，提示词仍是复盘自己的。
+        llm_form = FormGrid()
+        self.llm_provider = QComboBox()
+        from src.llm.providers import PROVIDERS
+
+        for item in PROVIDERS.values():
+            self.llm_provider.addItem(item.label, item.provider_id)
+        llm_form.add("大模型", self.llm_provider, "先选服务商。密钥按服务商分开保存")
+
+        self.llm_model = QLineEdit()
+        llm_form.add("模型名", self.llm_model, "留空则用这家的默认模型")
+
+        self.llm_base_url = QLineEdit()
+        llm_form.add("接口地址", self.llm_base_url, "留空则用官方地址。第三方中转必须填写")
+        card.body().addWidget(llm_form)
+
+        # 密钥框用圆点显示，保存后立刻清空，避免留在屏幕上。
+        self.llm_key = QLineEdit()
+        self.llm_key.setEchoMode(QLineEdit.Password)
+        self.llm_key.setPlaceholderText("粘贴当前服务商的密钥，只存在这台电脑")
+        key_row = QHBoxLayout()
+        key_row.setSpacing(8)
+        key_row.addWidget(self.llm_key, 1)
+        self.save_key_btn = QPushButton("保存接入设置")
+        self.save_key_btn.setObjectName("Ghost")
+        self.save_key_btn.clicked.connect(self.save_llm_key)
+        key_row.addWidget(self.save_key_btn)
+        card.body().addLayout(key_row)
+
+        self.llm_key_status = QLabel("")
+        self.llm_key_status.setObjectName("CardNote")
+        self.llm_key_status.setWordWrap(True)
+        card.body().addWidget(self.llm_key_status)
+
+        self.interpret_btn = QPushButton("让大模型解读")
+        self.interpret_btn.setObjectName("Ghost")
+        self.interpret_btn.setEnabled(False)
+        self.interpret_btn.clicked.connect(self.interpret_review)
+        card.body().addWidget(self.interpret_btn)
+
+        ask_row = QHBoxLayout()
+        ask_row.setSpacing(8)
+        self.ask_edit = QLineEdit()
+        self.ask_edit.setPlaceholderText("例如：今天为什么没开仓，或：这个拦截合理吗")
+        self.ask_edit.returnPressed.connect(self.ask_followup)
+        ask_row.addWidget(self.ask_edit, 1)
+        self.ask_btn = QPushButton("追问 AI")
+        self.ask_btn.setObjectName("Ghost")
+        self.ask_btn.setEnabled(False)
+        self.ask_btn.clicked.connect(self.ask_followup)
+        ask_row.addWidget(self.ask_btn)
+        card.body().addLayout(ask_row)
+        self.chat_output = QPlainTextEdit()
+        self.chat_output.setReadOnly(True)
+        self.chat_output.setFixedHeight(140)
+        self.chat_output.setPlaceholderText("追问只对着这一天、这一个合约。模型只解读，不改策略，也不下单。")
+        card.body().addWidget(self.chat_output)
+        llm_hint = QLabel(
+            "先点「生成复盘」，报告出来后再点「让大模型解读」。"
+            "模型只根据这份报告说话，不改策略，也不下单。"
+            "解读会附在报告后面，并写明这是模型意见，不是下单指令。"
+            "没填密钥或调用失败时，原来的复盘还在。"
+            "策略优化页也可以手动请模型建议下一轮搜哪里。"
+            "报告出来后还可以追问，例如「今天为什么没开仓」。追问记住这份合约、策略和周期。"
+        )
+        llm_hint.setObjectName("CardNote")
+        llm_hint.setWordWrap(True)
+        card.body().addWidget(llm_hint)
+        # 密钥框建好之后再听下拉变化，避免刚创建时控件还不存在。
+        self.llm_provider.currentIndexChanged.connect(lambda _index: self._on_llm_provider_changed())
 
         baseline_hint = QLabel(
             "把这一天「策略会不会开、程序有没有下单、账本有没有记」收成一份对照。"
@@ -302,6 +395,62 @@ class ReviewPage(QWidget):
             self.symbol.setCurrentIndex(0)
         self.symbol.blockSignals(False)
         self._refresh_sources_hint()
+        self._load_llm_fields()
+        self._refresh_llm_key_status()
+        self._load_auto_push()
+
+    def _load_auto_push(self) -> None:
+        """按配置回填开关。回填时不写文件。"""
+        from src.review.auto_push import settings_from_cfg
+
+        enabled = bool(settings_from_cfg(self.context.cfg)["enabled"])
+        self.auto_push.blockSignals(True)
+        self.auto_push.setChecked(enabled)
+        self.auto_push.blockSignals(False)
+        self._refresh_auto_push_hint()
+
+    def _refresh_auto_push_hint(self) -> None:
+        """告诉用户开关开了没有，以及飞书通道有没有打开。"""
+        from src.ops.notify import NotifyConfig
+
+        if not self.auto_push.isChecked():
+            self.auto_push_hint.setText(
+                "默认关闭。打开后，日盘收完大约 15 分钟，程序会给已启用的策略腿出复盘并推送摘要。"
+                "窗口要开着。有夜盘的品种也在日盘收完后复盘，因为这一天的夜盘前一晚已经走完。"
+            )
+            return
+        channel = NotifyConfig.from_cfg(self.context.cfg)
+        if channel.enabled:
+            self.auto_push_hint.setText(
+                "已打开。日盘收完后会自动出复盘，摘要发到已打开的通知通道。完整报告仍在 data/reviews。"
+                "不会自动调用大模型。"
+            )
+            return
+        self.auto_push_hint.setText(
+            "开关已打开，但交易配置里的通知通道还关着。请先打开飞书通知并保存，否则复盘能生成，手机收不到。"
+        )
+
+    @wrap_slot
+    def _save_auto_push(self, checked: bool) -> None:
+        """勾选后立刻写入配置。不改交易规则。"""
+        cfg = self.context.clone_cfg()
+        box = cfg.get("review")
+        if not isinstance(box, dict):
+            box = {}
+        box["auto_push"] = bool(checked)
+        box.setdefault("auto_push_grace_minutes", 15)
+        cfg["review"] = box
+        try:
+            self.context.save(cfg)
+        except Exception as exc:  # noqa: BLE001
+            error(self, "开关没保存", f"自动复盘开关没写进配置：\n{exc}")
+            self._load_auto_push()
+            return
+        self._refresh_auto_push_hint()
+        if checked:
+            self.context.emit_log("已打开收盘后自动复盘并推送")
+        else:
+            self.context.emit_log("已关闭收盘后自动复盘并推送")
 
     # ---------- 推荐来源 ----------
     def _refresh_sources_hint(self) -> None:
@@ -326,7 +475,12 @@ class ReviewPage(QWidget):
         trade_date = values["trade_date"]
         scope = values["scope"]
         note = self.note.toPlainText().strip()
+        # 周期在主线程先读好。后台线程不要去碰界面上的下拉框。
+        signal_tf = read_period(self.tf)
+        strategy_label = self.engine.currentText().strip()
 
+        self._review_ready = False
+        self.interpret_btn.setEnabled(False)
         self._set_running(True)
         self.status.setText("正在生成复盘…")
         self.output.setPlainText("正在生成复盘…\n需要拉取行情，可能要半分钟。")
@@ -360,25 +514,334 @@ class ReviewPage(QWidget):
                     text = f"{text}\n\n{format_recent_text(self.context.root_dir)}"
                 except Exception:  # noqa: BLE001 - 时间线段失败不影响正文
                     logger.debug("订单时间线读取失败，已忽略", exc_info=True)
-                self.context.post_to_main(lambda t=text: self._finish_review(t, symbol, raw_day))
+                self.context.post_to_main(
+                    lambda t=text, tf=signal_tf, label=strategy_label: self._finish_review(
+                        t, symbol, raw_day, tf, label
+                    )
+                )
             except Exception as exc:  # noqa: BLE001 - 后台异常统一回主线程提示
                 message = str(exc)
                 self.context.post_to_main(lambda m=message: self._fail_review(m))
 
         threading.Thread(target=_work, name="QtReview", daemon=True).start()
 
-    def _finish_review(self, text: str, symbol: str, raw_day: str) -> None:
-        self._set_running(False)
+    def _finish_review(
+        self,
+        text: str,
+        symbol: str,
+        raw_day: str,
+        timeframe: str = "",
+        strategy: str = "",
+    ) -> None:
         self.output.setPlainText(text)
-        self.status.setText(f"复盘完成：{symbol} {raw_day}")
+        self._review_ready = True
+        self._review_symbol = symbol
+        self._review_day = raw_day
+        self._review_tf = timeframe
+        self._review_strategy = strategy
+        self._set_running(False)
+        self._show_followup_session()
+        self.status.setText(f"复盘完成：{symbol} {raw_day}。要看模型意见，再点「让大模型解读」。也可以直接追问。")
         self.context.emit_log(f"复盘完成 {symbol} {raw_day}")
 
     def _fail_review(self, message: str) -> None:
+        self._review_ready = False
         self._set_running(False)
         self.output.setPlainText(f"复盘失败：\n{message}")
         self.status.setText("复盘失败")
         self.context.emit_log(f"复盘失败: {message}")
         error(self, "复盘失败", message)
+
+    def _selected_provider_id(self) -> str:
+        """下拉框当前选中的服务商编号。"""
+        value = self.llm_provider.currentData()
+        return str(value or "deepseek")
+
+    def _load_llm_fields(self) -> None:
+        """把已保存的服务商、模型、地址填回界面。密钥不回填。"""
+        from src.llm.providers import DEFAULT_PROVIDER
+        from src.llm.settings import settings_from_cfg
+
+        try:
+            settings = settings_from_cfg(self.context.cfg)
+            provider_id = settings.provider.provider_id
+            model = str((self.context.cfg.get("llm") or {}).get("model") or "")
+            base_url = str((self.context.cfg.get("llm") or {}).get("base_url") or "")
+        except Exception:  # noqa: BLE001 - 配置坏了时仍让页面打开，按 DeepSeek 显示
+            provider_id = DEFAULT_PROVIDER
+            model = ""
+            base_url = ""
+        index = self.llm_provider.findData(provider_id)
+        self.llm_provider.blockSignals(True)
+        self.llm_provider.setCurrentIndex(index if index >= 0 else 0)
+        self.llm_provider.blockSignals(False)
+        self.llm_model.setText(model)
+        self.llm_base_url.setText(base_url)
+        self._refresh_llm_placeholders()
+
+    def _refresh_llm_placeholders(self) -> None:
+        """按当前服务商提示默认模型和地址。"""
+        from src.llm.providers import get_provider
+
+        try:
+            provider = get_provider(self._selected_provider_id())
+        except ValueError:
+            return
+        self.llm_model.setPlaceholderText(provider.default_model or "填写模型名")
+        if provider.base_url_required:
+            self.llm_base_url.setPlaceholderText("必须填写，例如 https://你的地址/v1")
+        else:
+            self.llm_base_url.setPlaceholderText(provider.base_url)
+        hint = provider.model_hint
+        self.llm_key.setPlaceholderText(f"粘贴 {provider.label} 的密钥，只存在这台电脑")
+        if hint:
+            self.llm_model.setToolTip(hint)
+        else:
+            self.llm_model.setToolTip("")
+
+    def _on_llm_provider_changed(self) -> None:
+        """换服务商时清掉还没保存的密钥，并刷新「这家有没有密钥」。"""
+        self.llm_key.clear()
+        self._refresh_llm_placeholders()
+        self._refresh_llm_key_status()
+
+    def _llm_cfg_from_form(self) -> dict[str, Any]:
+        """用界面上的选择组成 llm 配置。密钥不放进去。"""
+        old = self.context.cfg.get("llm") if isinstance(self.context.cfg.get("llm"), dict) else {}
+        skills = old.get("enabled_skills") if isinstance(old, dict) else None
+        if not isinstance(skills, list) or not skills:
+            skills = ["review"]
+        return {
+            "provider": self._selected_provider_id(),
+            "model": self.llm_model.text().strip(),
+            "base_url": self.llm_base_url.text().strip(),
+            "enabled_skills": list(skills),
+        }
+
+    def _refresh_llm_key_status(self) -> None:
+        """只显示当前服务商的密钥有没有，不把密钥填回输入框。"""
+        from src.llm.providers import get_provider
+        from src.review.llm_comment import has_saved_key
+
+        try:
+            provider = get_provider(self._selected_provider_id())
+            preview = dict(self.context.cfg)
+            preview["llm"] = self._llm_cfg_from_form()
+            saved = has_saved_key(preview)
+            label = provider.label
+        except Exception:  # noqa: BLE001 - 密钥库读失败时按「还没有」显示，不把异常内容摊到界面
+            logger.debug("检查大模型密钥失败", exc_info=True)
+            saved = False
+            label = "当前服务商"
+        if saved:
+            self.llm_key_status.setText(f"本机已有 {label} 的密钥。要更换时，重新粘贴后再点「保存接入设置」。")
+        else:
+            self.llm_key_status.setText(
+                f"还没有 {label} 的密钥。粘贴后点「保存接入设置」。密钥不写进配置文件，也不进 git。"
+            )
+
+    @wrap_slot
+    def save_llm_key(self) -> None:
+        """保存服务商、模型和地址。输入框里有密钥时，一并写入本机加密库。"""
+        from src.llm.errors import LlmError
+        from src.llm.settings import settings_from_cfg
+        from src.review.llm_comment import save_api_key
+
+        preview = dict(self.context.cfg)
+        preview["llm"] = self._llm_cfg_from_form()
+        try:
+            settings_from_cfg(preview)
+        except LlmError as exc:
+            warn(self, "接入设置不对", str(exc))
+            return
+
+        typed = self.llm_key.text().strip()
+        if typed:
+            try:
+                save_api_key(typed, preview)
+            except LlmError as exc:
+                warn(self, "密钥没保存", str(exc))
+                return
+            except Exception as exc:  # noqa: BLE001 - 加密库不可用时明确告诉用户，不改存明文
+                error(self, "密钥没保存", f"本机密钥库写不进去：\n{exc}")
+                return
+            self.llm_key.clear()
+
+        cfg = self.context.clone_cfg()
+        cfg["llm"] = preview["llm"]
+        try:
+            self.context.save(cfg)
+        except Exception as exc:  # noqa: BLE001 - 配置没写上要告诉用户，密钥若已保存仍保留
+            error(self, "接入设置没保存", f"服务商选择没写进配置：\n{exc}")
+            return
+        self._refresh_llm_key_status()
+        self.context.emit_log(f"大模型接入设置已保存：{settings_from_cfg(cfg).provider.label}")
+        info(self, "接入设置已保存", "以后点「让大模型解读」会用这家服务商。密钥不会显示在屏幕上。")
+
+    @wrap_slot
+    def interpret_review(self) -> None:
+        """复盘生成之后，由人点一下才调用模型。失败时右边仍显示原来的复盘。"""
+        from src.review.llm_comment import current_provider_label, has_saved_key, strip_comment
+
+        if self._running:
+            return
+        if not self._review_ready:
+            warn(self, "还没有复盘", "请先点「生成复盘」，等报告出来后再点「让大模型解读」。")
+            return
+        saved_llm = self.context.cfg.get("llm") if isinstance(self.context.cfg.get("llm"), dict) else {}
+        form_llm = self._llm_cfg_from_form()
+        if (
+            str(saved_llm.get("provider") or "deepseek") != form_llm["provider"]
+            or str(saved_llm.get("model") or "") != form_llm["model"]
+            or str(saved_llm.get("base_url") or "") != form_llm["base_url"]
+        ):
+            warn(self, "还没保存接入设置", "服务商、模型或地址改过了。请先点「保存接入设置」，再解读。")
+            return
+        if not has_saved_key(self.context.cfg):
+            label = current_provider_label(self.context.cfg)
+            warn(self, "还没有密钥", f"请先粘贴 {label} 的密钥并点「保存接入设置」。原来的复盘还在。")
+            return
+
+        # 失败时把点击前屏幕上的全文放回去，包括上一次已经附上的解读。
+        shown = self.output.toPlainText()
+        original = strip_comment(shown)
+        symbol = self._review_symbol
+        raw_day = self._review_day
+        timeframe = self._review_tf
+        self._set_running(True)
+        self.status.setText("正在请大模型解读…原来的复盘还在，请稍等。")
+        self.context.emit_log(f"开始解读复盘 {symbol} {raw_day}")
+
+        cfg = self.context.clone_cfg()
+
+        def _work() -> None:
+            try:
+                from src.review.llm_comment import interpret_review
+
+                text = interpret_review(original, cfg=cfg)
+                self.context.post_to_main(
+                    lambda t=text: self._finish_interpret(t, symbol, raw_day, timeframe)
+                )
+            except Exception as exc:  # noqa: BLE001 - 解读失败不能盖掉原来的复盘
+                message = str(exc)
+                self.context.post_to_main(lambda m=message, body=shown: self._fail_interpret(m, body))
+
+        threading.Thread(target=_work, name="QtReviewLlm", daemon=True).start()
+
+    def _finish_interpret(self, text: str, symbol: str, raw_day: str, timeframe: str) -> None:
+        """解读成功：右边换成带意见的全文，并写回同一份归档。"""
+        self._set_running(False)
+        self.interpret_btn.setEnabled(True)
+        self.output.setPlainText(text)
+        saved = self._save_interpreted_review(text, symbol, raw_day, timeframe)
+        if saved:
+            self.status.setText(f"解读完成：{symbol} {raw_day}。这是模型意见，不是下单指令。")
+        else:
+            self.status.setText("解读完成，但没能写回归档文件。右边的文字还在。")
+        self.context.emit_log(f"复盘解读完成 {symbol} {raw_day}")
+        self._show_followup_session()
+
+    def _show_followup_session(self) -> None:
+        """把已经记下的追问显示出来。还没有追问时给出示例。"""
+        from src.review.followup import format_transcript, load_session, session_id_for
+
+        if not self._review_symbol or not self._review_day:
+            self.chat_output.clear()
+            return
+        session_key = session_id_for(self._review_day, self._review_symbol, self._review_tf)
+        session = load_session(self.context.root_dir, session_key)
+        self.chat_output.setPlainText(format_transcript(session))
+
+    @wrap_slot
+    def ask_followup(self) -> None:
+        """对着当前这份复盘再问一句。失败时报告和已有追问都保留。"""
+        from src.review.followup import ask_followup
+        from src.review.llm_comment import current_provider_label, has_saved_key
+
+        if self._running:
+            return
+        if not self._review_ready:
+            warn(self, "还没有复盘", "请先点「生成复盘」，再追问这一天的这份报告。")
+            return
+        question = self.ask_edit.text().strip()
+        if not question:
+            warn(self, "还没写问题", "例如：今天为什么没开仓，或：这个拦截合理吗。")
+            return
+        if not has_saved_key(self.context.cfg):
+            label = current_provider_label(self.context.cfg)
+            warn(self, "还没有密钥", f"请先粘贴 {label} 的密钥并点「保存接入设置」。原来的复盘还在。")
+            return
+
+        report = self.output.toPlainText()
+        symbol = self._review_symbol
+        raw_day = self._review_day
+        timeframe = self._review_tf
+        strategy = self._review_strategy
+        cfg = self.context.clone_cfg()
+        self._set_running(True)
+        self.status.setText(f"正在追问 {symbol} {raw_day}…原来的复盘还在。")
+        self.context.emit_log(f"开始追问复盘 {symbol} {raw_day}")
+
+        def _work() -> None:
+            try:
+                answer, _session = ask_followup(
+                    root=self.context.root_dir,
+                    report=report,
+                    symbol=symbol,
+                    trade_date=raw_day,
+                    strategy=strategy,
+                    timeframe=timeframe,
+                    question=question,
+                    cfg=cfg,
+                )
+                self.context.post_to_main(lambda a=answer: self._finish_followup(a, symbol, raw_day))
+            except Exception as exc:  # noqa: BLE001 - 追问失败不能改掉报告
+                message = str(exc)
+                self.context.post_to_main(lambda m=message: self._fail_followup(m))
+
+        threading.Thread(target=_work, name="QtReviewFollowup", daemon=True).start()
+
+    def _finish_followup(self, answer: str, symbol: str, raw_day: str) -> None:
+        """追问成功：清空输入，刷新会话。右边的复盘报告不动。"""
+        self._set_running(False)
+        self.ask_edit.clear()
+        self._show_followup_session()
+        self.status.setText(f"追问完成：{symbol} {raw_day}。这是模型意见，不是下单指令。")
+        self.context.emit_log(f"复盘追问完成 {symbol} {raw_day}")
+
+    def _fail_followup(self, message: str) -> None:
+        """追问失败：已有对话和右边的报告都留着。"""
+        self._set_running(False)
+        self._show_followup_session()
+        self.status.setText("追问失败，原来的复盘还在")
+        self.context.emit_log(f"复盘追问失败: {message}")
+        error(self, "追问失败", message)
+
+    def _fail_interpret(self, message: str, original: str) -> None:
+        """解读失败：把原来的复盘放回去，不让失败信息盖掉报告。"""
+        self._set_running(False)
+        self.interpret_btn.setEnabled(bool(self._review_ready))
+        self.output.setPlainText(original)
+        self.status.setText("解读失败，原来的复盘还在")
+        self.context.emit_log(f"复盘解读失败: {message}")
+        error(self, "解读失败", message)
+
+    def _save_interpreted_review(self, text: str, symbol: str, raw_day: str, timeframe: str) -> bool:
+        """把带解读的全文写回刚才那份复盘文件。写失败只返回 False，不抛到界面外。"""
+        from datetime import date as date_cls
+
+        from src.review.archive import review_stem, reviews_dir
+
+        try:
+            trade_date = date_cls.fromisoformat(raw_day)
+            folder = reviews_dir(self.context.root_dir)
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"{review_stem(trade_date, symbol, timeframe)}.txt"
+            path.write_text(text, encoding="utf-8")
+            return True
+        except Exception:  # noqa: BLE001 - 归档失败不影响屏幕上已经看到的解读
+            logger.debug("复盘解读写回归档失败", exc_info=True)
+            return False
 
     @wrap_slot
     def _browse_review_reports(self) -> None:
@@ -806,6 +1269,11 @@ class ReviewPage(QWidget):
         self.run_btn.setEnabled(not running)
         self.baseline_btn.setEnabled(not running)
         self.sheet_btn.setEnabled(not running)
+        self.save_key_btn.setEnabled(not running)
+        # 生成或解读进行中不能再点。空闲时，只有已经生成成功的复盘才能解读。
+        self.interpret_btn.setEnabled((not running) and self._review_ready)
+        self.ask_btn.setEnabled((not running) and self._review_ready)
+        self.ask_edit.setEnabled(not running)
 
     def _cfg_for(self, symbol: str, engine: str | None) -> dict[str, Any]:
         cfg = self.context.clone_cfg()

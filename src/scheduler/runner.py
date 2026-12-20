@@ -560,6 +560,8 @@ class TradingBot(
         self.gui_assume_fill = bool(gui_cfg.get("assume_fill", True))
         # 收盘后关机：每天最多预约一次
         self._shutdown_armed_date: str = ""
+        # 自动复盘最多每分钟看一次，避免每轮扫描都开后台线程。
+        self._auto_review_checked_at: float = 0.0
         self.max_stale_minutes = float((cfg.get("data") or {}).get("max_stale_minutes", 90))
         # 天勤失败回退备用源时，是否允许用回退行情开新仓。false 时只保护持仓、不加新仓。
         self.fallback_allow_entry = bool((cfg.get("data") or {}).get("fallback_allow_entry", True))
@@ -3534,6 +3536,8 @@ class TradingBot(
                             flatten_at = self._next_flatten_at()
                     if self._running and time.monotonic() >= next_scan_at:
                         self.scan_once()
+                        # 可选：日盘收完后自动复盘并推送。放到后台，不挡下一轮扫描。
+                        self._maybe_auto_review()
                         # 可选：当日最后收盘后预约关机（有夜盘不会在下午就关）
                         self._maybe_shutdown_after_close()
                         # 固定节拍：不是 time.monotonic() + interval（那会把 reconcile_ctp 耗时加进去），
@@ -3598,6 +3602,19 @@ class TradingBot(
                 logger.info("机器人已停止")
                 self._record_event("shutdown")
 
+
+    def _maybe_auto_review(self) -> None:
+        """开关打开时，收盘后在后台生成复盘并推送。失败不影响扫描。"""
+        now = time.monotonic()
+        if now - self._auto_review_checked_at < 60:
+            return
+        self._auto_review_checked_at = now
+        try:
+            from src.review.auto_push import start_background
+
+            start_background(self.cfg, self.root)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("收盘后自动复盘没有启动: {}", exc)
 
     def _maybe_shutdown_after_close(self) -> None:
         """

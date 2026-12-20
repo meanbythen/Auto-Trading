@@ -205,6 +205,12 @@ class MainWindow(QMainWindow):
         self._login_timer.start(20000)
         self._check_login_time()
 
+        # 收盘后自动复盘：窗口开着就检查。真正生成和推送在后台，不挡界面。
+        self._review_push_timer = QTimer(self)
+        self._review_push_timer.timeout.connect(self._tick_review_push)
+        self._review_push_timer.start(60000)
+        self._tick_review_push()
+
     # ---------- 外壳 ----------
     def _build_ui(self) -> None:
         root = QWidget()
@@ -654,6 +660,15 @@ class MainWindow(QMainWindow):
         check = getattr(page, "maybe_start_at_login_time", None)
         if callable(check):
             check()
+
+    def _tick_review_push(self) -> None:
+        """每分钟看一次：开关打开且日盘已收，就在后台出复盘并推送。"""
+        try:
+            from src.review.auto_push import start_background
+
+            start_background(self.context.clone_cfg(), self.context.root_dir)
+        except Exception as exc:  # noqa: BLE001 - 自动复盘失败不影响看盘
+            logger.warning("收盘后自动复盘没有启动: {}", exc)
 
     # ---------- 菜单动作 ----------
     def _save_config(self) -> None:

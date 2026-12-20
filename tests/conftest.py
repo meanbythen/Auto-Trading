@@ -32,6 +32,12 @@ def _no_live_tq_login():
 
 
 @pytest.fixture(autouse=True)
+def _no_real_deepseek_key_probe(monkeypatch):
+    """界面测试只打开复盘页，不读取本机真实的大模型密钥。"""
+    monkeypatch.setattr("src.review.llm_comment.has_saved_key", lambda *_args, **_kwargs: False)
+
+
+@pytest.fixture(autouse=True)
 def _isolated_alert_store(tmp_path, monkeypatch):
     """每个用例的告警写自己的临时目录，别污染正在使用的实盘 alerts.jsonl。"""
     from src.ops import alerts as alerts_module

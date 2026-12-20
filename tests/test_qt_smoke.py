@@ -1999,19 +1999,29 @@ def test_factor_page_keeps_old_page_features(qapp, tmp_path, monkeypatch) -> Non
     assert page.run_btn.isEnabled()
 
 
-def test_review_page_keeps_old_page_features(qapp, tmp_path) -> None:
+def test_review_page_keeps_old_page_features(qapp, tmp_path, monkeypatch) -> None:
     """复盘页保留旧版：日历日期、推荐来源、上线评审单入口与按配置回填。"""
-    from PySide6.QtWidgets import QDateEdit
+    from PySide6.QtWidgets import QDateEdit, QLineEdit
 
     from src.qt_ui.context import AppContext
     from src.qt_ui.pages.research_review_page import ReviewPage
 
+    # 打开页面时只问「有没有密钥」，测试里不读本机真实密钥库。
+    monkeypatch.setattr("src.review.llm_comment.has_saved_key", lambda **_kwargs: False)
     page = ReviewPage(AppContext(root=tmp_path))
     page.on_show()
     assert isinstance(page.date_edit, QDateEdit)
     assert page.date_edit.calendarPopup()
     assert page.sources_label.text().strip()
     assert page.sheet_btn.text() == "生成上线评审单"
+    assert page.interpret_btn.text() == "让大模型解读"
+    assert page.interpret_btn.isEnabled() is False
+    assert page.llm_key.echoMode() == QLineEdit.Password
+    assert page.llm_provider.count() >= 6
+    assert page.save_key_btn.text() == "保存接入设置"
+    assert page.auto_push.text() == "收盘后自动出复盘并推送到飞书"
+    assert page.auto_push.isChecked() is False
+    assert page.ask_btn.text() == "追问 AI"
     page.fill_from_config()
     assert page.tf.currentText().strip()
     assert page.trail.currentText().strip()

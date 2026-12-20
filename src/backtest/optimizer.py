@@ -452,14 +452,19 @@ def _ga_evaluate_strategy_params(
     min_trades: int,
     rollover_enabled: bool,
     params: dict[str, Any],
+    skip_rules: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     GA 个体评估：给定一组 params，在训练段上跑回测并打分。
     模块级函数，Windows spawn 模式下可被 pickle 传到 worker 进程。
 
     返回 dict，必须包含 'score'（float），其余字段在结果里可作为 full_result 保留。
+    skip_rules 是顾问建议不要再试的组合。命中时不跑回测，给一个很低的分。
     """
     from src.backtest.metrics import calc_performance
+
+    if params_match_skip(params, skip_rules):
+        return {"score": -999.0, "error": "这组按建议不再试"}
 
     if rollover_enabled:
         def _run(local_cfg, **call):
@@ -506,6 +511,51 @@ def _combo_index(pos: tuple[int, ...], values: list[list[Any]]) -> int:
     for i, pos_i in enumerate(pos):
         index = index * max(len(values[i]), 1) + pos_i
     return index
+
+
+def params_match_skip(params: dict[str, Any] | None, rules: list[dict[str, Any]] | None) -> bool:
+    """
+    这组参数是否撞上「不要再试」的组合。
+
+    一条规则里写出的旋钮都对上，才算命中。没写的旋钮不限制。
+    """
+    if not params or not rules:
+        return False
+    for rule in rules:
+        if not isinstance(rule, dict) or not rule:
+            continue
+        matched = True
+        for key, want in rule.items():
+            got = params.get(key)
+            if got == want:
+                continue
+            try:
+                if float(got) == float(want):
+                    continue
+            except (TypeError, ValueError):
+                pass
+            if str(got).strip().lower() != str(want).strip().lower():
+                matched = False
+                break
+        if matched:
+            return True
+    return False
+
+
+def drop_skipped_combos(
+    combos: list[tuple[Any, ...]],
+    keys: list[str],
+    rules: list[dict[str, Any]] | None,
+) -> list[tuple[Any, ...]]:
+    """从已经排好的组合里去掉顾问建议不要再试的那些。"""
+    if not rules:
+        return list(combos)
+    kept: list[tuple[Any, ...]] = []
+    for combo in combos:
+        params = dict(zip(keys, combo))
+        if not params_match_skip(params, rules):
+            kept.append(combo)
+    return kept
 
 
 def _sample_combos(
@@ -2802,6 +2852,7 @@ def optimize_strategy(
     algorithm: str = "穷举",
     ga_pop_size: int = 100,
     ga_ngen: int = 30,
+    skip_rules: list[dict[str, Any]] | None = None,
     # 过拟合闸门阈值（默认用模块级常量）
     dsr_gate_low: float = DSR_GATE_LOW,
     dsr_gate_border: float = DSR_GATE_BORDER,
@@ -2923,6 +2974,7 @@ def optimize_strategy(
             train_trail_ga,
             min_trades,
             rollover_enabled,
+            skip_rules=list(skip_rules or []),
         )
 
         try:
@@ -2953,6 +3005,12 @@ def optimize_strategy(
                 top_n,
             )
         # 如果 GA 失败或没结果，combos 保持原来的 _sample_combos 结果（穷举）
+
+    # 顾问点名不要再试的组合，穷举和遗传挑完之后都去掉。检验规则不变。
+    if skip_rules:
+        combos = drop_skipped_combos(combos, keys, skip_rules)
+        if not combos:
+            raise ValueError("按建议去掉之后没有剩下可试的组合。请改建议，或重新跑一轮完整搜索。")
 
     # 进度总数：搜索每组算一步，冠军复跑/检验各一步，多品种每个合约一步。
     total_steps = len(combos) + 2 + cross_n

@@ -126,6 +126,12 @@ class OptimizePanel(QWidget):
         self._last_evolve_better = False
         self._last_evolve_reason = ""
         self._last_opt_compared = False
+        # 上一轮训练段材料、模型建议，以及确认后第二轮要搜的网格。
+        self._guide_context: dict[str, Any] = {}
+        self._guide_advice = ""
+        self._guide_next_grid: dict[str, list[Any]] | None = None
+        self._guide_next_skip: list[dict[str, Any]] = []
+        self._use_narrow = False
         self._hist_id_by_label: dict[str, str] = {}
         self._surface_dialog: QDialog | None = None
         self._build_ui()
@@ -179,6 +185,13 @@ class OptimizePanel(QWidget):
         surface_note.setWordWrap(True)
         surface_row.addWidget(surface_note, 1)
         result_card.body().addLayout(surface_row)
+        self.guide_output = QPlainTextEdit()
+        self.guide_output.setReadOnly(True)
+        self.guide_output.setFixedHeight(150)
+        self.guide_output.setPlaceholderText(
+            "一轮优化完成后，可请大模型根据训练段成绩建议下一轮搜哪里。这是建议，不是写入配置。"
+        )
+        result_card.body().addWidget(self.guide_output)
 
         # 用 QSplitter 组合左右分栏（用户可拖动中间分隔线）
         splitter = QSplitter(Qt.Horizontal)
@@ -441,6 +454,23 @@ class OptimizePanel(QWidget):
         self.run_btn.setMinimumHeight(40)
         self.run_btn.clicked.connect(self.run)
         card.body().addWidget(self.run_btn)
+        # 模型只在两轮之间当顾问。没跑完一轮之前不能点。
+        self.guide_btn = QPushButton("让大模型建议下一轮搜哪里")
+        self.guide_btn.setObjectName("Ghost")
+        self.guide_btn.setEnabled(False)
+        self.guide_btn.clicked.connect(self.ask_optimize_guide)
+        card.body().addWidget(self.guide_btn)
+        self.narrow_btn = QPushButton("按建议再搜一轮")
+        self.narrow_btn.setObjectName("Ghost")
+        self.narrow_btn.setEnabled(False)
+        self.narrow_btn.clicked.connect(self.run_narrow_search)
+        card.body().addWidget(self.narrow_btn)
+        card.body().addWidget(
+            self._note(
+                "先照旧跑一轮。建议只根据训练段成绩，不看检验段和冻结的最后半年。"
+                "你确认后，才用收窄的档位再跑穷举或遗传。写入仍走原来的检验。"
+            )
+        )
         self.status = QLabel("尚未开始")
         self.status.setObjectName("CardNote")
         self.status.setWordWrap(True)
@@ -577,6 +607,7 @@ class OptimizePanel(QWidget):
             self._loaded = True
         # 如果用户保存过页面配置，用它覆盖默认值；否则保持从配置文件抄一份。
         self._load_page_state(show_message=False)
+        self._restore_guide_context()
         prefill = getattr(self.context, "research_prefill", None)
         if prefill:
             self.context.research_prefill = {}
@@ -737,6 +768,16 @@ class OptimizePanel(QWidget):
         if self.context.running:
             self.status.setText("常驻扫描正在运行，请先停止再优化。")
             return
+        # 普通「开始」走完整参数表。只有「按建议再搜一轮」才带上收窄后的网格。
+        use_narrow = bool(self._use_narrow)
+        self._use_narrow = False
+        if use_narrow and not self._guide_next_grid:
+            self.status.setText("还没有可执行的建议。请先让大模型建议下一轮搜哪里。")
+            return
+        if not use_narrow:
+            self._guide_next_grid = None
+            self._guide_next_skip = []
+            self.narrow_btn.setEnabled(False)
         evolve_only = self.compare.isChecked()
         self._last_evolve_better = False
         self._last_evolve_reason = ""
@@ -816,6 +857,8 @@ class OptimizePanel(QWidget):
 
         self._running = True
         self.run_btn.setEnabled(False)
+        self.guide_btn.setEnabled(False)
+        self.narrow_btn.setEnabled(False)
         self.status.setText("优化进行中…")
         self._opt_started_at = time.monotonic()
         self._opt_progress_at = 0.0
@@ -824,9 +867,26 @@ class OptimizePanel(QWidget):
         try:
             from src.backtest.optimizer import describe_grid, grid_for_engine
 
-            preview = describe_grid(grid_for_engine(engine, depth, cfg))
-        except Exception:  # noqa: BLE001
+            # 第二轮用确认过的收窄网格。第一轮仍按搜索深度读参数表。
+            if use_narrow and self._guide_next_grid:
+                search_grid = {key: list(vals) for key, vals in self._guide_next_grid.items()}
+                search_skip = [dict(rule) for rule in self._guide_next_skip]
+            else:
+                search_grid = grid_for_engine(engine, depth, cfg)
+                search_skip = []
+            preview = describe_grid(search_grid)
+        except Exception as exc:  # noqa: BLE001
+            if use_narrow:
+                self._running = False
+                self.run_btn.setEnabled(True)
+                self._sync_guide_buttons()
+                self.status.setText(f"第二轮的参数范围读不出来：{exc}")
+                return
+            search_grid = None
+            search_skip = []
             preview = ""
+        algorithm_name = self.algorithm.currentText().strip() or "穷举"
+        timeframe_text = read_period(self.timeframe)
         mode_hint = (
             f"滚动前进 {walk_steps} 段"
             if mode == "滚动前进"
@@ -853,7 +913,7 @@ class OptimizePanel(QWidget):
                 )
                 from src.backtest.robustness import analyze_experiment, format_robustness_lines
 
-                algorithm = self.algorithm.currentText().strip() or "穷举"
+                algorithm = algorithm_name
                 ga_pop_size = int(self.ga_pop.value())
                 ga_ngen = int(self.ga_ngen.value())
 
@@ -863,6 +923,7 @@ class OptimizePanel(QWidget):
                 result = optimize_strategy(
                     cfg,
                     symbol=symbol,
+                    grid=search_grid,
                     max_trials=max_trials,
                     start_date=start,
                     end_date=end,
@@ -876,9 +937,27 @@ class OptimizePanel(QWidget):
                     algorithm=algorithm,
                     ga_pop_size=ga_pop_size,
                     ga_ngen=ga_ngen,
+                    skip_rules=search_skip,
                 )
                 path = self.context.root_dir / "data" / "optimize_last.json"
                 save_optimization_report(result, path)
+                # 只留下训练段材料，给下一轮建议用。检验段和冻结半年不写进这份文件。
+                from src.backtest.optimize_guide import save_guide_context
+
+                save_guide_context(
+                    self.context.root_dir,
+                    {
+                        "engine": result.engine,
+                        "symbol": result.symbol,
+                        "depth": result.depth,
+                        "mode": result.mode,
+                        "algorithm": algorithm,
+                        "timeframe": timeframe_text,
+                        "grid": search_grid or {},
+                        "best_params": dict(result.best_params or {}),
+                        "trials": list(result.trials or []),
+                    },
+                )
                 from src.research.kernel import record_run
 
                 record_run(result.run, root=cfg.get("_project_root"))
@@ -1168,6 +1247,28 @@ class OptimizePanel(QWidget):
             self.status.setText("优化完成")
             self._finish_progress(ok=True)
             self._sync_write_button()
+            self._restore_guide_context()
+            self.guide_output.clear()
+            self._guide_advice = ""
+        elif name == "optimize_guide":
+            data = payload if isinstance(payload, dict) else {"text": str(payload)}
+            self._guide_advice = str(data.get("text") or "")
+            self.guide_output.setPlainText(self._guide_advice)
+            next_grid = data.get("grid")
+            self._guide_next_grid = dict(next_grid) if isinstance(next_grid, dict) else None
+            self._guide_next_skip = [dict(rule) for rule in (data.get("skip") or []) if isinstance(rule, dict)]
+            self.status.setText(str(data.get("status") or "建议已出来。确认后才会再搜一轮。"))
+            self._running = False
+            self.run_btn.setEnabled(True)
+            self._sync_guide_buttons()
+            return
+        elif name == "optimize_guide_error":
+            self.guide_output.setPlainText(f"这次没有拿到建议：\n{payload}\n上一轮优化结果还在。")
+            self.status.setText("建议没有完成，上一轮结果还在")
+            self._running = False
+            self.run_btn.setEnabled(True)
+            self._sync_guide_buttons()
+            return
         elif name == "optimize_error":
             self.output.setPlainText(f"优化失败：\n{payload}")
             self.status.setText("优化失败")
@@ -1176,6 +1277,87 @@ class OptimizePanel(QWidget):
             return
         self._running = False
         self.run_btn.setEnabled(True)
+        self._sync_guide_buttons()
+
+    def _sync_guide_buttons(self) -> None:
+        """有训练段成绩才能请建议；建议读出范围后才能再搜一轮。"""
+        ready = bool(self._guide_context.get("trials")) and bool(self._guide_context.get("grid"))
+        self.guide_btn.setEnabled(ready and not self._running)
+        self.narrow_btn.setEnabled(bool(self._guide_next_grid) and not self._running)
+
+    def _restore_guide_context(self) -> None:
+        """打开页面或一轮跑完后，读回只含训练段的材料。"""
+        from src.backtest.optimize_guide import load_guide_context
+
+        self._guide_context = load_guide_context(self.context.root_dir)
+        self._sync_guide_buttons()
+
+    @wrap_slot
+    def ask_optimize_guide(self) -> None:
+        """一轮跑完后，由人点一下才问模型。失败时上一轮结果不动。"""
+        from src.review.llm_comment import current_provider_label, has_saved_key
+
+        if self._running:
+            return
+        if not self._guide_context.get("trials"):
+            warn(self, "还没有优化结果", "请先点「开始策略优化」，完成后再请模型建议。")
+            return
+        if not has_saved_key(self.context.cfg):
+            label = current_provider_label(self.context.cfg)
+            warn(self, "还没有密钥", f"请先到复盘页粘贴 {label} 的密钥并点「保存接入设置」。")
+            return
+        self._running = True
+        self.run_btn.setEnabled(False)
+        self.guide_btn.setEnabled(False)
+        self.narrow_btn.setEnabled(False)
+        self.status.setText("正在请大模型根据训练段成绩提建议…")
+        cfg = self.context.clone_cfg()
+        context = dict(self._guide_context)
+
+        def _work() -> None:
+            try:
+                from src.backtest.optimize_guide import ask_optimize_guide, narrow_grid, parse_advice
+
+                text = ask_optimize_guide(context, cfg=cfg)
+                grid = context.get("grid") if isinstance(context.get("grid"), dict) else {}
+                payload: dict[str, Any] = {
+                    "text": text,
+                    "status": "建议已出来。看过之后，再点「按建议再搜一轮」。",
+                }
+                try:
+                    # 读得出范围，确认按钮才能用。读不出时建议原文仍留给人看。
+                    plan = parse_advice(text, grid)
+                    payload["grid"] = narrow_grid(grid, plan, context.get("best_params") or {})
+                    payload["skip"] = list(plan.skip_rules)
+                except Exception as parse_exc:  # noqa: BLE001
+                    payload["status"] = f"建议已写出，但还不能直接再搜：{parse_exc}"
+                self.context.bridge.task_done.emit("optimize_guide", payload)
+            except Exception as exc:  # noqa: BLE001 - 建议失败不能盖掉上一轮优化结果
+                self.context.bridge.task_done.emit("optimize_guide_error", str(exc))
+
+        threading.Thread(target=_work, name="QtOptimizeGuide", daemon=True).start()
+
+    @wrap_slot
+    def run_narrow_search(self) -> None:
+        """人确认后，才用收窄后的档位再跑原来的穷举或遗传。"""
+        from src.backtest.optimize_guide import describe_plan, narrow_grid, parse_advice
+
+        if self._running:
+            return
+        advice = self._guide_advice or self.guide_output.toPlainText()
+        grid = self._guide_context.get("grid") if isinstance(self._guide_context.get("grid"), dict) else {}
+        try:
+            plan = parse_advice(advice, grid)
+            narrowed = narrow_grid(grid, plan, self._guide_context.get("best_params") or {})
+        except Exception as exc:  # noqa: BLE001
+            warn(self, "建议还不能执行", str(exc))
+            return
+        if not confirm(self, "按建议再搜一轮", describe_plan(narrowed, plan), ok_text="开始第二轮"):
+            return
+        self._guide_next_grid = narrowed
+        self._guide_next_skip = list(plan.skip_rules)
+        self._use_narrow = True
+        self.run()
 
     # ---------- 进度 ----------
     def _show_progress(self, done: int, total: int, phase: str = "", *, force: bool = False) -> None:

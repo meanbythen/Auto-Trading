@@ -32,6 +32,13 @@ REF_ENV_NAMES: dict[str, tuple[str, ...]] = {
     "secret://ctp/live/password": ("CTP_LIVE_PASSWORD",),
     "secret://ctp/auth_code": ("CTP_AUTH_CODE",),
     "secret://tq/password": ("TQ_PASSWORD",),
+    # 大模型密钥按服务商分开存。只给分析用，不参与下单。
+    "secret://llm/deepseek": ("DEEPSEEK_API_KEY",),
+    "secret://llm/moonshot": ("MOONSHOT_API_KEY", "LLM_MOONSHOT_API_KEY"),
+    "secret://llm/gemini": ("GEMINI_API_KEY",),
+    "secret://llm/dashscope": ("DASHSCOPE_API_KEY", "LLM_DASHSCOPE_API_KEY"),
+    "secret://llm/volcengine": ("ARK_API_KEY", "LLM_VOLCENGINE_API_KEY"),
+    "secret://llm/openai": ("OPENAI_API_KEY",),
 }
 
 # 引用 → secrets.local.yaml 里的旧键（只读回退）。
@@ -41,6 +48,12 @@ REF_LEGACY_KEYS: dict[str, tuple[str, ...]] = {
     "secret://ctp/live/password": ("ctp_live_password", "password"),
     "secret://ctp/auth_code": ("ctp_auth_code",),
     "secret://tq/password": ("tq_password",),
+    "secret://llm/deepseek": ("deepseek_api_key",),
+    "secret://llm/moonshot": ("moonshot_api_key",),
+    "secret://llm/gemini": ("gemini_api_key",),
+    "secret://llm/dashscope": ("dashscope_api_key",),
+    "secret://llm/volcengine": ("volcengine_api_key",),
+    "secret://llm/openai": ("openai_api_key",),
 }
 
 

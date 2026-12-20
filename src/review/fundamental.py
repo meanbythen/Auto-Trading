@@ -4,7 +4,7 @@
 原理：
   - 库存：交易所仓单数量变多，通常供给更松；变少则更紧。只描述最近一期，不假装就是复盘当天。
   - 基差：期货价 − 现货价。大于 0 叫升水（期货更贵），小于 0 叫贴水（期货更便宜）。
-  - 快讯：上海金属网的短讯里，用品种关键词筛当天内容。沥青、玉米经常筛不到，所以左侧可以自己补一句。
+  - 资讯：按品种名收集复盘当天和前一夜的公开标题。只供阅读，不参与下单。
   任何一项失败都不影响技术面和策略对照，只在报告里写明没拉到。
 """
 
@@ -54,7 +54,7 @@ def collect_fundamentals(
         view.lines.append("你没有手写补充。公开网站没有的消息（比如开工率、拍卖、天气），可以写在左侧再生成一次。")
 
     if not fetch_remote:
-        view.lines.append("本次没有去网上拉库存和快讯。")
+        view.lines.append("本次没有去网上拉库存、基差和品种资讯。")
         from src.review.sources import sources_report_lines
 
         view.lines.extend(sources_report_lines(symbol))
@@ -62,7 +62,9 @@ def collect_fundamentals(
 
     view.lines.extend(_inventory_lines(code, name, trade_date, view))
     view.lines.extend(_basis_lines(code, name, trade_date))
-    view.lines.extend(_news_lines(name, keys, trade_date))
+    from src.review.news import news_report_lines
+
+    view.lines.extend(news_report_lines(name, keys, trade_date))
     # 自动源经常不全：报告末尾带上该品种推荐手动渠道，方便你下次知道去哪查。
     from src.review.sources import sources_report_lines
 
@@ -156,38 +158,6 @@ def _basis_lines(code: str, name: str, trade_date: date) -> list[str]:
     except Exception as e:  # noqa: BLE001
         logger.info("复盘基差未取到 {}: {}", name, e)
         return [f"基差：暂时拉不到（{e}）。"]
-
-
-def _news_lines(name: str, keys: tuple[str, ...], trade_date: date) -> list[str]:
-    """当天快讯里和本品种有关的几条。金属网对化工、农产品覆盖有限。"""
-    try:
-        import akshare as ak
-
-        df = ak.futures_news_shmet(symbol="全部")
-        if df is None or len(df) == 0:
-            return ["快讯：今天没有拉到公开短讯。"]
-        hits: list[str] = []
-        for _, row in df.iterrows():
-            published = row.get("发布时间")
-            stamp = pd_to_datetime(published)
-            if stamp is None or stamp.date() != trade_date:
-                continue
-            text = str(row.get("内容") or "").replace("\n", " ").strip()
-            if not text or not any(k and k in text for k in keys):
-                continue
-            hits.append(f"  · {stamp:%H:%M} {text[:90]}")
-            if len(hits) >= 5:
-                break
-        if not hits:
-            joined = "、".join(keys)
-            return [
-                f"快讯：公开短讯里没有筛到「{joined}」。"
-                f"{name}的行业消息经常不在这个源里，请用左侧补充框自己贴上你看到的内容。"
-            ]
-        return [f"快讯（只保留和{name}相关的，最多 5 条）：", *hits]
-    except Exception as e:  # noqa: BLE001
-        logger.info("复盘快讯未取到: {}", e)
-        return [f"快讯：暂时拉不到（{e}）。"]
 
 
 def pd_to_datetime(value: object) -> datetime | None:
