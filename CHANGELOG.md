@@ -4,6 +4,29 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.14.14 — 2026-12-21
+
+**第二阶段 #4：性能基准确认与验收。** 验证现有性能基准链路完整可用，补端到端验收测试。**第二阶段六项全部完成。**
+
+### 现状确认
+
+- 基线文件 `build/perf/baseline.json` 存在（5 个用例：PERF-01/04/06/07/09）
+- 7 个 perf 用例（`pytest tests/perf -m perf`）全过
+- 慢 20% 报警逻辑在 `tests/perf/conftest.py:118`（`ratio > 1.2 → ratio_pass = False`）与 `tools/perf_report.py:111` 双保险
+- 报告已存档 `build/perf/report-67.14.13.md`
+
+### 新增 `tests/test_perf_baseline_gate.py`（13 条）
+
+- `evaluate_case` 单元：ratio > 1.2 失败、恰好 1.2 通过、< 1.2 通过、变快通过、吞吐类 < 0.85 失败、恰好 0.85 通过、relative_floor 噪声兜底、无基线跳过 ratio
+- 端到端：构造 result JSON 喂 `perf_report --strict`，慢 30% 退出码 1、慢 10% 退出码 0、变快退出码 0
+- Markdown 报告标注「失败」+ 比值 + 「超过 1.2 相对门禁」
+- 项目基线文件存在性 + 至少 5 个用例 + 所有值为正数
+
+### 文档同步
+
+- VERSION 67.14.14、README 三处版本 + 第二阶段六项全勾
+- CHANGELOG、docs/TODO.md、架构报告测试文件数 279 → **280**（源码 400 文件 / 163,136 行不变）
+
 ## 67.14.13 — 2026-12-21
 
 **第二阶段 #6：通知地址只允许 https。** 收紧 `src/ops/notify.py` 的 URL 协议校验，附 48 条新用例全绿。
