@@ -160,7 +160,9 @@ class TestConfigParse:
         assert "email" in ch.name and "smtp" in ch.name
 
     def test_channel_is_valid(self):
-        assert ChannelConfig(kind="feishu", url="http://x").is_valid()
+        # 第二阶段 #6：url 强制 https；http 不再通过。
+        assert ChannelConfig(kind="feishu", url="https://x").is_valid()
+        assert not ChannelConfig(kind="feishu", url="http://x").is_valid()
         assert not ChannelConfig(kind="feishu", url="").is_valid()
         assert ChannelConfig(kind="serverchan", serverchan_key="k").is_valid()
         assert not ChannelConfig(kind="serverchan").is_valid()
@@ -186,8 +188,8 @@ class TestMultiChannelDispatch:
                 "alerts": {
                     "external": "channels",
                     "channels": [
-                        {"kind": "feishu", "url": "http://fs.test"},
-                        {"kind": "dingtalk", "url": "http://dt.test"},
+                        {"kind": "feishu", "url": "https://fs.test"},
+                        {"kind": "dingtalk", "url": "https://dt.test"},
                     ],
                 }
             }
@@ -215,8 +217,8 @@ class TestMultiChannelDispatch:
                 "alerts": {
                     "external": "channels",
                     "channels": [
-                        {"kind": "feishu", "url": "http://fs.test"},
-                        {"kind": "dingtalk", "url": "http://dt.test"},
+                        {"kind": "feishu", "url": "https://fs.test"},
+                        {"kind": "dingtalk", "url": "https://dt.test"},
                     ],
                 }
             }
@@ -239,7 +241,7 @@ class TestMultiChannelDispatch:
             "runtime": {
                 "alerts": {
                     "external": "channels",
-                    "channels": [{"kind": "feishu", "url": "http://fs.test"}],
+                    "channels": [{"kind": "feishu", "url": "https://fs.test"}],
                 }
             }
         }
@@ -398,8 +400,8 @@ def test_full_notify_pipeline() -> None:
             "alerts": {
                 "external": "channels",
                 "channels": [
-                    {"kind": "feishu", "url": "http://fs.test"},
-                    {"kind": "dingtalk", "url": "http://dt.test"},
+                    {"kind": "feishu", "url": "https://fs.test"},
+                    {"kind": "dingtalk", "url": "https://dt.test"},
                     {"kind": "serverchan", "key": "SCT12345"},
                 ],
             }
@@ -430,7 +432,7 @@ class TestEdgePaths:
                 "alerts": {
                     "external": "channels",
                     "rate_limit_per_hour": 3,
-                    "channels": [{"kind": "feishu", "url": "http://x"}],
+                    "channels": [{"kind": "feishu", "url": "https://x"}],
                 }
             }
         })
@@ -450,7 +452,7 @@ class TestEdgePaths:
                 "alerts": {
                     "external": "channels",
                     "rate_limit_per_hour": 0,
-                    "channels": [{"kind": "feishu", "url": "http://x"}],
+                    "channels": [{"kind": "feishu", "url": "https://x"}],
                 }
             }
         })
@@ -464,7 +466,7 @@ class TestEdgePaths:
                 "alerts": {
                     "external": "channels",
                     "min_level": "error",
-                    "channels": [{"kind": "feishu", "url": "http://x"}],
+                    "channels": [{"kind": "feishu", "url": "https://x"}],
                 }
             }
         })
@@ -488,8 +490,8 @@ class TestEdgePaths:
                 "alerts": {
                     "external": "channels",
                     "channels": [
-                        {"kind": "feishu", "url": "http://x"},
-                        {"kind": "dingtalk", "url": "http://y"},
+                        {"kind": "feishu", "url": "https://x"},
+                        {"kind": "dingtalk", "url": "https://y"},
                     ],
                 }
             }
@@ -511,7 +513,7 @@ class TestEdgePaths:
             "runtime": {
                 "alerts": {
                     "external": "channels",
-                    "channels": [{"kind": "feishu", "url": "http://x"}],
+                    "channels": [{"kind": "feishu", "url": "https://x"}],
                 }
             }
         })
@@ -529,7 +531,7 @@ class TestEdgePaths:
     def test_configure_disables_after_resetting(self):
         """reset → configure 再 configure 能覆盖。"""
         notify.configure({
-            "runtime": {"alerts": {"external": "channels", "channels": [{"kind": "feishu", "url": "http://x"}]}}
+            "runtime": {"alerts": {"external": "channels", "channels": [{"kind": "feishu", "url": "https://x"}]}}
         })
         assert notify.current_config().enabled
 
@@ -556,7 +558,7 @@ class TestEdgePaths:
     def test_empty_code_does_not_enqueue(self):
         """code 为空 → notify 直接返回 False。"""
         notify.configure({
-            "runtime": {"alerts": {"external": "channels", "channels": [{"kind": "feishu", "url": "http://x"}]}}
+            "runtime": {"alerts": {"external": "channels", "channels": [{"kind": "feishu", "url": "https://x"}]}}
         })
         assert notify.notify({"level": "error", "code": "", "message": "no code"}) is False
         assert notify.notify({"level": "error", "message": "no code key"}) is False
@@ -570,7 +572,7 @@ class TestEdgePaths:
             call_count[0] += 1
             raise ConnectionError("boom")
 
-        ch = ChannelConfig(kind="feishu", url="http://x")
+        ch = ChannelConfig(kind="feishu", url="https://x")
         with mock.patch.object(notify, "_SENDERS", {"feishu": explode_sender}):
             result = notify._deliver_one(ch, "test")
         assert result is False

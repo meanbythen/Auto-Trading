@@ -38,7 +38,7 @@ def _cfg(*, enabled: bool = True, external: str = "webhook") -> dict:
         "runtime": {
             "alerts": {
                 "external": external,
-                "webhook": {"kind": "feishu", "url": "http://example.test/hook", "timeout_sec": 5},
+                "webhook": {"kind": "feishu", "url": "https://example.test/hook", "timeout_sec": 5},
             }
         },
     }

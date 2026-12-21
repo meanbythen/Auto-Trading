@@ -4,6 +4,36 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.14.13 — 2026-12-21
+
+**第二阶段 #6：通知地址只允许 https。** 收紧 `src/ops/notify.py` 的 URL 协议校验，附 48 条新用例全绿。
+
+### 源码改动
+
+| 文件 | 改动 | 影响面 |
+|---|---|---|
+| `src/ops/notify.py` | 新增 `_is_https_url(url)` 辅助函数 | 只接受 `https://` + 非空 netloc + netloc 不含空白 |
+| `src/ops/notify.py` | `ChannelConfig.is_valid()` 对 feishu/dingtalk 改用 `_is_https_url` | http/file/ftp/javascript/data/mailto/about 等协议一律拒绝 |
+| `src/ops/notify.py` | `_parse_webhook_channel` 老格式也走 `is_valid()` 过滤 | 老 webhook 配置同样收紧 |
+
+### 新增 `tests/test_notify_https_only.py`（48 条）
+
+- `_is_https_url` 单元：合法 https（含大写 scheme、端口、首尾空格）通过；http/file/ftp/ws/wss/javascript/data/mailto/tel/about/无 scheme/无 host/host 含空白 全部拒绝
+- `ChannelConfig.is_valid()`：feishu/dingtalk 的 http/file/javascript/无 scheme/空 url 全部 False；https 通过
+- `NotifyConfig.from_cfg` 集成：新 channels 列表把畸形协议通道剔除，enabled=False；混合好/坏通道时只保留 https；serverchan/pushplus/email 不受影响
+- 老 webhook 格式同样收紧
+
+### 旧测试同步
+
+- `tests/test_notify_channels.py::test_channel_is_valid`：原 `http://x → is_valid=True` 改为 `http://x → is_valid=False`，新增 https 正例
+- `tests/test_notify_channels.py` 其余用例、`tests/test_notify.py`、`tests/test_review_auto_push.py`：测试夹具里的 `http://` 改成 `https://`（这些用例本意不是测协议，而是测发送流程）
+
+### 回归
+
+- 通知相关 99 条测试全过（48 新 + 51 旧）
+- ruff / mypy 通过
+- 文档：VERSION 67.14.13、README 三处版本、CHANGELOG、docs/TODO.md、架构报告测试文件数 278 → **279**（源码 400 文件 / 163,136 行，notify.py 增 24 行）
+
 ## 67.14.12 — 2026-12-21
 
 **第二阶段 #5：飞书遥控畸形输入验收。** 只加测试与文档，未改业务代码、未改任何指令解析规则。

@@ -25,7 +25,7 @@ def _cfg(**overrides: Any) -> dict[str, Any]:
         "external": "webhook",
         "min_level": "error",
         "rate_limit_per_hour": 10,
-        "webhook": {"kind": "feishu", "url": "http://example.test/hook", "timeout_sec": 5},
+        "webhook": {"kind": "feishu", "url": "https://example.test/hook", "timeout_sec": 5},
     }
     alerts.update(overrides)
     return {"runtime": {"alerts": alerts}}

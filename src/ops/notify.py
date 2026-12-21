@@ -69,6 +69,25 @@ _LEVEL_ORDER = {"warning": 1, "error": 2}
 _SUPPORTED_CHANNELS = {"feishu", "dingtalk", "serverchan", "pushplus", "email"}
 
 
+def _is_https_url(url: str) -> bool:
+    """只接受 https:// 开头的合法 URL。空、无 scheme、非 https、无 host、host 含空白都拒。"""
+    if not url:
+        return False
+    try:
+        parsed = urlparse.urlparse(str(url).strip())
+    except Exception:  # noqa: BLE001
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    netloc = parsed.netloc
+    if not netloc:
+        return False
+    # netloc 里不允许任何空白（防止 "https://exa mple.test" 这种畸形）
+    if any(ch.isspace() for ch in netloc):
+        return False
+    return True
+
+
 @dataclass(frozen=True)
 class ChannelConfig:
     """单个外发通道配置。kind 决定哪些字段必须有。"""
@@ -108,10 +127,13 @@ class ChannelConfig:
         return f"{self.kind}:{domain}"
 
     def is_valid(self) -> bool:
-        """最低有效校验——不抛错，只是能不能发。"""
+        """最低有效校验——不抛错，只是能不能发。
+
+        第二阶段 #6：feishu/dingtalk 的 url 强制 https，拒绝 file:/http:/ftp:/javascript: 等协议。
+        """
         k = self.kind
         if k in ("feishu", "dingtalk"):
-            return bool(self.url)
+            return _is_https_url(self.url)
         if k == "serverchan":
             return bool(self.serverchan_key)
         if k == "pushplus":
@@ -199,7 +221,9 @@ def _parse_webhook_channel(hook: dict[str, Any]) -> list[ChannelConfig]:
     timeout = min(max(timeout, 1.0), 30.0)
     if kind not in ("feishu", "dingtalk") or not url:
         return []
-    return [ChannelConfig(kind=kind, url=url, timeout_sec=timeout)]
+    ch = ChannelConfig(kind=kind, url=url, timeout_sec=timeout)
+    # 老格式同样走 https 校验（第二阶段 #6）
+    return [ch] if ch.is_valid() else []
 
 
 def _parse_channels(alerts: dict[str, Any]) -> tuple[ChannelConfig, ...]:
