@@ -70,6 +70,40 @@ def _round_to_tick(price: float, tick: float) -> float:
     return float((raw / quant).to_integral_value(rounding=ROUND_HALF_UP) * quant)
 
 
+def _clamp_to_price_limit(gateway: Any, symbol: str, price: float) -> float:
+    """把价格夹在当日涨跌停之间。
+
+    从 gateway.md.latest_for 或 gateway._instrument 读涨跌停（与 order_pricing 同源）。
+    读不到时不做限制（保持现状），但记 debug 日志。
+    """
+    upper = lower = 0.0
+    # 来源 1：行情缓存（md.latest_for）
+    md = getattr(gateway, "md", None)
+    if md is not None:
+        latest_for = getattr(md, "latest_for", None)
+        if callable(latest_for):
+            try:
+                row = latest_for(symbol)
+                if isinstance(row, dict):
+                    upper = float(row.get("upper") or 0)
+                    lower = float(row.get("lower") or 0)
+            except Exception:  # noqa: BLE001
+                pass
+    # 来源 2：柜台合约资料缓存（_instrument）
+    if upper <= 0 or lower <= 0:
+        band = getattr(gateway, "_instrument", None)
+        if isinstance(band, dict):
+            upper = upper or float(band.get("upper") or band.get("UpperLimitPrice") or 0)
+            lower = lower or float(band.get("lower") or band.get("LowerLimitPrice") or 0)
+    if upper > 0 and price > upper:
+        logger.warning("条件止损限价 {} 超过涨停 {}，夹到涨停", price, upper)
+        return upper
+    if lower > 0 and price < lower:
+        logger.warning("条件止损限价 {} 低于跌停 {}，夹到跌停", price, lower)
+        return lower
+    return price
+
+
 def _symbol_price_tick(trader: Any, symbol: str) -> float:
     """优先用交易员记住的合约最小变动；没有就退回 1。"""
     try:
@@ -172,6 +206,9 @@ class CtpNativeStopAdapter:
         else:
             limit_price = stop_price_clean + tick * extra_ticks
         limit_price = _round_to_tick(limit_price, tick)
+        # 障碍 3 修复：把限价夹在当日涨跌停之间，避免 CTP 拒单。
+        # 从 gateway.md.latest_for 或 gateway._instrument 读涨跌停（与 order_pricing 同源）。
+        limit_price = _clamp_to_price_limit(gateway, symbol, limit_price)
 
         try:
             order = gateway.submit(

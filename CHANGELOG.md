@@ -4,6 +4,35 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.14.17 — 2026-12-21
+
+**修复止损链路高危障碍 3：条件单限价没有涨跌停检查。** 限价超出当日涨跌停时 CTP 会拒单。
+
+### 修改
+
+`src/trader/protective.py` 新增 `_clamp_to_price_limit(gateway, symbol, price)`：
+- 从 `gateway.md.latest_for(symbol)` 读涨跌停（与 order_pricing 同源）
+- 没有时从 `gateway._instrument` 柜台缓存读
+- 限价超涨停夹到涨停、低于跌停夹到跌停
+- 读不到时不做限制（保持现状）
+
+`place_stop` 在 `_round_to_tick` 之后调用 `_clamp_to_price_limit`。
+
+### 新增 6 条验收测试
+
+- 从 md.latest_for 读涨跌停，超涨停/低跌停被夹住
+- 从 _instrument 读涨跌停
+- 读不到时不做限制
+- md.latest_for 抛异常不影响下单
+- place_stop 限价被涨停夹住（3283 → 3282）
+- place_stop 限价被跌停夹住（3277 → 3278）
+
+### 回归
+
+- protective 56 条全过（50 旧 + 6 新）
+- ruff / mypy 通过
+- 文档：VERSION 67.14.17、README、CHANGELOG、docs/TODO.md、架构报告测试文件数 281 不变（源码 400 文件 / 163,202 行，protective.py 增 37 行）
+
 ## 67.14.16 — 2026-12-21
 
 **修复止损链路高危障碍 2：条件单限价只让 1 跳。** 快速行情下条件单触发时价格已跳过 stop_price ± 1 tick，限价单挂在那里不成交。

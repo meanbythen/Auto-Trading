@@ -585,3 +585,70 @@ def test_place_stop_short_side_extra_ticks():
     a = p.CtpNativeStopAdapter(trader=trader)
     a.place_stop("m2501", stop_price=3280, volume=2, side="short")
     assert gw.submits[-1]["price"] == 3280.0 + 3 * 1.0  # 3283.0
+
+
+# ── 障碍 3：条件单限价涨跌停夹取 ─────────────────────────────
+
+
+def test_clamp_to_price_limit_from_md():
+    """从 gateway.md.latest_for 读涨跌停，限价超涨停被夹住。"""
+    gateway = SimpleNamespace(
+        md=SimpleNamespace(
+            latest_for=lambda sym: {"upper": 3300.0, "lower": 3200.0}
+        ),
+        _instrument=None,
+    )
+    assert p._clamp_to_price_limit(gateway, "m2501", 3310.0) == 3300.0
+    assert p._clamp_to_price_limit(gateway, "m2501", 3190.0) == 3200.0
+    assert p._clamp_to_price_limit(gateway, "m2501", 3280.0) == 3280.0
+
+
+def test_clamp_to_price_limit_from_instrument():
+    """md 没有时从 gateway._instrument 读涨跌停。"""
+    gateway = SimpleNamespace(
+        md=None,
+        _instrument={"upper": 3300.0, "lower": 3200.0},
+    )
+    assert p._clamp_to_price_limit(gateway, "m2501", 3310.0) == 3300.0
+    assert p._clamp_to_price_limit(gateway, "m2501", 3190.0) == 3200.0
+
+
+def test_clamp_to_price_limit_no_data_passthrough():
+    """读不到涨跌停时不做限制（保持现状）。"""
+    gateway = SimpleNamespace(md=None, _instrument=None)
+    assert p._clamp_to_price_limit(gateway, "m2501", 3310.0) == 3310.0
+
+
+def test_clamp_to_price_limit_md_exception_passthrough():
+    """md.latest_for 抛异常时不影响下单。"""
+    gateway = SimpleNamespace(
+        md=SimpleNamespace(latest_for=lambda sym: (_ for _ in ()).throw(RuntimeError("no data"))),
+        _instrument=None,
+    )
+    assert p._clamp_to_price_limit(gateway, "m2501", 3280.0) == 3280.0
+
+
+def test_place_stop_limit_clamped_to_upper():
+    """place_stop 的限价被涨停夹住。"""
+    trader, gw = _trader_with_submit()
+    trader.gateway.md = SimpleNamespace(
+        latest_for=lambda sym: {"upper": 3282.0, "lower": 3200.0}
+    )
+    trader.gateway._instrument = None
+    a = p.CtpNativeStopAdapter(trader=trader)
+    a.place_stop("m2501", stop_price=3280, volume=2, side="short")
+    # 默认 3 跳 → 3283，但涨停 3282 → 夹到 3282
+    assert gw.submits[-1]["price"] == 3282.0
+
+
+def test_place_stop_limit_clamped_to_lower():
+    """place_stop 的限价被跌停夹住。"""
+    trader, gw = _trader_with_submit()
+    trader.gateway.md = SimpleNamespace(
+        latest_for=lambda sym: {"upper": 3300.0, "lower": 3278.0}
+    )
+    trader.gateway._instrument = None
+    a = p.CtpNativeStopAdapter(trader=trader)
+    a.place_stop("m2501", stop_price=3280, volume=2, side="long")
+    # 默认 3 跳 → 3277，但跌停 3278 → 夹到 3278
+    assert gw.submits[-1]["price"] == 3278.0
