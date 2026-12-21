@@ -4,6 +4,40 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.13.8 — 2026-12-21
+
+Bug 修复：撤单状态同步竞态导致平仓被柜台无限拒绝。**不改交易规则。**
+
+### 现场（2026-12-21 14:25 ~ 14:40）
+
+fu2703 策略止损触发 → 程序调 `cancel_all_working()` 撤条件止损单（编号 7）→ 柜台回「报单已全成交或已撤销，不能再撤」→ 程序**没把本地 order 标记 terminal** → 下轮循环 `cancel_all_working()` 又找着它、又发撤单、又被拒 → 撤单笔数涨到 39+ 还不停 → **平仓单始终被柜台 6-ebfa 拒绝**（还有未成交委托占着仓）。
+
+根因是条件止损单不在 CTP `query_orders` 返回里（柜台侧条件单不算"今日委托"），所以 `on_query_order` 回调从没更新它的 status，本地一直停在 submitted。
+
+### Bug 1（核心）修：`on_cancel_error` 收到"已撤/已成交/不存在"时主动标记 terminal
+
+文件 `src/trader/ctp_gateway.py:990-1019`：
+- 新增 `_CANCEL_ALREADY_DONE_HINTS` 关键词元组（已全成交、已撤销、已撤单、不存在、非法、not found、already 等）
+- `on_cancel_error` 收到撤单被拒时，匹配关键词 → 把本地 order.status 改成 `cancelled` → 调 `_finish_locked` 走一遍终态流程
+- 这样下次 `cancel_all_working()` 再查本地 table 时，`is_terminal` 检查会跳过它
+
+### Bug 2（放大器）修：`cancel_all_working` 阈值到了就真停
+
+文件 `src/trader/ctp_trader.py:333-380`：
+- 原来阈值 8 只打「撤单笔数已达到阈值 8，请停止继续撤单」日志，不真停
+- 现在：进入函数先查 `activity.cancels >= cancel_warn` → 直接返回 ok=True + "已达阈值，停止继续撤单"
+- 循环里也有二次检查（发完一笔撤单后如果阈值到了，break）
+- 这是 Bug 1 的安全网——万一有漏网之鱼没被 Bug 1 兜住，也不会无限循环
+
+### 回归测试
+
+新建 `tests/test_ctp_cancel_race.py`（7 条）：
+- 验证 `on_cancel_error` 收到「已全成交」「已撤单」「Order not found」时本地自动变 terminal
+- 验证撤单被拒但本地没这张单时 → foreign report 路径不崩
+- 验证真的撤单错误（比如"资金不足"）还是保留 error 级别、status 不变
+
+ trader 相关 142 条全绿。
+
 ## 67.13.7 — 2026-12-21
 
 第一阶段收尾：新代码覆盖率报告 + 补漏。**不改交易规则。**

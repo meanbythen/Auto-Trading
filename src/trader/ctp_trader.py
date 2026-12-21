@@ -331,8 +331,31 @@ class CtpTrader(TraderBase):
         return OrderResult(ok=ok, message=message, order_id=ref, assumed_fill=False)
 
     def cancel_all_working(self, symbol: str = "") -> OrderResult:
-        """撤销还没完结的委托。可只撤当前合约。"""
+        """撤销还没完结的委托。可只撤当前合约。
+
+        2026-12-21 修：阈值到了（默认 8 笔撤单）就真停，不让死循环继续。
+        之前 Bug：柜台说"已撤"但本地没同步 → 每轮还是找着它发撤单 → 撤单笔数涨到 39+ 还不停。
+        现在有两条出路：
+        - Bug 1：on_cancel_error 里收到"已撤"错误时主动标记 terminal → targets 自然消失
+        - Bug 2：如果还是找着 targets 但阈值到了，直接返回让平仓流程继续
+        """
         self.fetch_working_orders()
+        activity = getattr(self.gateway, "activity", None)
+        cancel_warn = getattr(activity, "cancel_warn", 8) if activity else 8
+        cancel_count = activity.cancels if activity else 0
+        # 先看阈值。如果已经超额撤了还在跑，说明有漏网之鱼没被 Bug 1 兜住。
+        # 此时柜台那边大概率没有真的挂单挡着（否则柜台会正常接受撤单，不会反复报"已撤"），
+        # 停下来让平仓流程继续。
+        if cancel_count >= cancel_warn and cancel_warn > 0:
+            logger.warning(
+                "撤单笔数已达阈值 {}，停止继续撤单，让平仓流程继续（当前已撤 {} 笔）",
+                cancel_warn, cancel_count,
+            )
+            return OrderResult(
+                ok=True,
+                message=f"撤单笔数已达阈值 {cancel_warn}，停止继续撤单",
+                assumed_fill=False,
+            )
         targets = []
         for order in self.gateway.table.orders.values():
             if is_terminal(order.status):
@@ -344,10 +367,17 @@ class CtpTrader(TraderBase):
             return OrderResult(ok=True, message="没有未成交委托", assumed_fill=False)
         notes: list[str] = []
         for order in targets:
+            # 每个 target 再检查一次阈值——如果循环里阈值触发了（最后一轮），也停下来
+            if activity and activity.cancels >= cancel_warn:
+                logger.warning(
+                    "撤单笔数已达阈值 {}，停止继续撤单（本轮已发 {} 笔）",
+                    cancel_warn, len(notes),
+                )
+                break
             ok, message = self.gateway.cancel(order.order_ref)
             notes.append(message)
             time.sleep(0.2)
-        return OrderResult(ok=True, message="；".join(notes), assumed_fill=False)
+        return OrderResult(ok=True, message="；".join(notes) if notes else "阈值触发未发撤单", assumed_fill=False)
 
     def _record_gateway_event(self, stage: str, payload: dict[str, Any]) -> None:
         row = dict(payload)

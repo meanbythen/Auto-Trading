@@ -972,12 +972,49 @@ class CtpGateway:
         # 柜台主动推送委托状态变化 → UI 刷新
         self._publish_counter_update("order_status")
 
+    # 撤单被柜台拒绝但实际上该单已结束的关键词。
+    # CTP 柜台对已成交/已撤销/不存在的报单发撤单时返回这些错误。
+    _CANCEL_ALREADY_DONE_HINTS: tuple[str, ...] = (
+        "已全成交",
+        "已撤销",
+        "已经撤",
+        "已撤单",
+        "不存在",
+        "非法",
+        "不在此会话",
+        "not found",
+        "already",
+        "no such",
+    )
+
     def on_cancel_error(self, order_ref: str, message: str) -> None:
-        """撤单被柜台拒绝。不是我们发出的那笔，不当成这次登录的错误。"""
+        """撤单被柜台拒绝。若柜台说"已撤/已成交/不存在"，主动把本地标记为 terminal。"""
         with self._lock:
             order = self.table.get(str(order_ref or ""))
             if order is None:
                 self._note_foreign_report()
+                return
+            msg = str(message or "")
+            already_done = any(hint in msg.lower() for hint in self._CANCEL_ALREADY_DONE_HINTS)
+            if already_done:
+                # 柜台侧这张单已经结束了（已撤/已成交/不存在），
+                # 之前可能因为 query_orders 没返回它（条件止损单常见），
+                # 导致本地 status 一直停在 submitted。这里承认柜台权威，
+                # 直接标记 terminal，避免后续 cancel_all_working 反复找着它发撤单。
+                if not is_terminal(order.status):
+                    order.status = "cancelled"
+                    order.message = msg or "柜台侧已结束"
+                    logger.info(
+                        "撤单被柜台拒绝但报单已完结，本地标记 terminal：ref={} msg={}",
+                        order_ref, msg,
+                    )
+                    report, _waiter = self._finish_locked(order)
+                    self._account_fill(report)
+                else:
+                    logger.info(
+                        "撤单被柜台拒绝但本地已是 terminal：ref={} status={} msg={}",
+                        order_ref, order.status, msg,
+                    )
                 return
             logger.error("柜台返回撤单错误，报单 {}：{}", order_ref, message)
 
