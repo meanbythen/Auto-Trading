@@ -241,3 +241,159 @@ def test_cancel_stop_all_one_fail():
     a._stop_refs[("m2501", "long")] = "1"
     a._stop_refs[("m2501", "short")] = "2"
     assert a.cancel_stop("m2501") is False
+
+
+# ── place_stop 纯逻辑（mock tdapi + gateway.submit/cancel） ──
+
+def _make_ready_trader(tick=1.0) -> SimpleNamespace:
+    td = SimpleNamespace(
+        THOST_FTDC_D_Buy="1",
+        THOST_FTDC_D_Sell="2",
+        THOST_FTDC_OF_Close="1",
+        THOST_FTDC_OF_CloseToday="3",
+        THOST_FTDC_OF_CloseYesterday="4",
+    )
+
+    class _FakeGw:
+        def __init__(self):
+            self.submits: list[dict] = []
+            self.canceled: list[str] = []
+
+        def submit(self, **kw):
+            self.submits.append(kw)
+            return SimpleNamespace(order_ref="SR001", status="queued")
+
+        def cancel(self, ref):
+            self.canceled.append(ref)
+            return (True, "")
+
+    class _Session:
+        ready = True
+
+    return SimpleNamespace(
+        gateway=SimpleNamespace(session=_Session(), client=SimpleNamespace(tdapi=td)),
+        _instruction_tick=lambda sym: tick,
+        position_for=lambda sym: SimpleNamespace(today=2, yesterday=1),
+        # 把 submit / cancel 方法直接挂 gateway 上
+        # 但 place_stop 用 gateway.submit / gateway.cancel，需要 patch！
+        # 所以我们不直接挂，而是下面 monkey patch
+    )
+
+
+def test_place_stop_not_supported_returns_false():
+    a = p.CtpNativeStopAdapter(trader=None)
+    assert a.place_stop("m2501", stop_price=3280, volume=2, side="long") is False
+
+
+def test_place_stop_no_tdapi_returns_false():
+    trader = SimpleNamespace(gateway=SimpleNamespace(
+        session=SimpleNamespace(ready=True),
+        client=SimpleNamespace(tdapi=None),
+    ))
+    a = p.CtpNativeStopAdapter(trader=trader)
+    assert a.place_stop("m2501", stop_price=3280, volume=2, side="long") is False
+
+
+def test_place_stop_submit_success_sets_ref(monkeypatch):
+    trader = _make_ready_trader()
+
+    class _FakeGw:
+        def __init__(self):
+            self.submits: list[dict] = []
+
+        def submit(self, **kw):
+            self.submits.append(kw)
+            return SimpleNamespace(order_ref="SR001", status="queued")
+
+        def cancel(self, ref):
+            return (True, "")
+
+    gw = _FakeGw()
+    trader.gateway = SimpleNamespace(
+        session=trader.gateway.session,
+        client=trader.gateway.client,
+        submit=gw.submit,
+        cancel=gw.cancel,
+    )
+    a = p.CtpNativeStopAdapter(trader=trader)
+    ok = a.place_stop("m2501", stop_price=3280, volume=2, side="long")
+    assert ok is True
+    assert ("m2501", "long") in a._stop_refs
+    # side="long" → 平多需要卖 → direction="2"
+    assert gw.submits[-1]["direction"] == "2"
+
+
+def test_place_stop_overwrites_old_ref(monkeypatch):
+    trader = _make_ready_trader()
+
+    class _FakeGw:
+        def __init__(self):
+            self.submits: list[dict] = []
+            self.canceled: list[str] = []
+
+        def submit(self, **kw):
+            self.submits.append(kw)
+            return SimpleNamespace(order_ref="SR002", status="queued")
+
+        def cancel(self, ref):
+            self.canceled.append(ref)
+            return (True, "")
+
+    gw = _FakeGw()
+    trader.gateway = SimpleNamespace(
+        session=trader.gateway.session,
+        client=trader.gateway.client,
+        submit=gw.submit,
+        cancel=gw.cancel,
+    )
+    a = p.CtpNativeStopAdapter(trader=trader)
+    a._stop_refs[("m2501", "long")] = "OLDREF"
+    a.place_stop("m2501", stop_price=3280, volume=2, side="long")
+    assert "OLDREF" in gw.canceled
+    assert a._stop_refs[("m2501", "long")] == "SR002"
+
+
+def test_place_stop_submit_raises_returns_false(monkeypatch):
+    trader = _make_ready_trader()
+
+    class _FakeGw:
+        @staticmethod
+        def submit(**kw):
+            raise RuntimeError("网络断了")
+
+        @staticmethod
+        def cancel(ref):
+            return (True, "")
+
+    trader.gateway = SimpleNamespace(
+        session=trader.gateway.session,
+        client=trader.gateway.client,
+        submit=_FakeGw.submit,
+        cancel=_FakeGw.cancel,
+    )
+    a = p.CtpNativeStopAdapter(trader=trader)
+    assert a.place_stop("m2501", stop_price=3280, volume=2, side="long") is False
+
+
+def test_place_stop_order_rejected_returns_false(monkeypatch):
+    trader = _make_ready_trader()
+
+    class _FakeGw:
+        @staticmethod
+        def submit(**kw):
+            return SimpleNamespace(order_ref="SR003", status="rejected")
+
+        @staticmethod
+        def cancel(ref):
+            return (True, "")
+
+    trader.gateway = SimpleNamespace(
+        session=trader.gateway.session,
+        client=trader.gateway.client,
+        submit=_FakeGw.submit,
+        cancel=_FakeGw.cancel,
+    )
+    a = p.CtpNativeStopAdapter(trader=trader)
+    # rejected 时 place_stop 返回 False，但源码 L181 仍会登记 _stop_refs
+    ok = a.place_stop("m2501", stop_price=3280, volume=2, side="long")
+    assert ok is False
