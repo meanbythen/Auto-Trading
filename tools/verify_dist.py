@@ -90,6 +90,7 @@ def main() -> int:
         "docs/策略编辑器使用说明.md",
         "docs/当前策略配置说明.md",
         "docs/均线波段策略优化闭环操作手册.md",
+        "docs/飞书全流程设置.md",
     ):
         path = DIST / rel
         if not path.exists():

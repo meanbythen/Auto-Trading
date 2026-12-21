@@ -1,6 +1,6 @@
 # Auto-Trading 期货自动交易机器人
 
-当前版本 **67.13.1**（2026-12-20）。更新记录在 `CHANGELOG.md`。多人协作先读 [docs/协作文档.md](docs/协作文档.md)。完整架构见 [docs/auto-trading-architecture/自动交易系统完整架构.html](docs/auto-trading-architecture/自动交易系统完整架构.html)（版本 **67.13.1**）。故障恢复见 [docs/故障恢复手册.md](docs/故障恢复手册.md)。
+当前版本 **67.13.2**（2026-12-21）。更新记录在 `CHANGELOG.md`。多人协作先读 [docs/协作文档.md](docs/协作文档.md)。完整架构见 [docs/auto-trading-architecture/自动交易系统完整架构.html](docs/auto-trading-architecture/自动交易系统完整架构.html)（版本 **67.13.1**）。故障恢复见 [docs/故障恢复手册.md](docs/故障恢复手册.md)。
 
 面向个人期货交易者的自动交易机器人：主力通道为华泰期货 CTP 穿透式接入，仿真与实盘共用一套代码；同花顺期货通 GUI 点击仅作为无程序化权限时的辅助通道。  
 **当前主力策略：多因子 CTA 加权打分（`multi_factor`）与均线波段（`ema_swing`），实盘配置均为 15 分钟信号/止损。另有日内实体、Keltner 通道、海龟、多时间框架、多因子投票、长线箱体突破、双周期回调分型等可选引擎。**  
@@ -511,7 +511,7 @@ python tools\build_exe.py
 脚本依次执行：预检（必需资源、PyInstaller 版本）→ 清理旧产物 → PyInstaller 打包 → 补齐可写目录 → 验收 → 写 `build\packaging\build-info.json` → 12 秒启动冒烟；任一步失败都会停下并返回非零退出码。
 
 完成后得到整个文件夹 `dist\Auto-Trading\`（约 515MB，含 Python 运行时、界面、行情、表格、复盘模块与登录自动化库）。  
-把**整个文件夹**拷到目标电脑，双击 `Auto-Trading.exe` 即可（无需安装 Python）。交易密码文件不会打进包里，换电脑后要到「账号」页再填一次：真实交易密码、仿真密码、认证码、天勤密码。  
+把**整个文件夹**拷到目标电脑，双击 `Auto-Trading.exe` 即可（无需安装 Python）。当前默认打的是自用版：会带上本机 `config.yaml`、账号表和密码文件，开箱可直接用。这一包含密码，只给自己用，不要发给别人。加密库只在同一 Windows 用户下能解开。飞书遥控密钥仍读 Windows 用户环境变量 `FEISHU_APP_SECRET`。
 打包脚本最后会跑验收：核对版本号、账号建表脚本、CTA 模板、全品种备查等是否齐全。已有旧 EXE 时，包含最近升级必须重新打包。  
 详见 [PACKAGING.md](PACKAGING.md) 与包内 `使用说明.txt`。注意：同花顺点击下单仍要求目标机安装期货通。
 

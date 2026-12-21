@@ -160,13 +160,16 @@ class AppLoginManager:
                 last_err = e
                 logger.warning("os.startfile 失败，尝试 cmd start: {}", e)
 
+            # 3) 最后一着：通过 cmd.exe /c start 拉起，但不经过 shell=True 拼接。
+            # 数组形式避免命令注入；空字符串对应 start "" 那个「起始标题」占位。
             try:
                 subprocess.Popen(
-                    f'start "" "{exe_s}"',
+                    ["cmd.exe", "/c", "start", "", exe_s],
                     cwd=workdir,
-                    shell=True,
+                    shell=False,
+                    close_fds=False,
                 )
-                logger.info("已用 cmd start 启动: {}", exe_s)
+                logger.info("已用 cmd /c start 启动: {}", exe_s)
                 return
             except Exception as e:  # noqa: BLE001
                 last_err = e

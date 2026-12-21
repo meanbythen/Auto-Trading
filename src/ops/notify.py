@@ -617,6 +617,21 @@ _SENDERS: dict[str, Callable[[ChannelConfig, str, float], bool]] = {
 # ── HTTP POST 工具 ────────────────────────────────────────────────
 
 
+def _redact_url(url: str) -> str:
+    """从完整 webhook URL 里只摘域名前缀，用于失败日志脱敏。
+
+    例：https://open.feishu.cn/open-apis/bot/v2/hook/xxxx → open
+        https://oapi.dingtalk.com/robot/send?access_token=yyyy → oapi
+    解析失败就返回 "(bad-url)"，不把原值写进日志。
+    """
+    try:
+        netloc = urlparse.urlparse(str(url)).netloc or ""
+        host = netloc.split(":")[0]
+        return host.split(".")[0] or "?"
+    except Exception:  # noqa: BLE001
+        return "?"
+
+
 def _post_json_200_or_biz_ok(
     url: str,
     payload: dict[str, Any],
@@ -631,12 +646,13 @@ def _post_json_200_or_biz_ok(
         headers={"Content-Type": "application/json; charset=utf-8"},
         method="POST",
     )
+    redacted = _redact_url(url)
     try:
         with request.urlopen(req, timeout=timeout) as resp:
             status = int(getattr(resp, "status", 200) or 200)
             body = resp.read(4096)
     except Exception as exc:  # noqa: BLE001
-        logger.debug("HTTP POST {} 异常: {}", url, exc)
+        logger.debug("HTTP POST {} 异常: {}", redacted, exc)
         return False
     if not (200 <= status < 300):
         return False
@@ -649,7 +665,7 @@ def _post_json_200_or_biz_ok(
     for key in ok_keys:
         val = parsed.get(key)
         if isinstance(val, int) and val != 0:
-            logger.warning("{} 返回业务错误 {}={}", url, key, val)
+            logger.warning("{} 返回业务错误 {}={}", redacted, key, val)
             return False
     return True
 

@@ -4,6 +4,15 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.13.2 — 2026-12-21
+
+两处安全卫生小修。**不改交易规则、不改开仓止损。**
+
+- **`src/ops/notify.py`**：通知失败日志统一脱敏。之前 `_post_json_200_or_biz_ok` 的 debug/warning 会把完整 webhook URL（含飞书 bot hook key、钉钉 access_token）写进日志；现在新增 `_redact_url()` helper，只保留域名前缀（例：`open`、`oapi`），失败日志不再泄漏。`ChannelConfig.name` 原本就只写域名前缀 + key 前 6 位，这次把 HTTP 层也收口了。
+- **`src/login/app_login.py`**：启动同花顺的第三级 fallback 从 `Popen('start "" "path"', shell=True)` 改成 `Popen(["cmd.exe", "/c", "start", "", exe], shell=False)`。数组形式避免命令注入；前两级（Popen 数组传参 + os.startfile ShellExecute）本来就是安全的。
+
+测试：`tests/test_notify.py` + `tests/test_notify_channels.py` 44 条全绿；`-k login` 50 条全绿；ruff + mypy 过。
+
 ## 67.13.1 — 2026-12-20
 
 小更新。

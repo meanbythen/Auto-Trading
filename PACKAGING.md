@@ -87,7 +87,7 @@ app_entry.py
 | 来源 | 处理 |
 |---|---|
 | 华泰 CTP 动态库 `ctp/vendor_libs`、`ctp/api` | 逐 dll 写入 `binaries`，落到 `ctp/<目录>` |
-| `akshare`、`uiautomation`、`comtypes`、`curl_cffi`、`openctp_ctp`、`tqsdk`、`vnpy_sqlite`、`matplotlib` | `collect_all` 一次收全；任一失败即中止 |
+| `akshare`、`uiautomation`、`comtypes`、`curl_cffi`、`openctp_ctp`、`tqsdk`、`vnpy_sqlite`、`matplotlib`、`lark_oapi` | `collect_all` 一次收全；任一失败即中止 |
 | `pandas` / `numpy` | 官方 hook 足够，不用 `collect_all`，避免把 tests 打进来 |
 
 ## 四、spec 关键段落

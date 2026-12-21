@@ -135,6 +135,7 @@ for _pkg in (
     "vnpy_sqlite",
     "matplotlib",
     "talib",  # TA-Lib 无官方 hook，显式 collect_all 防重构代码导致 PyInstaller 漏抓
+    "lark_oapi",  # 飞书遥控长连接；漏打则打包版无法收指令
 ):
     try:
         _b, _d, _h = collect_all(_pkg)

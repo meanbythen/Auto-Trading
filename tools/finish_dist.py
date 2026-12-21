@@ -170,6 +170,7 @@ def main() -> int:
             "华泰程序化外接测试操作说明.md",
             (ROOT / "docs" / "测试报告" / "华泰程序化外接测试操作说明.md",),
         ),
+        ("飞书全流程设置.md", (ROOT / "docs" / "飞书全流程设置.md",)),
     ):
         doc_src = next((p for p in candidates if p.exists()), None)
         if doc_src is not None:
