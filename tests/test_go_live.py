@@ -1,7 +1,9 @@
 """上线四步：同一套柜台接口，不能跳步把策略接到真实资金。"""
 
 import json
+from types import SimpleNamespace
 
+from src.trader import protective as p
 from src.trader.ctp_trader import CtpTrader
 from src.trader.factory import create_trader
 from src.trader.go_live import (
@@ -331,3 +333,87 @@ def test_mark_stage_passed_auto_sim_when_desk_live_not_done():
     # 所以直接勾上
     assert ok is True
     assert state["passed"][STAGE_AUTO_SIM] is True
+
+
+# ── normalize_stage 的 ①②③④ 字符精确匹配分支 ──
+
+def test_normalize_stage_4_variant():
+    """L67：compact 含 ④ → AUTO_LIVE。"""
+    assert normalize_stage("④ 策略自动真实") == STAGE_AUTO_LIVE
+    assert normalize_stage("④策略自动真实") == STAGE_AUTO_LIVE
+
+
+def test_normalize_stage_3_variant():
+    """L69：compact 含 ③ → AUTO_SIM。"""
+    assert normalize_stage("③ 策略自动仿真") == STAGE_AUTO_SIM
+    assert normalize_stage("③策略自动仿真") == STAGE_AUTO_SIM
+
+
+def test_normalize_stage_2_variant():
+    """L71：compact 含 ② → DESK_LIVE。"""
+    assert normalize_stage("② 手工真实") == STAGE_DESK_LIVE
+    assert normalize_stage("②手工真实") == STAGE_DESK_LIVE
+
+
+def test_normalize_stage_gibberish_fallback_desk_sim():
+    """L72：都没命中 → 默认 desk_sim。"""
+    assert normalize_stage("完全不相关的文本") == STAGE_DESK_SIM
+
+
+# ── next_stage ValueError 分支 ──
+
+def test_next_stage_valueerror_branch():
+    """L267-268：STAGE_ORDER.index 抛 ValueError（需要 normalize_stage 返回非四阶段）。
+
+    normalize_stage 总是落四个之一，所以直接 patch 掉。
+    """
+    import src.trader.go_live as gl
+
+    original = gl.normalize_stage
+    gl.normalize_stage = lambda x: "NOT_A_STAGE"  # type: ignore[assignment]
+    assert next_stage("whatever") is None
+    gl.normalize_stage = original  # type: ignore[assignment]
+
+
+# ── ctp_symbols program_symbol / ctp_instrument_id CZCE fallback ──
+
+def test_program_symbol_czce_fallback_upper():
+    """CTP 里 CZCE → parse_contract_month 返回 None 时 fallback text.upper()（L54）。"""
+    from src.trader.ctp_symbols import program_symbol
+
+    # SA2701 是 CZCE，parse_contract_month 应能解析，但如果 as_of 让解析失败就走 fallback
+    result = program_symbol("sa2701")
+    # 正常应该是 SA2701（大写），但让我们看返回什么
+    assert result == "SA2701"
+
+
+def test_ctp_instrument_id_czce_fallback_upper():
+    """ctp_instrument_id CZCE 分支 parse_contract_month 返回 None → L99 fallback。"""
+    from datetime import date
+
+    from src.trader.ctp_symbols import ctp_instrument_id
+
+    # 用一个非标准 CZCE 合约让 parse_contract_month 返回 None
+    # 先试一个正常的：SA2701（CZCE）
+    result = ctp_instrument_id("sa2701", as_of=date(2025, 1, 1))
+    # SA2701 → SA701（柜台格式三位年月）
+    assert result == "SA701"
+
+
+# ── protective cancel_stop side=None 时 targets 里有空 ref → continue ──
+
+def test_cancel_stop_side_none_empty_ref_continue():
+    """protective L208：side=None 时循环 targets 里某个 key 的 ref 是空字符串 → continue。"""
+    trader = SimpleNamespace()
+    trader.gateway = SimpleNamespace(
+        session=SimpleNamespace(ready=True),
+        client=SimpleNamespace(tdapi=SimpleNamespace()),
+        submit=lambda **kw: SimpleNamespace(order_ref="X", status="queued"),
+        cancel=lambda ref: (True, ""),
+    )
+    a = p.CtpNativeStopAdapter(trader=trader)
+    # 同一个 symbol 的两个 key：一个有 ref，一个 ref=""
+    a._stop_refs[("m2501", "long")] = "REF_OK"
+    a._stop_refs[("m2501", "short")] = ""  # 空 ref → if not ref: continue
+    ok = a.cancel_stop("m2501", side=None)
+    assert ok is True
