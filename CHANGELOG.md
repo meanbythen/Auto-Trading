@@ -4,6 +4,45 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.14.11 — 2026-12-21
+
+**trader 模块覆盖率 70% → 80.50% 🎯 第二阶段 #3 第二阶段目标达标。** 只加测试与文档，未改任何业务代码、未改交易规则。
+
+语句覆盖 5714 语句 / 未覆盖 1730 → **1114**；`tools/testkit.py cov src/trader --target 80` 输出 `[PASS]`。
+
+### 新增 4 个测试文件（170 条用例，全绿）
+
+| 测试 | 被测模块 | 覆盖的行为 | 覆盖率 |
+|---|---|---|---|
+| `tests/test_ctp_td_unit.py`（60 条） | `src/trader/ctp_td.py` | 动态库目录查找与替换（`vendor_libs_dir` / `_ctp_libs_dirs` / `apply_vendor_libs` 同内容跳过与 OSError 吞掉 / `prepare_ctp_dll_search` 写 PATH）、`load_tdapi` 成功与 ImportError 文案、`_fill_contract` 新旧字段、`start` 流文件按账号分目录、认证/登录/结算确认报文、`insert` 开仓立即生效与平仓条件止损两种触发方向、`cancel` 柜台号补位、8 个 `query_*`、`release` 异常隔离、`build_spi` 全部柜台回调（报单/成交/查询/持仓/资金/合约/保证金/手续费/涨跌停） | 25% → **100%** |
+| `tests/test_ctp_md_unit.py`（47 条） | `src/trader/ctp_md.py` | `start` 前置/BrokerID/账号缺失、接口加载失败、超时文案真实与仿真区分、登录失败原因回传；`subscribe_many` 追加去重、柜台返回码、bytes 被拒退回 str 列表、异常转提示；`apply_tick` / `latest_for` / `stale_seconds*`；`on_connected`/`on_disconnected`/`on_login`/`_resubscribe_wanted`/`on_tick` 回调异常隔离、`close` 幂等；行情 SPI 四个回调与 `_md_ok` | 57% → **100%** |
+| `tests/test_ctp_display_unit.py`（35 条） | `src/trader/ctp_display.py` | `money_text`/`pct_from_ratio`/`fee_yuan_per_lot`/`fee_text`、合约行→品种表的期权分支与「只有比例没最新价」提示、`account_headline`、`position_extra` 多空两侧与涨跌停浮盈、`_sum_cell` 容错、`order_status_caption` 待报/已知/未知、`remaining_volume`/`cancelled_volume`/`order_matches_filter`、`describe_contract`、`merge_contract`、`same_contract` | 77% → **99.7%** |
+| `tests/test_price_mode_panel_unit.py`（28 条） | `src/trader/price_mode.py` | `read_price_text` 读不到/异常/正常、`_wait_menu_item` 命中与超时、`ensure_opponent_price` 全部分支（没有坐标/读框异常/找不到框/已经是对手价/点中菜单/右边缘没打开后 nudge/没点到关菜单/点击异常/点完读不出字）、`_UiaPricePanel` 用假 `uiautomation`+`pyautogui` 覆盖读框、点下拉、收候选去重、点菜单中心、Esc 关菜单、`_focus` 四种情形 | 45% → **96.7%** |
+
+### 逐文件覆盖变化（语句）
+
+| 文件 | 语句 | 未覆盖 before → after | 覆盖率 |
+|---|---|---|---|
+| ctp_td.py | 376 | 283 → **0** | 25% → **100%** |
+| ctp_md.py | 328 | 140 → **0** | 57% → **100%** |
+| ctp_display.py | 295 | 68 → **1** | 77% → **99.7%** |
+| price_mode.py | 240 | 131 → **8** | 45% → **96.7%** |
+
+### 回归与门禁
+
+- 全量 pytest：通过（`tools/testkit.py gate` 的 pytest 步骤退出码 0，耗时 522.2 秒）
+- ruff / bandit / mypy（400 个源文件）/ lint-imports：全部通过
+- 文档：VERSION 67.14.11、README、CHANGELOG、docs/TODO.md、架构报告（400 个 Python 文件 · 163,112 行 · 277 个测试文件）、整体设计方案统计同步
+
+### 仍未覆盖（集中在需要真实窗口/柜台的大文件）
+
+| 文件 | 语句 | 未覆盖 | 原因 |
+|---|---|---|---|
+| gui_trader.py | 714 | 337 | PyQt 界面槽函数 |
+| ctp_gateway.py | 964 | 256 | 断线重连/对账散分支 |
+| sim_counter.py | 551 | 256 | 仿真柜台网络会话层 |
+| ctp_trader.py | 430 | 138 | 需组合柜台会话 |
+
 ## 67.14.10 — 2026-12-21
 
 **trader 模块覆盖率 69% → 70% 🎯 第二阶段 #3 达标！**
