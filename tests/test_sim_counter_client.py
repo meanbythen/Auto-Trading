@@ -459,3 +459,43 @@ def test_start_invokes_connection_and_sets_state(monkeypatch):
     # connection 被挂上
     assert c.connection is not None
     assert c._releasing is False
+
+
+# ── _IpcConnection 边角 ──
+
+def test_ipc_connect_oserror_raises_connectionerror(monkeypatch):
+    """L44-45：socket.create_connection 抛 OSError → 转成 ConnectionError。"""
+    import socket
+
+    def _bad_connect(*a, **kw):
+        raise OSError("refused")
+
+    monkeypatch.setattr(socket, "create_connection", _bad_connect)
+    with pytest.raises(ConnectionError, match="连不上本机仿真柜台"):
+        scc._IpcConnection("127.0.0.1", 9999, lambda *a, **kw: None, lambda *a, **kw: None, 5.0)
+
+
+def test_ipc_request_when_closed_raises():
+    """L64：connection closed 后再 request → ConnectionError。"""
+    conn = scc._IpcConnection.__new__(scc._IpcConnection)
+    conn._closed = True
+    with pytest.raises(ConnectionError, match="已断开"):
+        conn.request("ping")
+
+
+def test_on_event_listener_none_returns_early():
+    """L264：listener is None → return。"""
+    c = scc.SimCounterClient()
+    # listener 没设，_on_event 应该直接 return 不崩
+    c._on_event("connected", {})
+
+
+# ── SimCounterClient 边角 ──
+
+def test_cancel_sends_action_cancel():
+    """cancel 发 action='cancel' + order_ref。"""
+    c = scc.SimCounterClient()
+    fake = _attach_fake_connection(c)
+    c.cancel(SimpleNamespace(), {"order_ref": "R001"})
+    assert fake.calls[0][0] == "cancel"
+    assert fake.calls[0][1]["order_ref"] == "R001"
