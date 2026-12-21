@@ -4,6 +4,32 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.14.19 — 2026-12-21
+
+**修复止损链路障碍 5：8 秒冷却可能挡住重试。** 第一次平仓失败后，8 秒内不会再试，价格可能已经跑远。
+
+### 修改
+
+`src/scheduler/order_executor.py`：
+- 新增 `_close_last_ok` 字典记录上次平仓结果
+- 8 秒冷却检查时，如果上次平仓被拒（`_close_last_ok[key] is False`），跳过冷却允许立即重试
+- `place_order` 之后更新 `_close_last_ok[key] = result.ok`
+
+### 新增 5 条验收测试（tests/test_close_retry_cooldown.py）
+
+- 上次平仓被拒时，8 秒内允许立即重试
+- 上次平仓成功时，8 秒内不连发
+- 第一次被拒第二次成功：验证重试确实发生
+- 没有上次尝试记录时直接允许
+- 8 秒冷却过期后允许再次平仓
+
+### 回归
+
+- 5 条新测试全过
+- scheduler 相关测试（scheduler_host_mixins + runner_guard）全过
+- ruff / mypy 通过
+- 文档：VERSION 67.14.19、README、CHANGELOG、docs/TODO.md、架构报告测试文件数 281 → **282**
+
 ## 67.14.18 — 2026-12-21
 
 **修复止损链路障碍 4：`_symbol_price_tick` fallback 是 1.0。** 合约实际 tick 不是 1 时（如 rb 期权 0.5），round 到 1 的整数倍会导致价格不合法。

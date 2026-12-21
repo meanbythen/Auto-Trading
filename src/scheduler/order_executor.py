@@ -1403,7 +1403,12 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
         if decision.action == StrategyAction.CLOSE:
             key = str(decision.symbol or "").strip().lower()
             last_try = float((getattr(self, "_close_attempt_at", {}) or {}).get(key) or 0)
-            if last_try and (time.monotonic() - last_try) < 8.0:
+            # 障碍 5 修复：上次平仓被拒时允许立即重试，不受 8 秒冷却限制。
+            # 第一次失败可能是价格问题，8 秒内价格可能已经跑远。
+            last_ok = (getattr(self, "_close_last_ok", {}) or {}).get(key)
+            if last_ok is False:
+                logger.info("{} 上次平仓被拒，允许立即重试（跳过 8 秒冷却）", decision.symbol)
+            elif last_try and (time.monotonic() - last_try) < 8.0:
                 logger.info("{} 刚报过平仓，8 秒内不连发", decision.symbol)
                 return False
             # 收盘清仓/止损平仓前：先撤该合约未完成挂单（含 CTP 条件止损）。
@@ -1704,6 +1709,13 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
                 result = self.trader.sell_open(decision.symbol, vol, price)
             else:
                 result = self.trader.close_position(decision.symbol, vol, price)
+
+        # 障碍 5：记录平仓结果，供 8 秒冷却检查判断是否允许立即重试。
+        if decision.action == StrategyAction.CLOSE:
+            key = str(decision.symbol or "").strip().lower()
+            if not hasattr(self, "_close_last_ok"):
+                self._close_last_ok: dict[str, bool] = {}
+            self._close_last_ok[key] = bool(getattr(result, "ok", False))
 
         journal.record_audit(
             "order_accepted" if bool(getattr(result, "ok", False)) else "order_rejected",
