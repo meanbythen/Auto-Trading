@@ -437,6 +437,7 @@ def test_concurrent_stability_three_runs() -> None:
     )
 
 
+@pytest.mark.perf
 def test_ga_parallel_speedup_over_serial() -> None:
     """带 sleep 的 evaluate_func：max_workers=4 应该比 max_workers=1 快。
     spawn 启动开销（2-3s）是固定成本，所以 pop_size 放大到 50 × 10 代 = 500 次评估。"""

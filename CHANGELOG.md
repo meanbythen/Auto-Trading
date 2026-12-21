@@ -4,6 +4,15 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.13.3 — 2026-12-21
+
+第一阶段收尾：bandit 高危门禁 + 并行计时用例移出默认门禁。**不改交易规则、不改开仓止损。**
+
+- **`tools/testkit.py` gate_steps 新增 bandit 步骤**：`bandit -r src --severity-level high --confidence-level high`。只拦真高危（B324 弱哈希、B506 random 用于安全等），Medium/LOW 的误报（SQL 参数化拼接、通知 urlopen、factor expression 白名单 eval）不挡门禁。顺序插在 ruff 和 mypy 之间。
+- **修复 bandit 扫出来的两个 B324**：`src/backtest/portfolio.py` L580 的 `hashlib.md5()`（用来给组合排名生成短哈希）和 `src/risk/portfolio.py` L150 的 `hashlib.sha1()`（用来给持仓快照生成稳定短 ID）——都不是安全用途，加 `usedforsecurity=False` 参数让 bandit 放行（Python 3.9+ 标准做法）。
+- **`tests/test_optimizer_ga.py` 并行计时用例加 `@pytest.mark.perf`**：协作文档 11.3 节说"机器忙就红"。加标记后 pyproject 已有的 `-m 'not perf'` 默认跳过；想单独跑性能验证时手动 `-m perf`。
+- **ruff select 保持原样**：试过加 B（flake8-bugbear）+ PLW（pylint warnings），扫出 133 条（B905 zip 35 条、PLW0603 global 36 条），违反协作者"不引入风格类规则避免大规模改写交易代码"的明确指令。bandit 做安全门禁更合适（安全 vs 风格不是一回事）。
+
 ## 67.13.2 — 2026-12-21
 
 两处安全卫生小修。**不改交易规则、不改开仓止损。**

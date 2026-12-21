@@ -147,7 +147,7 @@ class PortfolioSnapshot:
             for book in sorted(self.books)
             for symbol, volume in sorted(self.books[book].items())
         )
-        return hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
+        return hashlib.sha1(text.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
 
 
 @dataclass(frozen=True)

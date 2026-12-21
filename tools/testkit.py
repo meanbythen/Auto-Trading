@@ -291,6 +291,7 @@ def gate_steps(*, with_coverage: bool) -> list[tuple[str, list[str]]]:
         steps.append(("pytest", [sys.executable, "-m", "pytest", "-q", "-p", "no:warnings"]))
     steps += [
         ("ruff", [sys.executable, "-m", "ruff", "check", "."]),
+        ("bandit", [sys.executable, "-m", "bandit", "-r", "src", "--severity-level", "high", "--confidence-level", "high"]),
         ("mypy", [sys.executable, "-m", "mypy"]),
         ("lint-imports", [sys.executable, "-m", "importlinter.cli", "lint-imports"]),
         ("docs", [sys.executable, "tools/check_doc_versions.py"]),

@@ -578,7 +578,8 @@ def simulate_shared_capital(
                     "slip_ratio": (slip_ticks / slip_allow) if slip_ticks is not None else 0.0,
                     "rank": int(
                         hashlib.md5(
-                            f"{entry.strftime('%Y-%m-%d')}|{symbol}".encode()
+                            f"{entry.strftime('%Y-%m-%d')}|{symbol}".encode(),
+                            usedforsecurity=False,
                         ).hexdigest()[:8],
                         16,
                     ),
