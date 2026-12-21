@@ -151,3 +151,24 @@ source_modules = [
 forbidden_modules = [
     "src.qt_ui",
 ]
+
+[[tool.importlinter.contracts]]
+# 大模型模块（src.llm）只能依赖自己 + utils（配置/密钥/脱敏），
+# 不许碰界面、下单、账本、风控、调度、交易策略——保持"只给意见，不自动执行"的角色。
+# 反向：界面/调度/业务层可以 import src.llm（调用大模型解读/建议），这条不拦。
+name = "src.llm 只依赖安全只读层"
+type = "forbidden"
+source_modules = [
+    "src.llm",
+]
+forbidden_modules = [
+    "src.qt_ui",
+    "src.trader",
+    "src.account",
+    "src.risk",
+    "src.scheduler",
+    "src.strategy",
+    "src.backtest",
+    "src.research",
+    "src.login",
+]

@@ -4,6 +4,34 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.14.1 — 2026-12-21
+
+第二阶段 #2：`src.llm` 分层规则。**不改交易规则。**
+
+### 背景
+
+`src.llm` 负责大模型解读/建议——复盘报告、参数优化方向、信号质量诊断。**硬约束**：大模型只能给意见，不许下单/改配置/自动写入策略。
+
+### 做了什么
+
+- **`pyproject.toml` 加第 4 条 import-linter contract**（前 3 条是：领域/内核不依赖业务、业务层不依赖调度/界面、调度不依赖界面）：
+  ```
+  name = "src.llm 只依赖安全只读层"
+  source_modules = ["src.llm"]
+  forbidden_modules = [qt_ui, trader, account, risk, scheduler, strategy, backtest, research, login]
+  ```
+- **为什么只拦单向**：界面/调度/业务层 **可以** import src.llm（调用大模型解读/建议），但 src.llm 不能反向 import 它们（那样就成了"会下单的大模型"）。
+- **当前状态验证**：src.llm 只依赖自己 + `src.utils.config_loader` / `src.utils.secret_store`（配置/密钥/脱敏）——全在白名单里，现有 contract 全绿。
+
+### 诚实报告
+
+这条 contract 是**防御性门槛**——现在 src.llm 本身已经是干净的，加 contract 是怕未来有人误加一行 `from src.trader.ctp_td import ...`。不拦的还有：
+- `src.data`（K 线只读，给大模型喂数据用）
+- `src.domain`（合约乘数、品种表只读，给大模型解释用）
+- `src.kernel`（内核工具只读）
+
+如果未来要加"大模型**只**看 K 线不看账本"这种更严格的规则，把 `src.account` / `src.risk` 从 forbidden 里拿掉单独另写一条 contract 就行。
+
 ## 67.14.0 — 2026-12-21
 
 **第二阶段开始**：SBOM 依赖清单 + 许可证表，发版时自动生成。**不改交易规则。**
