@@ -54,3 +54,6 @@ docs/.obsidian/
 # 工具临时产物
 .trae/
 .trae-html-share-packages/
+
+# 覆盖率临时文件
+coverage.json
