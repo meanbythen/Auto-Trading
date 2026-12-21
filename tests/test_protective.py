@@ -203,6 +203,17 @@ def test_cancel_stop_no_record_side_none_returns_true():
     assert a.cancel_stop("m2501") is True
 
 
+def _seed(a, symbol: str, side: str, ref: str, volume: int = 1) -> None:
+    """往新的多单模型里塞一条记录：(symbol, side) 可重复，各自一手。"""
+    a._stops[ref] = {
+        "symbol": symbol,
+        "side": side,
+        "volume": volume,
+        "stop_price": 0.0,
+        "seq": len(a._stops) + 1,
+    }
+
+
 def test_cancel_stop_no_record_side_specific_returns_true():
     a = p.CtpNativeStopAdapter(trader=SimpleNamespace(gateway=SimpleNamespace(cancel=lambda r: (True, ""))))
     assert a.cancel_stop("m2501", side="long") is True
@@ -211,27 +222,28 @@ def test_cancel_stop_no_record_side_specific_returns_true():
 def test_cancel_stop_specific_side_ok():
     gw = SimpleNamespace(cancel=lambda r: (True, ""))
     a = p.CtpNativeStopAdapter(trader=SimpleNamespace(gateway=gw))
-    a._stop_refs[("m2501", "long")] = "7"
+    _seed(a, "m2501", "long", "7")
     assert a.cancel_stop("m2501", side="long") is True
-    assert ("m2501", "long") not in a._stop_refs
+    assert "7" not in a._stops
 
 
 def test_cancel_stop_specific_side_fail():
     gw = SimpleNamespace(cancel=lambda r: (False, "柜台拒绝"))
     a = p.CtpNativeStopAdapter(trader=SimpleNamespace(gateway=gw))
-    a._stop_refs[("m2501", "long")] = "7"
+    _seed(a, "m2501", "long", "7")
     assert a.cancel_stop("m2501", side="long") is False
+    assert "7" in a._stops
 
 
 def test_cancel_stop_all_ok():
     gw = SimpleNamespace(cancel=lambda r: (True, ""))
     a = p.CtpNativeStopAdapter(trader=SimpleNamespace(gateway=gw))
-    a._stop_refs[("m2501", "long")] = "1"
-    a._stop_refs[("m2501", "short")] = "2"
-    a._stop_refs[("cu2501", "long")] = "3"
+    _seed(a, "m2501", "long", "1")
+    _seed(a, "m2501", "short", "2")
+    _seed(a, "cu2501", "long", "3")
     assert a.cancel_stop("m2501") is True
     # cu2501 没动
-    assert ("cu2501", "long") in a._stop_refs
+    assert "3" in a._stops
 
 
 def test_cancel_stop_all_one_fail():
@@ -240,8 +252,8 @@ def test_cancel_stop_all_one_fail():
 
     gw = SimpleNamespace(cancel=cancel)
     a = p.CtpNativeStopAdapter(trader=SimpleNamespace(gateway=gw))
-    a._stop_refs[("m2501", "long")] = "1"
-    a._stop_refs[("m2501", "short")] = "2"
+    _seed(a, "m2501", "long", "1")
+    _seed(a, "m2501", "short", "2")
     assert a.cancel_stop("m2501") is False
 
 
@@ -320,12 +332,12 @@ def test_place_stop_submit_success_sets_ref(monkeypatch):
     a = p.CtpNativeStopAdapter(trader=trader)
     ok = a.place_stop("m2501", stop_price=3280, volume=2, side="long")
     assert ok is True
-    assert ("m2501", "long") in a._stop_refs
+    assert a.has_stop("m2501", "long") is True
     # side="long" → 平多需要卖 → direction="2"
     assert gw.submits[-1]["direction"] == "2"
 
 
-def test_place_stop_overwrites_old_ref(monkeypatch):
+def test_place_stop_keeps_old_ref(monkeypatch):
     trader = _make_ready_trader()
 
     class _FakeGw:
@@ -349,10 +361,12 @@ def test_place_stop_overwrites_old_ref(monkeypatch):
         cancel=gw.cancel,
     )
     a = p.CtpNativeStopAdapter(trader=trader)
-    a._stop_refs[("m2501", "long")] = "OLDREF"
+    _seed(a, "m2501", "long", "OLDREF")
     a.place_stop("m2501", stop_price=3280, volume=2, side="long")
-    assert "OLDREF" in gw.canceled
-    assert a._stop_refs[("m2501", "long")] == "SR002"
+    # 67.16.0 起加仓各自挂各自的，不撤旧单
+    assert gw.canceled == []
+    assert a.has_stop("m2501", "long") is True
+    assert a.protected_volume("m2501", "long") == 3
 
 
 def test_place_stop_submit_raises_returns_false(monkeypatch):
@@ -396,7 +410,7 @@ def test_place_stop_order_rejected_returns_false(monkeypatch):
         cancel=_FakeGw.cancel,
     )
     a = p.CtpNativeStopAdapter(trader=trader)
-    # rejected 时 place_stop 返回 False，但源码 L181 仍会登记 _stop_refs
+    # rejected 时 place_stop 返回 False，但不登记 _stops
     ok = a.place_stop("m2501", stop_price=3280, volume=2, side="long")
     assert ok is False
 
@@ -433,8 +447,8 @@ def test_place_stop_sell_side_direction_and_limit_price(monkeypatch):
     assert kw["price"] == 3283.0
 
 
-def test_place_stop_cancel_old_fail_still_submits_new(monkeypatch):
-    """撤旧止损单失败时（cancel 返回 False），warning 后继续挂新单。"""
+def test_place_stop_keeps_existing_on_new_failure(monkeypatch):
+    """新挂单失败不影响已经挂着的那张，旧保护继续有效。"""
     trader = _make_ready_trader()
 
     class _FakeGw:
@@ -444,7 +458,7 @@ def test_place_stop_cancel_old_fail_still_submits_new(monkeypatch):
 
         def submit(self, **kw):
             self.submits.append(kw)
-            return SimpleNamespace(order_ref="SR011", status="queued")
+            raise RuntimeError("网络断了")
 
         def cancel(self, ref):
             self.canceled.append(ref)
@@ -458,15 +472,15 @@ def test_place_stop_cancel_old_fail_still_submits_new(monkeypatch):
         cancel=gw.cancel,
     )
     a = p.CtpNativeStopAdapter(trader=trader)
-    a._stop_refs[("m2501", "long")] = "OLDREF"
+    _seed(a, "m2501", "long", "OLDREF")
     ok = a.place_stop("m2501", stop_price=3280, volume=2, side="long")
-    assert ok is True
-    assert "OLDREF" in gw.canceled
-    assert len(gw.submits) == 1
+    assert ok is False
+    assert gw.canceled == []
+    assert a.protected_volume("m2501", "long") == 1
 
 
-def test_cancel_stop_ref_missing_continue(monkeypatch):
-    """cancel_stop 里 refs 字典缺 key 时 continue 不崩。"""
+def test_cancel_stop_unknown_side_returns_true(monkeypatch):
+    """指定一个没有记录的 side 时视为无需撤单，不崩。"""
     trader = _make_ready_trader()
 
     class _FakeGw:
@@ -485,9 +499,9 @@ def test_cancel_stop_ref_missing_continue(monkeypatch):
         cancel=_FakeGw.cancel,
     )
     a = p.CtpNativeStopAdapter(trader=trader)
-    a._stop_refs[("m2501", "long")] = "REF_A"
-    a._stop_refs[("m2501", "short")] = "REF_B"
-    # "unknown" side 不在字典里 → _stop_refs.pop 空字符串 → if not ref: continue
+    _seed(a, "m2501", "long", "REF_A")
+    _seed(a, "m2501", "short", "REF_B")
+    # 没有 side="unknown" 的记录，视为无需撤单
     ok = a.cancel_stop("m2501", "unknown")
     # 源码对 not ref 情况 continue 后 all_ok 保持 True
     assert ok is True

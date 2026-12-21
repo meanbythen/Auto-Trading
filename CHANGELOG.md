@@ -4,6 +4,237 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.16.1 — 2026-12-22
+
+**对 67.14.21～67.16.0 的开仓、止损、条件止损三条链路做交叉审计，修掉 4 处配合问题。** 修错误，不改策略行为。
+
+### 修复
+
+1. **平仓前撤条件单的时机太早**（`src/trader/ctp_trader.py`）
+   原来在 `_close_plan` 之前就撤条件止损。今昨仓没查到、无持仓、手数非法这些前置检查失败时，条件单已经被撤掉，保护白白丢失。现在移到 `_close_plan` 通过之后、真正发单之前。
+
+2. **平仓后撤条件单用了申请手数而不是成交手数**（`src/trader/ctp_trader.py`）
+   `_maybe_cancel_protective_stop` 增加 `filled_volume` 参数，只撤实际平掉的手数，部分成交时不会把剩余仓位的保护一起撤掉。
+
+3. **条件单记录写盘不是原子的**（`src/trader/protective.py`）
+   改成先写 `.tmp` 再 `replace`。进程正好在写盘时被杀，不会留下半个 JSON 导致重启后把遗留单当成「没有」。
+
+4. **遗留单清理只尝试一次**（`src/scheduler/login_flow.py`）
+   清理过程抛异常时复位 `_protective_orphans_done`，下次连上柜台会重试；原来抛一次就永久跳过，遗留单会一直占着可平仓位。
+
+### 顺带
+
+- 平仓成交后立刻触发一次 `_ensure_protection()`，部分平仓的剩余仓位不用等下一轮扫描（默认 5 秒）才补挂。
+
+### 回归
+
+- CTP / 条件止损 / 调度 / 风控 / 开平仓相关子集全过
+- ruff、mypy 通过（4 个源文件）
+- 文档：VERSION 67.16.1、README、CHANGELOG、docs/TODO.md、架构报告版本号
+
+## 67.16.0 — 2026-12-22
+
+**条件止损单改成「一张开仓单对应一张保护单」，解除加仓封锁，支持动态加减仓。** 功能更新：为后续按策略加仓/减仓铺路，同时补上部分平仓后剩余仓位没人保护的问题。
+
+### 背景
+
+67.14.22 的做法是「一个品种一个方向只留一张条件单，加仓前必须先撤掉」，所以同品种挂着条件止损时禁止开仓。这挡住了动态仓位管理。现在改成多张并存。
+
+### 修改
+
+`src/trader/protective.py`：
+
+- 内部状态从 `(symbol, side) → ref` 改为 `ref → {symbol, side, volume, stop_price, seq}`，同一品种同方向可以挂多张。
+- `place_stop` 不再撤旧单：加仓时直接再挂一张，各自覆盖各自的手数。
+- `cancel_stop(symbol, side, volume)` 新增按手数撤：`volume=None` 撤全部，给数字按先进先出只撤够这些手数。
+- 新增 `protected_volume(symbol, side)`，供补挂时算缺口。
+- 落盘文件结构不变，仍写 `pending` 列表，重启后逐张撤。
+
+`src/trader/ctp_trader.py`：
+
+- 去掉「同品种挂着条件止损时禁止开仓」的护栏（`protective_working`）。
+- 平仓前（含交易台直接平仓）先撤该方向条件止损，避免占着可平量导致「可平不足」。
+- `_maybe_cancel_protective_stop` 改为只撤这次平掉的手数，剩余仓位的条件单保留。
+- 新增 `ensure_protection(items)`：按 `(symbol, side, 持仓手数, 当前止损价)` 检查缺口，缺多少补多少；同一品种 60 秒内只重试一次，避免挂单失败时刷屏。
+- `reprotect_position` 改为「挂指定手数」，不再因为已有条件单就直接跳过（去重交给 `ensure_protection`）。
+
+`src/scheduler/order_executor.py`：
+
+- 风控链的 `_working` 判断恢复为「只看真挂单」，保护性条件单不再算占着仓。
+
+`src/scheduler/login_flow.py` / `runner.py`：
+
+- `_reprotect_positions` 改为构造 `(symbol, side, 手数, 止损价)` 列表交给 `ensure_protection`。
+- 每轮 `scan_once` 进入交易时段后调用一次 `_ensure_protection()`：部分平仓后的剩余仓位、上次补挂失败都会在这里自动补齐；没有缺口时只遍历内存记录，不发请求。
+
+### 测试调整
+
+- 新增：加仓时两张条件单并存、部分减仓按先进先出只撤够手数、`ensure_protection` 只补差额手数。
+- 改写：开仓不再被条件止损拦、`place_stop` 不撤旧单、新挂失败不影响旧保护、重启补挂走 `ensure_protection`。
+
+### 回归
+
+- CTP / 条件止损 / 调度 / 风控 / 开平仓相关子集全过
+- ruff、mypy 通过（4 个源文件）
+- 文档：VERSION 67.16.0、README、CHANGELOG、docs/TODO.md、架构报告版本号
+
+## 67.15.0 — 2026-12-21
+
+**重启后自动给已有持仓补挂条件止损，价格跟随当前止损（含移动止损）。** 功能更新：原来的配置和用法不变，只是重启后的保护不再有空白。
+
+### 背景
+
+67.14.22 起，重启会先撤掉上一次进程遗留的条件止损单，避免它占着可平仓位；代价是已有持仓在「下一次开仓」之前只剩本地止损。这次把这个空白补上。
+
+### 修改
+
+`src/trader/protective.py`：
+
+- 新增 `has_stop(symbol, side)`：判断本进程是否已经给该合约/方向挂过条件止损，补挂前先查，避免重复。
+- `cancel_orphans()` 额外记录「撤不掉的遗留单所属合约」，供补挂时跳过（两张单不能抢同一手仓）。
+
+`src/trader/ctp_trader.py`：
+
+- 新增 `reprotect_position(symbol, side, volume, stop_price)`：按传入的当前止损价补挂一张条件止损；`protective_stop=false` 时不挂；已经挂过同方向的不重复挂；现价已越过止损时不挂（交给本地止损立刻平掉），并写日志。
+- 新增 `_last_price()`：从行情缓存取最新价，用于上面的方向校验；取不到就跳过校验。
+
+`src/scheduler/login_flow.py`：
+
+- `_cancel_protective_orphans()` 改为返回「遗留单没撤掉的合约集合」。
+- 新增 `_reprotect_positions(skip_symbols)`：连上柜台、清理完遗留单后执行一次，遍历策略持仓，按 `trail_stop`（移动止损）优先、`initial_stop` 兜底的价格补挂；没有止损价或挂单失败的持仓会点名写日志并发 `protective_reprotect` 告警。
+- `_arm_ctp` 在 `_startup_equity_sync()` 之后依次执行「清理遗留单 → 补挂」，两个动作都是进程内只跑一次。
+
+### 新增 4 条验收测试
+
+- 重启补挂用当前止损价，不按开仓价重算
+- 已经挂过同方向条件单时不重复挂
+- `protective_stop=false` 时重启也不补挂
+- 补挂优先用移动止损、没有才用初始止损
+
+### 回归
+
+- 新增 4 条全过（该文件共 18 条）；CTP / 条件止损 / 未保护恢复 / 通道能力相关测试 185 条全过
+- ruff、mypy 通过（3 个源文件）
+- 文档：VERSION 67.15.0、README、CHANGELOG、docs/TODO.md、架构报告版本号
+
+## 67.14.23 — 2026-12-21
+
+**清掉一条条件止损单的误告警。** 只改判断集合和一行动日志，不动任何报单行为。
+
+### 修改
+
+- `src/trader/ctp_gateway.py`：`submit` 里条件止损单的「非预期终态」判断加入 `pending`。`pending` 是本地刚插入、柜台回报还没到的中间态，21:45 挂条件止损时就会先打印一条 `CTP 条件止损单 3 非预期终态 pending` 的 WARNING。现在只有真的 rejected / cancelled / filled 才告警。
+
+### 回归
+
+- CTP / 条件止损 / 开仓链路测试 165 条全过
+- ruff、mypy 通过
+- 文档：VERSION 67.14.23、README、CHANGELOG、docs/TODO.md、架构报告版本号
+
+## 67.14.22 — 2026-12-21
+
+**条件止损单从「只挂不管」改为「可撤、可重试、重启能清理、加仓有护栏」。** 保留它作为程序崩溃时的柜台侧兜底，但不再让它和常驻抢可平仓位。
+
+### 背景（实测确认）
+
+12-21 日志显示：09:00 挂出的条件止损 `ref=7`，柜台委托查询始终只回 6 笔（不含它），`query_working_orders` 里看到的「未成交 1 笔」是本地委托表的回声。也就是说，**柜台查委托不返回条件单**，程序只能靠内存记住 ref；重启后既看不见也撤不掉，它会一直占着可平仓位。
+
+### 修改
+
+`src/trader/protective.py`：
+
+- 条件单记录落盘到 `data/protective_stops.json`（`place_stop`/`cancel_stop` 时写，重启后可读）。
+- 新增 `cancel_orphans()`：按落盘记录逐张撤上一次进程留下的条件单；柜台回「已全成交/已撤销」视为结束，撤不掉的保留并告警。
+- `cancel_stop` 改成**撤成功才删记录**（原来先 `pop` 再撤，撤单失败 ref 就丢了，本进程内再也撤不掉）。
+- `place_stop` 重挂前撤旧单失败时**放弃本次挂单**（原来继续挂新的，会变成两张条件单抢同一手仓）；旧记录保留。
+
+`src/scheduler/order_executor.py`：
+
+- `_cancel_working_before_close` 撤完条件单后新增 `_wait_protective_terminal`：最多等 2 秒确认它终态，再报平仓，减少「可平不足」拒单；等不到只告警，仍继续平仓。
+
+`src/trader/ctp_trader.py`：
+
+- 新增 `has_working_protective`，并在 `_place_order_locked` 加护栏：**同品种还挂着条件止损时不允许开仓**（策略和交易台都适用）。条件单按第一次开仓手数挂着，加仓会让新增那手没有对应保护。
+- `_maybe_place_protective_stop` 支持 `trade.ctp.protective_stop` 开关，关掉后只留本地止损。
+
+`src/scheduler/login_flow.py`：
+
+- 首次连上柜台后调用 `_cancel_protective_orphans()`，自动撤掉上一次进程遗留的条件单；撤不掉则 ERROR 日志 + `protective_orphan` 告警，提示去券商客户端手撤。
+
+`src/trader/ctp_gateway.py` / `config`：
+
+- `CtpSettings` 新增 `protective_stop: bool = True`，`config.yaml` 与 `config.example.yaml` 增加同名开关。
+
+### 新增 6 条验收测试
+
+- 同品种挂着条件止损时开仓被拦住
+- 撤条件止损失败时保留 ref，下一轮还能撤
+- 旧条件单撤不掉时不再挂新单
+- 重启后按落盘记录清理遗留条件单，并从文件移除
+- `protective_stop=false` 时不挂条件单
+- 平仓前等条件单终态（等不到只告警）
+
+### 调整 1 条旧验收测试
+
+- `test_place_stop_cancel_old_fail_still_submits_new` → `test_place_stop_cancel_old_fail_aborts_new`：契约从「撤旧失败仍挂新单」改为「撤旧失败放弃挂新单」，避免两张条件单抢仓。
+
+### 回归
+
+- 新增 6 条全过（该文件共 14 条）；CTP / 保护单 / 调度 / 风控 / 开平仓相关子集全过
+- ruff 通过；mypy 通过（5 个源文件）
+- 文档：VERSION 67.14.22、README、CHANGELOG、docs/TODO.md、架构报告版本号
+
+## 67.14.21 — 2026-12-21
+
+**修复开仓链路 4 个阻塞点：一张挂着的好单可能把开仓锁死、非整数 tick 品种被本机误拦。** 本次只改「信号出了之后能不能顺利报到柜台」，不改开仓/止损规则。
+
+### 修改
+
+`src/trader/ctp_trader.py`：
+
+- `has_working_order` 新增 `include_protective=False`：柜台挂着的条件止损平仓单（非开仓 + 带止损价）按设计长期挂着，不再算「上一笔还没完」。此前一张保护单会把整个会话的新开仓全部挡掉（2026-12-21 09:00 挂出 ref=7，直到 14:25 才撤）。
+- `blocks_new_opens` 新增 `symbol` 参数：只拦传进来的这个品种，别的合约挂着单不再牵连本品种；新增 `_unknown_working` 按柜台上报的合约判断，合约查不出来的单保守按本品种处理。
+- `_instruction_tick` 期货分支改用 `domain.contracts.price_tick_for`，与定价同源。以前直接用 `settings.price_tick`（默认 1.0），au（0.02）、i（0.5）这类合约的报单价会被本机判成「不是最小变动价位的整数倍」，开仓永远发不出去。
+- `place_order` 把「还没进 `gateway.submit`」的异常收成一条拒单返回（不再让调度层按「委托结果未知」全局熔断）；已经置位 `_order_sent_to_gateway` 之后的异常仍然上抛。
+- `cancel_all_working` 新增 `ignore_threshold=False`：平仓前清障传 `True`，即使撤单笔数已到阈值也真发一次撤单，避免挡着的挂单让平仓永久卡在「还有未成交委托占着仓」。
+
+`src/scheduler/order_executor.py`：
+
+- 新增 `_blocks_new_opens_for(trader, symbol)`，旧通道不支持 `symbol` 参数时退回全量判断。
+- `_cancel_working_before_close` 改调 `cancel(key, ignore_threshold=True)`。
+
+`src/trader/ctp_gateway.py`：
+
+- 新增 `_forget_unknown_working`，并在 `_finish_locked` 终态时调用：重连查到的未完成单成交/撤单后从 `unknown_working` 移除，不再永久挡开仓。
+- `_finish_locked` 在「已全部成交但成交价还没到」时返回等待器（仍然不生成记账报告），`submit` 不再白等满 `order_wait_sec` 去撤一张已成交的单。
+- `submit` 等待结束后清理 `_waiters`。
+
+`src/scheduler/runner.py`：
+
+- `EXECUTE` 命令异常兜底与扫描路径对齐：还没点出去就释放信号标记，已点出去就按「委托结果未知」熔断。
+
+### 新增 8 条验收测试（tests/test_open_path_blocks.py）
+
+- 保护性条件止损单不挡任何品种开仓
+- 普通未完成开仓单只拦本品种
+- 普通平仓单仍按原约定拦住同品种改价重报
+- `unknown_working` 在单子终结后清理，且按品种判断
+- au 0.02 / 非整数 tick 不再被本机价位校验误拦
+- 撤单到阈值后平仓清障仍真发撤单
+- 发单前置异常收成拒单、不发到柜台
+- 已进 `gateway.submit` 之后的异常仍上抛
+
+### 调整 1 条旧验收测试
+
+- `test_finish_locked_waits_for_trade_price`：契约从「既不记账也不唤醒」改为「不记账、但立刻唤醒」，避免 submit 白等 8 秒。
+
+### 回归
+
+- 新增 8 条验收测试全过；CTP / 保护单 / 撤单竞态 / 通道能力 / 平仓冷却 / 交易台契约等相关测试 159 条全过
+- 全量 pytest 3810 条：仅 `tests/test_qt_smoke.py` 2 条失败（`test_review_page_keeps_old_page_features`、`test_data_page_keeps_old_features`），已用 `git stash` 在未改动代码上复跑，同样失败，与本次改动无关
+- ruff / mypy 对 4 个改动文件通过
+- 文档：VERSION 67.14.21、README、CHANGELOG、docs/TODO.md、架构报告测试文件数 282 → **283**
+
 ## 67.14.20 — 2026-12-21
 
 **修复止损链路障碍 6：`contingent_stop` 误标导致收盘清仓变条件单。** 收盘清仓（`force=True`）时强制清掉 stop_price，即使策略误标 `contingent_stop=True`。

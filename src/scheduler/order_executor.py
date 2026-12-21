@@ -120,6 +120,17 @@ def order_volume_cap(trader: Any) -> int | None:
     return value if value > 0 else None
 
 
+def _blocks_new_opens_for(trader: Any, symbol: str) -> bool:
+    """按品种问通道要不要停开新仓；旧通道不支持 symbol 参数时退回全量判断。"""
+    fn = getattr(trader, "blocks_new_opens", None)
+    if not callable(fn):
+        return False
+    try:
+        return bool(fn(symbol))
+    except TypeError:
+        return bool(fn())
+
+
 class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin):
     """订单编排与人工命令入口；共享运行状态仍保存在 TradingBot 实例上。"""
 
@@ -1154,13 +1165,18 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
                 adapter.cancel_stop(key, side=None)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("{} 撤条件止损失败（继续平仓）: {}", key, exc)
+            # 等条件单真正结束再报平仓：它还挂在柜台时，柜台会认为这一手已被占用，
+            # 平仓容易被判「可平不足」。最多等 2 秒，等不到仍然继续报单。
+            self._wait_protective_terminal(key)
         if not busy:
             return
         cancel = getattr(trader, "cancel_all_working", None)
         if not callable(cancel):
             return
         try:
-            result = cancel(key)
+            # 平仓前清障：即使撤单笔数已到阈值也要真发一次撤单，
+            # 否则挡着的挂单会让平仓一直卡在「还有未成交委托占着仓」。
+            result = cancel(key, ignore_threshold=True)
             ok = bool(getattr(result, "ok", True))
             msg = str(getattr(result, "message", "") or "")
             if ok:
@@ -1173,6 +1189,26 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
                 logger.warning("{} 平仓前撤单未完全成功：{}（仍继续报平仓）", key, msg)
         except Exception as exc:  # noqa: BLE001
             logger.warning("{} 平仓前撤单异常（仍继续报平仓）: {}", key, exc)
+
+    def _wait_protective_terminal(self, symbol: str, timeout: float = 2.0) -> bool:
+        """等该合约的条件止损单在本地变成终态。等不到就返回 False，但不拦平仓。"""
+        trader = getattr(self, "trader", None)
+        fn = getattr(trader, "has_working_protective", None)
+        if not callable(fn):
+            return True
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            try:
+                if not fn(symbol):
+                    return True
+            except Exception:  # noqa: BLE001
+                return False
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "{} 条件止损单还没确认撤掉，仍继续报平仓（柜台若判可平不足会自动重试）", symbol,
+                )
+                return False
+            time.sleep(0.05)
 
     def _trade_intent(
         self,
@@ -1206,7 +1242,14 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
         working = False
         trader = getattr(self, "trader", None)
         if caps.can_query_orders and trader is not None:
-            working = bool(getattr(trader, "has_working_order", lambda _symbol: False)(decision.symbol))
+            fn = getattr(trader, "has_working_order", None)
+            if callable(fn):
+                try:
+                    # 67.16.0：一张开仓单对应一张条件止损单，加仓时各自挂各自的，
+                    # 所以这里只看真挂单，不再把保护性条件单当成「占着仓」。
+                    working = bool(fn(decision.symbol))
+                except TypeError:
+                    working = bool(fn(decision.symbol))
         sent = getattr(self, "_sent_bar", None) or {}
         return TradeIntent(
             symbol=decision.symbol,
@@ -1223,7 +1266,9 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             can_query_orders=caps.can_query_orders,
             confirms_fill=caps.confirms_fill,
             has_working_order=working,
-            blocks_new_opens=bool(getattr(trader, "blocks_new_opens", lambda: False)()) if trader is not None else False,
+            blocks_new_opens=(
+                _blocks_new_opens_for(trader, decision.symbol) if trader is not None else False
+            ),
             books_note=str(getattr(trader, "_last_note", "") or "") if trader is not None else "",
             detail=detail,
             force=bool((decision.meta or {}).get("force")),
@@ -1722,6 +1767,13 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
             if not hasattr(self, "_close_last_ok"):
                 self._close_last_ok: dict[str, bool] = {}
             self._close_last_ok[key] = bool(getattr(result, "ok", False))
+            # 平仓成交后立刻检查剩余持仓的保护，别等下一轮扫描（默认 5 秒）才补挂。
+            checker = getattr(self, "_ensure_protection", None)
+            if callable(checker):
+                try:
+                    checker()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("平仓后补挂条件止损异常: {}", exc)
 
         journal.record_audit(
             "order_accepted" if bool(getattr(result, "ok", False)) else "order_rejected",

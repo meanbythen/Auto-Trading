@@ -3025,6 +3025,10 @@ class TradingBot(
         # 到达这里说明本轮真正进入扫描：重置标志，下一段暂停时再记一次。
         self._session_skip_active = False
 
+        # 有仓无保护就补挂：部分平仓后的剩余仓位、上次挂单失败都靠这一次检查。
+        # 没有缺口时只遍历内存记录，不发任何请求。
+        self._ensure_protection()
+
         if not self.logged_in:
             if self.trader_capabilities.orders_via_broker:
                 self._gui_price_ready = True
@@ -3370,6 +3374,21 @@ class TradingBot(
             try:
                 self._execute(decision)
             except Exception as exc:  # noqa: BLE001
+                # 和扫描路径同一套兜底：还没点出去就放开信号标记、下一根还能重试；
+                # 已经点出去就按「委托结果未知」熔断，等人工核对。
+                dispatch_started = bool(getattr(self, "_order_dispatch_started", False))
+                if not dispatch_started:
+                    releaser = getattr(self, "_release_signal_mark", None)
+                    if callable(releaser) and decision is not None:
+                        try:
+                            releaser(decision)
+                        except Exception:  # noqa: BLE001
+                            pass
+                else:
+                    try:
+                        self._halt_on_unknown_dispatch(exc)
+                    except Exception:  # noqa: BLE001
+                        pass
                 logger.warning("EXECUTE 命令执行失败（{}）: {}", reason or "未注明", exc)
             return
         logger.warning("未知命令 {}，已忽略", command.name)

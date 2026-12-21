@@ -1468,7 +1468,11 @@ def test_order_report_and_trade_event_do_not_double_count() -> None:
 
 
 def test_finish_locked_waits_for_trade_price() -> None:
-    """全部成交但还没有成交价时，不能叫醒下单线程去按限价记账。"""
+    """全部成交但还没有成交价时，不能按限价记账，但要立刻叫醒等报单的线程。
+
+    67.14.21：原先这里既不记账也不唤醒，submit 会白等满 order_wait_sec
+    再去撤一张已经成交的单。现在只保证「不记账」，等待器照常唤醒。
+    """
     import threading
 
     gateway = CtpGateway(_settings(), FakeClient())
@@ -1478,7 +1482,7 @@ def test_finish_locked_waits_for_trade_price() -> None:
     gateway._waiters["3"] = event
     report, waiter = gateway._finish_locked(order)
     assert report is None
-    assert waiter is None
+    assert waiter is event
     order.avg_price = 3892.0
     report, waiter = gateway._finish_locked(order)
     assert waiter is event

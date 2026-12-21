@@ -147,6 +147,8 @@ class CtpSettings:
     account_kind: str = CTP_KIND_SIM
     # 交易台会话：报单代码与常驻相同，但不因「已有挂单」拒单，也不超时自动撤。
     desk_session: bool = False
+    # 开仓成交后是否挂柜台原生条件止损单。常驻和条件单抢仓位时可关掉，只留本地止损。
+    protective_stop: bool = True
     # 认证码环境变量名。为空表示该柜台不需要认证码。
     auth_code_env: str = "CTP_AUTH_CODE"
     # 当前券商档案名与显示名，日志和界面对照用。
@@ -236,6 +238,7 @@ class CtpSettings:
             md_fronts=tuple(md_list),
             account_kind=str(ctp.get("account_kind") or CTP_KIND_SIM),
             desk_session=_flag(ctp.get("desk_session"), False),
+            protective_stop=_flag(ctp.get("protective_stop"), True),
             auth_code_env=(
                 str(ctp.get("auth_code_env")).strip()
                 if ctp.get("auth_code_env") is not None
@@ -566,6 +569,9 @@ class CtpGateway:
         else:
             logger.info(note)
         waiter.wait(self.settings.submit_wait_sec())
+        # 等完了就把 Event 清掉：后面的回报还会进 _finish_locked，不该再引用这个等待器。
+        with self._lock:
+            self._waiters.pop(ref, None)
         # 条件止损单（平仓方向 + stop_price > 0）是柜台挂着等触发的，
         # 永远不会在 submit_wait_sec 内变成 terminal，所以不能 auto_cancel。
         # 开仓单即使请求里带着计划止损价，发到柜台仍是立即限价，超时必须撤，
@@ -578,7 +584,9 @@ class CtpGateway:
             and float(stop_price) > 0
         )
         if is_protective:
-            if order.status not in {"submitted", "partial", "b", "c"}:
+            # pending 是本地刚插入、柜台回报还没到的中间态；条件单等回报期间很常见，
+            # 不算异常，只有真的 rejected/cancelled/filled 才值得告警。
+            if order.status not in {"pending", "submitted", "partial", "b", "c"}:
                 # 条件单非预期终态（rejected/cancelled/filled），记一条
                 logger.warning(
                     "CTP 条件止损单 {} 非预期终态 {}：{}",
@@ -1602,6 +1610,20 @@ class CtpGateway:
         if number >= self.table.next_ref:
             self.table.next_ref = number + 1
 
+    def _forget_unknown_working(self, order_ref: str) -> None:
+        """这张单在柜台已经结束，别再用它挡新开仓。
+
+        以前 unknown_working 只在下一次登录确认结算单时清空，
+        单子成交/撤单后还留在列表里，会把整个会话的新开仓一直挡住。
+        """
+        refs = getattr(self, "unknown_working", None)
+        if not refs:
+            return
+        key = str(order_ref or "").strip()
+        kept = [ref for ref in refs if str(ref or "").strip() != key]
+        if len(kept) != len(refs):
+            self.unknown_working = kept
+
     def _finish_locked(self, order: TrackedOrder) -> tuple[dict[str, Any] | None, Any]:
         """
         已经持有锁。终态时把「要记的成交」交给调用方，在锁外记账。
@@ -1611,11 +1633,14 @@ class CtpGateway:
         """
         if not is_terminal(order.status):
             return None, None
+        # 单子已经结束：把它从「重连时发现的未完成单」里拿掉，别继续挡开仓。
+        self._forget_unknown_working(order.order_ref)
         leftover = max(0, int(order.filled) - int(order.accounted_volume))
-        # 委托回报已经「全部成交」，成交回报还没带价格：先不叫醒 submit。
+        # 委托回报已经「全部成交」，成交回报还没带价格：先不叫醒 submit 去记账。
         # 否则会按限价记账，下一轮对账又说柜台还没仓，把程序账误平。
+        # 但必须把等待线程唤醒：单子已经终态，再等满 order_wait_sec 只会白占交易门。
         if leftover > 0 and float(order.avg_price or 0) <= 0 and order.status == "filled":
-            return None, None
+            return None, self._waiters.get(order.order_ref)
         waiter = self._waiters.get(order.order_ref)
         # 撤单或部分成交后剩余作废时，已经成交的手数同样要入账；
         # 否则内部持仓会一直比柜台少一截，对账永远不通过。

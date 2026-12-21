@@ -14,7 +14,7 @@ import threading
 import time
 from contextlib import nullcontext
 from datetime import datetime
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from loguru import logger
 
@@ -102,19 +102,81 @@ class CtpTrader(TraderBase):
         self._event_bus = bus
         self.gateway.event_bus = bus
 
-    def has_working_order(self, symbol: str | None = None) -> bool:
-        """这一笔还在柜台里，没有全部成交、拒单或撤单。"""
+    @staticmethod
+    def _is_protective_order(order: Any) -> bool:
+        """柜台挂着的条件止损平仓单：不是开仓，且带止损价。
+
+        这种单按设计长期挂在柜台等触发，不代表「上一笔还没完」，
+        不能拿它去挡新开仓，否则一张保护单会把整个会话的开仓锁死。
+        """
+        if order is None:
+            return False
+        try:
+            stop = float(getattr(order, "stop_price", 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        if stop <= 0:
+            return False
+        return str(getattr(order, "offset", "") or "") != OFFSET_OPEN
+
+    def has_working_order(
+        self,
+        symbol: str | None = None,
+        *,
+        include_protective: bool = False,
+    ) -> bool:
+        """这一笔还在柜台里，没有全部成交、拒单或撤单。
+
+        默认不把保护性条件止损单算进来（include_protective=False）：
+        它按设计一直挂着，只该在平仓时由保护单适配器撤掉。
+        """
         for order in self.gateway.table.orders.values():
             if is_terminal(order.status):
+                continue
+            if not include_protective and self._is_protective_order(order):
                 continue
             if symbol and symbol_key(order.symbol) != symbol_key(symbol):
                 continue
             return True
         return False
 
-    def blocks_new_opens(self) -> bool:
-        """持仓对不上、或上一笔还没完，不允许开新仓。资金差额不拦。"""
-        if self.has_working_order() or self.gateway.unknown_working:
+    def has_working_protective(self, symbol: str | None = None) -> bool:
+        """该合约柜台还挂着一张条件止损单（等触发，永远不会自己结束）。"""
+        for order in self.gateway.table.orders.values():
+            if is_terminal(order.status):
+                continue
+            if not self._is_protective_order(order):
+                continue
+            if symbol and symbol_key(order.symbol) != symbol_key(symbol):
+                continue
+            return True
+        return False
+
+    def _unknown_working(self, symbol: str | None = None) -> bool:
+        """重连后柜台还有本程序没记过的未完成单。按品种判断，不牵连别的合约。"""
+        refs = list(getattr(self.gateway, "unknown_working", []) or [])
+        if not refs:
+            return False
+        if not symbol:
+            return True
+        target = symbol_key(symbol)
+        for ref in refs:
+            order = self.gateway.table.get(ref)
+            if order is None:
+                return True
+            order_symbol = str(getattr(order, "symbol", "") or "").strip()
+            # 合约查不出来的单按「可能是本品种」保守处理。
+            if not order_symbol or symbol_key(order_symbol) == target:
+                return True
+        return False
+
+    def blocks_new_opens(self, symbol: str | None = None) -> bool:
+        """持仓对不上、或本品种上一笔还没完，不允许开新仓。资金差额不拦。
+
+        只拦传进来的这个品种：别的品种挂着一张单（含条件止损），
+        不能把整个账户的新开仓都停掉。
+        """
+        if self.has_working_order(symbol) or self._unknown_working(symbol):
             self._last_note = "有报单还没全部成交，先停止开新仓"
             return True
         return not self._books_match
@@ -330,7 +392,7 @@ class CtpTrader(TraderBase):
         ok, message = self.gateway.cancel(ref)
         return OrderResult(ok=ok, message=message, order_id=ref, assumed_fill=False)
 
-    def cancel_all_working(self, symbol: str = "") -> OrderResult:
+    def cancel_all_working(self, symbol: str = "", *, ignore_threshold: bool = False) -> OrderResult:
         """撤销还没完结的委托。可只撤当前合约。
 
         2026-12-21 修：阈值到了（默认 8 笔撤单）就真停，不让死循环继续。
@@ -338,6 +400,9 @@ class CtpTrader(TraderBase):
         现在有两条出路：
         - Bug 1：on_cancel_error 里收到"已撤"错误时主动标记 terminal → targets 自然消失
         - Bug 2：如果还是找着 targets 但阈值到了，直接返回让平仓流程继续
+
+        ignore_threshold：平仓前清障时传 True。平仓是降风险，必须能把挡着的挂单撤掉；
+        阈值只用来防每轮刷撤单，不能把平仓卡死到要人工点按钮。
         """
         self.fetch_working_orders()
         activity = getattr(self.gateway, "activity", None)
@@ -346,7 +411,7 @@ class CtpTrader(TraderBase):
         # 先看阈值。如果已经超额撤了还在跑，说明有漏网之鱼没被 Bug 1 兜住。
         # 此时柜台那边大概率没有真的挂单挡着（否则柜台会正常接受撤单，不会反复报"已撤"），
         # 停下来让平仓流程继续。
-        if cancel_count >= cancel_warn and cancel_warn > 0:
+        if not ignore_threshold and cancel_count >= cancel_warn and cancel_warn > 0:
             logger.warning(
                 "撤单笔数已达阈值 {}，停止继续撤单，让平仓流程继续（当前已撤 {} 笔）",
                 cancel_warn, cancel_count,
@@ -368,7 +433,7 @@ class CtpTrader(TraderBase):
         notes: list[str] = []
         for order in targets:
             # 每个 target 再检查一次阈值——如果循环里阈值触发了（最后一轮），也停下来
-            if activity and activity.cancels >= cancel_warn:
+            if not ignore_threshold and activity and activity.cancels >= cancel_warn:
                 logger.warning(
                     "撤单笔数已达阈值 {}，停止继续撤单（本轮已发 {} 笔）",
                     cancel_warn, len(notes),
@@ -461,24 +526,41 @@ class CtpTrader(TraderBase):
         只有柜台确认全部成交才算 filled。点击成功不算成交。
         同一时间只放一笔单过这道门，交易台和常驻不会各查一次挂单、各报一笔。
         max_volume 只允许往下压，不能抬高登录时的本机上限。
+
+        发单前处理出错（还没进 gateway.submit）时收成一条拒单返回：
+        这时什么都没有发出去，不该让调度层按「委托结果未知」全局熔断开仓。
+        已经发出去之后的异常仍然上抛，交给调度层熔断和人工核对。
         """
         gate = getattr(self, "_order_gate", None)
         with (gate if gate is not None else nullcontext()):
-            return self._place_order_locked(req, max_volume=max_volume)
+            self._order_sent_to_gateway = False
+            try:
+                return self._place_order_locked(req, max_volume=max_volume)
+            except Exception as exc:  # noqa: BLE001
+                if self._order_sent_to_gateway:
+                    raise
+                logger.exception("CTP 报单前置处理异常（还没发到柜台）: {}", exc)
+                return self._reject_order(
+                    req, now_iso(), "exception", f"报单前置处理异常：{exc}"
+                )
 
     def _instruction_tick(self, symbol: str) -> float:
         """
         本机检查价格是否踩最小变动价位时用哪个 tick。
 
-        期货沿用连接档案里的设置；期权按「品种与合约表」里这个合约自己的
-        `price_tick`（例如 rb 期权 0.5、rb 期货 1.0，不能混用）。
-        表里没配就返回 0，跳过这一项，让柜台自己校验。
+        期货和定价走同一个来源（domain.contracts.price_tick_for）：
+        按「完整合约 → 品种表 → ctp.price_tick → 1」取值，保证报单价一定是
+        自己所用的 tick 的整数倍。以前这里直接用 settings.price_tick（默认 1），
+        au 0.02、i 0.5 这类合约会被本机误判成「不是最小变动价位的整数倍」。
+        期权按「品种与合约表」里这个合约自己的 `price_tick`（例如 rb 期权 0.5
+        与 rb 期货 1.0 不能混用）；表里没配就返回 0，跳过这一项，让柜台自己校验。
         """
-        from src.domain.contracts import build_contracts
+        from src.domain.contracts import build_contracts, price_tick_for
         from src.domain.options import is_option
 
         if not is_option(symbol):
-            return float(self.settings.price_tick or 0)
+            tick = float(price_tick_for(self.cfg, symbol) or 0)
+            return tick if tick > 0 else float(self.settings.price_tick or 0)
         row = build_contracts(self.cfg).get(str(symbol or "").strip().lower())
         try:
             tick = float((row or {}).get("price_tick") or 0)
@@ -534,6 +616,7 @@ class CtpTrader(TraderBase):
                 return self._reject_order(req, started_at, "connection", message)
         # 连上并查回未完成报单之后再查挂单。断线时本地委托表可能是空的，
         # 先查会把「柜台其实还挂着单」当成没有，重登后又报一笔。
+        # 保护性条件止损单不算「占着仓」（见 has_working_order），所以这里只看真挂单。
         if not self.settings.desk_session and self.has_working_order(req.symbol):
             text = (
                 f"{req.symbol} 还有未成交委托占着仓。"
@@ -542,6 +625,7 @@ class CtpTrader(TraderBase):
             logger.warning(text)
             return self._reject_order(req, started_at, "working_order", text)
 
+        # 67.16.0 起一张开仓单对应一张条件止损单，加仓各自挂各自的，这里不再拦。
         volume = int(req.volume)
         if volume <= 0:
             return self._reject_order(req, started_at, "volume", "手数必须大于 0")
@@ -563,7 +647,16 @@ class CtpTrader(TraderBase):
             message="CTP 前置检查通过",
         )
         orders = []
+        # 平仓单真正要发之前才撤条件止损：前面还有今昨仓检查、手数检查，
+        # 那些检查失败时不能先把仓位保护撤掉。撤一次通常几毫秒，柜台若已
+        # 触发则由下面的撤单回报处理。
+        if req.side == "close":
+            self._cancel_protective_for_close(
+                req.symbol, str(getattr(req, "position_side", "") or "")
+            )
         for piece in slices:
+            # 置位后再发：万一 submit 中途抛异常，上层能区分「还没发」和「可能已发」。
+            self._order_sent_to_gateway = True
             order = self.gateway.submit(
                 symbol=req.symbol,
                 direction=direction,
@@ -668,7 +761,7 @@ class CtpTrader(TraderBase):
             req.side == "close"
             and filled_volume > 0
         ):
-            self._maybe_cancel_protective_stop(req)
+            self._maybe_cancel_protective_stop(req, filled_volume)
         return OrderResult(
             ok=all_filled or working or filled_volume > 0,
             message=message or "没有收到回报",
@@ -690,6 +783,12 @@ class CtpTrader(TraderBase):
         """
         try:
             from src.trader.protective import create_protective_adapter
+
+            # 常驻嫌条件单和本地止损抢仓位时，可在 trade.ctp.protective_stop 关掉，
+            # 只留本地守护止损；关掉后开仓不再往柜台挂条件单。
+            if not bool(getattr(self.settings, "protective_stop", True)):
+                logger.debug("protective_stop 已关闭，跳过挂条件止损 symbol={}", req.symbol)
+                return
 
             if not hasattr(self, "_protective_adapter"):
                 self._protective_adapter = create_protective_adapter(self)
@@ -742,15 +841,152 @@ class CtpTrader(TraderBase):
         except Exception as exc:  # noqa: BLE001
             logger.warning("挂 CTP 条件止损异常: {}（开仓不受影响）", exc)
 
-    def _maybe_cancel_protective_stop(self, req: OrderRequest) -> None:
-        """平仓（含全部平完）后撤掉该 symbol 的条件止损单。"""
+    def _last_price(self, symbol: str) -> float:
+        """取该合约最新价；行情没订阅或还没到返回 0。"""
+        md = getattr(self.gateway, "md", None)
+        fn = getattr(md, "latest_for", None)
+        if not callable(fn):
+            return 0.0
+        try:
+            row = fn(symbol) or {}
+            return float(row.get("last") or 0)
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    def _cancel_protective_for_close(self, symbol: str, side: str = "") -> None:
+        """平仓前撤掉该方向的条件止损，别让它占着可平量。"""
+        adapter = getattr(self, "_protective_adapter", None)
+        if adapter is None:
+            return
+        try:
+            adapter.cancel_stop(symbol, side=(side or None))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("{} 平仓前撤条件止损异常: {}", symbol, exc)
+
+    def ensure_protection(self, items: Iterable[tuple[str, str, int, float]]) -> int:
+        """有仓无保护就补挂：部分平仓后的剩余仓位、挂失败的都靠它兜底。
+
+        items 为 (symbol, side, 持仓手数, 当前止损价)。缺多少手补多少手，
+        同一品种 60 秒内只重试一次，避免挂单失败时每个扫描周期都去报一次。
+        """
+        if not bool(getattr(self.settings, "protective_stop", True)):
+            return 0
+        if not getattr(getattr(self.gateway, "session", None), "ready", False):
+            return 0
+        try:
+            from src.trader.protective import create_protective_adapter
+
+            if not hasattr(self, "_protective_adapter"):
+                self._protective_adapter = create_protective_adapter(self)
+            adapter = self._protective_adapter
+            if not adapter.supported():
+                return 0
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("检查条件保护异常: {}", exc)
+            return 0
+        retry = getattr(self, "_protect_retry_at", None)
+        if retry is None:
+            retry = {}
+            self._protect_retry_at = retry
+        now = time.monotonic()
+        placed = 0
+        for symbol, side, volume, stop in items:
+            if volume <= 0 or stop <= 0:
+                continue
+            checker = getattr(adapter, "protected_volume", None)
+            covered = int(checker(symbol, side)) if callable(checker) else 0
+            need = int(volume) - covered
+            if need <= 0:
+                continue
+            if now < float(retry.get(symbol, 0.0)):
+                continue
+            if self.reprotect_position(symbol, side, need, stop):
+                placed += 1
+            else:
+                retry[symbol] = now + 60.0
+        return placed
+
+    def reprotect_position(
+        self, symbol: str, side: str, volume: int, stop_price: float
+    ) -> bool:
+        """重启后给已有持仓补挂一张柜台条件止损，价格用当前的止损价。
+
+        重启时遗留条件单已被撤掉，持仓在下次开仓前没有柜台侧保护。
+        这里的 stop_price 取策略当前的止损（移动止损优先），不是开仓时的初始止损。
+        已经挂过同方向的不重复挂；方向已经越过止损时不挂，让本地止损立刻平掉。
+        """
+        if not bool(getattr(self.settings, "protective_stop", True)):
+            return False
+        if str(side) not in {"long", "short"} or int(volume) <= 0:
+            return False
+        try:
+            from src.trader.protective import create_protective_adapter
+
+            if not hasattr(self, "_protective_adapter"):
+                self._protective_adapter = create_protective_adapter(self)
+            adapter = self._protective_adapter
+            if not adapter.supported():
+                return False
+            stop = float(stop_price or 0)
+            if stop <= 0:
+                return False
+            last = self._last_price(symbol)
+            if last > 0:
+                from src.strategy.fill_accounting import resolve_stop_after_fill
+
+                stop, corrected = resolve_stop_after_fill(
+                    str(side),  # type: ignore[arg-type]
+                    float(last),
+                    stop,
+                    atr=None,
+                    atr_mult=2.0,
+                    pct_fallback=0.005,
+                    log_ctx=f"restart_reprotect symbol={symbol}",
+                )
+                if corrected:
+                    logger.warning(
+                        "重启补挂止损方向冲突已重算 symbol={} side={} last={} stop={}",
+                        symbol, side, last, stop,
+                    )
+            if stop <= 0:
+                logger.warning(
+                    "重启补挂止损：现价已越过止损，跳过挂单 symbol={} side={}，交给本地止损",
+                    symbol, side,
+                )
+                return False
+            ok = bool(
+                adapter.place_stop(
+                    symbol=str(symbol), side=side, volume=int(volume), stop_price=stop
+                )
+            )
+            if ok:
+                logger.info(
+                    "🛡️ 重启补挂条件止损 symbol={} side={} vol={} stop={}",
+                    symbol, side, volume, stop,
+                )
+            else:
+                logger.warning(
+                    "重启补挂条件止损失败 symbol={} side={}（持仓暂无柜台侧保护）", symbol, side,
+                )
+            return ok
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("重启补挂条件止损异常 symbol={}: {}", symbol, exc)
+            return False
+
+    def _maybe_cancel_protective_stop(self, req: OrderRequest, filled_volume: int = 0) -> None:
+        """平仓成交后只撤掉这部分的保护单，剩余仓位的条件单保留。"""
         try:
             adapter = getattr(self, "_protective_adapter", None)
             if adapter is None or not adapter.supported():
                 return
-            ok = adapter.cancel_stop(str(req.symbol))
+            side = str(getattr(req, "position_side", "") or "") or None
+            volume = int(filled_volume or 0) or None
+            ok = adapter.cancel_stop(str(req.symbol), side=side, volume=volume)
             if ok:
-                logger.info("🧹 平仓后撤掉 CTP 条件止损 symbol={}", req.symbol)
+                logger.info(
+                    "🧹 平仓后撤掉 CTP 条件止损 symbol={} side={} vol={}",
+                    req.symbol, side or "全部", volume or "全部",
+                )
         except Exception as exc:  # noqa: BLE001
             logger.warning("撤 CTP 条件止损异常: {}", exc)
 

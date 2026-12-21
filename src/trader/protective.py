@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from decimal import Decimal, ROUND_HALF_UP
+from pathlib import Path
 from typing import Any, Protocol
 
 from loguru import logger
@@ -146,9 +148,96 @@ class CtpNativeStopAdapter:
 
     def __init__(self, trader: Any = None) -> None:
         self.trader = trader
-        # (symbol, side) → 条件单 order_ref。side="long"/"short"，
-        # 同一品种允许多空各挂一张（双向保护性测试场景）。
-        self._stop_refs: dict[tuple[str, str], str] = {}
+        # ref → {symbol, side, volume, stop_price, limit_price, seq}
+        # 一张开仓单对应一张条件止损单：加仓时各自挂各自的，互不覆盖。
+        self._stops: dict[str, dict[str, Any]] = {}
+        self._seq = 0
+        # 上一次进程留下、还没撤掉的条件单。柜台委托查询不返回条件单，
+        # 只能靠这份落盘记录在重启后把它们撤掉，否则会一直占着可平仓位。
+        self._orphans: list[dict[str, Any]] = self._load_state()
+
+    # ── 条件单记录落盘 ──────────────────────────────
+
+    def _state_path(self) -> Path | None:
+        """条件单记录文件。没有 project_root（单测）时不做落盘。"""
+        try:
+            root = str(getattr(getattr(self.trader, "gateway", None), "settings", None).project_root or "")
+        except Exception:  # noqa: BLE001
+            root = ""
+        if not root:
+            return None
+        return Path(root) / "data" / "protective_stops.json"
+
+    def _load_state(self) -> list[dict[str, Any]]:
+        path = self._state_path()
+        if path is None or not path.exists():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            logger.warning("条件止损记录读失败，按空处理: {}", path)
+            return []
+        rows = raw.get("pending") if isinstance(raw, dict) else raw
+        if not isinstance(rows, list):
+            return []
+        return [row for row in rows if isinstance(row, dict) and row.get("ref")]
+
+    def _persist(self) -> None:
+        """把「还挂着的条件单」写盘，进程被杀后还能撤得掉。"""
+        path = self._state_path()
+        if path is None:
+            return
+        rows = [{"ref": ref, **row} for ref, row in self._stops.items()] + self._orphans
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # 先写临时文件再替换：进程正好在写盘时被杀，也不会留下半个 JSON
+            # 导致重启后把遗留条件单当成「没有」。
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(
+                json.dumps({"pending": rows}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            tmp.replace(path)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("条件止损记录写盘失败: {}", exc)
+
+    def cancel_orphans(self) -> list[tuple[str, bool, str]]:
+        """重启后撤掉上一次进程留下的条件单，返回 [(ref, 成功, 说明)]。
+
+        柜台委托查询不返回条件单，所以只能按落盘记录的 ref 逐张撤。
+        柜台回「已全成交或已撤销」视为已经结束，不算失败。
+        """
+        gateway = getattr(self.trader, "gateway", None)
+        if gateway is None or not getattr(getattr(gateway, "session", None), "ready", False):
+            return []
+        results: list[tuple[str, bool, str]] = []
+        remaining: list[dict[str, Any]] = []
+        failed_symbols: set[str] = set()
+        for row in list(self._orphans):
+            ref = str(row.get("ref") or "").strip()
+            if not ref:
+                continue
+            try:
+                ok, message = gateway.cancel(ref)
+            except Exception as exc:  # noqa: BLE001
+                ok, message = False, str(exc)
+            text = str(message or "")
+            done = ok or any(hint in text for hint in ("已全成交", "已撤销", "不存在", "找不到"))
+            results.append((ref, done, text))
+            if done:
+                logger.info("🧹 重启清理遗留 CTP 条件止损 ref={} {}：{}", ref, row.get("symbol"), text)
+            else:
+                remaining.append(row)
+                failed_symbols.add(str(row.get("symbol") or ""))
+                logger.warning(
+                    "遗留 CTP 条件止损撤不掉 ref={} {}：{}。请到券商客户端手动撤，"
+                    "它可能占着可平仓位。",
+                    ref, row.get("symbol"), text,
+                )
+        self._orphans = remaining
+        self._failed_orphan_symbols = failed_symbols
+        self._persist()
+        return results
 
     # ── 核心接口 ──
 
@@ -184,15 +273,8 @@ class CtpNativeStopAdapter:
 
         direction = _ctp_direction(td, side)
         offset = _ctp_offset(td, self.trader, symbol)
-        # 部分成交后再完全成交会挂第二次：先撤掉同方向旧单，再按最新手数重挂。
-        old_ref = self._stop_refs.pop((symbol, side), "")
-        if old_ref:
-            ok_cancel, msg = gateway.cancel(old_ref)
-            if not ok_cancel:
-                logger.warning(
-                    "重挂条件止损前撤旧单失败 symbol={} side={} ref={}：{}",
-                    symbol, side, old_ref, msg,
-                )
+        # 一张开仓单对应一张条件单：加仓时直接再挂一张，各自覆盖各自的手数，
+        # 不撤旧单，这样动态加减仓时不会出现「撤旧失败就裸奔」的窗口。
         # ── 触发后挂价：往对手方挪 N 个最小变动，确保能尽快成交 ──
         # 关键：limit_price 必须是合约最小变动价的整数倍
         # 否则 CTP 条件单触发时实际发的限价单会被交易所拒！
@@ -234,56 +316,87 @@ class CtpNativeStopAdapter:
             return False
 
         if getattr(order, "order_ref", ""):
-            self._stop_refs[(symbol, side)] = order.order_ref
+            self._seq += 1
+            self._stops[order.order_ref] = {
+                "symbol": symbol,
+                "side": side,
+                "volume": int(volume),
+                "stop_price": float(stop_price_clean),
+                "limit_price": float(limit_price),
+                "seq": self._seq,
+            }
+            self._persist()
             logger.info(
-                "📌 CTP 条件止损单已提交 symbol={} side={} stop={} limit={} ref={} status={}",
-                symbol, side, stop_price, limit_price, order.order_ref, order.status,
+                "📌 CTP 条件止损单已提交 symbol={} side={} vol={} stop={} limit={} ref={} status={}",
+                symbol, side, volume, stop_price, limit_price, order.order_ref, order.status,
             )
         return getattr(order, "status", "") != "rejected"
 
-    def cancel_stop(self, symbol: str, side: str | None = None) -> bool:
+    def has_stop(self, symbol: str, side: str | None = None) -> bool:
+        """该合约（可指定方向）是否已经挂着一张本进程下的条件止损。"""
+        return any(
+            row.get("symbol") == symbol and (side is None or row.get("side") == side)
+            for row in self._stops.values()
+        )
+
+    def protected_volume(self, symbol: str, side: str | None = None) -> int:
+        """该合约已经有多少手被条件止损覆盖。"""
+        return sum(
+            int(row.get("volume") or 0)
+            for row in self._stops.values()
+            if row.get("symbol") == symbol and (side is None or row.get("side") == side)
+        )
+
+    def cancel_stop(
+        self, symbol: str, side: str | None = None, volume: int | None = None
+    ) -> bool:
         """撤掉 symbol 对应的条件止损单。
 
-        side=None 时撤掉该品种所有方向的条件单（平仓时调用，多空都清）；
-        side="long"/"short" 时只撤指定方向。
+        side=None 撤所有方向；volume=None 撤全部，给数字则按挂单先后（先进先出）
+        只撤够这个手数，用于部分减仓后保留剩余仓位的保护。
         """
         gateway = getattr(self.trader, "gateway", None)
         if gateway is None:
             return False
 
-        if side is None:
-            # 撤出所有 key 里 symbol 匹配的
-            targets = [k for k in list(self._stop_refs.keys()) if k[0] == symbol]
-            if not targets:
-                logger.debug("symbol={} 没有记录的条件止损单，跳过撤单", symbol)
+        def _cancel_one(ref: str, row: dict[str, Any]) -> bool:
+            """撤成功才把记录删掉。撤回失败还留在记录里，下一轮能再撤。"""
+            ok, msg = gateway.cancel(ref)
+            # 柜台说「已全成交或已撤销」也算结束，记录可以删。
+            if ok or any(hint in str(msg or "") for hint in ("已全成交", "已撤销")):
+                self._stops.pop(ref, None)
+                self._persist()
+                logger.info(
+                    "已发送撤掉 CTP 条件止损单 {} {} ref={} vol={}",
+                    row.get("symbol"), row.get("side"), ref, row.get("volume"),
+                )
                 return True
-            all_ok = True
-            for key in targets:
-                ref = self._stop_refs.pop(key, "")
-                if not ref:
-                    continue
-                ok, msg = gateway.cancel(ref)
-                if ok:
-                    logger.info(
-                        "已发送撤掉 CTP 条件止损单 {} {} ref={}", key[0], key[1], ref,
-                    )
-                else:
-                    all_ok = False
-                    logger.warning(
-                        "撤 CTP 条件止损单 {} {} 失败: {}", key[0], key[1], msg,
-                    )
-            return all_ok
+            logger.warning("撤 CTP 条件止损单 {} {} 失败: {}", row.get("symbol"), row.get("side"), msg)
+            return False
 
-        ref = self._stop_refs.pop((symbol, side), "")
-        if not ref:
-            logger.debug("symbol={} side={} 没有记录的条件止损单，跳过撤单", symbol, side)
+        targets = [
+            (ref, row)
+            for ref, row in list(self._stops.items())
+            if row.get("symbol") == symbol and (side is None or row.get("side") == side)
+        ]
+        if not targets:
+            logger.debug("symbol={} 没有记录的条件止损单，跳过撤单", symbol)
             return True
-        ok, msg = gateway.cancel(ref)
-        if ok:
-            logger.info("已发送撤掉 CTP 条件止损单 {} {} ref={}", symbol, side, ref)
-        else:
-            logger.warning("撤 CTP 条件止损单 {} {} 失败: {}", symbol, side, msg)
-        return ok
+        targets.sort(key=lambda item: int(item[1].get("seq") or 0))
+        if volume is not None:
+            picked: list[tuple[str, dict[str, Any]]] = []
+            acc = 0
+            for item in targets:
+                if acc >= int(volume):
+                    break
+                picked.append(item)
+                acc += int(item[1].get("volume") or 0)
+            targets = picked
+        all_ok = True
+        for ref, row in targets:
+            if not _cancel_one(ref, row):
+                all_ok = False
+        return all_ok
 
 
 def create_protective_adapter(trader: Any) -> ProtectiveOrderAdapter:

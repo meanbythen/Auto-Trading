@@ -335,6 +335,7 @@ class LoginFlowMixin:
             except Exception:  # noqa: BLE001
                 pass
             self._startup_equity_sync()
+            self._reprotect_positions(self._cancel_protective_orphans())
             return True
 
         self.logged_in = False
@@ -352,6 +353,126 @@ class LoginFlowMixin:
         except Exception:  # noqa: BLE001
             pass
         return False
+
+    def _cancel_protective_orphans(self) -> set[str]:
+        """启动时撤掉上一次进程留下的条件止损单。
+
+        返回撤不掉的合约集合，补挂时跳过这些品种（避免两张单抢同一手仓）。
+        柜台委托查询不返回条件单，重启后程序既看不到也撤不掉，
+        它会一直占着可平仓位，平仓容易被判「可平不足」。
+        这里按落盘记录逐张撤；撤不掉的会在日志和告警里点名，需要去券商客户端手撤。
+        """
+        if getattr(self, "_protective_orphans_done", False):
+            return set()
+        self._protective_orphans_done = True
+        trader = getattr(self, "trader", None)
+        if trader is None or not hasattr(trader, "gateway"):
+            return set()
+        try:
+            from src.trader.protective import create_protective_adapter
+
+            adapter = getattr(trader, "_protective_adapter", None)
+            if adapter is None:
+                adapter = create_protective_adapter(trader)
+                trader._protective_adapter = adapter
+            cancel_orphans = getattr(adapter, "cancel_orphans", None)
+            if not callable(cancel_orphans):
+                return set()
+            results = cancel_orphans()
+            failed_symbols = set(getattr(adapter, "_failed_orphan_symbols", set()) or set())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("启动清理遗留条件止损异常: {}", exc)
+            # 没走完就把标志复位，下一次连上柜台会再试，别让遗留单一直挂着。
+            self._protective_orphans_done = False
+            return set()
+        if not results:
+            return failed_symbols
+        failed = [item for item in results if not item[1]]
+        if failed:
+            text = "、".join(f"{ref}（{msg}）" for ref, _ok, msg in failed)
+            logger.error("有 {} 张遗留条件止损没撤掉：{}", len(failed), text)
+            try:
+                from src.ops.alerts import emit_alert
+
+                emit_alert(
+                    "protective_orphan",
+                    f"重启清理条件止损失败：{text}。请到券商客户端手动撤单，"
+                    "否则它占着可平仓位，平仓可能被拒。",
+                    level="error",
+                    root=getattr(self, "root", None),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            logger.info("启动清理遗留条件止损：已撤 {} 张", len(results))
+        return failed_symbols
+
+    def _reprotect_positions(self, skip_symbols: set[str] | None = None) -> None:
+        """重启清理遗留单后，给已有持仓按当前止损价补挂条件止损。
+
+        只跑一次（进程内）。价格用策略当前的止损：移动止损优先，其次初始止损。
+        没有止损价的持仓无法补挂，会点名告警，提醒这部分仓位只有本地止损。
+        """
+        if getattr(self, "_protective_reprotect_done", False):
+            return
+        self._protective_reprotect_done = True
+        self._ensure_protection(skip_symbols, verbose=True)
+
+    def _ensure_protection(
+        self, skip_symbols: set[str] | None = None, *, verbose: bool = False
+    ) -> None:
+        """有仓无保护就补挂：缺多少手补多少手，剩余仓位被部分平掉后也靠它恢复。"""
+        trader = getattr(self, "trader", None)
+        fn = getattr(trader, "ensure_protection", None)
+        if not callable(fn):
+            return
+        positions = getattr(getattr(self, "strategy", None), "positions", None) or {}
+        skip = set(skip_symbols or set())
+        items: list[tuple[str, str, int, float]] = []
+        skipped: list[str] = []
+        for key, pos in list(positions.items()):
+            side = str(getattr(pos, "side", "flat") or "flat")
+            volume = int(getattr(pos, "volume", 0) or 0)
+            if side not in {"long", "short"} or volume <= 0:
+                continue
+            stop = float(getattr(pos, "trail_stop", 0) or 0)
+            if stop <= 0:
+                stop = float(getattr(pos, "initial_stop", 0) or 0)
+            symbol = str(getattr(pos, "symbol", "") or key)
+            if symbol in skip:
+                # 遗留条件单没撤掉，再挂一张会两张单抢同一手仓。
+                skipped.append(f"{symbol}(遗留条件单未撤)")
+                continue
+            if stop <= 0:
+                skipped.append(f"{symbol}(无止损价)")
+                continue
+            items.append((symbol, side, volume, stop))
+        placed = 0
+        if items:
+            try:
+                placed = int(fn(items))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("检查/补挂条件止损异常: {}", exc)
+                return
+        if verbose:
+            logger.info(
+                "检查条件保护：补挂 {} 笔；未挂 {}", placed, "、".join(skipped) or "无",
+            )
+        elif placed:
+            logger.info("补挂条件止损 {} 笔", placed)
+        if verbose and skipped:
+            try:
+                from src.ops.alerts import emit_alert
+
+                emit_alert(
+                    "protective_reprotect",
+                    f"重启后这些持仓没有补上柜台条件止损：{'、'.join(skipped)}。"
+                    "它们目前只有本地止损保护。",
+                    level="warning",
+                    root=getattr(self, "root", None),
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     def _startup_equity_sync(self) -> None:
         """连上柜台后先查权益，按期货公司数字改本地账，再进入扫描。"""
