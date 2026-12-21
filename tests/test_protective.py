@@ -397,3 +397,120 @@ def test_place_stop_order_rejected_returns_false(monkeypatch):
     # rejected 时 place_stop 返回 False，但源码 L181 仍会登记 _stop_refs
     ok = a.place_stop("m2501", stop_price=3280, volume=2, side="long")
     assert ok is False
+
+
+def test_place_stop_sell_side_direction_and_limit_price(monkeypatch):
+    """side='short' 需要 sell_open 平仓——direction='1'(buy)，limit_price=stop+tick。"""
+    trader = _make_ready_trader()
+
+    class _FakeGw:
+        def __init__(self):
+            self.submits: list[dict] = []
+
+        def submit(self, **kw):
+            self.submits.append(kw)
+            return SimpleNamespace(order_ref="SR010", status="queued")
+
+        def cancel(self, ref):
+            return (True, "")
+
+    gw = _FakeGw()
+    trader.gateway = SimpleNamespace(
+        session=trader.gateway.session,
+        client=trader.gateway.client,
+        submit=gw.submit,
+        cancel=gw.cancel,
+    )
+    # tick=1，price 应该是 stop + tick = 3281（buy 方向）
+    trader.gateway.client.tdapi.getInstrumentPriceTick = lambda x: 1
+    a = p.CtpNativeStopAdapter(trader=trader)
+    ok = a.place_stop("m2501", stop_price=3280, volume=2, side="short")
+    assert ok is True
+    kw = gw.submits[-1]
+    assert kw["direction"] == "1"
+    assert kw["price"] == 3281.0
+
+
+def test_place_stop_cancel_old_fail_still_submits_new(monkeypatch):
+    """撤旧止损单失败时（cancel 返回 False），warning 后继续挂新单。"""
+    trader = _make_ready_trader()
+
+    class _FakeGw:
+        def __init__(self):
+            self.submits: list[dict] = []
+            self.canceled: list[str] = []
+
+        def submit(self, **kw):
+            self.submits.append(kw)
+            return SimpleNamespace(order_ref="SR011", status="queued")
+
+        def cancel(self, ref):
+            self.canceled.append(ref)
+            return (False, "柜台超时")
+
+    gw = _FakeGw()
+    trader.gateway = SimpleNamespace(
+        session=trader.gateway.session,
+        client=trader.gateway.client,
+        submit=gw.submit,
+        cancel=gw.cancel,
+    )
+    a = p.CtpNativeStopAdapter(trader=trader)
+    a._stop_refs[("m2501", "long")] = "OLDREF"
+    ok = a.place_stop("m2501", stop_price=3280, volume=2, side="long")
+    assert ok is True
+    assert "OLDREF" in gw.canceled
+    assert len(gw.submits) == 1
+
+
+def test_cancel_stop_ref_missing_continue(monkeypatch):
+    """cancel_stop 里 refs 字典缺 key 时 continue 不崩。"""
+    trader = _make_ready_trader()
+
+    class _FakeGw:
+        @staticmethod
+        def submit(**kw):
+            raise RuntimeError("no")
+
+        @staticmethod
+        def cancel(ref):
+            return (True, "")
+
+    trader.gateway = SimpleNamespace(
+        session=trader.gateway.session,
+        client=trader.gateway.client,
+        submit=_FakeGw.submit,
+        cancel=_FakeGw.cancel,
+    )
+    a = p.CtpNativeStopAdapter(trader=trader)
+    a._stop_refs[("m2501", "long")] = "REF_A"
+    a._stop_refs[("m2501", "short")] = "REF_B"
+    # "unknown" side 不在字典里 → _stop_refs.pop 空字符串 → if not ref: continue
+    ok = a.cancel_stop("m2501", "unknown")
+    # 源码对 not ref 情况 continue 后 all_ok 保持 True
+    assert ok is True
+
+
+def test_ctp_offset_positions_are_none_returns_close():
+    """_ctp_offset 里 trader 没有 positions 属性，fallback Close。"""
+    trader = SimpleNamespace()
+    td = SimpleNamespace(
+        THOST_FTDC_OF_Close="1",
+        THOST_FTDC_OF_CloseToday="3",
+        THOST_FTDC_OF_CloseYesterday="4",
+    )
+    result = p._ctp_offset(td=td, trader=trader, symbol="m2501")
+    assert result == "1"  # pos is None → fallback Close
+
+
+def test_symbol_price_tick_first_getattr_throws_falls_back_to_gateway():
+    """getattr(trader, '_symbol_price_tick', None) 抛异常时 fallback gateway.settings。"""
+
+    class _Bad:
+        def __getattr__(self, name):
+            raise RuntimeError("no attr")
+
+    trader = _Bad()
+    # gateway.settings.price_tick 也没——最后 fallback DEFAULT_TICK=1
+    tick = p._symbol_price_tick(trader, "m2501")
+    assert tick == 1.0
