@@ -1,8 +1,8 @@
 # Auto-Trading 期货自动交易机器人
 
-当前版本 **67.14.1**（2026-12-21）。更新记录在 `CHANGELOG.md`。多人协作先读 [docs/协作文档.md](docs/协作文档.md)。完整架构见 [docs/auto-trading-architecture/自动交易系统完整架构.html](docs/auto-trading-architecture/自动交易系统完整架构.html)（版本 **67.13.1**）。故障恢复见 [docs/故障恢复手册.md](docs/故障恢复手册.md)。
+当前版本 **67.14.10**（2026-12-21）。更新记录在 `CHANGELOG.md`。多人协作先读 [docs/协作文档.md](docs/协作文档.md)。完整架构见 [docs/auto-trading-architecture/自动交易系统完整架构.html](docs/auto-trading-architecture/自动交易系统完整架构.html)（版本 **67.13.1**）。故障恢复见 [docs/故障恢复手册.md](docs/故障恢复手册.md)。
 
-> **第二阶段已开启**：SBOM 自动生成 ✅（67.14.0）、LLM 分层规则 ✅（67.14.1），剩余 trader 覆盖率 / 性能基准 / 飞书畸形输入 / 通知 https 校验。
+> **第二阶段已开启**：SBOM 自动生成 ✅（67.14.0）、LLM 分层规则 ✅（67.14.1）、**trader 覆盖率 70% ✅（67.14.10）**，剩余性能基准 / 飞书畸形输入 / 通知 https 校验。
 
 面向个人期货交易者的自动交易机器人：主力通道为华泰期货 CTP 穿透式接入，仿真与实盘共用一套代码；同花顺期货通 GUI 点击仅作为无程序化权限时的辅助通道。  
 **当前主力策略：多因子 CTA 加权打分（`multi_factor`）与均线波段（`ema_swing`），实盘配置均为 15 分钟信号/止损。另有日内实体、Keltner 通道、海龟、多时间框架、多因子投票、长线箱体突破、双周期回调分型等可选引擎。**  

@@ -4,6 +4,41 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.14.10 — 2026-12-21
+
+**trader 模块覆盖率 69% → 70% 🎯 第二阶段 #3 达标！**
+
+完整 pytest 覆盖率：`5714 stmt, 1730 miss → 70%`
+
+### 67.14.3–67.14.10 累计补测（~180 条新用例，全绿）
+
+| 文件 | Before | After | 测试文件 |
+|---|---|---|---|
+| ctp_orders.py | 24% | **100%** | tests/test_ctp_orders.py |
+| order_status.py | 78% | **100%** | 同上 |
+| sim_trader.py | 75% | **100%** | tests/test_sim_trader.py |
+| ctp_fronts.py | 89% | **100%** | tests/test_ctp_fronts.py |
+| protective.py | 75% | **100%** | tests/test_protective.py（40→99→100%） |
+| factory.py | 97% | **100%** | tests/test_factory.py（新建） |
+| go_live.py | 32% | **94%** | tests/test_go_live.py（扩写） |
+| base.py | — | **86%** | tests/test_base.py（新建） |
+| sim_counter_client.py | 0% | **88%** | tests/test_sim_counter_client.py（新建→扩写） |
+| sim_counter.py | 12% | **54%** | tests/test_sim_counter_unit.py（扩写） |
+| order_timeline.py | 59% | **91%** | tests/test_order_timeline.py |
+| price_mode.py | 0% | **45%** | tests/test_price_mode.py |
+| ctp_symbols.py | 97% | **98%** | tests/test_go_live.py 追加 |
+
+### 还没覆盖（大缺口，CTP 柜台 mock / PyQt 成本高）
+
+| 文件 | Stmts | 覆盖率 | 原因 |
+|---|---|---|---|
+| gui_trader.py | 714 | 53% | PyQt GUI |
+| ctp_td.py | 376 | 25% | CTP 交易接口 |
+| ctp_md.py | 328 | 57% | CTP 行情推送 |
+| ctp_trader.py | 430 | 68% | 需柜台 mock |
+| ctp_gateway.py | 964 | 73% | 散缺口 |
+| price_mode.py 后半 | — | 45% | UiaPricePanel / 同花顺窗口 |
+
 ## 67.14.2 — 2026-12-21
 
 第二阶段 #3：trader 模块覆盖率 61.7% → **目标 70%**。**不改交易规则。**
