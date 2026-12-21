@@ -1108,10 +1108,16 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
 
     @staticmethod
     def _strip_close_stop_price(decision: StrategyDecision) -> float | None:
-        """即时平仓去掉 stop_price；返回被清掉的原值。contingent_stop 元数据保留。"""
+        """即时平仓去掉 stop_price；返回被清掉的原值。contingent_stop 元数据保留。
+
+        障碍 6 修复：收盘清仓（meta.force=True）时强制清掉 stop_price，
+        即使策略误标 contingent_stop=True，也不能变成「又挂了一张止损」。
+        """
         if getattr(decision, "action", None) != StrategyAction.CLOSE:
             return None
-        if bool((decision.meta or {}).get("contingent_stop")):
+        meta = decision.meta or {}
+        # 收盘清仓强制清掉，忽略 contingent_stop 标记
+        if not bool(meta.get("force")) and bool(meta.get("contingent_stop")):
             return None
         try:
             old = float(decision.stop_price or 0)

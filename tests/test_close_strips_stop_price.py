@@ -43,3 +43,17 @@ def test_open_decision_not_stripped() -> None:
     )
     assert OrderExecutorMixin._strip_close_stop_price(decision) is None
     assert float(decision.stop_price or 0) == 3600.0
+
+
+def test_flatten_force_overrides_contingent_stop() -> None:
+    """障碍 6：收盘清仓 force=True 时，即使 contingent_stop=True 也强制清掉 stop_price。"""
+    decision = StrategyDecision(
+        StrategyAction.CLOSE,
+        "fu2703",
+        "到收盘清仓钟点，按时钟平仓",
+        stop_price=3751.14,
+        meta={"force": True, "contingent_stop": True},  # 误标 contingent_stop
+    )
+    old = OrderExecutorMixin._strip_close_stop_price(decision)
+    assert old == 3751.14  # 被清掉
+    assert float(decision.stop_price or 0) == 0.0  # 变成 0

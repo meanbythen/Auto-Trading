@@ -4,6 +4,27 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.14.20 — 2026-12-21
+
+**修复止损链路障碍 6：`contingent_stop` 误标导致收盘清仓变条件单。** 收盘清仓（`force=True`）时强制清掉 stop_price，即使策略误标 `contingent_stop=True`。
+
+### 修改
+
+`src/scheduler/order_executor.py` `_strip_close_stop_price`：
+- 收盘清仓（`meta.force=True`）时**强制清掉 stop_price**，忽略 `contingent_stop` 标记
+- 只有非收盘清仓且 `contingent_stop=True` 时才保留 stop_price
+
+### 新增 1 条验收测试
+
+- `test_flatten_force_overrides_contingent_stop`：`force=True` + `contingent_stop=True` 时强制清掉 stop_price
+
+### 回归
+
+- 4 条 `_strip_close_stop_price` 测试全过（3 旧 + 1 新）
+- scheduler 相关测试全过
+- ruff / mypy 通过
+- 文档：VERSION 67.14.20、README、CHANGELOG、docs/TODO.md、架构报告测试文件数 282 不变
+
 ## 67.14.19 — 2026-12-21
 
 **修复止损链路障碍 5：8 秒冷却可能挡住重试。** 第一次平仓失败后，8 秒内不会再试，价格可能已经跑远。
