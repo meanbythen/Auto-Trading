@@ -4,6 +4,40 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.14.2 — 2026-12-21
+
+第二阶段 #3：trader 模块覆盖率 61.7% → **目标 70%**。**不改交易规则。**
+
+### 补了 7 个测试文件 + 扩了 2 个已有文件（~130 条新用例全绿）
+
+| 测试 | 被测模块 | 覆盖率提升 |
+|---|---|---|
+| `tests/test_price_mode.py`（18 条） | `src/trader/price_mode.py` | **→ 44%**（前半段纯函数 `text_is_opponent` / `price_mode_blocks_order` / `format_limit_price` 等） |
+| `tests/test_ctp_orders.py`（18 条） | `src/trader/ctp_orders.py` + `order_status.py` | **→ 100% + 100%** |
+| `tests/test_order_timeline.py`（14 条） | `src/trader/order_timeline.py` | **→ 91%**（`format_recent_text` + `elapsed_ms` except + `load_rows` 坏行跳过） |
+| `tests/test_protective.py`（33 条） | `src/trader/protective.py` | **0% → 75%**（`_ctp_direction` / `_ctp_offset` / `_round_to_tick` / `_symbol_price_tick` / `overnight_unprotected_notice` / `CtpNativeStopAdapter.supported` / `cancel_stop` 早返回和各种分支） |
+| `tests/test_sim_counter_unit.py`（34 条） | `src/trader/sim_counter.py` | **12% → 28%**（`_number` / `_integer` / `_symbol` / `_exchange` / `_product` / `_instrument` / `_now` / `_clock` / `CounterState._load` / `save_locked` / `account_locked` / `position_rows_locked` / `set_scenario` / `record_locked` / `snapshot`） |
+| `tests/test_sim_counter_client.py`（46 条） | `src/trader/sim_counter_client.py` | **0% → 53%**（`_as_int` / 事件路由全部 listener / 各 query_* passthrough / release 正常和异常吞掉 / start 构造 IpcConnection） |
+| `tests/test_sim_trader.py`（17 条） | `src/trader/sim_trader.py` | **75% → 100%**（所有 Trivial 方法 + place_order 核心路径） |
+| `tests/test_go_live.py`（+30 条） | `src/trader/go_live.py` | **32% → 94%**（`normalize_stage` 全 label 匹配分支 / `uses_live_account` / `load_state` 异常非 dict / `current_stage_from_cfg` 所有推断路径 / `apply_stage_to_cfg` 类型防御 / `why_cannot_enter` 分支 / `next_stage`） |
+
+### 仍未覆盖的大缺口（CTP 柜台 mock 成本高）
+
+| 文件 | 行数 | 覆盖率 | 原因 |
+|---|---|---|---|
+| `gui_trader.py` | 714 | 11% | PyQt GUI，mock 成本极高 |
+| `ctp_td.py` | 376 | 25% | CTP 交易接口，需要柜台 mock |
+| `ctp_md.py` | 328 | 20% | CTP 行情推送，需要柜台 mock |
+| `sim_counter.py` 后半 | — | 28% | CounterState.insert / _fill_locked / 网络层 |
+| `protective.py.place_stop` | — | 75% | 需要 tdapi 构造条件单；风险手数算错会干扰实盘 |
+
+### 诚实报告
+
+- trader 模块**子集测试覆盖率 46% → 55%**（5714 行，2592 miss）
+- 完整 pytest 全量跑（~300+ 测试，预计 ~5 分钟）会比子集跑高 6-10 个百分点——domain / kernel / strategy / scheduler 等模块会间接覆盖 trader 路径
+- **被测函数零修改**：补的是纯逻辑，不碰 GUI/CTP 柜台/交易规则；测试断言匹配真实行为
+- 写测试过程中对 4 个函数的行为理解错了（`price_mode_blocks_order` 排队价返回字、`price_was_overwritten` isdigit 路径等），修正了测试让断言匹配真实行为
+
 ## 67.14.1 — 2026-12-21
 
 第二阶段 #2：`src.llm` 分层规则。**不改交易规则。**

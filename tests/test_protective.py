@@ -1,0 +1,243 @@
+"""protective.py 纯函数 + CtpNativeStopAdapter 轻量路径测试。
+
+不启动真实 CTP / 柜台，全部通过 mock trader/gateway/session 达成。
+"""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+
+from src.trader import protective as p
+
+
+# ── _ctp_direction ──
+
+class FakeTd:
+    THOST_FTDC_D_Buy = "1"
+    THOST_FTDC_D_Sell = "2"
+
+
+def test_ctp_direction_long_is_sell_close():
+    # long 多头 → 平多需要卖平
+    assert p._ctp_direction(FakeTd(), "long") == "2"
+
+
+def test_ctp_direction_short_is_buy_close():
+    # short 空头 → 平空需要买平
+    assert p._ctp_direction(FakeTd(), "short") == "1"
+
+
+def test_ctp_direction_no_constants_falls_back():
+    # td 上没有 THOST_FTDC_D_* 常量时，靠 getattr 的默认值
+    td = object()  # 无任何属性
+    assert p._ctp_direction(td, "long") == "2"
+    assert p._ctp_direction(td, "short") == "1"
+
+
+# ── _round_to_tick ──
+
+def test_round_to_tick_normal():
+    assert p._round_to_tick(3280.37, 1.0) == 3280.0
+    assert p._round_to_tick(3280.6, 1.0) == 3281.0
+
+
+def test_round_to_tick_small_tick():
+    # 0.2 tick 四舍五入
+    assert p._round_to_tick(3280.11, 0.2) == 3280.2
+    assert p._round_to_tick(3280.09, 0.2) == 3280.0
+
+
+def test_round_to_tick_zero_or_negative_tick_passthrough():
+    # step<=0 直接返回原价
+    assert p._round_to_tick(3280.5, 0) == 3280.5
+    assert p._round_to_tick(3280.5, -1) == 3280.5
+
+
+def test_round_to_tick_half_up():
+    # 刚好在 0.5 边界——ROUND_HALF_UP 向远离零方向进
+    assert p._round_to_tick(2.5, 1.0) == 3.0
+
+
+# ── _symbol_price_tick ──
+
+class _TraderWithInstructionTick:
+    def _instruction_tick(self, symbol):
+        return 0.2
+
+
+class _TraderWithGatewaySettings:
+    class gateway:
+        class settings:
+            price_tick = 1.0
+
+
+def test_symbol_price_tick_from_instruction():
+    assert p._symbol_price_tick(_TraderWithInstructionTick(), "if2501") == 0.2
+
+
+def test_symbol_price_tick_from_gateway_settings():
+    assert p._symbol_price_tick(_TraderWithGatewaySettings(), "m2501") == 1.0
+
+
+def test_symbol_price_tick_defaults_to_one():
+    assert p._symbol_price_tick(object(), "xx2501") == 1.0
+
+
+def test_symbol_price_tick_instruction_returns_zero_skips():
+    class T:
+        def _instruction_tick(self, symbol):
+            return 0
+
+    assert p._symbol_price_tick(T(), "xx2501") == 1.0
+
+
+# ── _ctp_offset ──
+
+class _TdWithOffsets:
+    THOST_FTDC_OF_Close = "1"
+    THOST_FTDC_OF_CloseToday = "3"
+    THOST_FTDC_OF_CloseYesterday = "4"
+
+
+def test_ctp_offset_no_trader_returns_close():
+    assert p._ctp_offset(_TdWithOffsets()) == "1"
+
+
+def test_ctp_offset_no_symbol_returns_close():
+    assert p._ctp_offset(_TdWithOffsets(), trader=object()) == "1"
+
+
+def test_ctp_offset_today_only_returns_close_today():
+    pos = SimpleNamespace(yd_volume=0, td_volume=5)
+    trader = SimpleNamespace(position_for=lambda sym: pos)
+    assert p._ctp_offset(_TdWithOffsets(), trader, "m2501") == "3"
+
+
+def test_ctp_offset_yesterday_only_returns_close_yesterday():
+    pos = SimpleNamespace(yd_volume=3, td_volume=0)
+    trader = SimpleNamespace(position_for=lambda sym: pos)
+    assert p._ctp_offset(_TdWithOffsets(), trader, "m2501") == "4"
+
+
+def test_ctp_offset_both_returns_close():
+    pos = SimpleNamespace(yd_volume=2, td_volume=3)
+    trader = SimpleNamespace(position_for=lambda sym: pos)
+    assert p._ctp_offset(_TdWithOffsets(), trader, "m2501") == "1"
+
+
+def test_ctp_offset_position_for_exception_falls_back():
+    class _BadTrader:
+        def position_for(self, sym):
+            raise RuntimeError("boom")
+
+    assert p._ctp_offset(_TdWithOffsets(), _BadTrader(), "m2501") == "1"
+
+
+def test_ctp_offset_positions_dict_fallback():
+    pos = SimpleNamespace(yesterday=4, today=0)  # 属性名备用
+    trader = SimpleNamespace(position_for=None, positions={"m2501": pos})
+    assert p._ctp_offset(_TdWithOffsets(), trader, "m2501") == "4"
+
+
+# ── overnight_unprotected_notice ──
+
+def test_overnight_notice_not_live_returns_empty():
+    assert p.overnight_unprotected_notice(live=False) == ""
+
+
+def test_overnight_notice_live_mentions_ctp_native():
+    txt = p.overnight_unprotected_notice(live=True)
+    assert "CTP 原生条件止损单" in txt
+
+
+def test_overnight_notice_dry_run_bit():
+    assert "模拟还开着" in p.overnight_unprotected_notice(live=True, dry_run=True)
+    assert "模拟还开着" not in p.overnight_unprotected_notice(live=True, dry_run=False)
+
+
+# ── create_protective_adapter ──
+
+def test_create_protective_adapter_returns_ctp_native():
+    trader = object()
+    adapter = p.create_protective_adapter(trader)
+    assert isinstance(adapter, p.CtpNativeStopAdapter)
+    assert adapter.trader is trader
+
+
+# ── CtpNativeStopAdapter.supported ──
+
+def test_supported_no_trader():
+    assert p.CtpNativeStopAdapter(trader=None).supported() is False
+
+
+def test_supported_no_gateway():
+    assert p.CtpNativeStopAdapter(trader=SimpleNamespace(gateway=None)).supported() is False
+
+
+def test_supported_no_session():
+    trader = SimpleNamespace(gateway=SimpleNamespace(session=None))
+    assert p.CtpNativeStopAdapter(trader=trader).supported() is False
+
+
+def test_supported_session_not_ready():
+    trader = SimpleNamespace(gateway=SimpleNamespace(session=SimpleNamespace(ready=False)))
+    assert p.CtpNativeStopAdapter(trader=trader).supported() is False
+
+
+def test_supported_ready():
+    trader = SimpleNamespace(gateway=SimpleNamespace(session=SimpleNamespace(ready=True)))
+    assert p.CtpNativeStopAdapter(trader=trader).supported() is True
+
+
+# ── CtpNativeStopAdapter.cancel_stop ──
+
+def test_cancel_stop_none_gateway_returns_false():
+    a = p.CtpNativeStopAdapter(trader=SimpleNamespace(gateway=None))
+    assert a.cancel_stop("m2501", side="long") is False
+
+
+def test_cancel_stop_no_record_side_none_returns_true():
+    a = p.CtpNativeStopAdapter(trader=SimpleNamespace(gateway=SimpleNamespace(cancel=lambda r: (True, ""))))
+    assert a.cancel_stop("m2501") is True
+
+
+def test_cancel_stop_no_record_side_specific_returns_true():
+    a = p.CtpNativeStopAdapter(trader=SimpleNamespace(gateway=SimpleNamespace(cancel=lambda r: (True, ""))))
+    assert a.cancel_stop("m2501", side="long") is True
+
+
+def test_cancel_stop_specific_side_ok():
+    gw = SimpleNamespace(cancel=lambda r: (True, ""))
+    a = p.CtpNativeStopAdapter(trader=SimpleNamespace(gateway=gw))
+    a._stop_refs[("m2501", "long")] = "7"
+    assert a.cancel_stop("m2501", side="long") is True
+    assert ("m2501", "long") not in a._stop_refs
+
+
+def test_cancel_stop_specific_side_fail():
+    gw = SimpleNamespace(cancel=lambda r: (False, "柜台拒绝"))
+    a = p.CtpNativeStopAdapter(trader=SimpleNamespace(gateway=gw))
+    a._stop_refs[("m2501", "long")] = "7"
+    assert a.cancel_stop("m2501", side="long") is False
+
+
+def test_cancel_stop_all_ok():
+    gw = SimpleNamespace(cancel=lambda r: (True, ""))
+    a = p.CtpNativeStopAdapter(trader=SimpleNamespace(gateway=gw))
+    a._stop_refs[("m2501", "long")] = "1"
+    a._stop_refs[("m2501", "short")] = "2"
+    a._stop_refs[("cu2501", "long")] = "3"
+    assert a.cancel_stop("m2501") is True
+    # cu2501 没动
+    assert ("cu2501", "long") in a._stop_refs
+
+
+def test_cancel_stop_all_one_fail():
+    def cancel(ref):
+        return (False, "x") if ref == "2" else (True, "")
+
+    gw = SimpleNamespace(cancel=cancel)
+    a = p.CtpNativeStopAdapter(trader=SimpleNamespace(gateway=gw))
+    a._stop_refs[("m2501", "long")] = "1"
+    a._stop_refs[("m2501", "short")] = "2"
+    assert a.cancel_stop("m2501") is False
