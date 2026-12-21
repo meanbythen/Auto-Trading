@@ -18,6 +18,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+from src.data.sql_safe import validate_column_name, validate_table_name
+
 import yaml
 
 from src.account.registry import AccountRegistry, REGISTRY_REL, migrate_from_cfg
@@ -188,6 +190,11 @@ def _upsert(
     """按主键 upsert，返回受影响行数（新增 + 更新）。"""
     if not rows:
         return 0
+    # 白名单校验：账本 schema 固定，不让外部字符串直接进表名/列名
+    validate_table_name(table)
+    for name in columns:
+        validate_column_name(name)
+    validate_column_name(key)
     placeholders = ", ".join("?" for _ in columns)
     updates = ", ".join(
         f"{name} = excluded.{name}" for name in columns if name != key and name not in _KEEP_ON_CONFLICT

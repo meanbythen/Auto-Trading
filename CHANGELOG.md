@@ -4,6 +4,20 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.13.5 — 2026-12-21
+
+第一阶段：数据库表名、列名加内部白名单。**账本行为不变，不改交易规则。**
+
+- **新增 `src/data/sql_safe.py`**：SQL 标识符白名单。
+  - `validate_table_name(name)` — 固定表名（全部来自 `src/account/schema.sql`：accounts / broker_profiles / books / orders / fills / cashflows / positions / equity_snapshots / risk_state / risk_decisions / event_outbox / instruments / instrument_snapshots / data_catalog / research_runs / signals / audit_log / bars / raw_bars）+ 模式匹配（`tick_<symbol>` + vnpy 旧版 `dbtickdata`）
+  - `validate_column_name(name)` — 200+ 列名，全部从 schema.sql 扫出来；tick 动态列（vnpy 库存的）也覆盖；不合法抛 ValueError
+  - 设计：固定 schema + 参数 ? 占位符的 SQL 不会被误伤；白名单是"内部白名单"，不对外开放配置
+- **`src/account/sqlite_ledger.py`** — 账本整本同步的 `DELETE FROM {table}` 加 `validate_table_name`（硬编码元组，本来就全是白名单里的表，加一层给未来改动兜底）
+- **`src/account/sqlite_migrate.py`** — `_upsert()` 函数入口加表名 + 列名全量校验（`broker_profiles` / `accounts` 两张表的所有字段）
+- **`src/data/tick/manage.py`** — `_open_ticks()` 拿到表名后先 `validate_table_name`（tick 表是动态按合约建的，模式 `tick_<symbol>` 已在白名单里；vnpy 旧版 `dbtickdata` 也覆盖）
+
+测试：ledger / migrate / tick / inventory 相关 65 条全绿；ruff + mypy 过。
+
 ## 67.13.4 — 2026-12-21
 
 第一阶段：回测排序和持仓摘要里的短编号加注明。**界面和结果不变，不改交易规则。**

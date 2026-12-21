@@ -14,6 +14,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+from src.data.sql_safe import validate_table_name
+
 from src.account.trading_db import (
     DB_LOCK,
     connect,
@@ -117,6 +119,7 @@ class SQLiteLedgerStore:
                     ),
                 )
                 for table in ("fills", "cashflows", "positions", "equity_snapshots"):
+                    validate_table_name(table)  # 白名单：固定账本表
                     conn.execute(f"DELETE FROM {table} WHERE book_id = ?", (book_id,))
                 for index, raw in enumerate(book.get("trades") or []):
                     if not isinstance(raw, dict):

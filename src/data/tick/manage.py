@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from src.data.inventory import _stamp_bound
+from src.data.sql_safe import validate_table_name
 from src.data.tick.inventory import _as_datetime_text, _find_tick_table, _table_columns
 from src.data.tick.vnpy_store import reset_database
 
@@ -92,6 +93,8 @@ def _open_ticks(
     if not table:
         conn.close()
         return None
+    # 白名单校验：tick 表名固定匹配 tick_<symbol> 模式
+    validate_table_name(table)
     columns = _table_columns(conn, table)
     lower_map = {name.lower(): name for name in columns}
     if not {"symbol", "exchange", "datetime"}.issubset(lower_map):
