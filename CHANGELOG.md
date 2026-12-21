@@ -4,6 +4,37 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.14.15 — 2026-12-21
+
+**修复止损链路高危障碍 1：foreign order 拒单无感知。** 今日日盘触发止损却平不掉的根因之一。
+
+### 问题
+
+CTP 条件止损单触发后，柜台自动生成的平仓限价单 **OrderRef 是柜台编号**，不是本程序的本地编号。当这个限价单被交易所拒时：
+- `on_reject` 找不到 order → `_note_foreign_report()` → **直接 return，连日志都不打**
+- `on_order_status` 创建 foreign order 后，rejected 状态只记 `logger.info`，不是 error
+
+用户在日志里看不到任何错误提示，以为止损已执行。
+
+### 修改
+
+| 位置 | 改动 |
+|---|---|
+| `src/trader/ctp_gateway.py` `on_reject` | 找不到 order 时也记 `logger.error`，说明「非本程序编号，可能是条件止损触发后的限价单」 |
+| `src/trader/ctp_gateway.py` `on_order_status` | foreign order 且 status=rejected 时用 `logger.error`，不再走 info |
+
+### 新增 `tests/test_foreign_order_reject_alert.py`（3 条）
+
+- `on_reject` foreign order 记 error（含 order_ref 和拒单原因）
+- `on_order_status` foreign rejected 记 error（含 symbol）
+- 本地 order rejected 仍走 info 路径，不误触发 foreign error
+
+### 回归
+
+- ctp_channel + ctp_fill_accounting 100 条全过
+- ruff / mypy 通过
+- 文档：VERSION 67.14.15、README、CHANGELOG、docs/TODO.md、架构报告测试文件数 280 → **281**（源码 400 文件 / 163,155 行，ctp_gateway.py 增 19 行）
+
 ## 67.14.14 — 2026-12-21
 
 **第二阶段 #4：性能基准确认与验收。** 验证现有性能基准链路完整可用，补端到端验收测试。**第二阶段六项全部完成。**

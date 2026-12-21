@@ -849,6 +849,15 @@ class CtpGateway:
             order = self.table.get(order_ref)
             if order is None:
                 self._note_foreign_report()
+                # 障碍 1 修复：foreign order 的拒单也要记错误。
+                # 常见场景：CTP 条件止损单触发后，柜台自动发的限价单被交易所拒，
+                # OrderRef 是柜台编号，本地 table 里查不到。
+                # 之前直接 return，用户在日志里看不到任何错误提示，以为止损已执行。
+                logger.error(
+                    "柜台拒单（非本程序编号，可能是条件止损触发后的限价单）ref={}：{}",
+                    order_ref,
+                    message,
+                )
                 return
             order.last_report_received_at = received_at
             from src.trader.ctp_logic import explain_ctp_reject
@@ -949,9 +958,19 @@ class CtpGateway:
             apply_order_report(order, status_code=status_code, filled=filled, message=message)
             mapped = order_status_caption(order.status)
             raw = str(message or "").strip()
+            # 障碍 1 修复：foreign order（常见于条件止损触发后柜台自动发的限价单）
+            # 被拒时用 error 级别，避免用户以为止损已执行。
+            if getattr(order, "foreign", False) and order.status == "rejected":
+                logger.error(
+                    "柜台拒绝非本程序编号的报单（可能是条件止损触发后的限价单）"
+                    "ref={} symbol={}：{}",
+                    order_ref,
+                    order.symbol,
+                    raw or mapped,
+                )
             # 本机状态已经是「全部成交」时，柜台仍可能再推「已提交/未成交」。
             # 不要把两句并成「全部成交 未成交」，以免看起来像判断错了。
-            if raw and raw != mapped:
+            elif raw and raw != mapped:
                 logger.info("报单 {} {}（柜台原文：{}）", order_ref, mapped, raw)
             else:
                 logger.info("报单 {} {}", order_ref, mapped)
