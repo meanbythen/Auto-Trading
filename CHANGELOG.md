@@ -4,6 +4,32 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.14.16 — 2026-12-21
+
+**修复止损链路高危障碍 2：条件单限价只让 1 跳。** 快速行情下条件单触发时价格已跳过 stop_price ± 1 tick，限价单挂在那里不成交。
+
+### 修改
+
+`src/trader/protective.py` `place_stop`：把 `stop_price ± 1 tick` 改成 `stop_price ± N tick`，N 从 `cfg["protective_stop_extra_ticks"]` 读，**默认 3 跳**（比 order_pricing 的 2 跳更激进，止损是保命单）。N 最小夹到 1，非数字退回 3。
+
+### 新增 5 条验收测试
+
+- 默认 3 跳（side=long 卖平 limit = stop - 3*tick）
+- `protective_stop_extra_ticks=5` 自定义
+- `=0` 夹到 1 跳
+- 非数字退回 3 跳
+- side=short 买平 limit = stop + 3*tick
+
+### 旧测试同步
+
+- `test_place_stop_sell_side_direction_and_limit_price`：预期从 3281（1 跳）改成 3283（3 跳）
+
+### 回归
+
+- protective 50 条全过（45 旧 + 5 新）
+- ruff / mypy 通过
+- 文档：VERSION 67.14.16、README、CHANGELOG、docs/TODO.md、架构报告测试文件数 281 不变（源码 400 文件 / 163,165 行，protective.py 增 10 行）
+
 ## 67.14.15 — 2026-12-21
 
 **修复止损链路高危障碍 1：foreign order 拒单无感知。** 今日日盘触发止损却平不掉的根因之一。

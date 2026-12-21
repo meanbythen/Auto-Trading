@@ -400,7 +400,7 @@ def test_place_stop_order_rejected_returns_false(monkeypatch):
 
 
 def test_place_stop_sell_side_direction_and_limit_price(monkeypatch):
-    """side='short' 需要 sell_open 平仓——direction='1'(buy)，limit_price=stop+tick。"""
+    """side='short' 需要 sell_open 平仓——direction='1'(buy)，limit_price=stop+3*tick。"""
     trader = _make_ready_trader()
 
     class _FakeGw:
@@ -421,14 +421,14 @@ def test_place_stop_sell_side_direction_and_limit_price(monkeypatch):
         submit=gw.submit,
         cancel=gw.cancel,
     )
-    # tick=1，price 应该是 stop + tick = 3281（buy 方向）
+    # tick=1，默认 3 跳，price 应该是 stop + 3*tick = 3283（buy 方向）
     trader.gateway.client.tdapi.getInstrumentPriceTick = lambda x: 1
     a = p.CtpNativeStopAdapter(trader=trader)
     ok = a.place_stop("m2501", stop_price=3280, volume=2, side="short")
     assert ok is True
     kw = gw.submits[-1]
     assert kw["direction"] == "1"
-    assert kw["price"] == 3281.0
+    assert kw["price"] == 3283.0
 
 
 def test_place_stop_cancel_old_fail_still_submits_new(monkeypatch):
@@ -514,3 +514,74 @@ def test_symbol_price_tick_first_getattr_throws_falls_back_to_gateway():
     # gateway.settings.price_tick 也没——最后 fallback DEFAULT_TICK=1
     tick = p._symbol_price_tick(trader, "m2501")
     assert tick == 1.0
+
+
+# ── 障碍 2：条件单限价可配置跳数 ─────────────────────────────
+
+
+def _trader_with_submit(*, cfg: dict | None = None, tick: float = 1.0):
+    """带 cfg 的 ready trader，submit 记录参数。"""
+    trader = _make_ready_trader(tick=tick)
+    if cfg is not None:
+        trader.cfg = cfg
+
+    class _FakeGw:
+        def __init__(self):
+            self.submits: list[dict] = []
+
+        def submit(self, **kw):
+            self.submits.append(kw)
+            return SimpleNamespace(order_ref="SR100", status="queued")
+
+        def cancel(self, ref):
+            return (True, "")
+
+    gw = _FakeGw()
+    trader.gateway = SimpleNamespace(
+        session=trader.gateway.session,
+        client=trader.gateway.client,
+        submit=gw.submit,
+        cancel=gw.cancel,
+    )
+    return trader, gw
+
+
+def test_place_stop_default_extra_ticks_is_3():
+    """默认让 3 跳：side=long（卖平）limit = stop - 3*tick。"""
+    trader, gw = _trader_with_submit()
+    a = p.CtpNativeStopAdapter(trader=trader)
+    ok = a.place_stop("m2501", stop_price=3280, volume=2, side="long")
+    assert ok is True
+    assert gw.submits[-1]["price"] == 3280.0 - 3 * 1.0  # 3277.0
+
+
+def test_place_stop_custom_extra_ticks():
+    """cfg.protective_stop_extra_ticks=5 时让 5 跳。"""
+    trader, gw = _trader_with_submit(cfg={"protective_stop_extra_ticks": 5})
+    a = p.CtpNativeStopAdapter(trader=trader)
+    a.place_stop("m2501", stop_price=3280, volume=2, side="long")
+    assert gw.submits[-1]["price"] == 3280.0 - 5 * 1.0  # 3275.0
+
+
+def test_place_stop_extra_ticks_minimum_1():
+    """cfg.protective_stop_extra_ticks=0 时被夹到 1 跳。"""
+    trader, gw = _trader_with_submit(cfg={"protective_stop_extra_ticks": 0})
+    a = p.CtpNativeStopAdapter(trader=trader)
+    a.place_stop("m2501", stop_price=3280, volume=2, side="long")
+    assert gw.submits[-1]["price"] == 3280.0 - 1 * 1.0  # 3279.0
+
+
+def test_place_stop_extra_ticks_bad_value_falls_back_3():
+    """cfg.protective_stop_extra_ticks 非数字时退回默认 3 跳。"""
+    trader, gw = _trader_with_submit(cfg={"protective_stop_extra_ticks": "abc"})
+    a = p.CtpNativeStopAdapter(trader=trader)
+    a.place_stop("m2501", stop_price=3280, volume=2, side="long")
+    assert gw.submits[-1]["price"] == 3280.0 - 3 * 1.0  # 3277.0
+
+
+def test_place_stop_short_side_extra_ticks():
+    """side=short（买平）limit = stop + 3*tick。"""
+    trader, gw = _trader_with_submit()
+    a = p.CtpNativeStopAdapter(trader=trader)
+    a.place_stop("m2501", stop_price=3280, volume=2, side="short")
+    assert gw.submits[-1]["price"] == 3280.0 + 3 * 1.0  # 3283.0

@@ -150,17 +150,27 @@ class CtpNativeStopAdapter:
                     "重挂条件止损前撤旧单失败 symbol={} side={} ref={}：{}",
                     symbol, side, old_ref, msg,
                 )
-        # ── 触发后挂价：往对手方挪 1 个最小变动，确保能尽快成交 ──
+        # ── 触发后挂价：往对手方挪 N 个最小变动，确保能尽快成交 ──
         # 关键：limit_price 必须是合约最小变动价的整数倍
         # 否则 CTP 条件单触发时实际发的限价单会被交易所拒！
         # 历史现场：fu2703 StopPrice=3783.94，limit=3782.95（非整数倍）
         # CTP 触发时发 OrderRef=14212 的限价单，SHFE 拒："价格非最小单位的倍数"
+        #
+        # 障碍 2 修复：只让 1 跳在快速行情里成交不了——条件单触发时价格可能
+        # 已经跳过 stop_price ± 1 tick，限价单挂在那里不成交。
+        # 止损是保命单，默认让 3 跳（比 order_pricing 的 2 跳更激进）。
+        # 可用 cfg["protective_stop_extra_ticks"] 调整。
         tick = _symbol_price_tick(self.trader, symbol)
         stop_price_clean = _round_to_tick(float(stop_price), tick)
+        cfg = getattr(self.trader, "cfg", None) or {}
+        try:
+            extra_ticks = max(1, int(cfg.get("protective_stop_extra_ticks", 3)))
+        except (TypeError, ValueError):
+            extra_ticks = 3
         if direction == getattr(td, "THOST_FTDC_D_Sell", "2"):
-            limit_price = stop_price_clean - tick
+            limit_price = stop_price_clean - tick * extra_ticks
         else:
-            limit_price = stop_price_clean + tick
+            limit_price = stop_price_clean + tick * extra_ticks
         limit_price = _round_to_tick(limit_price, tick)
 
         try:
