@@ -9,6 +9,12 @@ config/*.bak-*
 config/~$*
 .env
 
+# 证书/私钥（如果以后用 HTTPS 或 OpenSSL 签名，别入库）
+*.pem
+*.key
+*.p12
+*.pfx
+
 # 虚拟环境与缓存
 .venv/
 __pycache__/

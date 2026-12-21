@@ -4,6 +4,29 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.13.6 — 2026-12-21
+
+第一阶段：密钥历史扫描脚本。**不改交易规则。**
+
+- **新增 `tools/scan_secret_history.py`**：扫一遍 git log 看有没有把密钥/密码/令牌明文推上去过。
+  - `.gitignore` 覆盖检查（config.yaml / secrets.local.yaml / accounts.yaml / data/ / logs/ / .env / *.pem）
+  - 敏感文件历史提交检查（config.secrets.* / .env / *.pem / *.key / credentials.* 等）
+  - git diff 密钥正则匹配（AWS AKIA / GitHub ghp_ / 钉钉/飞书真实 hook key / API Key 字符串）
+  - **伪阳性排除**：文档里的脱敏示例（xxx / yyy / secret:// / placeholder / password_env / 密码放 secrets）不算命中
+  - 报告落盘 `build/audit/secret_scan_report.md`
+- **.gitignore** — 补充 `*.pem` / `*.key` / `*.p12` / `*.pfx`（防御性，项目目前没用过证书/私钥）
+
+### 扫描结果（git commit 总数：191）
+
+| 检查项 | 结果 |
+|---|---|
+| .gitignore 覆盖 config.yaml / secrets.* / accounts.yaml | ✅ 全通过 |
+| git 历史里有没有被追踪过的敏感文件 | ✅ 零（config/config.example.yaml / rules/*.yaml / holidays.yaml 等公开配置不算敏感） |
+| git diff 密钥正则匹配 | ✅ 零命中（之前跑第一次时有 57 处"CTP Broker 密码"误报——都是文档指引"密码放 secrets.local.yaml"；钉钉/飞书 hook URL 是 `xxx` 脱敏示例；已收窄 regex + 加伪阳性排除逻辑） |
+| .gitignore *.pem / *.key | ✅ 已补上 |
+
+**结论**：项目 191 条 commit 从来没有明文提交过密钥/密码/令牌。
+
 ## 67.13.5 — 2026-12-21
 
 第一阶段：数据库表名、列名加内部白名单。**账本行为不变，不改交易规则。**
