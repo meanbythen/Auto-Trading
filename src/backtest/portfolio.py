@@ -576,6 +576,8 @@ def simulate_shared_capital(
                     "risk_usage": (projected_risk / risk_budget) if risk_budget > 0 else 0.0,
                     "risk": projected_risk,
                     "slip_ratio": (slip_ticks / slip_allow) if slip_ticks is not None else 0.0,
+                    # 稳定排序编号：(交易日 + 品种) MD5 取前 8 位转 int（**非加密**）。
+                    # 用途是让同一 (日期, symbol) 在多次回测里排到同一位置，不做安全校验。
                     "rank": int(
                         hashlib.md5(
                             f"{entry.strftime('%Y-%m-%d')}|{symbol}".encode(),

@@ -142,6 +142,17 @@ class PortfolioSnapshot:
         return total
 
     def digest(self) -> str:
+        """持仓快照的快速指纹（**非加密**）。
+
+        按 (book, symbol, volume) 排序后拼成字符串，再 SHA1 取前 12 位十六进制。
+        用途：
+          - UI 显示"当前持仓有没有变"——digest 变了就刷新界面
+          - 日志去重——避免重复写同一张快照
+          - 账本对账——同 book 同 symbol 同 volume 应该有同一 digest
+
+        不是用来加密持仓明细的，所以用了 usedforsecurity=False。
+        同样的持仓 → 同样的 digest；极小概率不同持仓碰巧撞上，不用于安全校验。
+        """
         text = ";".join(
             f"{book}:{symbol}:{volume}"
             for book in sorted(self.books)
