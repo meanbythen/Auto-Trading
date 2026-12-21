@@ -105,12 +105,20 @@ def _clamp_to_price_limit(gateway: Any, symbol: str, price: float) -> float:
 
 
 def _symbol_price_tick(trader: Any, symbol: str) -> float:
-    """优先用交易员记住的合约最小变动；没有就退回 1。"""
+    """优先用交易员记住的合约最小变动。
+
+    障碍 4 修复：
+    - `_instruction_tick` 返回 0 表示「让柜台自己校验」（ctp_trader 的语义），
+      此时直接返回 0，让 _round_to_tick 跳过，不再 fallback 到 1.0。
+    - 只有当 `_instruction_tick` 不存在或抛异常时，才 fallback 到 gateway.settings.price_tick。
+    - 最后 fallback 1.0 时记 warning（可能是合约表没配，价格可能不合法）。
+    """
     try:
         fn = getattr(trader, "_instruction_tick", None)
         if callable(fn):
             tick = float(fn(symbol) or 0)
-            if tick > 0:
+            # 0 表示「让柜台自己校验」，直接返回，不再 fallback
+            if tick >= 0:
                 return tick
     except Exception:  # noqa: BLE001
         pass
@@ -122,6 +130,7 @@ def _symbol_price_tick(trader: Any, symbol: str) -> float:
             return tick
     except Exception:  # noqa: BLE001
         pass
+    logger.warning("合约 {} 查不到最小变动价位，退回 1.0（可能不合法）", symbol)
     return 1.0
 
 

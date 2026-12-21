@@ -83,12 +83,14 @@ def test_symbol_price_tick_defaults_to_one():
     assert p._symbol_price_tick(object(), "xx2501") == 1.0
 
 
-def test_symbol_price_tick_instruction_returns_zero_skips():
+def test_symbol_price_tick_instruction_returns_zero_means_broker_validates():
+    """_instruction_tick 返回 0 表示「让柜台自己校验」，直接返回 0，不再 fallback。"""
+
     class T:
         def _instruction_tick(self, symbol):
             return 0
 
-    assert p._symbol_price_tick(T(), "xx2501") == 1.0
+    assert p._symbol_price_tick(T(), "xx2501") == 0.0
 
 
 # ── _ctp_offset ──
@@ -652,3 +654,33 @@ def test_place_stop_limit_clamped_to_lower():
     a.place_stop("m2501", stop_price=3280, volume=2, side="long")
     # 默认 3 跳 → 3277，但跌停 3278 → 夹到 3278
     assert gw.submits[-1]["price"] == 3278.0
+
+
+# ── 障碍 4：_symbol_price_tick fallback 语义 ─────────────────
+
+
+def test_instruction_tick_zero_skips_rounding(monkeypatch):
+    """_instruction_tick 返回 0 时，_round_to_tick 收到 0 直接返回原价格（不 round）。"""
+    assert p._round_to_tick(3283.94, 0) == 3283.94
+
+
+def test_symbol_price_tick_fallback_to_gateway_settings():
+    """_instruction_tick 不存在时，fallback 到 gateway.settings.price_tick。"""
+    trader = SimpleNamespace(
+        gateway=SimpleNamespace(settings=SimpleNamespace(price_tick=0.5))
+    )
+    assert p._symbol_price_tick(trader, "rb2501") == 0.5
+
+
+def test_symbol_price_tick_fallback_warns(monkeypatch):
+    """两个都没有时 fallback 1.0 并记 warning。"""
+    warnings: list[str] = []
+
+    def _warn(msg, *args, **kwargs):
+        warnings.append(str(msg).format(*args, **kwargs) if args else str(msg))
+
+    monkeypatch.setattr(p.logger, "warning", _warn)
+    trader = SimpleNamespace(gateway=SimpleNamespace(settings=SimpleNamespace(price_tick=0)))
+    tick = p._symbol_price_tick(trader, "xx2501")
+    assert tick == 1.0
+    assert any("xx2501" in w for w in warnings)

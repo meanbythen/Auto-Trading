@@ -4,6 +4,33 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.14.18 — 2026-12-21
+
+**修复止损链路障碍 4：`_symbol_price_tick` fallback 是 1.0。** 合约实际 tick 不是 1 时（如 rb 期权 0.5），round 到 1 的整数倍会导致价格不合法。
+
+### 修改
+
+`src/trader/protective.py` `_symbol_price_tick`：
+- `_instruction_tick` 返回 0 表示「让柜台自己校验」（ctp_trader 的语义），直接返回 0，让 `_round_to_tick` 跳过，**不再 fallback 到 1.0**
+- 只有当 `_instruction_tick` 不存在或抛异常时，才 fallback 到 `gateway.settings.price_tick`
+- 最后 fallback 1.0 时记 `logger.warning`（可能是合约表没配，价格可能不合法）
+
+### 新增 3 条验收测试
+
+- `_instruction_tick` 返回 0 时 `_round_to_tick` 收到 0 直接返回原价格
+- `_instruction_tick` 不存在时 fallback 到 `gateway.settings.price_tick`
+- 两个都没有时 fallback 1.0 并记 warning
+
+### 旧测试同步
+
+- `test_symbol_price_tick_instruction_returns_zero_skips` 改名为 `test_symbol_price_tick_instruction_returns_zero_means_broker_validates`，预期从 1.0 改成 0.0
+
+### 回归
+
+- protective 59 条全过（56 旧 + 3 新）
+- ruff / mypy 通过
+- 文档：VERSION 67.14.18、README、CHANGELOG、docs/TODO.md、架构报告测试文件数 281 不变（源码 400 文件 / 163,211 行，protective.py 增 9 行）
+
 ## 67.14.17 — 2026-12-21
 
 **修复止损链路高危障碍 3：条件单限价没有涨跌停检查。** 限价超出当日涨跌停时 CTP 会拒单。
