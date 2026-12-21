@@ -486,6 +486,14 @@ class DeskPage(QWidget):
     def _ensure(self) -> CtpTrader | None:
         if self._attached_resident and self.trader is not None:
             return self.trader
+        if self.context.running:
+            # 常驻在跑：交易台只接入它那条连接，绝不另建第二条交易连接。
+            # 下面的动作按钮都会走这里，所以即使常驻还没登录完，也只提示等待。
+            self._try_attach_resident()
+            if self._attached_resident and self.trader is not None:
+                return self.trader
+            self._say("常驻正在登录柜台，完成后交易台会自动接入。")
+            return None
         mode = self._selected_mode()
         if self.trader is not None:
             if self._settings_mode(self.trader) == mode:
