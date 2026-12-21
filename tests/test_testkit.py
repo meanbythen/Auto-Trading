@@ -80,7 +80,8 @@ def test_slug_normalizes_paths() -> None:
 
 def test_gate_steps_order_without_coverage() -> None:
     names = [name for name, _ in gate_steps(with_coverage=False)]
-    assert names == ["pytest", "ruff", "mypy", "lint-imports", "docs"]
+    # 67.13.3 起 bandit 插在 ruff 和 mypy 之间（高危门禁）
+    assert names == ["pytest", "ruff", "bandit", "mypy", "lint-imports", "docs"]
 
 
 def test_gate_steps_with_coverage_runs_coverage_report_after_pytest() -> None:

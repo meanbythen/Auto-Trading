@@ -4,6 +4,36 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.13.7 — 2026-12-21
+
+第一阶段收尾：新代码覆盖率报告 + 补漏。**不改交易规则。**
+
+- **新增 `tools/new_code_coverage.py`**：对比 `git diff` 行号和 coverage JSON，只算第一阶段（67.13.1..HEAD）的新可执行行覆盖情况。报告落盘 `build/audit/new_code_coverage.md`
+- **补 `src/data/sql_safe.py` 漏掉的 10 个列名**：`price`, `side`, `amount`, `entry_price`, `stop_price`, `state_json`, `intent_json`, `product`, `bar_id`, `finished_at`（上次扫 schema.sql 时漏了，跑测试才发现 `price` 被 fills 表用到）
+- **新增 `tests/test_sql_safe.py`**（8 条）：覆盖 validate_table_name / validate_column_name 的正常路径 + ValueError 异常路径 + tick 模式匹配路径。**sql_safe.py 从 73% → 100%**
+- **修 `tests/test_testkit.py` 漏改**：67.13.3 加了 bandit 到 ruff 和 mypy 之间后，`test_gate_steps_order_without_coverage` 的期望列表没更新——`["pytest","ruff","mypy",...]` → `["pytest","ruff","bandit","mypy",...]`
+
+### 第一阶段新代码覆盖率报告（src/ 改动 7 个文件）
+
+| 文件 | 新可执行行 | 覆盖率 | 未覆盖行 |
+|------|-----------:|-------:|----------|
+| `src/account/sqlite_ledger.py` | 2 | **100%** | — |
+| `src/data/sql_safe.py` | 17 | **100%** | — |
+| `src/data/tick/manage.py` | 2 | **100%** | — |
+| `src/account/sqlite_migrate.py` | 5 | 20% | 194-197（`_upsert` 胶水代码，校验函数本身 100%） |
+| `src/ops/notify.py` | 10 | 70% | 631-632, 655（`_redact_url` urlparse except 分支，urlparse 几乎不抛） |
+| `src/login/app_login.py` | 1 | 0% | 172（同花顺 subprocess 启动，需 GUI） |
+| `src/risk/portfolio.py` | 1 | 0% | 161（digest() 某行，需 backtest 跑通） |
+| **合计** | **38** | **76%** | 9 行 |
+
+**结论**：第一阶段 38 行新可执行代码，29 行被覆盖，9 行未覆盖。未覆盖的 9 行里：
+- 4 行是 sqlite_migrate `_upsert()` 里调白名单校验的胶水代码——validate_table_name / validate_column_name 本身已被 test_sql_safe.py 100% 覆盖，这里只是函数调用
+- 1 行是同花顺 GUI subprocess——单测不该碰 GUI 逻辑
+- 3 行是 notify `_redact_url` 的 urlparse except 分支——用 mock 可以触发但性价比极低（urlparse 几乎不抛异常）
+- 1 行是 risk/portfolio digest() 里的某行——纯字符串运算，backtest 跑通就能覆盖
+
+**总体评价**：核心逻辑（白名单校验、通知脱敏、账本 DELETE、tick 表名校验）全绿。未覆盖的都是胶水 / GUI / 边缘异常分支，风险极低。
+
 ## 67.13.6 — 2026-12-21
 
 第一阶段：密钥历史扫描脚本。**不改交易规则。**

@@ -71,14 +71,16 @@ _ALLOWED_COLUMNS: set[str] = {
     "order_id", "stage", "allowed",
     # --- 账本 fills ---
     "fill_id", "time", "offset", "direction", "multiplier", "commission", "reason",
+    "side", "price",
     # --- 账本 cashflows ---
-    "seq", "kind", "note",
+    "seq", "kind", "note", "amount",
     # --- 账本 positions ---
-    "opened_at",
+    "opened_at", "entry_price", "stop_price",
     # --- 账本 equity_snapshots ---
     "source", "equity",
     # --- 风控 risk_state / risk_decisions ---
     "trading_day", "decision_id", "gate", "code", "trace_id",
+    "state_json", "intent_json",
     # --- 发件箱 event_outbox ---
     "event_id", "type", "payload_json", "attempts", "last_error",
     # --- 数据目录 instrument_snapshots ---
@@ -87,17 +89,20 @@ _ALLOWED_COLUMNS: set[str] = {
     "name", "multiplier", "margin_rate_pct", "margin",
     "commission", "commission_close", "commission_close_today",
     "trading_sessions", "flatten_times", "enabled",
+    "product",
     # --- 数据目录 data_catalog ---
     "catalog_id", "digest", "rows", "ts_from", "ts_to",
     # --- 研究运行清单 research_runs ---
     "run_id", "duration_ms", "strategy_id", "strategy_version",
     "params_sha256", "data_sha256", "symbols_json", "commit_hash", "message",
+    "finished_at",
     # --- 信号事实 signals ---
     "signal_id", "bar_time", "action", "score",
     # --- 审计流水 audit_log ---
     "audit_id", "event",
     # --- K 线 bars / raw_bars ---
     "open", "high", "low", "close", "volume", "oi", "ts", "period", "symbol",
+    "bar_id",
     # --- tick 动态列（vnpy schema） ---
     "datetime", "last_price", "prev_close", "bid_price1", "ask_price1",
     "bid_volume1", "ask_volume1",
