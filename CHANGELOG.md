@@ -4,6 +4,37 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.14.0 — 2026-12-21
+
+**第二阶段开始**：SBOM 依赖清单 + 许可证表，发版时自动生成。**不改交易规则。**
+
+### #1 每次发版生成 SBOM + 许可证表
+
+- **新增 `tools/gen_sbom.py`**：从 `requirements*.txt` 读 32 个直接依赖，从 `importlib.metadata` 读环境里 276 个已安装包（含传递依赖），交叉后输出两份 Markdown：
+  - `sbom.md` — 直接依赖清单（版本 + 许可证 + 风险分级）
+  - `licenses.md` — 全部 276 个包的许可证表 + 分级汇总
+- **许可证敏感分级**（供内部分享参考，非法务意见）：
+  - 🔴 **强 copyleft**（AGPL-3.0 / GPL-3.0）：改/嵌后必须开源 → 当前运行时零强 copyleft
+  - 🟡 **弱 copyleft**（LGPL-3.0 / GPL with exception）：动态链接可私有 → `PySide6` + `pyinstaller`
+  - 🔵 **宽松**（MIT / BSD / Apache / PSF / HPND）：保留版权声明即可 → 30 个直接依赖
+  - ⚠️ **UNVERIFIED**（元数据没写）→ `tqsdk` 系列 3 个天勤包
+- **分类策略**：先查 `_KNOWN_LICENSES` 已知映射（人工核实过）→ 再看 classifier（跳过 "Other/Proprietary"）→ 最后看 License 字段（截断第一行）
+- **修复了 3 个常见误判**：
+  - "GPL with exception" 里有 exception 关键词 → 弱 copyleft，不是强
+  - "LGPL-3.0" 里有子串 "GPL" → 跳过纯 GPL token，不撞强 copyleft
+  - classifier 里两个 License 声明冲突时取第一个非 "Other/Proprietary"
+
+### 接进发版流程
+
+- **`tools/finish_dist.py`** 末尾加了一步：打包时自动调 `gen_sbom.py`，把 sbom.md + licenses.md 放到 `dist/Auto-Trading/docs/` 旁
+- 失败只打警告，不拦打包（许可证拿不到可以事后补）
+
+### 产出位置
+
+- 开发态：`build/audit/sbom.md` + `build/audit/licenses.md`
+- 发布包：`dist/Auto-Trading/docs/sbom.md` + `dist/Auto-Trading/docs/licenses.md`
+- 随时可跑：`python tools/gen_sbom.py`（默认开发态）或 `python tools/gen_sbom.py --out-dir dist/Auto-Trading/docs`
+
 ## 67.13.8 — 2026-12-21
 
 Bug 修复：撤单状态同步竞态导致平仓被柜台无限拒绝。**不改交易规则。**

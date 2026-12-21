@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -275,6 +276,20 @@ def main() -> int:
         api_dst.mkdir(parents=True, exist_ok=True)
         for dll in api_src.glob("*.dll"):
             shutil.copy2(dll, api_dst / dll.name)
+
+    # SBOM + 许可证表：发版时自动生成到 exe 旁的 docs/
+    sbom_dir = DIST / "docs"
+    sbom_dir.mkdir(parents=True, exist_ok=True)
+    sbom_script = ROOT / "tools" / "gen_sbom.py"
+    if sbom_script.exists():
+        result = subprocess.run(
+            ["python", str(sbom_script), "--repo", str(ROOT), "--out-dir", str(sbom_dir)],
+            capture_output=True, text=True, check=False,
+        )
+        if result.returncode == 0:
+            print("已生成 SBOM + 许可证表 → docs/")
+        else:
+            print(f"[警告] SBOM 生成失败: {result.stderr[:200]}")
 
     (DIST / "使用说明.txt").write_text(_readme_txt(version), encoding="utf-8")
     print(f"已整理: {DIST}（版本 {version}）")
