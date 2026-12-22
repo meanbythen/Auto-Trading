@@ -159,6 +159,9 @@ class EmaSwingStrategy(StrategyBase):
         # 固定价格止损取哪条线：atr=开仓价±倍数ATR（默认）；sar=开仓 SAR。
         self.price_stop = parse_price_stop(box.get("price_stop", "atr"))
         self.stop_atr_mult = parse_stop_atr_mult(box.get("stop_atr_mult", 2.5), 2.5)
+        # 方向反了要看确认：快慢线的差要超过 该倍数×ATR 才平仓，贴线来回穿不平。
+        # 默认 0.1×ATR；写 0 回到原始的金叉/死叉判定。
+        self.cross_buffer_atr = _non_negative_float(box.get("cross_buffer_atr", 0.1), 0.1)
         # 逻辑止损=开仓三条件任一失效（交叉反向 / 三线排列破坏 / SAR 翻向）。
         # 分界线只做开仓把关；要额外按收盘破线离场，把 logical_exit_boundary 打开。
         self.logical_exit_boundary = config_flag(
@@ -704,8 +707,8 @@ class EmaSwingStrategy(StrategyBase):
         prep = self._prep_at(bars)
         if prep is not None:
             close = float(prep["close"])
-            e_fast, e_fast_p = float(prep["e_fast"]), float(prep["e_fast_p"])
-            e_slow, e_slow_p = float(prep["e_slow"]), float(prep["e_slow_p"])
+            e_fast = float(prep["e_fast"])
+            e_slow = float(prep["e_slow"])
             e_stop = float(prep["e_stop"])
             e_side = float(prep["e_side"])
             va, vb, vc = float(prep["va"]), float(prep["vb"]), float(prep["vc"])
@@ -936,6 +939,13 @@ class EmaSwingStrategy(StrategyBase):
             return self._close_decision(symbol, pos, now, bar_id, "收盘清仓时间到，均线波段强制平仓")
 
         if pos.side != "flat":
+            # 方向反了要看确认：快慢线的差要越过 cross_buffer_atr×ATR 才算死叉/金叉，
+            # 只差零点几点（贴线来回穿）不平仓。缓冲填 0 时退回当根交叉事件。
+            dir_buffer = 0.0
+            if self.cross_buffer_atr > 0:
+                atr_buf = self._ensure_atr(bars, atr_now)
+                if atr_buf:
+                    dir_buffer = float(atr_buf) * self.cross_buffer_atr
             return self._manage(
                 symbol,
                 pos,
@@ -948,6 +958,8 @@ class EmaSwingStrategy(StrategyBase):
                 side_ma=e_side,
                 cross_up=cross_up,
                 cross_down=cross_down,
+                dir_gap=e_fast - e_slow,
+                dir_buffer=dir_buffer,
                 stacked=_fast_stacked(pos.side, va, vb, vc),
                 sar_now=sar_now,
                 sar_bull=sar_bull,
@@ -1473,6 +1485,8 @@ class EmaSwingStrategy(StrategyBase):
         side_ma: float,
         cross_up: bool,
         cross_down: bool,
+        dir_gap: float | None = None,
+        dir_buffer: float = 0.0,
         stacked: bool | None = None,
         sar_now: float | None = None,
         sar_bull: bool | None = None,
@@ -1495,15 +1509,27 @@ class EmaSwingStrategy(StrategyBase):
 
         # 逻辑止损=开仓三条件任一失效：方向交叉反向 / 三线排列破坏 / SAR 翻向。
         # 先走逻辑，逻辑没破再看固定价格止损兜底。
-        opposite = (pos.side == "long" and cross_down) or (pos.side == "short" and cross_up)
+        # 方向反了要看确认：快慢线的差要越过 dir_buffer（=cross_buffer_atr×ATR）才算换向，
+        # 贴线来回穿（差不到一个缓冲区）不平仓。dir_buffer 为 0 时退回当根交叉事件。
+        if dir_buffer > 0 and dir_gap is not None:
+            opposite = (pos.side == "long" and dir_gap < -dir_buffer) or (
+                pos.side == "short" and dir_gap > dir_buffer
+            )
+            crossed_down = pos.side == "long"
+        else:
+            opposite = (pos.side == "long" and cross_down) or (pos.side == "short" and cross_up)
+            crossed_down = cross_down
         if self.exit_on_dir and opposite:
+            detail = ""
+            if dir_buffer > 0 and dir_gap is not None:
+                detail = f"（快慢线差 {dir_gap:+.2f}，已超过缓冲 {dir_buffer:.2f}）"
             return self._close_decision(
                 symbol,
                 pos,
                 now,
                 bar_id,
                 f"EMA{self.fast_ma}/{self.slow_ma}"
-                f"{'死叉' if cross_down else '金叉'}，大方向反了，平"
+                f"{'死叉' if crossed_down else '金叉'}{detail}，大方向反了，平"
                 f"{'多' if pos.side == 'long' else '空'}",
             )
         if self.exit_on_sig and stacked is False:

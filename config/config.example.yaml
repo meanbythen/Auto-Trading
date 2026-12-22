@@ -322,6 +322,9 @@ strategy:
     # 固定价格止损取线：atr=开仓价±stop_atr_mult 倍ATR（默认）；sar=开仓 SAR。
     price_stop: atr
     stop_atr_mult: 2.5
+    # 方向交叉缓冲：快慢线的差要超过 该倍数×ATR 才算死叉/金叉，贴线来回穿不平仓。
+    # 默认 0.1（当时 ATR 的十分之一）；写 0 回到「跌破就平」的原始判定。
+    cross_buffer_atr: 0.1
     # 逻辑止损=开仓三条件任一失效；分界线默认只做开仓把关，打开后额外按收盘破线离场。
     logical_exit_boundary: false
     # 逻辑止损开关：勾上才按这一条离场。
