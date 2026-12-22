@@ -4,6 +4,29 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.18.0 — 2026-12-22
+
+**「查看复盘报告」弹窗里补上大模型解读入口，选中哪篇就解读哪篇，并能在同一弹窗里追问。**
+
+### 修改
+
+- `src/qt_ui/pages/research_review_page.py` 的 `_browse_review_reports` 弹窗：
+  - 按钮行加「让大模型解读」，排在「看报告」后面。
+  - 加追问输入框、「追问」按钮和追问记录区；回车等同点击。
+  - 加状态提示行（正在解读 / 解读完成 / 失败原因）。
+- 全部复用复盘页已有的接口，没有新增功能实现：
+  - 解读走 `src.review.llm_comment.interpret_review(text, cfg=)`，失败时用 `strip_comment` 把原文放回，跟主页面一致。
+  - 追问走 `src.review.followup.ask_followup(...)`，对话按 `session_id_for(日期, 品种, 周期)` 分文件，和主页面共用同一份会话记录。
+  - 密钥校验沿用 `has_saved_key` / `current_provider_label`，没配密钥时提示去左侧「保存接入设置」。
+- 解读结果写回被选中的那份归档文件（与主页面写回归档的行为一致）；写失败只记 debug 日志，屏幕上已显示的解读不受影响。
+- 切换表格选中行会同步切换追问上下文，避免把 A 报告的追问发到 B 报告上。
+
+### 验证
+
+- `ruff check` 通过，文件语法检查通过。
+- offscreen 实测：构造 `ReviewPage`、打开该弹窗，控件创建、信号绑定、初始填充全部通过（临时脚本已删）。
+- `tests/test_qt_smoke.py` 56 条通过。`test_review_page_keeps_old_page_features` 失败，但 `git stash` 掉本次改动后同样失败——原因是该用例 `AppContext(root=tmp_path)` 仍读真实 `config/config.yaml`（其中 `review.auto_push: true`），属既有的环境依赖问题，与本次改动无关。
+
 ## 67.17.4 — 2026-12-22
 
 **回答「为什么测试数据会溢出到实盘」：不是意外，是三层默认值叠加出来的必然。顺带清掉脏数据，并加哨兵防止再犯。**

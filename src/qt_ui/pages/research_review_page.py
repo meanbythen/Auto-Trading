@@ -925,18 +925,39 @@ class ReviewPage(QWidget):
         viewer.setPlaceholderText("选中一行后点「看报告」")
         lay.addWidget(viewer, 2)
 
+        chat_output = QPlainTextEdit()
+        chat_output.setReadOnly(True)
+        chat_output.setMaximumHeight(110)
+        chat_output.setPlaceholderText("追问记录会显示在这里")
+        lay.addWidget(chat_output)
+
+        ask_row = QHBoxLayout()
+        ask_edit = QLineEdit()
+        ask_edit.setPlaceholderText("对着选中的这份报告追问，例如：今天为什么没开仓")
+        ask_btn = QPushButton("追问")
+        ask_row.addWidget(ask_edit, 1)
+        ask_row.addWidget(ask_btn)
+        lay.addLayout(ask_row)
+
+        hint = QLabel("")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
         btn_row = QHBoxLayout()
         view_btn = QPushButton("看报告")
         view_btn.setObjectName("Primary")
+        interpret_btn = QPushButton("让大模型解读")
         folder_btn = QPushButton("打开归档文件夹")
         close_btn = QPushButton("关闭")
         btn_row.addWidget(view_btn)
+        btn_row.addWidget(interpret_btn)
         btn_row.addWidget(folder_btn)
         btn_row.addStretch(1)
         btn_row.addWidget(close_btn)
         lay.addLayout(btn_row)
 
         rows_cache: list[dict[str, Any]] = []
+        busy = {"on": False}
 
         def _fill() -> None:
             rows_cache.clear()
@@ -990,9 +1011,163 @@ class ReviewPage(QWidget):
             text = load_review_text(path) if path else ""
             viewer.setPlainText(text or "这篇报告文件已经不在了。")
 
+        # ---- 让大模型解读 + 追问：完全复用复盘页那一套接口 ----
+        def _selected() -> dict[str, Any] | None:
+            row_index = table.currentRow()
+            if row_index < 0 or row_index >= len(rows_cache):
+                warn(dlg, "还没选报告", "请先在表里点一行。")
+                return None
+            return rows_cache[row_index]
+
+        def _day_text(row: dict[str, Any]) -> str:
+            day = row.get("date")
+            return day.isoformat() if isinstance(day, date) else str(day or "")
+
+        def _session_key(row: dict[str, Any]) -> str:
+            from src.review.followup import session_id_for
+
+            return session_id_for(
+                _day_text(row), str(row.get("symbol") or ""), str(row.get("timeframe") or "")
+            )
+
+        def _refresh_chat(row: dict[str, Any] | None) -> None:
+            from src.review.followup import format_transcript, load_session
+
+            if row is None:
+                chat_output.clear()
+                return
+            chat_output.setPlainText(format_transcript(load_session(root, _session_key(row))))
+
+        def _set_busy(flag: bool, text: str = "") -> None:
+            busy["on"] = flag
+            interpret_btn.setEnabled(not flag)
+            ask_btn.setEnabled(not flag)
+            if text:
+                hint.setText(text)
+
+        def _check_key(target: QWidget) -> bool:
+            from src.review.llm_comment import current_provider_label, has_saved_key
+
+            if has_saved_key(self.context.cfg):
+                return True
+            label = current_provider_label(self.context.cfg)
+            warn(target, "还没有密钥", f"请先在左边粘贴 {label} 的密钥并点「保存接入设置」。")
+            return False
+
+        def _interpret() -> None:
+            from src.review.llm_comment import interpret_review, strip_comment
+
+            if busy["on"]:
+                return
+            row = _selected()
+            if row is None or not _check_key(dlg):
+                return
+            path = row.get("path")
+            text = load_review_text(path) if path else ""
+            if not text.strip():
+                warn(dlg, "这是空报告", "这篇报告没有内容，没法解读。")
+                return
+            original = strip_comment(text)
+            viewer.setPlainText(original)
+            _set_busy(True, "正在请大模型解读…原文还在，请稍等。")
+            cfg = self.context.clone_cfg()
+
+            def _finish(result: str) -> None:
+                _set_busy(False, "解读完成。这是模型意见，不是下单指令。")
+                viewer.setPlainText(result)
+                if path:
+                    try:
+                        from pathlib import Path
+
+                        Path(str(path)).write_text(result, encoding="utf-8")
+                    except OSError:  # 写回归档失败不影响屏幕上已看到的解读
+                        logger.debug("复盘报告解读写回归档失败", exc_info=True)
+                self.context.emit_log(f"复盘报告解读完成 {row.get('symbol')} {_day_text(row)}")
+                _refresh_chat(row)
+
+            def _fail(message: str) -> None:
+                _set_busy(False, "解读失败，原文还在")
+                viewer.setPlainText(original)
+                error(dlg, "解读失败", message)
+
+            def _work() -> None:
+                try:
+                    result = interpret_review(original, cfg=cfg)
+                    self.context.post_to_main(lambda t=result: _finish(t))
+                except Exception as exc:  # noqa: BLE001 - 失败不能盖掉原文
+                    message = str(exc)
+                    self.context.post_to_main(lambda m=message: _fail(m))
+
+            threading.Thread(target=_work, name="QtReviewArchiveLlm", daemon=True).start()
+
+        def _ask() -> None:
+            from src.review.followup import ask_followup
+
+            if busy["on"]:
+                return
+            row = _selected()
+            if row is None or not _check_key(dlg):
+                return
+            question = ask_edit.text().strip()
+            if not question:
+                warn(dlg, "还没写问题", "例如：今天为什么没开仓，或：这个拦截合理吗。")
+                return
+            report = viewer.toPlainText().strip()
+            if not report:
+                warn(dlg, "还没有报告", "先点「看报告」或「让大模型解读」，再追问。")
+                return
+            symbol = str(row.get("symbol") or "")
+            raw_day = _day_text(row)
+            timeframe = str(row.get("timeframe") or "")
+            strategy = (
+                strategy_display_name(str(row.get("engine"))) if row.get("engine") else "只看盘面"
+            )
+            cfg = self.context.clone_cfg()
+            _set_busy(True, f"正在追问 {symbol} {raw_day}…")
+
+            def _done(_answer: str) -> None:
+                _set_busy(False, f"追问完成：{symbol} {raw_day}。这是模型意见，不是下单指令。")
+                ask_edit.clear()
+                _refresh_chat(row)
+                self.context.emit_log(f"复盘报告追问完成 {symbol} {raw_day}")
+
+            def _err(message: str) -> None:
+                _set_busy(False, "追问失败，追问记录还在")
+                _refresh_chat(row)
+                error(dlg, "追问失败", message)
+
+            def _work() -> None:
+                try:
+                    answer, _session = ask_followup(
+                        root=root,
+                        report=report,
+                        symbol=symbol,
+                        trade_date=raw_day,
+                        strategy=strategy,
+                        timeframe=timeframe,
+                        question=question,
+                        cfg=cfg,
+                    )
+                    self.context.post_to_main(lambda a=answer: _done(a))
+                except Exception as exc:  # noqa: BLE001 - 失败不能改掉报告
+                    message = str(exc)
+                    self.context.post_to_main(lambda m=message: _err(m))
+
+            threading.Thread(target=_work, name="QtReviewArchiveFollowup", daemon=True).start()
+
         query_btn.clicked.connect(_fill)
         view_btn.clicked.connect(_show_selected)
+        interpret_btn.clicked.connect(_interpret)
+        ask_btn.clicked.connect(_ask)
+        ask_edit.returnPressed.connect(_ask)
         table.itemDoubleClicked.connect(lambda *_args: _show_selected())
+        table.itemSelectionChanged.connect(
+            lambda: _refresh_chat(
+                rows_cache[table.currentRow()]
+                if 0 <= table.currentRow() < len(rows_cache)
+                else None
+            )
+        )
         folder_btn.clicked.connect(lambda: _open_path(str(reviews_dir(root))))
         close_btn.clicked.connect(dlg.accept)
         _fill()
