@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Protocol
@@ -152,6 +153,9 @@ class CtpNativeStopAdapter:
         # 一张开仓单对应一张条件止损单：加仓时各自挂各自的，互不覆盖。
         self._stops: dict[str, dict[str, Any]] = {}
         self._seq = 0
+        # 跟随移动止损同步用的节流：上次重挂时间、当日重挂次数。
+        self._sync_at: dict[str, float] = {}
+        self._sync_count: dict[str, tuple[str, int]] = {}
         # 上一次进程留下、还没撤掉的条件单。柜台委托查询不返回条件单，
         # 只能靠这份落盘记录在重启后把它们撤掉，否则会一直占着可平仓位。
         self._orphans: list[dict[str, Any]] = self._load_state()
@@ -346,6 +350,81 @@ class CtpNativeStopAdapter:
             for row in self._stops.values()
             if row.get("symbol") == symbol and (side is None or row.get("side") == side)
         )
+
+    def stop_prices(self, symbol: str, side: str | None = None) -> list[float]:
+        """本进程挂着的条件止损触发价，用于判断要不要跟随移动止损同步。"""
+        return [
+            float(row.get("stop_price") or 0)
+            for row in self._stops.values()
+            if row.get("symbol") == symbol and (side is None or row.get("side") == side)
+        ]
+
+    def sync_stop(
+        self,
+        symbol: str,
+        side: str,
+        volume: int,
+        stop_price: float,
+        *,
+        min_ticks: float = 5.0,
+        min_interval: float = 60.0,
+        daily_cap: int = 20,
+    ) -> bool:
+        """移动止损改善到阈值后，撤旧挂新，让柜台条件单跟上本地止损。
+
+        只在「保护方向」上收：long 往高挂、short 往低挂，且改善必须达到
+        min_ticks 跳才动，避免每个扫描周期都撤挂一次把撤单次数打爆。
+        """
+        if not self.supported():
+            return False
+        prices = [price for price in self.stop_prices(symbol, side) if price > 0]
+        if not prices:
+            return False
+        tick = _symbol_price_tick(self.trader, symbol)
+        if tick <= 0:
+            # 合约最小变动未知，算不出「几跳」，保守不动。
+            return False
+        desired = _round_to_tick(float(stop_price), tick)
+        if desired <= 0:
+            return False
+        step = max(1.0, float(min_ticks)) * tick
+        if side == "long":
+            improvement = desired - max(prices)
+        else:
+            improvement = min(prices) - desired
+        if improvement + 1e-9 < step:
+            return False
+        now = time.monotonic()
+        last = float(self._sync_at.get(symbol, 0.0))
+        if last > 0 and now - last < float(min_interval):
+            return False
+        day = time.strftime("%Y%m%d")
+        rec_day, count = self._sync_count.get(symbol, (day, 0))
+        if rec_day != day:
+            count = 0
+        if count >= int(daily_cap):
+            logger.warning(
+                "条件止损跟随移动止损已达当日上限 symbol={} cap={}", symbol, daily_cap
+            )
+            return False
+        if not self.cancel_stop(symbol, side):
+            return False
+        self._sync_at[symbol] = now
+        self._sync_count[symbol] = (day, count + 1)
+        ok = self.place_stop(
+            symbol=symbol, side=side, volume=int(volume), stop_price=float(stop_price)
+        )
+        if ok:
+            logger.info(
+                "🔁 条件止损跟随移动止损重挂 symbol={} side={} vol={} {} → {}",
+                symbol, side, volume, prices, desired,
+            )
+        else:
+            logger.error(
+                "条件止损跟随重挂失败 symbol={} side={}，该仓位暂由本地止损保护",
+                symbol, side,
+            )
+        return ok
 
     def cancel_stop(
         self, symbol: str, side: str | None = None, volume: int | None = None

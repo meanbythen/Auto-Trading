@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 
@@ -544,12 +545,14 @@ def _trader_with_submit(*, cfg: dict | None = None, tick: float = 1.0):
     class _FakeGw:
         def __init__(self):
             self.submits: list[dict] = []
+            self.canceled: list[str] = []
 
         def submit(self, **kw):
             self.submits.append(kw)
             return SimpleNamespace(order_ref="SR100", status="queued")
 
         def cancel(self, ref):
+            self.canceled.append(ref)
             return (True, "")
 
     gw = _FakeGw()
@@ -627,6 +630,81 @@ def test_clamp_to_price_limit_from_instrument():
     )
     assert p._clamp_to_price_limit(gateway, "m2501", 3310.0) == 3300.0
     assert p._clamp_to_price_limit(gateway, "m2501", 3190.0) == 3200.0
+
+
+# ── 跟随移动止损同步（67.17.0） ──────────────────────────────
+
+
+def test_sync_stop_below_threshold_keeps_order():
+    """改善不足 5 跳时不动，避免每个扫描周期都撤挂一次。"""
+    trader, gw = _trader_with_submit()
+    a = p.CtpNativeStopAdapter(trader=trader)
+    a.place_stop("m2501", stop_price=3280, volume=1, side="long")
+    submits = len(gw.submits)
+    assert a.sync_stop("m2501", "long", 1, 3283, min_ticks=5) is False
+    assert len(gw.submits) == submits
+    assert gw.canceled == []
+    assert a.stop_prices("m2501", "long") == [3280.0]
+
+
+def test_sync_stop_improvement_replaces_order():
+    """移动止损改善 10 跳：撤旧单，按新价重挂。"""
+    trader, gw = _trader_with_submit()
+    a = p.CtpNativeStopAdapter(trader=trader)
+    a.place_stop("m2501", stop_price=3280, volume=1, side="long")
+    assert a.sync_stop("m2501", "long", 1, 3290, min_ticks=5) is True
+    assert gw.canceled == ["SR100"]
+    assert gw.submits[-1]["stop_price"] == 3290.0
+    assert a.stop_prices("m2501", "long") == [3290.0]
+
+
+def test_sync_stop_never_widens():
+    """移动止损回落（不一定发生）时不把止损放宽。"""
+    trader, gw = _trader_with_submit()
+    a = p.CtpNativeStopAdapter(trader=trader)
+    a.place_stop("m2501", stop_price=3290, volume=1, side="long")
+    assert a.sync_stop("m2501", "long", 1, 3280, min_ticks=5) is False
+    assert gw.canceled == []
+
+
+def test_sync_stop_short_improves_downward():
+    """空头止损往下收也算改善。"""
+    trader, gw = _trader_with_submit()
+    a = p.CtpNativeStopAdapter(trader=trader)
+    a.place_stop("m2501", stop_price=3290, volume=1, side="short")
+    assert a.sync_stop("m2501", "short", 1, 3280, min_ticks=5) is True
+    assert gw.canceled == ["SR100"]
+    assert gw.submits[-1]["stop_price"] == 3280.0
+
+
+def test_sync_stop_rate_limited():
+    """同品种 60 秒内只重挂一次。"""
+    trader, gw = _trader_with_submit()
+    a = p.CtpNativeStopAdapter(trader=trader)
+    a.place_stop("m2501", stop_price=3280, volume=1, side="long")
+    assert a.sync_stop("m2501", "long", 1, 3290, min_ticks=5) is True
+    assert a.sync_stop("m2501", "long", 1, 3300, min_ticks=5) is False
+    assert gw.canceled == ["SR100"]
+
+
+def test_sync_stop_daily_cap():
+    """当日重挂达到上限后不再动。"""
+    trader, gw = _trader_with_submit()
+    a = p.CtpNativeStopAdapter(trader=trader)
+    a.place_stop("m2501", stop_price=3280, volume=1, side="long")
+    a._sync_at["m2501"] = time.monotonic() - 120
+    a._sync_count["m2501"] = (time.strftime("%Y%m%d"), 20)
+    assert a.sync_stop("m2501", "long", 1, 3290, min_ticks=5, daily_cap=20) is False
+    assert gw.canceled == []
+
+
+def test_sync_stop_unknown_tick_skips():
+    """合约最小变动未知（0 表示交给柜台校验）时算不出跳数，保守不动。"""
+    trader, gw = _trader_with_submit(tick=0.0)
+    a = p.CtpNativeStopAdapter(trader=trader)
+    a.place_stop("m2501", stop_price=3280, volume=1, side="long")
+    assert a.sync_stop("m2501", "long", 1, 3290, min_ticks=5) is False
+    assert gw.canceled == []
 
 
 def test_clamp_to_price_limit_no_data_passthrough():

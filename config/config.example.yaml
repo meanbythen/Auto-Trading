@@ -776,6 +776,12 @@ trade:
     # 开仓成交后是否往柜台挂原生条件止损单（程序崩溃时的兜底保护）。
     # 嫌它和常驻抢可平仓位时改成 false，只留本地止损。
     protective_stop: true
+    # 运行中跟随移动止损把条件单往上/往下收（撤旧挂新）。
+    # 改善达到 sync_ticks 跳才动，同品种 60 秒内最多一次，每日最多 sync_daily 次。
+    # 目的是让柜台那张单不要长期落后于本地移动止损；设 0 跳表示每次都同步。
+    protective_stop_sync_ticks: 5
+    protective_stop_sync_sec: 60
+    protective_stop_sync_daily: 20
     # 上期所、能源中心、大商所会自动拆平今/平昨。这里可再追加品种。
     close_split_products: ["bu", "c"]
 

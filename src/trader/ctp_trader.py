@@ -890,6 +890,18 @@ class CtpTrader(TraderBase):
             self._protect_retry_at = retry
         now = time.monotonic()
         placed = 0
+        cfg = getattr(self, "cfg", None) or {}
+
+        def _num(key: str, default: float) -> float:
+            try:
+                return float(cfg.get(key, default))
+            except (TypeError, ValueError):
+                return default
+
+        sync_ticks = _num("protective_stop_sync_ticks", 5.0)
+        sync_sec = _num("protective_stop_sync_sec", 60.0)
+        sync_cap = int(_num("protective_stop_sync_daily", 20.0))
+        sync_fn = getattr(adapter, "sync_stop", None)
         for symbol, side, volume, stop in items:
             if volume <= 0 or stop <= 0:
                 continue
@@ -897,6 +909,20 @@ class CtpTrader(TraderBase):
             covered = int(checker(symbol, side)) if callable(checker) else 0
             need = int(volume) - covered
             if need <= 0:
+                # 已经全覆盖：只检查移动止损是否已经明显好过柜台那张单。
+                if callable(sync_fn):
+                    try:
+                        sync_fn(
+                            symbol,
+                            side,
+                            int(volume),
+                            float(stop),
+                            min_ticks=sync_ticks,
+                            min_interval=sync_sec,
+                            daily_cap=sync_cap,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("跟随移动止损同步条件单异常 {}: {}", symbol, exc)
                 continue
             if now < float(retry.get(symbol, 0.0)):
                 continue

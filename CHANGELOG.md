@@ -4,6 +4,30 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.17.0 — 2026-12-22
+
+**条件止损单在运行中跟随移动止损同步（撤旧挂新），修复「柜台那张单长期落后于本地止损」。**
+
+### 核查结论（lh2703 现场）
+
+- 委托列表里的 8765 是**限价**，不是触发价。`place_stop` 对空头是「触发价 + 3 跳」，lh 一跳 5 → 触发价 8750。
+- 补挂用的是 `pos.trail_stop`（8746.79 附近），不是 `initial_stop`（8891.83），取价逻辑本身没问题。
+- 问题在挂上去之后：全仓只有撤单能力，没有改价委托，条件单价格是挂单那一刻的快照。今天移动止损走到 8746.79（应挂 8745），柜台仍停在 8750；若长期不重启，差距会持续扩大。
+
+### 修改
+
+- `src/trader/protective.py`：新增 `stop_prices()` 与 `sync_stop()`。只在保护方向收（多往高、空往低），改善达到 `protective_stop_sync_ticks`（默认 5 跳）才撤旧挂新；同品种 60 秒内最多一次、每日上限 `protective_stop_sync_daily`（默认 20 次）；合约最小变动未知时不动作。
+- `src/trader/ctp_trader.py`：`ensure_protection` 在「已全覆盖」分支调用同步，每轮扫描检查一次。
+- `config/config.example.yaml`：新增 `protective_stop_sync_ticks` / `protective_stop_sync_sec` / `protective_stop_sync_daily` 三个可调项，默认 `5 / 60 / 20`。
+- 撤旧成功但新单失败时记 ERROR，仓位回落到本地止损，下一轮扫描按缺口补挂。
+
+### 回归
+
+- `tests/test_protective.py` 新增 7 条同步用例（阈值不足不动、改善重挂、不放宽、空头方向、60 秒节流、每日上限、最小变动未知跳过），该文件 66 条全过
+- 开仓/止损/撤单竞态相关 163 条全过
+- ruff、mypy 通过
+- 文档：VERSION 67.17.0、README、CHANGELOG、docs/TODO.md、架构报告版本号、config.example.yaml
+
 ## 67.16.2 — 2026-12-22
 
 **核对交易台在 CTP 真实账户下的接入行为，补一条「常驻运行时绝不新建第二条交易连接」的护栏。**
