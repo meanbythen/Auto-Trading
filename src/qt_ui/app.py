@@ -72,6 +72,7 @@ NAV_GROUPS: NavGroups = [
             ("research_cross", "交叉测试"),
             ("research_optimize", "策略优化"),
             ("research_review", "复盘"),
+            ("research_ai", "AI 分析"),
             ("research_factor", "因子挖掘"),
             ("research_governance", "研究治理"),
             ("rule_editor", "策略编辑器"),
@@ -102,6 +103,7 @@ PAGE_META: dict[str, tuple[str, str]] = {
     "research_cross": ("交叉测试", "策略 × 合约 × 周期组合测试与优选"),
     "research_optimize": ("策略优化", "网格搜索训练/检验分段，只出报告不自动写配置"),
     "research_review": ("复盘", "用当天真实行情检验策略并保存基线"),
+    "research_ai": ("AI 分析", "挑一份历史回测，让大模型结合行情画像、分段绩效与过拟合检验给建议，可追问"),
     "research_factor": ("因子挖掘", "扫因子、识别市场状态并写入候选池"),
     "research_governance": ("研究治理", "假设登记、追踪链、决策变更与再认证体检"),
     "data": ("数据管理", "K线、tick 与同花顺读图"),
@@ -288,6 +290,7 @@ class MainWindow(QMainWindow):
         from src.qt_ui.pages.go_live_page import GoLivePage
         from src.qt_ui.pages.order_simulator_page import OrderSimulatorPage
         from src.qt_ui.pages.research_cross_page import CrossTestPage
+        from src.qt_ui.pages.ai_analysis_page import AiAnalysisPage
         from src.qt_ui.pages.research_factor_page import FactorMiningPage
         from src.qt_ui.pages.research_governance_page import GovernancePage
         from src.qt_ui.pages.research_page import ResearchBacktestPage, ResearchOptimizePage
@@ -315,6 +318,7 @@ class MainWindow(QMainWindow):
         _add("research_cross", lambda: CrossTestPage(self.context), "交叉测试")
         _add("research_optimize", lambda: ResearchOptimizePage(self.context, self), "策略优化")
         _add("research_review", lambda: ReviewPage(self.context), "复盘")
+        _add("research_ai", lambda: AiAnalysisPage(self.context), "AI 分析")
         _add("research_factor", lambda: FactorMiningPage(self.context), "因子挖掘")
         _add("research_governance", lambda: GovernancePage(self.context, self), "研究治理")
         _add("data", lambda: DataPage(self.context), "数据管理")

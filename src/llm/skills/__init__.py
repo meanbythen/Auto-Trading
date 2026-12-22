@@ -12,7 +12,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from src.llm.errors import LlmError
-from src.llm.skills import optimize_guide, review, review_followup
+from src.llm.skills import (
+    backtest_analysis,
+    backtest_followup,
+    optimize_guide,
+    review,
+    review_followup,
+)
 
 
 @dataclass(frozen=True)
@@ -39,6 +45,16 @@ _SKILLS: dict[str, Skill] = {
         skill_id=optimize_guide.SKILL_ID,
         title=optimize_guide.TITLE,
         system_prompt=optimize_guide.SYSTEM_PROMPT,
+    ),
+    backtest_analysis.SKILL_ID: Skill(
+        skill_id=backtest_analysis.SKILL_ID,
+        title=backtest_analysis.TITLE,
+        system_prompt=backtest_analysis.SYSTEM_PROMPT,
+    ),
+    backtest_followup.SKILL_ID: Skill(
+        skill_id=backtest_followup.SKILL_ID,
+        title=backtest_followup.TITLE,
+        system_prompt=backtest_followup.SYSTEM_PROMPT,
     ),
 }
 
