@@ -323,6 +323,34 @@ def test_ensure_protection_tops_up_missing_volume() -> None:
     assert calls == [{"symbol": "fu2703", "side": "long", "volume": 1, "stop_price": 3550.0}]
 
 
+def test_ensure_protection_releases_stale_records() -> None:
+    """柜台条件单自己成交后本地记录虚高：删掉多余记录，不重复挂单、不发撤单。"""
+    trader, _gateway = _trader()
+    released: list[tuple] = []
+    placed: list[dict] = []
+
+    class _Adapter:
+        def supported(self) -> bool:
+            return True
+
+        def protected_volume(self, symbol: str, side: str | None = None) -> int:
+            # 旧会话残留 1 手 + 本次开仓刚挂的 1 手
+            return 2
+
+        def release_stop(self, symbol: str, side: str | None = None, volume: int | None = None) -> int:
+            released.append((symbol, side, volume))
+            return 1
+
+        def place_stop(self, **kwargs) -> bool:
+            placed.append(kwargs)
+            return True
+
+    trader._protective_adapter = _Adapter()  # type: ignore[assignment]
+    assert trader.ensure_protection([("lh2703", "short", 1, 8745.0)]) == 0
+    assert released == [("lh2703", "short", 1)]
+    assert placed == []
+
+
 def test_reprotect_position_respects_switch() -> None:
     """protective_stop 关掉后重启也不补挂。"""
     trader, gateway = _trader()

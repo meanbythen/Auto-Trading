@@ -20,6 +20,10 @@ class ProtectiveOrderAdapter(Protocol):
 
     def cancel_stop(self, symbol: str, side: str | None = None) -> bool: ...
 
+    def release_stop(
+        self, symbol: str, side: str | None = None, volume: int | None = None
+    ) -> int: ...
+
 
 # ── CTP 方向/开平常量（避免在这里硬编码字符串） ──
 def _ctp_direction(td: Any, side: str) -> str:
@@ -425,6 +429,44 @@ class CtpNativeStopAdapter:
                 symbol, side,
             )
         return ok
+
+    def release_stop(
+        self, symbol: str, side: str | None = None, volume: int | None = None
+    ) -> int:
+        """柜台那张条件单已经不在了（自己触发成交或被外部撤掉）时，只删本地记录。
+
+        和 cancel_stop 的区别：不发撤单请求。条件单成交后柜台给它换了一个
+        新的 order_ref（现场 5 → 1422975），本地记录里的 ref 对不上任何委托，
+        再拿它去撤只会被柜台拒绝，记录也就永远删不掉，
+        于是 protected_volume 会一直把这部分算成「已保护」，同步也跟着失真。
+        返回删掉的记录条数。
+        """
+        targets = [
+            (ref, row)
+            for ref, row in list(self._stops.items())
+            if row.get("symbol") == symbol and (side is None or row.get("side") == side)
+        ]
+        if not targets:
+            return 0
+        targets.sort(key=lambda item: int(item[1].get("seq") or 0))
+        if volume is not None:
+            picked: list[tuple[str, dict[str, Any]]] = []
+            acc = 0
+            for item in targets:
+                if acc >= int(volume):
+                    break
+                picked.append(item)
+                acc += int(item[1].get("volume") or 0)
+            targets = picked
+        for ref, row in targets:
+            self._stops.pop(ref, None)
+            logger.info(
+                "条件止损记录已了结（柜台侧已成交或已撤）{} {} ref={} stop={} vol={}",
+                symbol, row.get("side"), ref, row.get("stop_price"), row.get("volume"),
+            )
+        if targets:
+            self._persist()
+        return len(targets)
 
     def cancel_stop(
         self, symbol: str, side: str | None = None, volume: int | None = None

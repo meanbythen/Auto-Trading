@@ -267,6 +267,38 @@ def test_on_trade_replay_does_not_double_count_partial_fill() -> None:
     assert order.traded == 1
 
 
+def test_on_trade_replay_does_not_repeat_timeline_event() -> None:
+    """查询回放同一笔成交时，时间线 trade 事件只能写一次，否则每轮扫描都多一条。"""
+    settings = CtpSettings(
+        td_front="tcp://127.0.0.1:1234",
+        broker_id="0000",
+        user_id="10001",
+        password="secret",
+        app_id="client_AutoTrading_1.0",
+        auth_code="auth",
+        flow_dir="data/ctp_flow",
+        project_root="",
+    )
+    gateway = CtpGateway(settings)
+    gateway.table.add(TrackedOrder("     1422975", "lh2703", "0", "1", 1, 8765.0))
+    stages: list[str] = []
+    gateway.order_event_handler = lambda stage, payload: stages.append(stage)
+    detail = {
+        "symbol": "lh2703",
+        "direction": "0",
+        "offset": "1",
+        "trade_id": "102413297",
+        "trade_date": "20261222",
+        "time": "09:35:11",
+    }
+    gateway.on_trade("     1422975", 8750.0, 1, detail)
+    # 现场 09:35:20 → 09:38:35 每隔十秒被 replay 一次，时间线胀出二十多条
+    for _ in range(5):
+        gateway.on_trade("     1422975", 8750.0, 1, detail)
+
+    assert stages.count("trade") == 1
+
+
 def test_no_deadlock_when_main_thread_holds_trade_lock(tmp_path):
     """主线程持锁时，回调线程等到锁释放后仍能入账，不会把双方卡死。"""
     bot = TradingBot(_cfg(tmp_path))

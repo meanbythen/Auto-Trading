@@ -908,6 +908,18 @@ class CtpTrader(TraderBase):
             checker = getattr(adapter, "protected_volume", None)
             covered = int(checker(symbol, side)) if callable(checker) else 0
             need = int(volume) - covered
+            if need < 0:
+                # 记录比实际持仓多：多出来的那张柜台条件单已经自己触发成交、
+                # 或被外部撤掉了，本地记录没清。只删记录不发撤单（撤已成交的单会被拒），
+                # 否则 protected_volume 会一直虚高，补挂和跟随同步跟着失真。
+                release = getattr(adapter, "release_stop", None)
+                if callable(release):
+                    try:
+                        release(symbol, side, -need)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("清理过期条件止损记录异常 {}: {}", symbol, exc)
+                covered = int(volume)
+                need = 0
             if need <= 0:
                 # 已经全覆盖：只检查移动止损是否已经明显好过柜台那张单。
                 if callable(sync_fn):

@@ -776,3 +776,46 @@ def test_symbol_price_tick_fallback_warns(monkeypatch):
     tick = p._symbol_price_tick(trader, "xx2501")
     assert tick == 1.0
     assert any("xx2501" in w for w in warnings)
+
+
+# ── release_stop：柜台条件单自己成交后只删记录，不再发撤单 ──
+
+def test_release_stop_removes_record_without_touching_gateway():
+    """条件单被柜台触发成交后 ref 已换成新号，撤单一定失败，只能直接删记录。"""
+
+    def _boom(ref):
+        raise AssertionError("release_stop 不应该调用 gateway.cancel")
+
+    a = p.CtpNativeStopAdapter(trader=SimpleNamespace(gateway=SimpleNamespace(cancel=_boom)))
+    _seed(a, "lh2703", "short", "5")
+    assert a.release_stop("lh2703", "short") == 1
+    assert a._stops == {}
+    assert a.protected_volume("lh2703", "short") == 0
+
+
+def test_release_stop_partial_follows_fifo():
+    """加仓后有两条记录，只了结一手时删挂得最早的那条。"""
+    gw = SimpleNamespace(cancel=lambda ref: (True, ""))
+    a = p.CtpNativeStopAdapter(trader=SimpleNamespace(gateway=gw))
+    _seed(a, "lh2703", "short", "5")
+    _seed(a, "lh2703", "short", "9")
+    assert a.release_stop("lh2703", "short", 1) == 1
+    assert "5" not in a._stops
+    assert "9" in a._stops
+
+
+def test_release_stop_respects_side_and_symbol():
+    gw = SimpleNamespace(cancel=lambda ref: (True, ""))
+    a = p.CtpNativeStopAdapter(trader=SimpleNamespace(gateway=gw))
+    _seed(a, "lh2703", "short", "5")
+    _seed(a, "fu2703", "long", "8")
+    assert a.release_stop("lh2703", "long") == 0
+    assert a.release_stop("lh2703", "short") == 1
+    assert "8" in a._stops
+
+
+def test_release_stop_no_record_returns_zero():
+    gw = SimpleNamespace(cancel=lambda ref: (True, ""))
+    a = p.CtpNativeStopAdapter(trader=SimpleNamespace(gateway=gw))
+    assert a.release_stop("lh2703", "short") == 0
+

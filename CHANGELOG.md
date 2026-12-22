@@ -4,6 +4,53 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.17.2 — 2026-12-22
+
+**成交记录里 60 条 bu2612「卖平/止损/价格 100」的来源查清：不是策略下的单，是测试用例写进了实盘账本。**
+
+### 现场证据
+
+- `fills` 表 60 条：`price=100.0`、`volume=2`、`commission=0.0`、`reason=止损`、`offset=平仓`、`direction=卖`，时间 2026-12-21 21:18:11 → 2026-12-22 00:23:13，分 12 簇、每簇 5 条、每秒一条。
+- `orders` 表里 bu2612 **零条**：说明从未走报单链路，是直接写账本。
+- `audit_log` 同批记录带 `strategy_id="fake"`、`order_id="ord-1"`、`payload={"volume":2,"price":0.0,"side":"close"}`，随后是「价格超出涨跌停」或 `order_accepted`。
+- `strategy_id="fake"` 与 `order_id="ord-1"` 是 [tests/fixtures/scheduler_host.py](file:///d:/Auto-Trading/tests/fixtures/scheduler_host.py) 里 `FakeStrategy.name` 和 `FakeResult` 的固定值；`bu2612`、`2 手`、`100.0` 分别是 `FakeStrategy`、`make_position`、`bars_frame` 的默认值。
+- 出处：`tests/test_close_retry_cooldown.py` 的两处 `LightHost(FakeCfg(dry_run=False), ...)` 没传 `root`，而夹具默认 `root=Path(".")` 就是项目根；`dry_run=False` 让记账真的落盘，`load_active_id` 又指向实盘账本 `acc_huatai_live_01`，于是 5 个用例 × 12 次运行 = 60 条全写进了实盘。
+
+### 修改
+
+- `tests/fixtures/scheduler_host.py`：默认 `root` 改为每个实例独立的临时目录（`tempfile.mkdtemp`），并补 `cfg["_project_root"] = str(self.root)`。后者是必需的：`journal.record_audit` 按 `cfg["_project_root"]` 找目录，缺这一项会 fallback 到项目根，把测试的 `audit_log` 也写进真实 `trading.db`。
+- `tests/test_close_retry_cooldown.py`：新增 `test_host_default_root_is_isolated`，锁住「不传 root 时不得落在项目根」。
+
+### 验证
+
+- 修复前跑该文件 `fills=60 / audit_log=252`，修复后 `fills=60 / audit_log=273`（fills 不再增长，audit_log 仍涨 21 条）→ 补 `_project_root` 后再跑，三项计数全部不变，说明隔离生效。
+- 夹具相关 196 条测试全过，ruff 通过。
+- 已污染数据尚未清理，等确认后再动账本。
+
+## 67.17.1 — 2026-12-22
+
+**核对 lh2703 平仓的三价差异，顺带修掉核查中暴露的两处记账缺陷。**
+
+### 现场核对（lh2703 空 1 手 8690 → 今日平仓）
+
+- 柜台条件单：触发价 8750、限价 8765（空头买平 = 触发价 + 3 跳，lh tick=5）。
+- 触发后柜台自己报出限价单，成交 8750 × 1 手（trade_id 102413297），09:35:12 全部成交。
+- 成交价 − 触发价 = 0；成交价 − 报单价 = −15 元/吨（优于限价 3 跳）；成交价 − 本地移动止损 8745.42 = +4.58 元/吨。
+- 结论：挂单取价、偏移跳数、触发成交全部符合预设规则。多出的 4.58 元是「5 跳同步阈值」的结果，未达阈值所以柜台单没跟到 8745。
+
+### 修改
+
+- `src/trader/protective.py`：新增 `release_stop()`。条件单被柜台触发成交后，柜台会给它换一个新的 `order_ref`（现场 5 → 1422975），本地记录里那个 ref 对不上任何委托，再拿它去撤只会被拒，记录永远删不掉。`release_stop` 只删记录、不发撤单，按先进先出扣减手数。
+- `src/trader/ctp_trader.py`：`ensure_protection` 发现 `protected_volume` 大于实际持仓时，说明有记录对应的条件单已经不在了，先按差额 `release_stop` 校正，再判断要不要补挂。不做这一步，同品种再次开仓会被虚高的「已保护」手数挡住补挂，同步的改善量也会被旧价拖累。
+- `src/trader/ctp_gateway.py`：`on_rtn_trade` 里 `_applied_trade_ids` 原本只挡重复累加手数，`_emit_order_event("trade", …)` 在去重判断之外无条件执行。`query_trade_history` 每轮把当日成交再推一次，同一笔就在 `order_timeline.jsonl` 和 `orders` 表里反复出现（现场 09:35:20–09:38:35 同一笔写了 20 多条）。现在只在首次应用时写时间线。账本本来就有 `fill_id` 唯一键，钱和手续费一直是对的。
+
+### 回归
+
+- 新增 6 条用例：`release_stop` 四条（删记录不碰柜台、FIFO 部分了结、方向/品种过滤、无记录返回 0）、`ensure_protection` 超额校正一条、成交回放只写一次时间线一条
+- `test_protective.py` / `test_open_path_blocks.py` / `test_unprotected_recovery.py` / `test_ctp_orders.py` / `test_ctp_cancel_race.py` / `test_runner_guard.py` / `test_ctp_fill_accounting.py` / `test_ctp_channel.py` 共 261 条全过
+- ruff、mypy 通过
+- 文档：VERSION 67.17.1、README、CHANGELOG
+
 ## 67.17.0 — 2026-12-22
 
 **条件止损单在运行中跟随移动止损同步（撤旧挂新），修复「柜台那张单长期落后于本地止损」。**

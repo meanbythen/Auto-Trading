@@ -15,6 +15,9 @@
     assert row["symbol"] == "bu2612"
 
 约定：
+- 默认 ``root`` 是每个实例独立的临时目录（历史缺陷：默认 ``Path(".")`` 让 dry_run=False
+  的用例把 bu2612 平仓记录写进了真实 ``data/trading.db`` 和实盘账本）。需要固定位置的
+  用例显式传 ``root=tmp_path``。
 - 宿主不读真实 config/data 目录；需要落盘的用例把 ``root`` / ``intent_dir`` 指到 tmp_path。
 - ``_record_event`` 只追加到 ``host.events``，``_record_audit`` 追加到 ``host.audits``。
 - 告警一律走 ``src.ops.alerts.emit_alert``，用例里用 monkeypatch 拦截。
@@ -22,6 +25,7 @@
 
 from __future__ import annotations
 
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -437,7 +441,10 @@ class LightHost(LoginFlowMixin, OrderExecutorMixin, FlattenManagerMixin):
         )
         if cfg:
             self.cfg.update(cfg)
-        self.root = Path(root) if root is not None else Path(".")
+        self.root = Path(root) if root is not None else Path(tempfile.mkdtemp(prefix="at-host-"))
+        # journal / 账本 / outbox 都按 cfg["_project_root"] 找目录，不补这一项就会
+        # fallback 到项目根，把测试的 audit_log 也写进真实 trading.db。
+        self.cfg.setdefault("_project_root", str(self.root))
         self.strategy = strategy or FakeStrategy(symbols=list(symbols or ["bu2612"]))
         self.trader = trader or FakeTrader()
         self.kline = kline or FakeKline()

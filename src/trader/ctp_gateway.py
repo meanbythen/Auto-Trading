@@ -1166,7 +1166,11 @@ class CtpGateway:
             apply_key = str(extra.get("trade_id") or "").strip() or (
                 f"{order_ref}|{float(price or 0)}|{int(volume or 0)}|{extra.get('time') or ''}"
             )
-            if apply_key not in self._applied_trade_ids:
+            # 既用于挡重复累加手数，也用于挡重复写时间线：
+            # query_trade_history 每轮都会把当日成交再推一次，若不管，
+            # 同一笔成交会在 order_timeline/orders 里反复出现（账本本身有唯一键，不受影响）。
+            is_first_apply = apply_key not in self._applied_trade_ids
+            if is_first_apply:
                 apply_trade(order, price, volume)
                 self._applied_trade_ids.add(apply_key)
                 if len(self._applied_trade_ids) > 5000:
@@ -1209,7 +1213,7 @@ class CtpGateway:
         # 先唤醒等报单结果的线程，再去记账：记账要抢交易锁，主线程可能正持锁等这里。
         if waiter is not None:
             waiter.set()
-        if event is not None:
+        if event is not None and is_first_apply:
             self._emit_order_event("trade", event)
         self._account_fill(report)
         # 柜台主动推送成交 → 账户/持仓已变 → 通知 UI 刷新

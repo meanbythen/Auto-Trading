@@ -8,9 +8,23 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 from src.strategy import StrategyAction, StrategyDecision
 from tests.fixtures.scheduler_host import FakeCfg, FakeResult, FakeTrader, LightHost, make_position
+
+
+def test_host_default_root_is_isolated() -> None:
+    """不传 root 时不能落在项目根：dry_run=False 的用例会真的写账本。
+
+    历史现场：这两条用例曾把 bu2612 的「止损」平仓记进实盘账本 60 条，
+    价格 100.0、手数 2、order_id=ord-1，全是夹具默认值。
+    """
+    host = LightHost(FakeCfg(dry_run=False))
+    root = Path(host.root).resolve()
+    assert root != Path.cwd().resolve()
+    assert (root / "data").parent == root
+    assert not (root / "data" / "active_account.json").exists()
 
 
 def _make_host(*, result_ok: bool = True) -> LightHost:
