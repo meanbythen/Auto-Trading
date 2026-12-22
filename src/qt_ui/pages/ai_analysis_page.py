@@ -19,12 +19,14 @@ from PySide6.QtCore import QDate
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -48,7 +50,9 @@ from src.qt_ui.theme import tokens
 from src.qt_ui.widgets.card import Card
 from src.qt_ui.widgets.dialogs import error, warn, wrap_slot
 
-COLUMNS = ("序号", "归档时间", "品种", "策略", "信号周期", "净盈亏", "胜率", "最大回撤")
+# 左栏只有 600 宽，列多了要横向滚动，所以只留挑选报告必须看的几项。
+# 最大回撤等完整数字在右侧分析摘要里，不在这里重复。
+COLUMNS = ("归档时间", "品种", "策略", "信号周期", "净盈亏", "胜率")
 
 
 def _fmt_money(value: Any) -> str:
@@ -63,6 +67,14 @@ def _fmt_pct(value: Any) -> str:
         return f"{float(value) * 100:.1f}%"
     except (TypeError, ValueError):
         return "—"
+
+
+def _short_time(value: Any) -> str:
+    """归档时间在左栏只放得下「月-日 时:分」，年份对挑选报告没帮助。"""
+    text = str(value or "").replace("T", " ")
+    if len(text) >= 16:
+        return text[5:16]
+    return text
 
 
 class AiAnalysisPage(QWidget):
@@ -95,8 +107,14 @@ class AiAnalysisPage(QWidget):
         tip.setStyleSheet(f"color: {tokens.TEXT_MUTED};")
         outer.addWidget(tip)
 
+        # 左右分栏：左边选归档，右边看分析。中间可拖动，右侧默认更宽。
+        splitter = QSplitter()
+        splitter.setChildrenCollapsible(False)
+
         card = Card("历史回测归档", "来自 data/experiments，每次历史回测都会自动归档")
-        filters = QHBoxLayout()
+        filters = QGridLayout()
+        filters.setHorizontalSpacing(8)
+        filters.setVerticalSpacing(6)
         today = date.today()
         self.date_from = date_edit(QDate(today.year - 1, today.month, today.day))
         self.date_to = date_edit(QDate(today.year, today.month, today.day))
@@ -108,18 +126,19 @@ class AiAnalysisPage(QWidget):
         self.tf_box.addItem("（全部周期）", "")
         self.query_btn = QPushButton("查询")
         self.query_btn.setObjectName("Primary")
-        filters.addWidget(QLabel("从"))
-        filters.addWidget(self.date_from)
-        filters.addWidget(QLabel("到"))
-        filters.addWidget(self.date_to)
-        filters.addWidget(QLabel("品种"))
-        filters.addWidget(self.sym_box)
-        filters.addWidget(QLabel("策略"))
-        filters.addWidget(self.engine_box)
-        filters.addWidget(QLabel("周期"))
-        filters.addWidget(self.tf_box)
-        filters.addWidget(self.query_btn)
-        filters.addStretch(1)
+        filters.addWidget(QLabel("从"), 0, 0)
+        filters.addWidget(self.date_from, 0, 1)
+        filters.addWidget(QLabel("到"), 0, 2)
+        filters.addWidget(self.date_to, 0, 3)
+        filters.addWidget(QLabel("品种"), 1, 0)
+        filters.addWidget(self.sym_box, 1, 1)
+        filters.addWidget(QLabel("策略"), 1, 2)
+        filters.addWidget(self.engine_box, 1, 3)
+        filters.addWidget(QLabel("周期"), 2, 0)
+        filters.addWidget(self.tf_box, 2, 1)
+        filters.addWidget(self.query_btn, 2, 3)
+        filters.setColumnStretch(1, 1)
+        filters.setColumnStretch(3, 1)
         card.body().addLayout(filters)
 
         self.table = QTableWidget(0, len(COLUMNS))
@@ -130,10 +149,11 @@ class AiAnalysisPage(QWidget):
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        header.setStretchLastSection(True)
+        # 左栏窄，六列均分，避免横向滚动条把最后一行压掉。
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        header.setStretchLastSection(False)
         card.body().addWidget(self.table, 1)
-        outer.addWidget(card, 1)
+        splitter.addWidget(card)
 
         result_card = Card("AI 分析", "先选一行，再点「生成分析」。追问只针对当前这份回测")
         self.provider_label = QLabel("")
@@ -171,7 +191,12 @@ class AiAnalysisPage(QWidget):
         btn_row.addWidget(self.save_btn)
         btn_row.addStretch(1)
         result_card.body().addLayout(btn_row)
-        outer.addWidget(result_card, 2)
+        splitter.addWidget(result_card)
+
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([600, 760])
+        outer.addWidget(splitter, 1)
 
         self.query_btn.clicked.connect(self.refresh)
         self.analyze_btn.clicked.connect(self.analyze)
@@ -244,14 +269,12 @@ class AiAnalysisPage(QWidget):
         self.table.setRowCount(len(rows))
         for index, row in enumerate(rows):
             values = (
-                str(index + 1),
-                str(row.get("created_at") or "")[:19].replace("T", " "),
+                _short_time(row.get("created_at")),
                 str(row.get("symbol") or ""),
                 strategy_display_name(str(row.get("engine") or "")) if row.get("engine") else "—",
                 period_label(str(row.get("timeframe") or "")) if row.get("timeframe") else "—",
                 _fmt_money(row.get("net_pnl")),
                 _fmt_pct(row.get("win_rate")),
-                _fmt_money(row.get("max_drawdown")),
             )
             for col, text in enumerate(values):
                 self.table.setItem(index, col, QTableWidgetItem(text))
