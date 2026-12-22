@@ -65,11 +65,13 @@ def settings_from_cfg(cfg: dict[str, Any] | None) -> LlmSettings:
 
 
 def skill_enabled(settings: LlmSettings, skill_id: str) -> bool:
-    """这个业务模块现在能不能调用大模型。复盘追问和优化建议跟着复盘一起开放。"""
+    """这个业务模块现在能不能调用大模型。复盘追问、优化建议、回测分析跟着复盘一起开放。"""
     key = str(skill_id or "").strip()
     allowed = set(settings.enabled_skills)
     if "review" in allowed:
-        # 同一把密钥、同一家服务商。优化建议仍要人点一下，不会在搜索过程中自动调用。
+        # 同一把密钥、同一家服务商。都要人点一下才调用，不会在搜索或回测过程中自动跑。
         allowed.add("review_followup")
         allowed.add("optimize_guide")
+        allowed.add("backtest_analysis")
+        allowed.add("backtest_followup")
     return key in allowed

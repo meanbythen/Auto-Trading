@@ -4,6 +4,28 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.19.1 — 2026-12-22
+
+**修 AI 分析报「还没有给「历史回测分析」准备大模型提示词」。**
+
+### 原因
+
+提示词其实已经登记在 `src/llm/skills/__init__.py`，但 `run_skill` 还会再查一次配置的允许名单：
+`src/llm/settings.py` 的 `skill_enabled` 只把 `review_followup`、`optimize_guide` 挂到 `review` 之下，
+新加的 `backtest_analysis` / `backtest_followup` 不在名单里，所以第一次点击就被拦。
+报错文案用的是技能标题而不是 id，容易让人误以为是提示词文件没写。
+
+### 修改
+
+- `src/llm/settings.py`：`review` 开放时一并放行 `backtest_analysis`、`backtest_followup`。
+  两者同样是人点一下才调用，不会在回测或搜索过程中自动跑。
+- `tests/test_backtest_ai_digest.py`：新增 `test_backtest_skills_open_with_review`，锁住「复盘开着时回测分析也开放」。
+
+### 验证
+
+- 相关 22 条测试全过（`test_backtest_ai_digest` / `test_optimize_guide` / `test_review_followup`），ruff、mypy 通过。
+- 需要重启程序后生效：本次改的是导入时的名单判断，运行中的进程不会自己重载。
+
 ## 67.19.0 — 2026-12-22
 
 **新增「AI 分析」页：挑一份历史回测归档，让大模型结合行情画像、分段绩效、过拟合检验和同品种横向对比，判断这套策略适不适合当下行情，并能继续追问。**

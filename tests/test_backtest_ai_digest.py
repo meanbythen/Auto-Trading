@@ -178,3 +178,15 @@ def test_save_session_bad_root_does_not_raise(tmp_path: Path) -> None:
     bad = tmp_path / "file-as-dir"
     bad.write_text("x", encoding="utf-8")
     ai_comment.save_session(bad, EXP_ID, {"turns": []})
+
+
+def test_backtest_skills_open_with_review() -> None:
+    """复盘开着时回测分析和追问要一起开放，否则点「生成分析」会报「还没开放」。"""
+    from src.llm.settings import settings_from_cfg, skill_enabled
+
+    settings = settings_from_cfg({"llm": {"enabled_skills": ["review"]}})
+    assert skill_enabled(settings, "backtest_analysis")
+    assert skill_enabled(settings, "backtest_followup")
+    closed = settings_from_cfg({"llm": {"enabled_skills": ["factor"]}})
+    assert not skill_enabled(closed, "backtest_analysis")
+    assert not skill_enabled(closed, "backtest_followup")
