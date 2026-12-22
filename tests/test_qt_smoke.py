@@ -2011,7 +2011,9 @@ def test_review_page_keeps_old_page_features(qapp, tmp_path, monkeypatch) -> Non
 
     # 打开页面时只问「有没有密钥」，测试里不读本机真实密钥库。
     monkeypatch.setattr("src.review.llm_comment.has_saved_key", lambda **_kwargs: False)
-    page = ReviewPage(AppContext(root=tmp_path))
+    # 显式给空配置：AppContext 不传 cfg 会读本机 config.yaml，
+    # 本机若开着 review.auto_push，「默认关闭」这条断言就会被本机配置带偏。
+    page = ReviewPage(AppContext(root=tmp_path, cfg={}))
     page.on_show()
     assert isinstance(page.date_edit, QDateEdit)
     assert page.date_edit.calendarPopup()
@@ -2028,6 +2030,11 @@ def test_review_page_keeps_old_page_features(qapp, tmp_path, monkeypatch) -> Non
     page.fill_from_config()
     assert page.tf.currentText().strip()
     assert page.trail.currentText().strip()
+
+    # 回填是配置驱动的：配置里打开 auto_push，页面就必须勾上。
+    on_page = ReviewPage(AppContext(root=tmp_path, cfg={"review": {"auto_push": True}}))
+    on_page.on_show()
+    assert on_page.auto_push.isChecked() is True
 
 
 def test_cross_plan_preview_counts_before_start() -> None:

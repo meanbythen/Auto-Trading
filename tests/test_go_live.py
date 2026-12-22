@@ -400,20 +400,32 @@ def test_ctp_instrument_id_czce_fallback_upper():
     assert result == "SA701"
 
 
-# ── protective cancel_stop side=None 时 targets 里有空 ref → continue ──
+# ── protective cancel_stop side=None 撤掉该合约所有方向的条件单 ──
 
-def test_cancel_stop_side_none_empty_ref_continue():
-    """protective L208：side=None 时循环 targets 里某个 key 的 ref 是空字符串 → continue。"""
+def test_cancel_stop_side_none_cancels_all_sides():
+    """side=None：撤掉该合约全部方向的条件单；别的合约的记录不动。
+
+    记录结构已改为 ref → {symbol, side, volume, seq}（一开单一条件单），
+    旧版按 (symbol, side) 索引的 _stop_refs 已不存在。
+    """
     trader = SimpleNamespace()
+    cancelled: list[str] = []
+
+    def _cancel(ref: str):
+        cancelled.append(ref)
+        return True, ""
+
     trader.gateway = SimpleNamespace(
         session=SimpleNamespace(ready=True),
         client=SimpleNamespace(tdapi=SimpleNamespace()),
         submit=lambda **kw: SimpleNamespace(order_ref="X", status="queued"),
-        cancel=lambda ref: (True, ""),
+        cancel=_cancel,
     )
     a = p.CtpNativeStopAdapter(trader=trader)
-    # 同一个 symbol 的两个 key：一个有 ref，一个 ref=""
-    a._stop_refs[("m2501", "long")] = "REF_OK"
-    a._stop_refs[("m2501", "short")] = ""  # 空 ref → if not ref: continue
+    a._stops["REF_LONG"] = {"symbol": "m2501", "side": "long", "volume": 1, "seq": 1}
+    a._stops["REF_SHORT"] = {"symbol": "m2501", "side": "short", "volume": 1, "seq": 2}
+    a._stops["REF_OTHER"] = {"symbol": "fu2701", "side": "long", "volume": 1, "seq": 3}
     ok = a.cancel_stop("m2501", side=None)
     assert ok is True
+    assert sorted(cancelled) == ["REF_LONG", "REF_SHORT"]
+    assert list(a._stops) == ["REF_OTHER"]

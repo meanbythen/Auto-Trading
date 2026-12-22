@@ -4,6 +4,19 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.20.2 — 2026-12-23
+
+**修掉两条与实现漂移的既有失败测试。只改测试，不动任何交易/页面代码。**
+
+67.20.1 跑全量时发现两条失败，都先验证过与那次改动无关，这次把它们修成与现状一致：
+
+- [tests/test_go_live.py](tests/test_go_live.py)：条件止损记录早已从「按 (symbol, side) 索引的 `_stop_refs`」改成「一张开仓单一张条件单」的 `ref → {symbol, side, volume, seq}`（`_stops`），旧测试还在往 `_stop_refs` 塞数据，直接 AttributeError。改为按新结构造 m2501 的多/空两张单 + 一张别的合约单，验证 `cancel_stop(side=None)` 撤掉该合约全部方向、别的合约的记录不动。测试名同步改成 `test_cancel_stop_side_none_cancels_all_sides`。
+- [tests/test_qt_smoke.py](tests/test_qt_smoke.py)：复盘页「收盘后自动出复盘」勾选框是按配置回填的，而 `AppContext(root=tmp_path)` 不传 cfg 时仍读本机 `config/config.yaml`——本机 `review.auto_push: true` 就把「默认未勾选」的断言带偏（干净 worktree 里这条本来能过）。测试改为显式注入空配置验默认关闭，并补一条「配置里打开就必须勾上」的回填断言，两种配置都受控。
+
+验证：`pytest tests/test_go_live.py tests/test_qt_smoke.py` 102 passed；`ruff check` 通过；全量 `pytest tests` 复跑确认无其他失败。
+
+---
+
 ## 67.20.1 — 2026-12-22
 
 **EMA60/120 贴线来回穿不再算「大方向反了」：方向平仓加 ATR 缓冲。**
