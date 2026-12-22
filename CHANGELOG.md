@@ -4,6 +4,37 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.17.4 — 2026-12-22
+
+**回答「为什么测试数据会溢出到实盘」：不是意外，是三层默认值叠加出来的必然。顺带清掉脏数据，并加哨兵防止再犯。**
+
+### 溢出的三层原因
+
+1. `journal.record_audit(root=None)` 会 fallback 到 `project_root()`，也就是真实 `data/trading.db`。全项目只有它和 `alerts` 这么写默认值。
+2. 测试夹具 `LightHost` 的默认 `root` 是 `Path(".")`，`_intent_bot` 干脆没有 `_project_root`。测试不传路径，就落到了项目根。
+3. 用例里 `dry_run=False` 打开了真实记账，`active_account.json` 又指向实盘账本，于是假成交被当成实盘成交落盘。
+
+对照：`OrderTimeline` 的做法是对的——`root` 为空时只留内存、不落盘。journal 当初没照这个做，才留下这个口子。
+
+### 其他类似问题排查
+
+- 静态核对：`src/scheduler` 里所有 `journal.record_audit` 调用都显式传了 `root=self.cfg.get("_project_root")`，生产路径没有漏的。
+- 动态验证：新增 session 级「实盘数据哨兵」，整套测试跑完对比真实 `data/`、`config/`。关键账本（`trading.db`、`signal_account_*`、`bot_state_*`、`protective_stops.json`）比内容哈希，其余比大小。
+- 结果：6 个相关文件 216 条跑完，`fills` / `audit_log` / 账本三个计数全为 0 增长，哨兵无输出。此前只剩 `trading.db` 的 mtime 被 `PRAGMA journal_mode=WAL` 碰了一下，内容未变，已用哈希指纹排除误报。
+- `data_catalog` 里 5 条 bu2612 是行情数据目录条目，不是交易记录，保留。
+
+### 打包与运行干扰
+
+- `tools/build_exe.py` 的启动冒烟原本直接拉 exe，会以真实账号登录天勤，**顶掉正在运行的常驻行情连接**。现在给子进程加 `AUTO_TRADING_NO_TQ_LOGIN=1`，冒烟只验证进程能起来，不碰行情。
+- 实盘运行时不要打包或跑整套测试：PyInstaller 会吃满 CPU 并复制 500+ MB，Qt 主线程拿不到时间片就会显示「未响应」。
+
+### 数据清理（已执行，有备份）
+
+- 备份：`data/backup/cleanup-20261222-100430/`
+- `fills`：121 → 61 行（删除 bu2612 60 条）
+- `signal_account_huatai_live_01.json`：121 → 61 笔（删除 bu2612 60 笔）
+- `audit_log`：9533 → 2942 行（删除 `fake` / `_Strategy` / `_MarkedStrategy` 测试流水 6591 条）
+
 ## 67.17.3 — 2026-12-22
 
 **67.17.2 只堵住了账本污染，审计流水还在漏。补掉第二个源头。**

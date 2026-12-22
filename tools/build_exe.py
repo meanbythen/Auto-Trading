@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -132,9 +133,14 @@ def _smoke() -> int:
         print(f"[失败] 没有找到 {EXE}")
         return 1
     print(f"\n==> 启动冒烟：等待 {SMOKE_SECONDS} 秒，确认进程不退出")
+    # 冒烟只验证 exe 能起来，不登录真实天勤：同一账号并发登录会顶掉正在跑的
+    # 常驻行情连接，实盘运行时打包会造成界面卡顿甚至断行情。
+    env = dict(os.environ)
+    env["AUTO_TRADING_NO_TQ_LOGIN"] = "1"
     process = subprocess.Popen(  # noqa: S603 - 只启动本项目刚打出的 exe
         [str(EXE)],
         cwd=str(DIST),
+        env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
