@@ -315,6 +315,8 @@ def _intent_bot(intent_path: Path) -> TradingBot:
     bot.last_error = ""
     bot.gui_assume_fill = True
     bot.intent_path = intent_path
+    # journal 按这个键找库目录；缺了它审计会 fallback 到项目根，写进实盘 trading.db
+    bot.cfg["_project_root"] = str(intent_path.parent)
     bot._pending_intent = None
     bot.risk = _Risk()
     bot._size_open = lambda decision, **_kw: (1, "固定1手")  # type: ignore[assignment]

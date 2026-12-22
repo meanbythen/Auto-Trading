@@ -4,6 +4,27 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 67.17.3 — 2026-12-22
+
+**67.17.2 只堵住了账本污染，审计流水还在漏。补掉第二个源头。**
+
+### 核查
+
+- 修完夹具 root 后再跑测试，`fills` 不再增长，但 `audit_log` 仍每次 +9。
+- 逐个文件对照，来源是 `tests/test_runner_guard.py`：`_intent_bot` 用 `TradingBot.__new__` 手工拼 `cfg`，其中没有 `_project_root`。
+- `journal.record_audit` 按 `cfg["_project_root"]` 找库，缺这个键就 fallback 到 `project_root()`，也就是真实的 `data/trading.db`。于是 `_Strategy` / `_MarkedStrategy` 这些测试类名以 `strategy_id` 身份写进了实盘审计表，累计 6300 条。
+
+### 修改
+
+- `tests/conftest.py`：新增 autouse fixture `_isolated_audit_db`。`journal._root(None)` 在测试期间一律返回当前用例的 `tmp_path`，凡是没有显式给 root 的记账都落不到实盘库。这是兜底层，比逐个用例补 `_project_root` 更可靠。
+- `tests/test_runner_guard.py`：`_intent_bot` 补 `_project_root = str(intent_path.parent)`，修掉根因。
+
+### 验证
+
+- 修前跑 `test_runner_guard.py`：`audit_total 9533 → 9542`；修后同一命令 `9533 → 9533`，零增长。
+- 受影响测试集 169 条全过，ruff 通过。
+- 待清理的污染量（清理前统计）：`fills` bu2612 60 条、`audit_log` 中 `fake` 273 条 + `_Strategy` 4746 条 + `_MarkedStrategy` 1554 条。
+
 ## 67.17.2 — 2026-12-22
 
 **成交记录里 60 条 bu2612「卖平/止损/价格 100」的来源查清：不是策略下的单，是测试用例写进了实盘账本。**

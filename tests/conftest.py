@@ -38,6 +38,23 @@ def _no_real_deepseek_key_probe(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_audit_db(tmp_path, monkeypatch):
+    """审计流水一律写用例自己的临时库，别污染正在用的实盘 trading.db。
+
+    历史现场：test_close_retry_cooldown 的 LightHost、test_runner_guard 的 _intent_bot
+    都没给 root，journal 于是 fallback 到项目根，把 bu2612/fu2701 的测试流水写进实盘库。
+    """
+    from src.ops import journal as journal_module
+
+    real_root = journal_module._root
+    monkeypatch.setattr(
+        journal_module,
+        "_root",
+        lambda root: tmp_path if root is None else real_root(root),
+    )
+
+
+@pytest.fixture(autouse=True)
 def _isolated_alert_store(tmp_path, monkeypatch):
     """每个用例的告警写自己的临时目录，别污染正在使用的实盘 alerts.jsonl。"""
     from src.ops import alerts as alerts_module
