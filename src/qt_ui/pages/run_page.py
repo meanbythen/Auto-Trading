@@ -1300,14 +1300,16 @@ class RunPage(QWidget):
         )
 
     def maybe_start_at_login_time(self) -> None:
-        """到 schedule.login_times 的分钟且今天没触发过，就自动启动常驻。"""
+        """到 schedule.login_times 的分钟且今天没触发过，就自动启动常驻。
+
+        只在交易日触发：周末、节假日和 schedule.closed_days 里的临时休市日都跳过，
+        否则周末和长假每天都会白启动一次。
+        """
         if self.context.running:
             return
         cfg = self.context.cfg or {}
-        times = [
-            str(item).strip()
-            for item in ((cfg.get("schedule") or {}).get("login_times") or [])
-        ]
+        schedule = cfg.get("schedule") or {}
+        times = [str(item).strip() for item in (schedule.get("login_times") or [])]
         now = datetime.now()
         current = now.strftime("%H:%M")
         if current not in times:
@@ -1316,6 +1318,16 @@ class RunPage(QWidget):
         if key in self._login_fired:
             return
         self._login_fired.add(key)
+
+        from src.utils.holidays import calendar_from_config
+        from src.utils.trading_day import is_trading_day, parse_closed_days
+
+        calendar = calendar_from_config(cfg, self.context.root_dir)
+        closed = parse_closed_days(schedule.get("closed_days"))
+        if not is_trading_day(now.date(), extra_closed=closed, calendar=calendar):
+            self._append_log(f"到点 {current}：{now:%Y-%m-%d} 休市，定时启动跳过。")
+            return
+
         from src.trader.base import capabilities_for
 
         executor = str(((cfg.get("trade") or {}).get("executor") or "sim")).strip() or "sim"

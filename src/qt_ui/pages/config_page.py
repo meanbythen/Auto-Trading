@@ -229,6 +229,14 @@ class ConfigPage(QWidget):
         spin.setToolTip("全程序只看这一处；多品种也按这个间隔逐条扫描")
         form.add("扫描间隔", spin)
 
+        self._combo_widgets["login_times"] = login_times = QLineEdit()
+        login_times.setPlaceholderText("如 08:50, 20:50；留空=不自动启动")
+        form.add(
+            "定时启动",
+            login_times,
+            "到这些时刻自动启动常驻；周末和节假日（含临时休市日）不触发",
+        )
+
         self._combo_widgets["allow_live"] = allow = QCheckBox("真实账户放行（只对真实账户生效）")
         allow.setToolTip("2 条及以上策略腿就是多品种；真实账户再开这一道，仿真账户不用")
         form.add("多品种实盘", allow)
@@ -829,6 +837,7 @@ class ConfigPage(QWidget):
         index = source.findData(values["source"])  # type: ignore[attr-defined]
         source.setCurrentIndex(max(0, index))  # type: ignore[attr-defined]
         self._combo_widgets["scan_interval"].setValue(int(values["scan_interval"]))  # type: ignore[attr-defined]
+        self._combo_widgets["login_times"].setText(", ".join(values.get("login_times") or []))  # type: ignore[attr-defined]
         self._combo_widgets["allow_live"].setChecked(bool(values["allow_live"]))  # type: ignore[attr-defined]
 
         scope = self._combo_widgets["session_scope"]
@@ -904,6 +913,7 @@ class ConfigPage(QWidget):
             "universe_table": self.universe_path.text().strip(),
             "trade_volume": int(self._combo_widgets["trade_volume"].value()),  # type: ignore[attr-defined]
             "flatten_times": text_to_clocks(self._combo_widgets["flatten_times"].text()),  # type: ignore[attr-defined]
+            "login_times": text_to_clocks(self._combo_widgets["login_times"].text()),  # type: ignore[attr-defined]
             "flatten_at_close": self._combo_widgets["flatten_at_close"].isChecked(),  # type: ignore[attr-defined]
             "rollover_map": str(self._combo_widgets["rollover_map"].currentData() or "notional"),  # type: ignore[attr-defined]
             "auto_shutdown": self._combo_widgets["auto_shutdown"].isChecked(),  # type: ignore[attr-defined]

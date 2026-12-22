@@ -47,6 +47,8 @@ def read_combo(cfg: dict[str, Any]) -> dict[str, Any]:
     return {
         "source": str((cfg.get("data") or {}).get("source") or "akshare"),
         "scan_interval": int(schedule.get("scan_interval_sec") or 30),
+        # 定时启动时刻。空列表 = 不自动启动。
+        "login_times": [str(x) for x in (schedule.get("login_times") or [])],
         "allow_live": bool(live.get("allow_live")),
         "trade_volume": int(trade.get("volume") or 1),
         "option_live_enabled": bool(trade.get("option_live_enabled")),
@@ -87,6 +89,13 @@ def apply_combo(cfg: dict[str, Any], values: dict[str, Any]) -> None:
     schedule = cfg.setdefault("schedule", {})
     if isinstance(schedule, dict):
         schedule["scan_interval_sec"] = int(values.get("scan_interval") or 30)
+        # 只有本页带了这一项才写回，避免别的页面保存时把定时启动清空。
+        if "login_times" in values:
+            schedule["login_times"] = [
+                str(item).strip()
+                for item in (values.get("login_times") or [])
+                if str(item).strip()
+            ]
         # 真实时段仍由「品种与合约.xlsx」决定；这里只存「全时段/日盘/夜盘」这一层开关。
         if "session_scope" in values:
             schedule["session_scope"] = normalize_scope(values.get("session_scope"))
