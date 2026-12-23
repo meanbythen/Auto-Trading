@@ -76,6 +76,11 @@ _SEQ_WIDTH = 34
 _ENGINE_COL = 3
 _ENGINE_VISIBLE_CHARS = 6
 _COL_FLOORS: tuple[int, ...] = (44, _SEQ_WIDTH, 96, 1, 76, 70, 88, 84, 90, 104, 76)
+# 周期列按内容算出来偏宽（被下拉里最长的「240分钟(4H)」撑开），收窄两个字把宽度让给右边的列；
+# 收窄后仍保证当前选中的周期放得下。
+# 合约列不做收窄：下拉框的左右内边距会随界面缩放变大，按「文字宽 + 常量内边距」收到 116 时，
+# 合约代码左起第一个字母会被裁掉（fu2703 显示成 u2703），所以这一列仍按内容撑开。
+_COL_TRIM_CHARS: dict[int, int] = {5: 2}
 _HEADER_TITLES: tuple[str, ...] = (
     "启用",
     "序号",
@@ -855,6 +860,17 @@ class LegRow(QFrame):
             _combo_need(self.action_combo),
         ]
 
+    def selected_text_widths(self) -> list[int]:
+        """每一列现在显示的那一项要多宽（不算输入提示）。
+
+        列宽收窄时用它保底：合约框的提示「如 fu2701」比合约本身长，
+        周期框的长项也不一定正显示着，按提示撑开的宽度可以收，正在显示的字不能裁。
+        """
+        widths = [0] * len(_COL_FLOORS)
+        widths[2] = _text_px(self.symbol, self.symbol.currentText()) + _COMBO_CHROME
+        widths[5] = _text_px(self.timeframe, self.timeframe.currentText()) + _COMBO_CHROME
+        return widths
+
     def apply_column_widths(self, widths: list[int]) -> None:
         """表头算完后写回这一行，各行同一列左右对齐。"""
         cells = (
@@ -1487,6 +1503,13 @@ class StrategyLegsPage(QWidget):
                         widths[index] = need
                     else:
                         widths[index] = max(widths[index], need)
+            # 一个字按页面正文字体量，和下拉框里的字同号；收窄后再跟「现在显示的那一项」比一次。
+            char_px = _text_px(self, "0") or 8
+            for index, chars in _COL_TRIM_CHARS.items():
+                widths[index] = max(
+                    widths[index] - chars * char_px,
+                    max((row.selected_text_widths()[index] for row in self.rows), default=0),
+                )
             for label, width in zip(labels, widths):
                 label.setFixedWidth(width)
             for row in self.rows:

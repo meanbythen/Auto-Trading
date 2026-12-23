@@ -962,8 +962,14 @@ class OrderTable:
         self.next_ref += 1
         return ref
 
-    def add(self, order: TrackedOrder) -> None:
-        self.orders[order.order_ref] = order
+    def add(self, order: TrackedOrder, key: str = "") -> None:
+        """
+        记住一笔报单。键默认是报单编号。
+
+        同一个报单编号跨登录会话复用（昨晚开仓、今早平仓都叫 ref 2）时，
+        调用方可以传一个带柜台单号的键，让两张单各占一行；order.order_ref 仍是原值。
+        """
+        self.orders[str(key or order.order_ref)] = order
 
     def get(self, order_ref: str) -> TrackedOrder | None:
         """

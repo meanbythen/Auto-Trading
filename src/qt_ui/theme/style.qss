@@ -272,6 +272,17 @@ QComboBox::drop-down {
     width: 22px;
 }
 
+/* Fusion 深色调色板下不会自己画下拉箭头，全部下拉框改成显式的浅灰箭头，否则看不出能点。 */
+QComboBox::down-arrow {
+    image: url("{{icon_chevron_down}}");
+    width: 10px;
+    height: 6px;
+}
+
+QComboBox::down-arrow:disabled {
+    image: none;
+}
+
 QComboBox QAbstractItemView {
     background-color: {{surface_2}};
     border: 1px solid {{edge}};

@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 # 背景与表面
 BG = "#0F1117"
 SURFACE_1 = "#151821"
@@ -80,4 +82,6 @@ def qss_vars() -> dict[str, str]:
         "item_height": str(SIDEBAR_ITEM_HEIGHT),
         "menubar_height": str(MENUBAR_HEIGHT),
         "statusbar_height": str(STATUSBAR_HEIGHT),
+        # 下拉框右侧的箭头图。QSS 里的相对路径按进程工作目录解析，不稳；这里直接给绝对路径。
+        "icon_chevron_down": Path(__file__).with_name("chevron_down.svg").as_posix(),
     }

@@ -235,6 +235,124 @@ def test_on_trade_overwrites_stale_order_offset() -> None:
     assert order.offset == "1"
 
 
+def test_on_trade_same_ref_different_sys_id_keeps_two_orders() -> None:
+    """同一个 OrderRef 跨会话复用（昨晚开仓、今早平仓都叫 ref 2）不能互相覆盖。
+
+    现场：柜台按交易日把两笔成交一起推回来，direction/offset 被来回改，
+    每轮查询刷 4 条「CTP 成交 direction/offset 覆盖」告警。
+    """
+    settings = CtpSettings(
+        td_front="tcp://127.0.0.1:1234",
+        broker_id="0000",
+        user_id="10001",
+        password="secret",
+        app_id="client_AutoTrading_1.0",
+        auth_code="auth",
+        flow_dir="data/ctp_flow",
+        project_root="",
+    )
+    gateway = CtpGateway(settings)
+    gateway.on_trade(
+        "2",
+        3812.0,
+        1,
+        {
+            "symbol": "fu2703",
+            "direction": "0",
+            "offset": "0",
+            "trade_id": "795067",
+            "order_sys_id": "4446688",
+            "trade_date": "20261222",
+            "time": "21:15:10",
+        },
+    )
+    gateway.on_trade(
+        "2",
+        3733.0,
+        1,
+        {
+            "symbol": "fu2703",
+            "direction": "1",
+            "offset": "3",
+            "trade_id": "3866655",
+            "order_sys_id": "44596209",
+            "trade_date": "20261223",
+            "time": "09:28:27",
+        },
+    )
+    open_order = gateway.table.get("2")
+    close_order = gateway.table.get("2@44596209")
+    assert open_order is not None and close_order is not None
+    # 两张单各留各的买卖/开平，成交量也不混在一起
+    assert (open_order.direction, open_order.offset) == ("0", "0")
+    assert (close_order.direction, close_order.offset) == ("1", "3")
+    assert open_order.traded == 1
+    assert close_order.traded == 1
+    # 只有委托表的键加了柜台单号；报单号本身保持柜台原值，撤单报文照旧能发
+    assert (open_order.order_ref, close_order.order_ref) == ("2", "2")
+
+
+def test_on_trade_replay_of_same_ref_is_silent() -> None:
+    """账户分析页每 10 秒拉一次成交，会把当日两笔 ref=2 的成交按列表顺序再推一遍。
+
+    这就是现场「一进账户分析刷柜台持仓就报 4 条覆盖」的来源：别的页不查成交，所以不报。
+    按柜台单号分单之后，来回重放不能改方向/开平，也不能再刷告警。
+    """
+    from loguru import logger
+
+    settings = CtpSettings(
+        td_front="tcp://127.0.0.1:1234",
+        broker_id="0000",
+        user_id="10001",
+        password="secret",
+        app_id="client_AutoTrading_1.0",
+        auth_code="auth",
+        flow_dir="data/ctp_flow",
+        project_root="",
+    )
+    gateway = CtpGateway(settings)
+    fills = [
+        {
+            "symbol": "fu2703",
+            "direction": "0",
+            "offset": "0",
+            "trade_id": "795067",
+            "order_sys_id": "4446688",
+            "trade_date": "20261222",
+            "time": "21:15:10",
+        },
+        {
+            "symbol": "fu2703",
+            "direction": "1",
+            "offset": "3",
+            "trade_id": "3866655",
+            "order_sys_id": "44596209",
+            "trade_date": "20261223",
+            "time": "09:28:27",
+        },
+    ]
+    prices = [3812.0, 3733.0]
+    warnings: list[str] = []
+    sink = logger.add(lambda m: warnings.append(m.record["message"]), level="WARNING")
+    try:
+        # 三轮 = 三次刷新；query_trade_history 每轮按 trades 顺序把两笔都推一遍
+        for _ in range(3):
+            for detail, price in zip(fills, prices):
+                gateway.on_trade("2", price, 1, detail)
+    finally:
+        logger.remove(sink)
+
+    assert [text for text in warnings if "覆盖" in text] == []
+    open_order = gateway.table.get("2")
+    close_order = gateway.table.get("2@44596209")
+    assert open_order is not None and close_order is not None
+    assert (open_order.direction, open_order.offset) == ("0", "0")
+    assert (close_order.direction, close_order.offset) == ("1", "3")
+    # 重放不能重复累加手数
+    assert open_order.traded == 1
+    assert close_order.traded == 1
+
+
 def test_on_trade_replay_does_not_double_count_partial_fill() -> None:
     """查询回放同一笔部分成交时，traded 不能再加一次。"""
     settings = CtpSettings(

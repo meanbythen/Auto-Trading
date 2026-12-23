@@ -1066,7 +1066,19 @@ class CtpGateway:
         event = None
         with self._lock:
             self._remember_fill(order_ref, price, volume, extra)
+            # 委托表里这一笔的键。多数时候就是柜台报单号；撞号时才加后缀（见下方）。
+            table_key = str(order_ref or "")
             order = self.table.get(order_ref)
+            # 同一个 OrderRef 只在一次登录里唯一：昨晚开仓单和今早平仓单都可能叫 ref 2，
+            # 柜台按交易日把两笔成交一起推回来时，后到的会把前一张单的方向/开平来回覆盖。
+            # 柜台单号（OrderSysID）在全场唯一，撞上不同单号就按它另起一张，各记各的。
+            ctp_sys = keep_order_sys_id(str(extra.get("order_sys_id") or ""))
+            sys_key = ctp_sys.strip()
+            if order is not None and sys_key:
+                own_sys = keep_order_sys_id(str(getattr(order, "order_sys_id", "") or "")).strip()
+                if own_sys and own_sys != sys_key:
+                    table_key = f"{table_key}@{sys_key}"
+                    order = self.table.get(table_key)
             if order is None:
                 # 不是这次登录由本程序发出的成交（手机同花顺、其他终端）。
                 # 但同一个柜台账号的成交是真实持仓变化，必须入账才能保持账本与柜台一致。
@@ -1105,7 +1117,11 @@ class CtpGateway:
                     if extra.get("trade_id"):
                         order.meta["trade_id"] = str(extra.get("trade_id"))
                         order.meta["_ctp_trade_id"] = str(extra.get("trade_id"))
-                    self.table.add(order)
+                    if ctp_sys:
+                        order.order_sys_id = ctp_sys
+                    # 撞号另起的那张存到「报单号@柜台单号」这个键下，
+                    # order.order_ref 仍留柜台原报单号：撤单报文只认原值。
+                    self.table.add(order, key=table_key)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("创建外部终端成交记录失败：{}", exc)
                     return
@@ -1131,6 +1147,9 @@ class CtpGateway:
                         order_ref, order.symbol, price,
                     )
                     order.foreign = False
+                # 记下柜台单号，下一笔成交来的时候靠它区分是不是同一张单。
+                if ctp_sys and not str(getattr(order, "order_sys_id", "") or "").strip():
+                    order.order_sys_id = ctp_sys
                 # 61.5.7：也把 CTP 原始时间/手续费塞进已有 order 的 meta（后到的 OnRtnTrade 可能带完整信息）
                 order.meta = dict(order.meta or {})
                 if extra.get("trade_date"):

@@ -870,6 +870,39 @@ def test_leg_columns_fit_button_text(qapp, tmp_path) -> None:
     qapp.processEvents()
 
 
+def test_leg_symbol_and_timeframe_columns_trimmed_without_clipping(qapp, tmp_path) -> None:
+    """合约列按内容撑开（不吃掉合约代码的宽度）；周期列比最长项窄，但当前选的周期放得下。"""
+    import copy
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.strategy_legs_page import (
+        _COMBO_CHROME,
+        StrategyLegsPage,
+        _combo_need,
+        _text_px,
+    )
+
+    cfg = copy.deepcopy(MIN_CFG)
+    page = StrategyLegsPage(AppContext(root=tmp_path, cfg=cfg))
+    page.show()
+    qapp.processEvents()
+    row = page.rows[0]
+    # 合约列不做收窄：早前收到 116 时合约代码左起第一个字母被裁掉，这里锁住「按内容撑开」。
+    assert row.symbol.width() == _combo_need(row.symbol, extra=8)
+    assert row.symbol.width() > _text_px(row.symbol, row.symbol.currentText()) + _COMBO_CHROME
+    assert page._header_labels[2].width() == row.symbol.width()
+    # 周期列比下拉里最长的「240分钟(4H)」窄，但当前选的周期要放得下
+    longest = max(
+        _text_px(row.timeframe, row.timeframe.itemText(index))
+        for index in range(row.timeframe.count())
+    )
+    assert row.timeframe.width() < longest + _COMBO_CHROME
+    assert row.timeframe.width() >= _text_px(row.timeframe, row.timeframe.currentText()) + _COMBO_CHROME
+    assert page._header_labels[5].width() == row.timeframe.width()
+    page.close()
+    qapp.processEvents()
+
+
 def test_leg_action_combo_copies_all_settings(qapp, tmp_path) -> None:
     """操作列：复制＝整套照抄插在下一行（合约留空），移除＝还是删掉这一行。"""
     import copy
@@ -965,6 +998,67 @@ def test_leg_seq_column_and_restore_leg(qapp, tmp_path) -> None:
     qapp.processEvents()
     assert [row.seq_label.text() for row in page.rows] == ["1", "2"]
     page.close()
+    qapp.processEvents()
+
+
+def test_restore_leg_from_report_uses_window_attribute(qapp, tmp_path) -> None:
+    """历史回测报告里的「恢复当时策略腿」要走 self.window 属性，不能调用 QWidget.window()。
+
+    现场崩溃：TypeError: 'MainWindow' object is not callable（本页把 window 存成了属性，
+    把 QWidget.window() 这个方法遮住了）。这里用假主窗口把整条链路走一遍。
+    """
+    import copy
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.backtest_page import BacktestPanel
+    from src.qt_ui.pages.strategy_legs_page import StrategyLegsPage
+
+    cfg = copy.deepcopy(MIN_CFG)
+    context = AppContext(root=tmp_path, cfg=cfg)
+    legs_page = StrategyLegsPage(context)
+    legs_page.show()
+    qapp.processEvents()
+    navigated: list[str] = []
+
+    class _FakeWindow:
+        """只提供恢复代码要用的两样东西：_pages 和 navigate。"""
+
+        def __init__(self) -> None:
+            self._pages = {"strategy_legs": legs_page}
+
+        def navigate(self, key: str) -> None:
+            navigated.append(key)
+
+    page = BacktestPanel(context, window=_FakeWindow())
+    snapshot = copy.deepcopy(cfg)
+    snapshot["strategy"]["legs"] = [
+        {
+            "symbol": "lh2701",
+            "engine": "ema_swing",
+            "timeframe": "15",
+            "trail_timeframe": "15",
+            "params": {"ema_swing": {"stop_atr_mult": 3.0}},
+            "enabled": True,
+        }
+    ]
+    bundle = {
+        "symbol": "lh2701",
+        "engine": "ema_swing",
+        "timeframe": "15",
+        "config_snapshot": snapshot,
+    }
+
+    state, text = page._apply_restore_leg(bundle)
+    assert state == "added", text
+    assert navigated == ["strategy_legs"]
+    assert legs_page.rows[-1].symbol_text() == "lh2701"
+    # 再来一次：已经有一模一样的腿，不再加，提示序号
+    state, text = page._apply_restore_leg(bundle)
+    assert state == "duplicate", text
+    assert "序号[" in text
+    assert navigated == ["strategy_legs"]
+    page.close()
+    legs_page.close()
     qapp.processEvents()
 
 
@@ -2943,3 +3037,40 @@ def test_filter_editor_groups_related_gates(qapp) -> None:
     assert "慢跌放行" in titles
 
 
+
+
+def test_combo_dropdown_arrow_visible(qapp) -> None:
+    """所有下拉框右侧都要能看见箭头：深色主题下 Fusion 不自绘，靠 QSS 的 down-arrow 图。"""
+    from pathlib import Path
+
+    from PySide6.QtWidgets import QComboBox
+
+    from src.qt_ui.theme.qss import load_qss
+    from src.qt_ui.theme.tokens import qss_vars
+
+    qss = load_qss()
+    assert "QComboBox::down-arrow" in qss
+    arrow = Path(qss_vars()["icon_chevron_down"])
+    assert arrow.exists(), arrow
+    assert arrow.as_posix() in qss
+
+    # 真的画出来才算：在右侧 22px 下拉区里找接近箭头色 #8A94A6 的像素
+    combo = QComboBox()
+    combo.addItems(["15", "30"])
+    combo.resize(160, 32)
+    combo.show()
+    qapp.processEvents()
+    image = combo.grab().toImage()
+    hits = 0
+    for y in range(image.height()):
+        for x in range(max(0, image.width() - 22), image.width()):
+            color = image.pixelColor(x, y)
+            if (
+                abs(color.red() - 0x8A) < 24
+                and abs(color.green() - 0x94) < 24
+                and abs(color.blue() - 0xA6) < 24
+            ):
+                hits += 1
+    combo.close()
+    qapp.processEvents()
+    assert hits >= 8, f"下拉箭头没画出来，命中像素 {hits}"

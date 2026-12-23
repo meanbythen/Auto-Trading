@@ -2603,30 +2603,12 @@ class BacktestPanel(QWidget):
                 warn(dlg, "还没选中", "请先在表里点一行。")
                 return
             bundle = load_report_bundle(root, exp_id)
-            leg, why = leg_from_report_bundle(bundle)
-            if leg is None:
-                viewer.setPlainText(why)
-                return
-            window = self.window()
-            pages = getattr(window, "_pages", {})
-            legs_page = pages.get("strategy_legs") if isinstance(pages, dict) else None
-            restore = getattr(legs_page, "restore_leg", None)
-            if not callable(restore):
-                viewer.setPlainText("「策略腿」页还没准备好，先打开一次再回来恢复。")
-                return
-            added, seq = restore(leg)
-            if not added:
-                viewer.setPlainText(f"已有该策略腿，序号[{seq}]，没有重复添加。")
-                info(dlg, "已有该策略腿", f"策略腿列表里第 {seq} 条跟这份报告完全一致，不再重复添加。")
-                return
-            viewer.setPlainText(
-                f"已恢复策略腿：{leg.get('symbol') or ''}（序号[{seq}]）。"
-                "已切到「策略腿」页，确认后点保存。"
-            )
-            dlg.accept()
-            navigate = getattr(window, "navigate", None)
-            if callable(navigate):
-                navigate("strategy_legs")
+            state, text = self._apply_restore_leg(bundle)
+            viewer.setPlainText(text)
+            if state == "added":
+                dlg.accept()
+            elif state == "duplicate":
+                info(dlg, "已有该策略腿", text)
 
         def _open_folder() -> None:
             exp_id = _selected_id()
@@ -2647,6 +2629,37 @@ class BacktestPanel(QWidget):
         table.doubleClicked.connect(lambda *_: _show_report())
         _do_query()
         dlg.exec()
+
+    def _apply_restore_leg(self, bundle: dict[str, Any]) -> tuple[str, str]:
+        """把一份回测归档里的策略腿加进「策略腿」页，返回（结果, 给用户看的话）。
+
+        结果：added=已新增并切页，duplicate=已有完全一致的腿，failed=做不了。
+
+        本页的 window 是构造时传进来的主窗口属性，把 QWidget.window() 这个方法名遮住了，
+        所以只能写 self.window；写成 self.window() 会当成调用主窗口对象，
+        抛 TypeError: 'MainWindow' object is not callable（67.22.2 修的就是这一处）。
+        """
+        leg, why = leg_from_report_bundle(bundle)
+        if leg is None:
+            return "failed", why
+        window = self.window
+        if window is None:
+            return "failed", "主窗口还没准备好，先打开一次「策略腿」页再回来恢复。"
+        pages = getattr(window, "_pages", None)
+        legs_page = pages.get("strategy_legs") if isinstance(pages, dict) else None
+        restore = getattr(legs_page, "restore_leg", None)
+        if not callable(restore):
+            return "failed", "「策略腿」页还没准备好，先打开一次再回来恢复。"
+        added, seq = restore(leg)
+        if not added:
+            return "duplicate", f"已有该策略腿，序号[{seq}]，没有重复添加。"
+        navigate = getattr(window, "navigate", None)
+        if callable(navigate):
+            navigate("strategy_legs")
+        return "added", (
+            f"已恢复策略腿：{leg.get('symbol') or ''}（序号[{seq}]）。"
+            "已切到「策略腿」页，确认后点保存。"
+        )
 
     def _export_backtest(self) -> None:
         report = self.context.root_dir / "data" / "backtest_last.json"
