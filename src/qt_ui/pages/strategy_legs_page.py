@@ -1,12 +1,13 @@
 """策略腿页：每条腿一行。
 
-启用、合约、策略、策略参数、周期、过滤器、头寸规模、风险层、清仓、移除。
+启用、合约、策略、策略参数、周期、过滤器、头寸规模、风险层、清仓、操作。
 行情源不在这条腿上选，仍用交易配置里的全局数据源。信号过滤器每条腿都有，不能删。
 """
 
 from __future__ import annotations
 
 import copy
+import json
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
@@ -47,11 +48,12 @@ from src.strategy.leg_config import (
     normalize_strategy_legs,
     parse_legs,
     prune_leg_modules,
+    prune_leg_params,
     snapshot_leg_params,
 )
 
 # 按钮/确认框用短名；右侧标题用更完整的 _FIELD_TITLES。
-# filters 每条腿都有，不能点「移除」。
+# filters 每条腿都有，不能点「移除此字段」。
 _FIELD_LABELS = {
     "risk": "头寸规模",
     "stop": "风险层",
@@ -68,11 +70,15 @@ _OPTIONAL_FIELDS = ("risk", "stop", "flatten")
 
 # 列的最小宽度。除「策略」外，实际宽度还会按表头和这一列里最长的内容再撑开。
 # 策略列固定六个汉字，不按最长的策略名把整列撑开。行情源不占列，仍读交易配置。
-_ENGINE_COL = 2
+# 序号列只放两位数字，给合约、周期各让出一点宽度。
+_SEQ_COL = 1
+_SEQ_WIDTH = 34
+_ENGINE_COL = 3
 _ENGINE_VISIBLE_CHARS = 6
-_COL_FLOORS: tuple[int, ...] = (44, 112, 1, 76, 84, 88, 84, 90, 104, 52)
+_COL_FLOORS: tuple[int, ...] = (44, _SEQ_WIDTH, 96, 1, 76, 70, 88, 84, 90, 104, 76)
 _HEADER_TITLES: tuple[str, ...] = (
     "启用",
+    "序号",
     "合约",
     "策略",
     "策略参数",
@@ -81,7 +87,7 @@ _HEADER_TITLES: tuple[str, ...] = (
     "头寸规模",
     "风险层",
     "清仓",
-    "移除",
+    "操作",
 )
 # 按钮样式左右各 14px 内边距、各 1px 边框，再留 8px，粗体和圆角不会把字裁到边上。
 _BUTTON_CHROME = 14 + 14 + 2 + 8
@@ -672,6 +678,17 @@ class FilterEditor(_Editor):
         }
 
 
+def _legs_match(left: object, right: object) -> bool:
+    """两条腿是否「完全一致」：只比两边都写了的键。
+
+    一边缺这个键时说明它用默认值，默认值不算差异；
+    数值、字符串、列表逐个比，嵌套字典递归比。
+    """
+    if isinstance(left, dict) and isinstance(right, dict):
+        return all(_legs_match(left[key], right[key]) for key in set(left) & set(right))
+    return left == right
+
+
 class LegRow(QFrame):
     """列表里的一条策略腿：固定三字段 + 可添加字段 + 操作。"""
 
@@ -704,11 +721,19 @@ class LegRow(QFrame):
         self._enable_host = _fixed_host(self.enabled, _COL_FLOORS[0])
         row.addWidget(self._enable_host)
 
+        # 序号：只读，随行号自动变；回测报告里提示「已有该策略腿，序号 x」时按它对。
+        self.seq_label = QLabel("")
+        self.seq_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.seq_label.setFixedWidth(_COL_FLOORS[_SEQ_COL])
+        self.seq_label.setStyleSheet("color: #8E8E93;")
+        self.seq_label.setToolTip("这条腿在列表里的序号")
+        row.addWidget(self.seq_label)
+
         self.symbol = _symbol_combo(
             str(leg.get("symbol") or ""),
             cfg,
             extra=[item.symbol_text() for item in getattr(self.page, "rows", [])],
-            width=_COL_FLOORS[1],
+            width=_COL_FLOORS[2],
         )
         # 可编辑下拉在窄宽度时，左侧大写字母容易被边框裁掉；给输入框多留一点左边距。
         symbol_line = self.symbol.lineEdit()
@@ -717,7 +742,7 @@ class LegRow(QFrame):
         row.addWidget(self.symbol)
 
         self.engine = QComboBox()
-        self.engine.setFixedWidth(_COL_FLOORS[2])
+        self.engine.setFixedWidth(_COL_FLOORS[3])
         for label, code in self._engine_choices:
             self.engine.addItem(label, code)
         engine = str(leg.get("engine") or (self._engine_choices[0][1] if self._engine_choices else "daily_body"))
@@ -737,46 +762,50 @@ class LegRow(QFrame):
 
         self.param_btn = QPushButton("策略参数")
         self.param_btn.setObjectName("Primary")
-        self.param_btn.setFixedWidth(_COL_FLOORS[3])
+        self.param_btn.setFixedWidth(_COL_FLOORS[4])
         self.param_btn.setToolTip("方向、信号、出场。右侧打开后按这三块排")
         self.param_btn.clicked.connect(lambda: self.page.select(self, "params"))
         row.addWidget(self.param_btn)
 
         self.timeframe = _period_combo(str(leg.get("timeframe") or "15"))
-        self.timeframe.setFixedWidth(_COL_FLOORS[4])
+        self.timeframe.setFixedWidth(_COL_FLOORS[5])
         row.addWidget(self.timeframe)
 
         self.filter_btn = QPushButton("过滤器")
         self.filter_btn.setObjectName("Ghost")
-        self.filter_btn.setFixedWidth(_COL_FLOORS[5])
+        self.filter_btn.setFixedWidth(_COL_FLOORS[6])
         self.filter_btn.setToolTip("策略给出多空之后还开不开。每条腿都有，不能删")
         self.filter_btn.clicked.connect(lambda: self.page.select(self, "filters"))
         row.addWidget(self.filter_btn)
 
         self.risk_btn = QPushButton()
         self.risk_btn.setObjectName("Ghost")
-        self.risk_btn.setFixedWidth(_COL_FLOORS[6])
+        self.risk_btn.setFixedWidth(_COL_FLOORS[7])
         self.risk_btn.clicked.connect(lambda: self._on_field_clicked("risk"))
         row.addWidget(self.risk_btn)
 
         self.stop_btn = QPushButton()
         self.stop_btn.setObjectName("Ghost")
-        self.stop_btn.setFixedWidth(_COL_FLOORS[7])
+        self.stop_btn.setFixedWidth(_COL_FLOORS[8])
         self.stop_btn.clicked.connect(lambda: self._on_field_clicked("stop"))
         row.addWidget(self.stop_btn)
 
         self.flatten_btn = QPushButton()
         self.flatten_btn.setObjectName("Ghost")
-        self.flatten_btn.setFixedWidth(_COL_FLOORS[8])
+        self.flatten_btn.setFixedWidth(_COL_FLOORS[9])
         self.flatten_btn.clicked.connect(lambda: self._on_field_clicked("flatten"))
         row.addWidget(self.flatten_btn)
 
-        self.remove_btn = QPushButton("移除")
-        self.remove_btn.setObjectName("Ghost")
-        self.remove_btn.setToolTip("删除这条策略腿")
-        self.remove_btn.setFixedWidth(_COL_FLOORS[9])
-        self.remove_btn.clicked.connect(lambda: self.page.remove_row(self))
-        row.addWidget(self.remove_btn)
+        # 操作列：下拉选「移除」删掉这条腿，选「复制」完整复刻这条腿（合约留空）。
+        # 用占位符当默认值，选过一次后自动复位，同一行可以连续再选。
+        self.action_combo = QComboBox()
+        self.action_combo.addItems(["移除", "复制"])
+        self.action_combo.setCurrentIndex(-1)
+        self.action_combo.setPlaceholderText("操作")
+        self.action_combo.setToolTip("移除＝删除这条策略腿；复制＝把参数、过滤器、头寸、风险层、清仓整套抄一份")
+        self.action_combo.setFixedWidth(_COL_FLOORS[10])
+        self.action_combo.activated.connect(self._on_action_picked)
+        row.addWidget(self.action_combo)
 
         self.symbol.currentTextChanged.connect(self._on_changed)
         self.engine.currentIndexChanged.connect(self._on_engine_changed)
@@ -814,6 +843,7 @@ class LegRow(QFrame):
         # 合约框左侧多留了字距，避免大写字母贴边被裁掉。
         return [
             _COL_FLOORS[0],
+            _COL_FLOORS[_SEQ_COL],
             _combo_need(self.symbol, extra=8),
             _engine_column_width(self.engine),
             _button_need(self.param_btn),
@@ -822,13 +852,14 @@ class LegRow(QFrame):
             _button_need(self.risk_btn),
             _button_need(self.stop_btn),
             _button_need(self.flatten_btn),
-            _button_need(self.remove_btn),
+            _combo_need(self.action_combo),
         ]
 
     def apply_column_widths(self, widths: list[int]) -> None:
         """表头算完后写回这一行，各行同一列左右对齐。"""
         cells = (
             self._enable_host,
+            self.seq_label,
             self.symbol,
             self.engine,
             self.param_btn,
@@ -837,10 +868,23 @@ class LegRow(QFrame):
             self.risk_btn,
             self.stop_btn,
             self.flatten_btn,
-            self.remove_btn,
+            self.action_combo,
         )
         for cell, width in zip(cells, widths):
             cell.setFixedWidth(width)
+
+    def set_seq(self, index: int) -> None:
+        """写上这一行的序号（从 1 开始）。"""
+        self.seq_label.setText(str(index))
+
+    def _on_action_picked(self, index: int) -> None:
+        """操作列选了「移除」或「复制」。先把下拉复位回占位符，再执行。"""
+        text = self.action_combo.itemText(index) if index >= 0 else ""
+        self.action_combo.setCurrentIndex(-1)
+        if text == "移除":
+            self.page.remove_row(self)
+        elif text == "复制":
+            self.page.duplicate_row(self)
 
     def _on_changed(self, *_args: object) -> None:
         self.changed.emit()
@@ -1116,6 +1160,8 @@ class StrategyLegsPage(QWidget):
         note = QLabel(
             "一条腿一行。行情从哪家来，在「交易配置」里选，这条腿不再单独设数据源。\n"
             "「头寸规模」只改本腿怎么算手数。「过滤器」每条腿都有。「风险层」「清仓」可以不添加。\n"
+            "最后一列「操作」下拉：移除＝删掉这条腿；复制＝把这条腿的参数、过滤器、头寸、风险层、\n"
+            "清仓整套抄到下一行（合约要自己换成另一张）。\n"
             "合约按你填的那一张交易，不会自动换月。同一合约只能有一条腿。"
         )
         note.setObjectName("CardNote")
@@ -1371,6 +1417,7 @@ class StrategyLegsPage(QWidget):
         row.setParent(None)
         row.deleteLater()
         self.mark_dirty()
+        self._renumber()
         if not self.rows:
             self.active_row = None
             self.active_section = None
@@ -1381,6 +1428,41 @@ class StrategyLegsPage(QWidget):
             self.active_row = None
             self.select(self.rows[min(index, len(self.rows) - 1)], "params")
         self._sync_column_widths()
+
+    def duplicate_row(self, row: LegRow) -> None:
+        """复制这条腿的全部设置，插在它下面。
+
+        策略参数、过滤器、头寸规模、风险层、清仓都照抄；合约换成一张还没用的，
+        同一合约只能有一条腿，找不到空闲合约就留空，由你手填。
+        """
+        self._flush()
+        leg = copy.deepcopy(row.collect())
+        leg["symbol"] = ""
+        index = self.rows.index(row) + 1
+        new_row = self._insert_row(leg, index)
+        used = {item.symbol_text().strip().lower() for item in self.rows if item is not new_row}
+        new_row.symbol.setCurrentText(self._free_symbol(used))
+        self.select(new_row, "params")
+        self.mark_dirty()
+        picked = new_row.symbol_text()
+        hint = f"合约暂填 {picked}" if picked else "请先填合约"
+        self.status.setText(f"已复制 {row.symbol_text() or '这条腿'} 的全部设置到下面一行，{hint}后再保存")
+        self.status.setStyleSheet("color: #FF9F0A;")
+
+    def _free_symbol(self, used: set[str]) -> str:
+        """找一张还没被任何腿占用的合约；都没有就返回空串。"""
+        from src.qt_ui.models.catalog import universe_symbols
+
+        strategy = self.context.cfg.get("strategy") or {}
+        trade = self.context.cfg.get("trade") or {}
+        candidates = list(universe_symbols(self.context.cfg))
+        candidates += [str(item) for item in (strategy.get("symbols") or [])]
+        candidates.append(str(trade.get("symbol") or ""))
+        for item in candidates:
+            text = str(item or "").strip()
+            if text and text.lower() not in used:
+                return text
+        return ""
 
     def _sync_column_widths(self) -> None:
         """按表头和每一行里最长的内容撑开列宽，所有行同一列对齐。
@@ -1487,12 +1569,59 @@ class StrategyLegsPage(QWidget):
         self.rows.clear()
 
     def _append_row(self, leg: dict[str, Any]) -> LegRow:
+        return self._insert_row(leg, len(self.rows))
+
+    def _insert_row(self, leg: dict[str, Any], index: int) -> LegRow:
+        """在第 index 行位置插一条腿；index 等于行数时就追加到末尾。"""
         row = LegRow(self, leg, self.rows_host)
         row.changed.connect(self.mark_dirty)
-        self.rows_layout.addWidget(row)
-        self.rows.append(row)
+        self.rows_layout.insertWidget(index, row)
+        self.rows.insert(index, row)
+        self._renumber()
         self._sync_column_widths()
         return row
+
+    def _renumber(self) -> None:
+        """按当前顺序重写序号列，删行/插行后跟着变。"""
+        for index, row in enumerate(self.rows, 1):
+            row.set_seq(index)
+
+    def restore_leg(self, leg: dict[str, Any]) -> tuple[bool, int]:
+        """从历史回测报告恢复一条策略腿：加在列表末尾。
+
+        返回 (是否新增, 序号)。已经有一条完全一致的就不再添加，把它的序号返回，
+        界面据此提示「已有该策略腿，序号 x」。
+        """
+        self._flush()
+        target = self._leg_snapshot(leg)
+        for index, row in enumerate(self.rows, 1):
+            if _legs_match(target, self._leg_snapshot(row.collect())):
+                return False, index
+        new_row = self._append_row(copy.deepcopy(leg))
+        self.select(new_row, "params")
+        self.mark_dirty()
+        self.status.setText(
+            f"已从回测报告恢复策略腿 {new_row.symbol_text() or ''}（序号 {len(self.rows)}），保存后生效"
+        )
+        self.status.setStyleSheet("color: #FF9F0A;")
+        return True, len(self.rows)
+
+    def _leg_snapshot(self, leg: dict[str, Any]) -> dict[str, Any]:
+        """把一条腿收成可比较的字典：只留影响交易结果的字段。
+
+        参数版本号不参与；参数、模块先过白名单清理。快照里缺的键保持缺，
+        比较时按「两边都有的键」算，免得把默认值补全算成不同的一条腿。
+        """
+        box = copy.deepcopy(leg or {})
+        box.pop("params_version", None)
+        box["symbol"] = str(box.get("symbol") or "").strip().upper()
+        box["engine"] = str(box.get("engine") or "").strip()
+        box["timeframe"] = str(box.get("timeframe") or "").strip()
+        box["trail_timeframe"] = str(box.get("trail_timeframe") or box["timeframe"]).strip()
+        box["enabled"] = bool(box.get("enabled", True))
+        box["params"] = prune_leg_params(box.get("params"))
+        box["modules"] = prune_leg_modules(box.get("modules"))
+        return json.loads(json.dumps(box, ensure_ascii=False, default=str))
 
     def mark_dirty(self) -> None:
         if self._loading or self._dirty:

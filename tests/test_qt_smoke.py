@@ -849,14 +849,14 @@ def test_leg_columns_fit_button_text(qapp, tmp_path) -> None:
     row = page.rows[0]
     need = _text_px(row.param_btn, "策略参数", bold=True) + _BUTTON_CHROME
     assert row.param_btn.width() >= need
-    assert page._header_labels[3].width() == row.param_btn.width()
+    assert page._header_labels[4].width() == row.param_btn.width()
     assert page.rows[1].param_btn.width() == row.param_btn.width()
     # 清仓时刻比「＋ 清仓」长时，这一列跟着变宽，另一行也对齐。
     row.flatten_btn.setText("14:55、22:55、02:30")
     page._sync_column_widths()
     assert row.flatten_btn.width() >= _text_px(row.flatten_btn, row.flatten_btn.text()) + _BUTTON_CHROME
     assert page.rows[1].flatten_btn.width() == row.flatten_btn.width()
-    assert page._header_labels[8].width() == row.flatten_btn.width()
+    assert page._header_labels[9].width() == row.flatten_btn.width()
     # 策略列固定六个汉字，不按最长的策略名把整列撑开。
     from src.qt_ui.pages.strategy_legs_page import _engine_column_width
 
@@ -864,8 +864,106 @@ def test_leg_columns_fit_button_text(qapp, tmp_path) -> None:
     page._sync_column_widths()
     assert row.engine.width() == _engine_column_width(row.engine)
     assert row.engine.width() < _text_px(row.engine, "这是一个特别特别长的策略名字") + 8
-    assert page._header_labels[2].width() == row.engine.width()
+    assert page._header_labels[3].width() == row.engine.width()
     assert page.rows[1].engine.width() == row.engine.width()
+    page.close()
+    qapp.processEvents()
+
+
+def test_leg_action_combo_copies_all_settings(qapp, tmp_path) -> None:
+    """操作列：复制＝整套照抄插在下一行（合约留空），移除＝还是删掉这一行。"""
+    import copy
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.strategy_legs_page import StrategyLegsPage
+
+    cfg = copy.deepcopy(MIN_CFG)
+    cfg["strategy"]["legs"][0]["modules"] = {
+        "risk": {"sizing_mode": "fixed", "fixed_volume": 2},
+        "stop": {"trail_timeframe": "30", "breakeven": True},
+        "flatten": {"flatten_at_close": True, "flatten_times": ["14:55"]},
+        "filters": {"sar": {"enabled": True}},
+    }
+    page = StrategyLegsPage(AppContext(root=tmp_path, cfg=cfg))
+    page.show()
+    qapp.processEvents()
+    assert len(page._header_labels) == 11
+    assert page._header_labels[1].text() == "序号"
+    assert page._header_labels[2].text() == "合约"
+    assert page._header_labels[-1].text() == "操作"
+
+    row = page.rows[0]
+    combo = row.action_combo
+    assert [combo.itemText(i) for i in range(combo.count())] == ["移除", "复制"]
+    # 默认停在占位符「操作」，不误触删除
+    assert combo.currentIndex() == -1
+    assert combo.placeholderText() == "操作"
+
+    # 复制：插在下面一行，参数/过滤器/头寸/风险层/清仓整套照抄，合约留空
+    page.duplicate_row(row)
+    qapp.processEvents()
+    assert len(page.rows) == 2
+    copy_row = page.rows[1]
+    assert page.active_row is copy_row
+    assert copy_row.symbol_text() != "fu2701"
+    assert row.symbol_text() == "fu2701"
+    assert copy_row.engine_code() == row.engine_code()
+    assert copy_row.timeframe_text() == row.timeframe_text()
+    copied = copy_row.collect()
+    original = row.collect()
+    assert copied["params"]["ema_swing"]["stop_atr_mult"] == 3.0
+    assert copied["modules"]["risk"]["sizing_mode"] == "fixed"
+    assert copied["modules"]["risk"]["fixed_volume"] == 2
+    assert copied["modules"]["stop"]["breakeven"] is True
+    assert copied["modules"]["flatten"]["flatten_times"] == ["14:55"]
+    assert copied["modules"]["filters"]["sar"]["enabled"] is True
+    # 除了合约，整条腿逐键一致（策略参数/过滤器/头寸/风险层/清仓都在 modules 里）
+    assert {**copied, "symbol": original["symbol"]} == original
+    # 复制完下拉复位，同一行还能接着操作
+    assert copy_row.action_combo.currentIndex() == -1
+
+    # 移除：还是删掉被选中的那一行
+    row._on_action_picked(0)
+    qapp.processEvents()
+    assert len(page.rows) == 1
+    assert page.rows[0] is copy_row
+    page.close()
+    qapp.processEvents()
+
+
+def test_leg_seq_column_and_restore_leg(qapp, tmp_path) -> None:
+    """序号列跟着行号走；恢复策略腿时完全一致的不重复加，只报序号。"""
+    import copy
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.strategy_legs_page import StrategyLegsPage
+
+    cfg = copy.deepcopy(MIN_CFG)
+    second = copy.deepcopy(cfg["strategy"]["legs"][0])
+    second["symbol"] = "fu2703"
+    cfg["strategy"]["legs"].append(second)
+    page = StrategyLegsPage(AppContext(root=tmp_path, cfg=cfg))
+    page.show()
+    qapp.processEvents()
+    assert [row.seq_label.text() for row in page.rows] == ["1", "2"]
+
+    # 一模一样的腿：不新增，返回它现在的序号
+    added, seq = page.restore_leg(page.rows[0].collect())
+    assert (added, seq) == (False, 1)
+    assert len(page.rows) == 2
+
+    # 换一个合约：新增到末尾，序号顺延
+    other = page.rows[1].collect()
+    other["symbol"] = "lh2701"
+    added, seq = page.restore_leg(other)
+    assert (added, seq) == (True, 3)
+    assert [row.seq_label.text() for row in page.rows] == ["1", "2", "3"]
+    assert page.rows[2].symbol_text() == "lh2701"
+
+    # 删掉第一行后序号重排
+    page.remove_row(page.rows[0])
+    qapp.processEvents()
+    assert [row.seq_label.text() for row in page.rows] == ["1", "2"]
     page.close()
     qapp.processEvents()
 

@@ -610,6 +610,23 @@ def is_terminal(status: str) -> bool:
     return status in {"filled", "rejected", "cancelled"}
 
 
+def looks_protective_order(order: object) -> bool:
+    """这张单是不是柜台侧的条件止损（平仓方向 + 带触发价）。
+
+    条件止损按设计一直挂着等触发，永远不会自己结束，所以判断「上一笔还没完」
+    时要把它排除掉。重启后柜台委托查询带回来的条件单也是这张面孔：
+    stop_price > 0、offset 不是开仓，靠它区分，才不会让同合约永远开不出新仓。
+    """
+    try:
+        stop = float(getattr(order, "stop_price", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if stop <= 0:
+        return False
+    offset = str(getattr(order, "offset", "") or "").strip()
+    return offset not in {"", OFFSET_OPEN}
+
+
 @dataclass
 class PositionView:
     """一个合约在柜台里的今仓、昨仓。多仓为正的方向分开记。"""

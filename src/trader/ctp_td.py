@@ -573,6 +573,9 @@ def build_spi(tdapi: Any, client: OpenctpClient) -> Any:
                     str(getattr(data, "InsertTime", "") or ""),
                     str(getattr(data, "CombHedgeFlag", "") or ""),
                     int(getattr(data, "VolumeTotal", 0) or 0),
+                    # 条件单的触发价：重启后靠它认出「一直挂着等触发」的那张单，
+                    # 不然它会被当成普通未完成委托，把同合约的开仓永远挡住。
+                    float(getattr(data, "StopPrice", 0) or 0),
                 )
             elif not ok or last:
                 client.listener.on_query_order(

@@ -109,15 +109,9 @@ class CtpTrader(TraderBase):
         这种单按设计长期挂在柜台等触发，不代表「上一笔还没完」，
         不能拿它去挡新开仓，否则一张保护单会把整个会话的开仓锁死。
         """
-        if order is None:
-            return False
-        try:
-            stop = float(getattr(order, "stop_price", 0) or 0)
-        except (TypeError, ValueError):
-            return False
-        if stop <= 0:
-            return False
-        return str(getattr(order, "offset", "") or "") != OFFSET_OPEN
+        from src.trader.ctp_logic import looks_protective_order
+
+        return looks_protective_order(order)
 
     def has_working_order(
         self,

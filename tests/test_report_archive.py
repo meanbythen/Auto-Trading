@@ -14,6 +14,83 @@ from src.backtest.report_archive import (
 )
 
 
+def test_leg_from_report_bundle_picks_matching_leg() -> None:
+    """恢复策略腿：快照里有 legs 时按品种/策略/周期挑对应的那条。"""
+    from src.qt_ui.pages.backtest_page import leg_from_report_bundle
+
+    bundle = {
+        "symbol": "fu2703",
+        "engine": "ema_swing",
+        "timeframe": "15",
+        "config_snapshot": {
+            "strategy": {
+                "engine": "ema_swing",
+                "timeframe": "15",
+                "legs": [
+                    {
+                        "symbol": "lh2703",
+                        "engine": "ema_swing",
+                        "timeframe": "15",
+                        "params": {"ema_swing": {"stop_atr_mult": 2.0}},
+                    },
+                    {
+                        "symbol": "fu2703",
+                        "engine": "ema_swing",
+                        "timeframe": "15",
+                        "trail_timeframe": "30",
+                        "params": {"ema_swing": {"stop_atr_mult": 3.0}},
+                        "modules": {"flatten": {"flatten_times": ["14:55"]}},
+                    },
+                ],
+            }
+        },
+    }
+    leg, why = leg_from_report_bundle(bundle)
+    assert why == ""
+    assert leg is not None
+    assert leg["symbol"] == "fu2703"
+    assert leg["trail_timeframe"] == "30"
+    assert leg["params"]["ema_swing"]["stop_atr_mult"] == 3.0
+    assert leg["modules"]["flatten"]["flatten_times"] == ["14:55"]
+
+
+def test_leg_from_report_bundle_synthesizes_legacy_snapshot() -> None:
+    """老快照没有 legs：按报告合约合成一条腿，参数抄 strategy 里那一节。"""
+    from src.qt_ui.pages.backtest_page import leg_from_report_bundle
+
+    bundle = {
+        "symbol": "fu2701",
+        "engine": "ema_swing",
+        "timeframe": "15",
+        "config_snapshot": {
+            "strategy": {
+                "engine": "ema_swing",
+                "timeframe": "15",
+                "symbols": ["fu主力连续"],
+                "flatten_at_close": True,
+                "flatten_times": ["14:55", "22:55"],
+                "ema_swing": {"stop_atr_mult": 2.5, "dir_ema_pair": [60, 120]},
+            }
+        },
+    }
+    leg, why = leg_from_report_bundle(bundle)
+    assert why == ""
+    assert leg is not None
+    assert leg["symbol"] == "fu2701"
+    assert leg["engine"] == "ema_swing"
+    assert leg["params"]["ema_swing"]["stop_atr_mult"] == 2.5
+    assert leg["modules"]["flatten"]["flatten_times"] == ["14:55", "22:55"]
+    assert leg["modules"]["flatten"]["flatten_at_close"] is True
+
+
+def test_leg_from_report_bundle_reports_missing_snapshot() -> None:
+    from src.qt_ui.pages.backtest_page import leg_from_report_bundle
+
+    leg, why = leg_from_report_bundle({"symbol": "fu2703", "config_snapshot": {}})
+    assert leg is None
+    assert "配置快照" in why
+
+
 def test_attach_and_list_report(tmp_path: Path) -> None:
     exp_id = "20261209T120000-abcd123456"
     folder = tmp_path / "data" / "experiments" / exp_id

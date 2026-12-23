@@ -102,6 +102,83 @@ def test_sub_one_price_tick_symbol_is_not_rejected_locally() -> None:
     )
 
 
+def test_foreign_conditional_stop_does_not_block_opens() -> None:
+    """重启后柜台查回来的条件止损（foreign）：明知道它一直挂着，不能挡开仓。
+
+    现场：昨天平仓后漏了一张 STP 条件单，今早重启按委托查询带回来，
+    没有 stop_price 就被当成「上一笔还没最终回报」，fu2703 整早开不出仓。
+    """
+    trader, gateway = _trader()
+    order = TrackedOrder(
+        "11", "fu2703", "1", OFFSET_CLOSE_TODAY, 1, 3747.0, status="submitted",
+        stop_price=3750.0,
+    )
+    order.foreign = True
+    gateway.table.add(order)
+    gateway.unknown_working = []
+    assert trader.has_working_order("fu2703") is False
+    assert trader.blocks_new_opens("fu2703") is False
+
+
+def test_query_order_keeps_stop_price_and_skips_unknown_working() -> None:
+    """委托查询要把 StopPrice 带回来：条件单不进 unknown_working，也不挡开仓。"""
+    trader, gateway = _trader()
+    gateway.on_query_order(
+        "12", "3", 0, "fu2703", True,
+        price=3747.0, volume=1, direction="1", offset=OFFSET_CLOSE_TODAY,
+        stop_price=3750.0,
+    )
+    order = gateway.table.get("12")
+    assert order is not None
+    assert order.stop_price == 3750.0
+    assert gateway.unknown_working == []
+    assert trader.has_working_order("fu2703") is False
+    assert trader.blocks_new_opens("fu2703") is False
+
+
+def test_stale_conditional_without_position_is_cancelled() -> None:
+    """没有持仓的遗留条件单要撤掉：留着会一直占委托、触发也被柜台拒。"""
+    from src.scheduler.login_flow import LoginFlowMixin
+
+    trader, gateway = _trader()
+    order = TrackedOrder(
+        "13", "fu2703", "1", OFFSET_CLOSE_TODAY, 1, 3747.0, status="submitted",
+        stop_price=3750.0,
+    )
+    order.foreign = True
+    gateway.table.add(order)
+    gateway.positions_ready = True
+    gateway.positions = {}
+    cancelled: list[str] = []
+    gateway.cancel = lambda ref: (cancelled.append(ref), (True, ""))[1]  # type: ignore[assignment]
+
+    failed = LoginFlowMixin._cancel_stale_conditionals(SimpleNamespace(trader=trader), trader)
+    assert cancelled == ["13"]
+    assert failed == set()
+
+
+def test_stale_conditional_kept_while_position_open() -> None:
+    """还有持仓时那张条件单正在保护仓位，不能撤。"""
+    from src.scheduler.login_flow import LoginFlowMixin
+    from src.trader.ctp_logic import PositionView
+
+    trader, gateway = _trader()
+    order = TrackedOrder(
+        "14", "fu2703", "1", OFFSET_CLOSE_TODAY, 1, 3747.0, status="submitted",
+        stop_price=3750.0,
+    )
+    order.foreign = True
+    gateway.table.add(order)
+    gateway.positions_ready = True
+    gateway.positions = {"fu2703": PositionView(long_today=1)}
+    cancelled: list[str] = []
+    gateway.cancel = lambda ref: (cancelled.append(ref), (True, ""))[1]  # type: ignore[assignment]
+
+    failed = LoginFlowMixin._cancel_stale_conditionals(SimpleNamespace(trader=trader), trader)
+    assert cancelled == []
+    assert failed == set()
+
+
 def test_close_cleanup_sends_cancel_even_after_threshold() -> None:
     """撤单笔数到阈值后，平仓前清障仍要真发一次撤单，否则平仓会一直卡住。"""
     trader, gateway = _trader()

@@ -358,9 +358,10 @@ class LoginFlowMixin:
         """启动时撤掉上一次进程留下的条件止损单。
 
         返回撤不掉的合约集合，补挂时跳过这些品种（避免两张单抢同一手仓）。
-        柜台委托查询不返回条件单，重启后程序既看不到也撤不掉，
-        它会一直占着可平仓位，平仓容易被判「可平不足」。
-        这里按落盘记录逐张撤；撤不掉的会在日志和告警里点名，需要去券商客户端手撤。
+        优先按落盘记录逐张撤（重启后程序没发过这些单，只能靠记录认 ref）；
+        另外柜台委托查询会把条件单也带回来，那些「没有对应持仓」的遗留条件单
+        留着只会占着委托、触发时被柜台拒，这里一并撤掉。
+        撤不掉的会在日志和告警里点名，需要去券商客户端手撤。
         """
         if getattr(self, "_protective_orphans_done", False):
             return set()
@@ -385,6 +386,9 @@ class LoginFlowMixin:
             # 没走完就把标志复位，下一次连上柜台会再试，别让遗留单一直挂着。
             self._protective_orphans_done = False
             return set()
+        # 柜台委托查询带回来的条件单：本进程没发过（foreign），合约又已经没持仓的，
+        # 撤掉。留着它们既占委托，又会在触发时被柜台按「可平不足」拒掉。
+        failed_symbols |= self._cancel_stale_conditionals(trader)
         if not results:
             return failed_symbols
         failed = [item for item in results if not item[1]]
@@ -406,6 +410,54 @@ class LoginFlowMixin:
         else:
             logger.info("启动清理遗留条件止损：已撤 {} 张", len(results))
         return failed_symbols
+
+    def _cancel_stale_conditionals(self, trader: object) -> set[str]:
+        """撤掉柜台里「本进程没发过、合约又没有持仓」的条件止损/平仓单。
+
+        这类单是上一个进程挂的，落盘记录丢了就没人认领；只要还挂着，
+        柜台每轮委托查询都会把它当成「还有未完成委托」。条件单又不会自己结束，
+        不撤就会一直挡着同合约开新仓。有持仓的不动——它正保护着仓位。
+
+        判断条件单优先看 StopPrice；老柜台不带这个字段时退回「平仓方向」，
+        反正没有持仓的平仓单留着也没用（触发只会被按可平不足拒掉）。
+        """
+        from src.trader.ctp_logic import OFFSET_OPEN, is_terminal, symbol_key
+
+        gateway = getattr(trader, "gateway", None)
+        table = getattr(gateway, "table", None)
+        orders = getattr(table, "orders", None)
+        cancel = getattr(gateway, "cancel", None)
+        if not isinstance(orders, dict) or not callable(cancel):
+            return set()
+        if not bool(getattr(gateway, "positions_ready", False)):
+            # 还没查到持仓时不动手：分不清是遗留单还是在保护持仓。
+            return set()
+        positions = getattr(gateway, "positions", {}) or {}
+        failed: set[str] = set()
+        for ref, order in list(orders.items()):
+            if not getattr(order, "foreign", False) or is_terminal(str(getattr(order, "status", ""))):
+                continue
+            offset = str(getattr(order, "offset", "") or "").strip()
+            if offset in {"", OFFSET_OPEN}:
+                continue
+            symbol = str(getattr(order, "symbol", "") or "")
+            view = positions.get(symbol_key(symbol)) if symbol else None
+            if view is not None and (view.long_lots > 0 or view.short_lots > 0):
+                logger.info("柜台条件止损 {} {} 还有持仓在保护，保留不撤", ref, symbol)
+                continue
+            try:
+                ok, message = cancel(ref)
+            except Exception as exc:  # noqa: BLE001
+                ok, message = False, str(exc)
+            if ok:
+                logger.info("启动清理：撤掉没有持仓的遗留平仓单（含条件止损）{} {}", ref, symbol)
+            else:
+                failed.add(symbol)
+                logger.warning(
+                    "启动清理：遗留条件止损 {} {} 撤不掉：{}。请到券商客户端手撤。",
+                    ref, symbol, message,
+                )
+        return failed
 
     def _reprotect_positions(self, skip_symbols: set[str] | None = None) -> None:
         """重启清理遗留单后，给已有持仓按当前止损价补挂条件止损。

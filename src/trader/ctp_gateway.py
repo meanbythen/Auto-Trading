@@ -42,6 +42,7 @@ from src.trader.ctp_logic import (
     program_symbol,
     is_terminal,
     keep_order_sys_id,
+    looks_protective_order,
     symbol_key,
     test_front_blocks_live_account,
 )
@@ -1318,6 +1319,7 @@ class CtpGateway:
         insert_time: str = "",
         hedge: str = "",
         remaining: int = 0,
+        stop_price: float = 0.0,
         *,
         ok: bool = True,
     ) -> None:
@@ -1347,17 +1349,27 @@ class CtpGateway:
                         float(price or 0),
                         # 查询到的、这次进程没发过的单：只用来显示和挡住重复开仓，
                         # 它们的成交不入本程序账本（账本以信号账户为准）。
+                        stop_price=float(stop_price or 0) or None,
                         foreign=True,
                     )
                     apply_order_report(order, status_code=status_code, filled=filled, message=message)
                     self.table.add(order)
                     if not is_terminal(order.status):
-                        self.unknown_working.append(order_ref)
-                        logger.warning(
-                            "柜台还有未完成报单 {} {}，已记入委托表，可点撤单。",
-                            str(order_ref).strip(),
-                            symbol,
-                        )
+                        # 条件止损单按设计一直挂着等触发，不能算「不明的未完成单」，
+                        # 否则重启后它会让同合约永远开不出新仓。
+                        if looks_protective_order(order):
+                            logger.info(
+                                "柜台还挂着条件止损 {} {}（重启前挂的），已记入委托表。",
+                                str(order_ref).strip(),
+                                symbol,
+                            )
+                        else:
+                            self.unknown_working.append(order_ref)
+                            logger.warning(
+                                "柜台还有未完成报单 {} {}，已记入委托表，可点撤单。",
+                                str(order_ref).strip(),
+                                symbol,
+                            )
                 else:
                     apply_order_report(order, status_code=status_code, filled=filled, message=message)
                     report, _waiter = self._finish_locked(order)
