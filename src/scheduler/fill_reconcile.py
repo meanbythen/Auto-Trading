@@ -685,6 +685,17 @@ class FillReconcileMixin:
             # 成交记录仍记下，方便账户分析看开平仓；权益等柜台查询回来再对齐。
             if self._uses_ctp_broker_funds():
                 self._ledger_failed = False
+                # 成交后把柜台权益写回配置：账户权益、风控页、回测默认资金用同一个数。
+                try:
+                    from pathlib import Path
+
+                    equity = float(getattr(self.sizer, "capital", 0) or 0)
+                    root = getattr(self, "root", None)
+                    path = Path(root) / "config" / "config.yaml" if root else None
+                    if equity > 0:
+                        write_capital_to_config(equity, config_path=path)
+                except Exception as exc:  # noqa: BLE001 - 写配置失败不影响记账
+                    logger.debug("账户权益写回配置失败: {}", exc)
                 return balance
             if abs(balance - before) > 0.009:
                 from src.scheduler.sizers import all_sizers

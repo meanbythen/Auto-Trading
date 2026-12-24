@@ -74,4 +74,5 @@ def skill_enabled(settings: LlmSettings, skill_id: str) -> bool:
         allowed.add("optimize_guide")
         allowed.add("backtest_analysis")
         allowed.add("backtest_followup")
+        allowed.add("strategy_code_review")
     return key in allowed

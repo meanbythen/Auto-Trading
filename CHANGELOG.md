@@ -4,6 +4,489 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 68.5.0 — 2026-12-24
+
+### 新增：策略腿改用右键菜单调顺序，删掉「操作」列
+
+鼠标拖动排序的方案不做了（拖拽本身有风险：误拖、落在别处、松手后不知道挪到哪儿）。改成在策略腿列表的**任意一行上点右键**唤出菜单：
+
+- **上移 / 下移 / 置顶 / 置底**：改这条腿在列表里的位置。第一行的「上移 / 置顶」和最后一行的「下移 / 置底」按位置置灰，点不动。
+- **移除 / 复制**：原来「操作」下拉里的两个动作整进来。复制仍是「策略参数、过滤器、头寸规模、风险层、清仓整套抄到下一行，合约换成一张还没被占用的」。
+
+改完把最后一列「操作」整个列删掉，表头从 11 列变 10 列（启用、序号、合约、策略、策略参数、周期、过滤器、头寸规模、风险层、清仓），列宽计算 `_COL_FLOORS` / `_HEADER_TITLES` / `column_content_widths()` / `apply_column_widths()` 一起减了一项。
+
+顺序不是纯显示：`derive_from_legs()` 用 `legs[0]` 决定 `strategy.engine`、`timeframe`、`trail_timeframe`、`strategy.symbols[0]` 和 `trade.symbol`，所以「置顶」的菜单项提示「第一条腿决定默认策略引擎、周期和合约」，挪完照常标脏，保存时按新顺序写回配置。
+
+### 首列序号
+
+序号仍由 `_renumber()` 统一维护：`_reorder()` 先把行从 `rows` 和 `rows_layout` 里按目标位置重排，再整列重写 1..n，所以上移、下移、置顶、置底之后序号都连续、不留空、不重复。行框、`rows` 列表和布局控件的顺序始终一致，界面上看到的序号和写进配置的顺序不会错位。
+
+### 交互细节
+
+- 行本身设 `Qt.ContextMenuPolicy.CustomContextMenu`，子控件（按钮、下拉、勾选框）上的右键事件默认冒泡到行，整行任意位置都能唤出菜单。
+- 合约下拉是全行唯一例外：它的可编辑输入框自带编辑菜单（剪切/复制/粘贴），在那里点右键出的是文本框菜单。为了保留粘贴合约代码的能力，没有拦它。
+- 菜单以行为父对象建，`exec` 返回后 `deleteLater()`，反复右键不会把 `QMenu` 一个个堆在行上。
+- 行 `toolTip` 和列下方说明都改成「右键某一行：上移 / 下移 / 置顶 / 置底 / 移除 / 复制」，并补了一句「顺序有用：第一条腿决定默认引擎、周期和合约」。「复制」的提示写准：合约是自动换成还没被占用的一张，没有空闲的才留空。
+
+### 实盘链路影响核查（不改行为，只记录结论）
+
+- 实盘按合约名路由：`create_leg_router()` 建的是 `dict[symbol → 策略实例]`，`LegStrategyRouter.strategy_for/cfg_for` 都按 symbol（含郑商所 `SH703`↔`SH2703` 归并）查表，`parse_legs` / `cfg_for_leg` 也不看下标。全仓没有 `legs[index]`、`leg_index` 或按序号落盘的状态，所以改顺序不会让两条腿的信号、持仓、止损串到对方身上。
+- 顺序只影响「第一条腿」的默认语义：`derive_from_legs()` 把 `strategy.engine / timeframe / trail_timeframe`、`strategy.symbols[0]`、`trade.symbol`、`live.multi_symbol.symbols` 按 `legs[0]` 重写；`LegStrategyRouter._primary` 是兜底腿（按合同名查不到时用），`runner._primary_symbol()` 还把 `trade.symbol` 当默认品种。这是 68.5.0 之前就有的语义（以前只能靠删掉再添加间接改顺序），本次只是把入口变简单，没有新增字段。
+- 保存不会热推给运行中的常驻机器人：`AppContext.save()` 只写盘并刷新飞书遥控，`apply_runtime_config()` 只在「风控管理」页保存时调用。所以改顺序后要重启常驻（或下次风控页保存推送）才影响运行中的实例；届时 `_refresh_leg_runtime()` 仍按 symbol 重建 sizer/通用止损并保留权益、现金、腿配额，`self.symbols`、策略实例、持仓恢复清单都不重建。
+- 运行中推送时唯一会跟着变的判定是健康度对照（`_health_check` 用 `trade.symbol` + `strategy.engine` 找最近回测），默认只报警，`runtime.health_block_entry` 打开才拦开仓。
+- 界面侧长度一致：`_COL_FLOORS`、`_HEADER_TITLES`、`column_content_widths()`、`apply_column_widths()`、`selected_text_widths()` 都是 10 项，`_sync_column_widths()` 里本来就有「表头数与列定义不等就跳过」的守卫，不会出现长度错位写宽。
+- 空合约/重复合约仍由 `validate_legs()` 在保存前拦住（复制出来的腿没填合约时保存会报「策略腿的合约不能为空」），不会把坏腿写进配置。
+
+### 验证
+
+- `tests/test_qt_smoke.py`：原 `test_leg_action_combo_copies_all_settings` 改写成两项——`test_leg_context_menu_copies_and_removes`（表头 10 列、菜单项顺序恰好是「上移/下移/置顶/置底/移除/复制」、单行时四个改顺序项全灰、经菜单「复制」后逐键一致且序号 1/2、经菜单「移除」后序号重排）和 `test_leg_context_menu_reorders_and_renumbers`（首行上移/置顶灰、末行下移/置底灰；上移、置顶、置底后 `rows`、布局控件顺序、序号标签、`active_row` 都对；边界再挪不动；保存后 `strategy.legs` 顺序、`strategy.symbols[0]`、`trade.symbol` 跟着第一条腿走）。
+- `python -m pytest tests/test_qt_smoke.py -q`：70 项通过。
+- `python -m ruff check src tests`：通过。
+- 全量 `python -m pytest -q`：**3943 项**（`--collect-only` 统计，本次净增 1 项），退出码 **0**，无 FAILED。第一次全量跑在改 `VERSION` 的同时启动，`src/version.py` 的 `__version__` 是导入时缓存，`tests/test_version.py` 拿旧的 `68.4.4` 和磁盘上的 `68.5.0` 比，报了一次；版本号定稿后重跑通过。
+
+## 68.4.4 — 2026-12-24
+
+### 修正：均线波段的控制变量对照里没有三线发散
+
+68.4.0 把过滤器收敛成注册表后，非均线引擎的对照清单里都有 `flt_divg_*`，但 `ema_swing` / `pullback_trend` 这两族一个发散项都没有。原因是两道限制叠在一起：
+
+- 共享层（`apply_entry_filters`）对这两族跳过所有「引擎自己判」的闸门，发散正在其中；所以把 `flt_divg_*` 列出来，改了也不生效，注册表里有 `owned_by` 挡着，这是对的。
+- 但均线波段真正生效的是它自己的参数 `use_ema_divergence_filter` / `divergence_mode` / `divergence_lookback` / `divergence_min_slope` / `divergence_min_t` / `divergence_min_r2`，这六个键既不在默认对照行，也没被归到「三线发散」组，只躺在「从清单添加」的「策略参数」里。界面上勾了发散，对照页却找不到可以扫的档位。
+
+改动（`src/backtest/ofat.py`）：
+
+- 新增 `_EMA_DIVERGENCE_KEYS`，六个键进默认对照行，分组标题用「三线发散」（`_SECTION_BY_LEAF` 同步补上，`_SECTION_ORDER` 本来就有这一组）。
+- 档位和过滤器面板对齐：回看根数 `3/5/10`，最小扩张斜率 `0/0.02/0.05`，t 下限 `0/1.5/2.5`，R² 下限 `0/0.3/0.6`（原来按 ±50% 自动取，会出现 0.75/2.25 这种不好用的档）。
+- 改发散的数字或判据时自动把 `use_ema_divergence_filter` 打开，和 ADX、SAR 那几个数字项一致；否则开关关着时这一档和基线完全一样。
+- `_filter_factors()` 增加 `engine` 参数，跳过这个引擎自己判的闸门：回踩趋势（`pullback_trend`）原先列着 30 多个 `flt_sar_*` / `flt_bias_*` / `flt_divg_*`，共享层对它一律跳过，改了没有任何效果，现在不再列出来；DI 和量能不受影响，仍由共享层判。
+
+### 验证
+
+- 新增 `tests/test_ofat.py` 两项：均线波段默认对照含六个发散项且都归「三线发散」，改 `divergence_min_slope` 会写进 `strategy.ema_swing` 并打开开关；回踩趋势的清单里不再有 `flt_divg_enabled` / `flt_sar_enabled` / `flt_adx_threshold`，但仍有 `flt_di_enabled` / `flt_volume_mult`。
+- `python -m pytest tests/test_ofat.py tests/test_filter_specs.py -q`：19 + 12 项通过。
+- `python -m ruff check src tests`：通过。
+- 全量 `python -m pytest -q`：**3942 项**（`--collect-only` 统计，含本轮新增 2 项），退出码 **0**，无 FAILED。
+
+### 仍未解决
+
+- 回踩趋势（`pullback_trend`）的策略参数里没有发散这一组键，所以它现在连一个能用的发散开关都没有；`filters_from_ema` 对它会静默取默认值「关」。这属于该引擎的参数缺失，想让它也能用发散，需要先把六个键加进 `ENGINE_SECTION_DEFAULTS["pullback_trend"]`，并在界面上确认不会和均线波段串味。已记进 `docs/TODO.md`。
+- 均线波段的 `filters_from_ema()` / `sync_ema_params()` 仍是逐项手写引擎参数名（68.4.0 遗留），这次没有动。
+
+## 68.4.3 — 2026-12-23
+
+### 修正：交易配置页「账户权益」停在开户本金
+
+交易配置页显示 `100,000.00`，账户分析显示当前余额 `47,967`，两个页面两个数。
+
+原因：这一格读的是配置里的 `risk.capital`（开户时填的本金）。实盘连上柜台后，程序只把柜台权益写进内存的算手数对象和账户分析账本（`apply_broker_runtime`），**没有写回配置文件**；交易配置页每次打开都重新读盘，于是永远停在 100000，账户分析读账本则是 47,967。风控页那行提示写着「实盘对账后会按柜台余额自动改写这里」，实际对 CTP 账并没有发生。
+
+- `src/qt_ui/pages/config_page.py`：账户权益改成显示**当前启用账本的实际权益**（华泰账取柜台动态权益，同花顺账取资金变动合计），和「账户分析」的当前余额同一个来源；账本读不到时退回配置里的数，不会显示 0。这一格仍然只读，保存配置不写它。
+- `src/scheduler/login_flow.py`：登录后第一次拿到柜台权益，就把该数写回 `config.yaml` 的 `risk.capital`（每个进程只写一次，之后靠成交入账再写，避免盯市每跳刷盘）。
+- `src/scheduler/fill_reconcile.py`：CTP 成交入账后把柜台权益写回配置，原先这条分支只记成交、不动配置。
+- `src/account/signal_book.py`：`write_capital_to_config()` 支持指定配置文件路径，并在和磁盘上已经相同时跳过写盘；这样账户权益、风控页的「初始本金」、回测页「按配置页重新填入」拿到的是同一个数。
+- 副作用说明：配置文件里的 `risk.capital` 会从 100000 变成登录时的柜台权益（你的账户约 47,966.85）。回测、优化页默认资金随之一致；想用别的本金仍可在那些页面单独改。
+
+### 验证
+
+- 新增 `tests/test_capital_sync.py`（4 项）：写账户权益只在值变化时落盘；登录后第一次写、第二次不重复写；没有配置文件时不写；柜台权益为 0 时不写。
+- `tests/test_qt_smoke.py` 新增 1 项：交易配置页显示账本权益 47966.85；账本读不到时退回 `MIN_CFG` 里的 100000。
+- `python -m pytest tests/test_ctp_fill_accounting.py tests/test_scheduler_host_mixins.py tests/test_reconcile_three_way.py tests/test_account_failure_paths.py tests/test_signal_book.py -q`：189 项通过。
+- `python -m pytest tests/test_capital_sync.py -q`：4 项通过；配置页相关冒烟 5 项通过。
+- `python -m ruff check src tests`：通过。
+- 顺手修了 `tests/test_qt_smoke.py::test_data_page_keeps_old_features` 的时段依赖：这条测试原来用「当前时间 + 1 小时」比较开始/结束，23 点以后跑会跨天、开始反而晚于结束。改成固定钟点，和本次功能无关，只是它在这个时间点必挂。
+- 全量 `python -m pytest -q`：**3940 项**（`--collect-only` 统计，含本轮新增 5 项），退出码 **0**，无 FAILED。
+
+### 未验证
+
+- 没有连真实柜台走一遍「登录 → 写回配置 → 页面显示」的完整链路，只做了函数级与界面级单测；写盘用的是配置文件路径 `root/config/config.yaml`，如果你的实际配置放在别处需要再确认。
+- 盘中动态权益随行情变化时，页面显示的是账本里最近一次同步的权益（对账每 5 分钟写一次账本），可能和券商客户端有几十元的时差。
+
+## 68.4.2 — 2026-12-23
+
+### 修正：手动平仓后「重启清理条件止损」误报红字
+
+运行页出现 `重启清理条件止损失败：17（没有这一笔报单）、8（没有这一笔报单）。请到券商客户端手动撤单…`。这两张是 fu2703 多头的条件止损（ref 17 止损 3673、ref 8 止损 3687），日盘结束前持仓被手动平掉，柜台把对应的条件平仓单一起结束了。
+
+程序启动时会按 `data/protective_stops.json` 的记录逐张撤这些遗留单，柜台回「没有这一笔报单」表示这张单已经不在委托表里。原来的判断只认「已全成交 / 已撤销 / 不存在 / 找不到」，这句话没算进去，于是被当成撤单失败：记录留在文件里、每次重启重试、每次都写一条红色告警。**单子既然不存在，就不占可平仓位，也不会触发，属于误报。**
+
+- `src/trader/protective.py`：新增「已结束」判定表 `_GONE_HINTS`（含 `没有这一笔报单`、`已经结束`）。柜台回这几句时按已结束处理、从记录里清掉，日志改成「柜台已查不到，按已结束处理，不再重试」；真正撤不掉的（柜台未就绪、网络断）仍保留记录并告警。
+- `src/scheduler/login_flow.py`：启动清理这次没有遗留单、或全部清理完，就在确实还挂着 `protective_orphan` 告警时补一条恢复行，把红字撤掉；没挂告警时不写，避免每次启动都往告警文件塞一行。
+- `src/ops/alerts.py`：`RECOVERY_OF` 增加 `protective_orphans_ok → protective_orphan`，运行页「最近告警」据此标记已恢复。
+
+### 你这边怎么解除
+
+1. 到券商客户端看一眼 fu2703 的条件单/委托里是否还有 ref 17、8（按上面的时间点，持仓已手动平掉，通常已经没有了）。
+2. 重启程序即可：清理逻辑会把这两条按「已结束」清掉，`data/protective_stops.json` 不再留着它们，运行页也不会再出现这条红字（运行页只显示本次运行的告警）。
+3. 若客户端里确实还有这两张单，手动撤掉再重启；撤不掉的话程序仍会如实报出来。
+
+### 验证
+
+- `tests/test_open_path_blocks.py` 新增 2 项：柜台回「没有这一笔报单」时记录被清掉且不计失败；真失败（柜台未就绪）仍留在记录里并在下次启动重试。
+- `tests/test_alerts.py` 新增 1 项：`protective_orphan` 告警写入恢复行后 `last_alert` 标记 `recovered=True`。
+- `python -m pytest tests/test_open_path_blocks.py tests/test_alerts.py -q`：43 项通过。
+- `python -m ruff check src tests`：通过。
+- 全量 `python -m pytest -q`：**3935 项**（`--collect-only` 统计，含本轮新增 3 项），退出码 **0**，无 FAILED。
+- `python tools/check_doc_versions.py`：通过。
+
+### 未验证
+
+- 没有连真实柜台复现「手动平仓后柜台撤掉条件单」这一行为，只按你给的日志和柜台返回话术做判断；`没有这一笔报单` 也可能出现在「本地报单表没恢复、但柜台还挂着这张单」的情况，那种情况下这张单是平仓方向，没有持仓时触发也只会被按可平不足拒掉，不会新开仓，仍建议在客户端确认一眼。
+
+## 68.4.1 — 2026-12-23
+
+### 修正：一条写错的合约把整批 tick 采集拖死
+
+夜盘日志里每 30～60 秒刷一次 `tick 采集中断：还不知道 au主力连续 属于哪家交易所`。实盘开仓不受影响——常驻扫描只走 `live_legs()` 里勾选启用的腿，当时只有 fu2703、lh2703 启用，au 两条腿都是关的。但 tick 采集线程不看腿的启用状态：它读 `data.tick.symbols`，为空时退回 `strategy.symbols` 关注品种列表，里面有 `au主力连续` 这种回测换月展示名。
+
+`_resolve_instruments()` 把没有数字的写法当品种代码去调 `main_contract()`，`"au主力连续"` 整体被当成品种名，查不到交易所直接抛异常；循环没有单条容错，于是整批订阅失败、退避重连、再在同一处失败。**结果是所有合约的 tick 都没采上**，不只是 au 在刷告警。
+
+- `src/data/tick/recorder.py` 的 `_resolve_instruments()` 改为单条隔离：某一条解析失败（交易所不认识、主连查不到、网络异常）只跳过这一条并告警，其余合约照常订阅。
+- 名字里带「主力连续」的条目直接跳过，不再拿去问主连，并提示正确写法：品种代码（`au`，自动跟当前主力）或具体合约（`au2702`）。
+- 全部条目都不可订阅时才报错，错误信息带上每条失败原因，不再是一句「没有有效合约」。
+- 启动时的首次订阅和每天的主力重解析走同一个函数，两处行为一致。
+
+### 验证
+
+- `tests/test_tick_recorder.py` 新增 3 项：主力连续展示名被跳过且不会调用 `main_contract`；单条失败不影响其它合约；全部不可订阅时报错带原因。
+- `python -m pytest tests/test_tick_recorder.py tests/test_tq_source.py -q`：48 项通过，退出码 0。
+- `python -m ruff check src tests`：通过。
+- 全量 `python -m pytest -q`：**3932 项**（`--collect-only` 统计，含本轮新增 3 项），退出码 **0**，无 FAILED。
+- `python tools/check_doc_versions.py`：通过。
+
+### 未验证
+
+- 没有连天勤真实账号看重连后是否恢复入库，只做了函数级单测；配置里的 `au主力连续` 等条目由使用者自行修改，本次未改任何配置。
+
+## 68.4.0 — 2026-12-23
+
+### 信号过滤器收敛成一张注册表
+
+之前同一条闸门要在四处各写一遍：出厂配置 `empty_filters()`、控制变量对照的 `flt_*` 清单、共享层的「闸门开没开」判定、界面 `FilterEditor` 的控件。68.3.0 加三线发散时就漏了后三处：对照清单里没有它、缺 K 线时会静默放行。这次改成单一来源。
+
+- 新增 `src/strategy/filter_specs.py`。10 条闸门（SAR、乖离、斜率、ADX、短均线缠绕、长均线缠绕、三线发散、DI、量能、收盘前停开）的键、中文名、开关方式（勾选 / 下拉 /「数值即开关」）、每个参数的默认值、界面范围与小数位、对照档位、归哪个引擎自己判，都写在这一张表里。
+- `empty_filters()` 由注册表生成，输出结构、默认值和键序与 68.3.1 逐项相同。
+- 共享层判定改为遍历注册表：`_indicator_gates_on()`、`_reasons()`、`_close_guard_reason()`、界面按钮上的「过滤 N 项」，都不再手写闸门清单。
+- 控制变量对照的 `flt_*` 清单、「改数字自动开闸」表、分组名，全部由注册表派生。
+- 界面 `FilterEditor` 的分组、行序、控件类型、范围和提示文字由注册表生成；`divg_on`、`bias_max`、`adx_mode` 等旧属性名保留，外部取控件的代码不受影响。
+
+### 修正
+
+- **只勾三线发散时，缺 K 线会静默放行。** `_indicator_gates_on()` 的手写清单里没有 `divergence`，勾了发散但 K 线不够算时按 fail-open 放行，等于闸门没生效。与 68.3.1 修的斜率 fail-open 是同一类问题。现在遍历注册表，发散也算「开了闸门」，缺 K 线时不放行。
+- **三线发散此前进不了控制变量对照。** `bollinger`、`sar_trend` 等非均线波段的默认清单里，一条发散项都没有。现在补上 `flt_divg_enabled`、`flt_divg_mode`、`flt_divg_lookback`、`flt_divg_min_slope`、`flt_divg_min_t`、`flt_divg_min_r2`、`flt_divg_a/b/c`、`flt_divg_atr_period` 共 10 项，归「三线发散」组，改数字会自动开闸。均线波段仍不列：它的发散由引擎自己判，走策略参数那一份。
+- **乖离 ATR 根数的对照说明原来是错的。** 原来写「改数字时会打开乖离过滤」，但乖离只看上限，上限是 0 时改根数跑出来完全一样。改为如实说明「乖离上限填 0 时，这一档和基线一样」，并去掉这条无效的自动开闸。
+- **乖离「开没开」的判定统一为上限大于 0。** 此前缺 K 线时按 `bias.enabled` 判断，`enabled` 是旧字段的镜像；`enabled=True` 但上限为 0 的旧配置会被误拦成「K线不够」。实际上限 0 时这条闸门什么也不拦。
+- **面板提示笔误**：「发散均线」小字原写「出厂 5 / 10 / 20」，实际默认是 5 / 10 / 30。
+
+### 回测报告
+
+- 共享过滤器拦下的开仓，`stage` 从统一的「信号过滤」细分为「信号过滤·SAR」「信号过滤·乖离」等；控制变量对照里「拦截」的增减按闸门分别统计，看得出是哪一条在起作用。拦截理由的文字没有改。
+
+### 验证
+
+- 新增 `tests/test_filter_specs.py`（12 项）：出厂配置逐项对照、每条闸门都有判定函数、每条闸门打开后缺 K 线必须拦且记到自己的拦截层、均线波段自有闸门不被共享层重判、每条闸门都进对照清单（含 bollinger / sar_trend 的发散）、对照路径能在出厂配置里找到、自动开闸有效（乖离上限 0 不开）、分组来自注册表、界面控件与属性名、乖离镜像、理由文字不变。
+- 定向测试：`test_entry_layer.py`、`test_ofat.py`、`test_slow_trend_release.py` 共 33 项通过；`test_qt_smoke.py` 里过滤器相关 11 项通过；`tests/test_filter_specs.py` 12 项通过。
+- `python -m ruff check src tests`：通过。
+- 全量 `python -m pytest -q`：**3929 项**（`--collect-only` 统计，比 68.3.1 多的 12 项是本轮新增），退出码 **0**，无 FAILED。
+- 过程记录：第一次全量运行时 `tests/test_version.py` 报 `'68.3.1' != '68.4.0'`，那个进程在 VERSION 改成 68.4.0 之前就导入了 `src.version.__version__`；升版后单独重跑该文件通过，最终在升版后的代码上重跑全量也全部通过，不是代码缺陷。
+- `python tools/check_doc_versions.py`：通过（版本号、文件数、行数、测试文件数一致）。
+
+### 未验证
+
+- 没有在真实行情上重跑控制变量对照。发散的 10 个新对照项只验证了「进清单、写入路径正确、改数字会开闸」，没有实测每一档的回测差异。
+- 「信号过滤·SAR」这类细分拦截层名只在单测里核对过字符串，没有重跑回测报告截图核对显示效果。
+- 均线波段的 `filters_from_ema()` / `sync_ema_params()` 仍按引擎参数名逐项手写，不在这次注册表范围内；已记进 `docs/TODO.md`。
+
+## 68.3.1 — 2026-12-23
+
+### 修正：共享层的斜率口径此前静默失效
+
+68.3.0 把发散过滤器搬进共享层时，`_divergence_ok` 从 `src.strategy.slope` 导入 `regression_stats`，而那个函数一直定义在 `ema_swing` 里，导入必然失败。异常被 `apply_after_signal` 的 try/except 吞掉后按 fail-open 放行，于是 `slope` / `slope_segments` 两档在回测里与「不勾」跑出完全相同的曲线（bollinger 单品种探针 152 / 152 笔），等于静默失效，还会让人误以为「斜率口径没用」。
+
+- `regression_stats` 迁到 `src/strategy/slope.py`，与 `measure_slope` 同口径、同在一个模块，共享层与引擎共用一份实现。
+- `ema_swing` 改为从 `slope` 导入它，`from src.strategy.ema_swing import regression_stats` 仍可用，`divergence_slope_ok` 的口径与数值不变。
+- `entry_filters._divergence_ok` 的导入随之成立，不再落到异常分支。修后同一探针：不勾 152、`delta` 145、`segments` 141、`slope` 123、`slope_segments` 101，四档互不相同。
+
+### 新增：发散过滤器对照实验（bollinger / sar_trend）
+
+脚本 `tools/divergence_compare.py`，报告 [docs/三线发散过滤器对照实验-2026-12-23.md](docs/三线发散过滤器对照实验-2026-12-23.md)，原始数据 `data/发散过滤器对照.json`。
+
+设置：配置里的 5 个品种（按品种去重）、15 分钟、主力换月、`folds=3`（前 2/3 样本内、最后 1/3 样本外）、三线 EMA 5/10/20、ATR 20、`lookback=5`、`min_slope=0.02`、`min_t=1.5`、`min_r2=0.3`，其余过滤器全关。
+
+- **bollinger**：`delta` / `slope` / `slope_segments` 三档过验收线，样本外净盈亏 +12,025 → +47,784 / +87,377 / +101,898，样本外 Calmar 0.11 → 0.42 / 0.73 / 0.96；代价是成交从 855 减到 833 / 685 / 571，回撤从 286,963 升到 299,184 / 328,627 / 328,518。`segments` 全段净盈亏 +246,749 低于基线 +265,495，判不达标。单品种 `fu` 上斜率两档反而更差（-7,419 / -4,734 对基线 -3,678），所以这个「有效」只在 5 品种合计上成立，换品种组合可能翻转。
+- **sar_trend**：五档全部不达标，卡在样本外净盈亏（基线 +97,213，最好 +43,643）。但基线全段亏 -46,709、正收益折 1/3；勾 `delta` 后全段 +251,655、回撤 449,842 → 266,114、正收益折 3/3。也就是说过滤器确实削掉了样本内的亏损段，同时把样本外那段利润一起削掉了。
+- 默认值不动：`strategy.entry_filters.divergence.enabled` 出厂仍为关，`bollinger` / `sar_trend` 的配置未改。
+
+### 文档
+
+- 配置说明书修正重复编号：68.3.0 新增的两行与原有 `CF-67c4` / `CF-67c5` 撞号，改为 `CF-67c8`（离交叉最远根数）、`CF-67c9`（三线发散过滤器），行序按编号排。
+- `docs/TODO.md` 勾掉「三线发散对其他引擎是否有效」，并写明仍缺 `dual_ma`、多起点滚动切分、门槛网格。
+
+### 验证
+
+- `python -m pytest tests/test_entry_layer.py tests/test_ema_swing.py -q`：71 项通过，退出码 0。
+- `python -m pytest -q`：全量 **3917 项**（用 `--collect-only` 统计）跑完，退出码 **0**，无 FAILED。
+- 过程记录：中途有一次全量运行报 `tests/test_version.py` 失败（`'68.3.0' != '68.3.1'`），原因是那个进程在 VERSION 改成 68.3.1 之前就导入了 `src.version.__version__`，进程内是旧值；单独重跑该文件与在最终代码上重跑全量都通过，不是代码缺陷。
+- 新增 `test_divergence_slope_mode_actually_judges`：直接调 `_divergence_ok`，线性扩张放行、收敛拦下、门槛抬到 1.0×ATR/根时也拦下，防止再次 fail-open。
+- `python -m ruff check src tests`：全仓通过。
+
+### 未验证
+
+- 只切了一次时间折，样本外仅最后 1/3；门槛未做敏感性网格；`dual_ma` 未跑。因此「bollinger 有效」是一次观察，不是统计显著，不足以改任何默认值。
+
+## 68.3.0 — 2026-12-23
+
+### 三线发散搬进共享过滤器
+
+发散本身只依赖「信号均线宽度有没有继续扩大」，与哪套策略无关，所以它是个通用闸门，不是均线波段的私有判断。现在接进策略腿的「信号过滤器」，任何引擎都能勾。
+
+- 过滤器新增一块 `divergence`：`enabled` / `mode` / `lookback` / `min_slope` / `min_t` / `min_r2` / `a` / `b` / `c` / `atr_period`。
+- 面板新增「三线发散」分组：开关、判据下拉（四档，最宽松到最严格）、回看根数、三条门槛；非均线波段引擎还能单独填三根均线和 ATR 根数。
+- 口径与均线波段同一套：`delta` 比一阶差分，`segments` 比两段，`slope` / `slope_segments` 用 `regression_stats` 回归后比斜率/t/R²。共享层只有已收K线，所以比较的是本根与上一根；均线波段另有一张开仓即时价快照。
+- 均线波段不重复判：`_OWNED_BY_ENGINE` 加 `divergence`，共享层跳过，改由 `sync_ema_params` 把过滤器的设置写回引擎参数（`use_ema_divergence_filter` 等），保存后两边一致。
+- 老存档的 `filters` 里没有这一块时，从策略参数抄一次（`filters_for_leg`），避免界面显示关、引擎却开着。
+- 参数页不再显示「开仓：三线发散」与「发散判据」，避免同一配置两处入口；配置键仍保留，由过滤器写回。
+
+**顺大逆小一并纳入**：它是均线波段的子类，`evaluate` 里本来就会跑同一套闸门。之前只有 `ema_swing` 算「引擎自己判过」，顺大逆小的腿会被共享层再判一遍（更严），过滤器里的设置也不会写回引擎。
+
+- 新增 `EMA_FAMILY = ("ema_swing", "pullback_trend")`：两个引擎共享同一份「引擎自有闸门」名单，`filters_for_leg` 的默认抄写与保存时的 `sync_ema_params` 也按这个集合走。
+- 顺大逆小的过滤器面板不再单独给短均线 / 长均线 / SAR 步长这些根数（`_own_lengths` 随 `EMA_FAMILY`），因为引擎用的是方向选择器和信号发生器里的那两根/三根；留着重填等于改了不生效。
+- **行为变化**：以前顺大逆小腿上已勾的 SAR / 乖离 / 斜率 / ADX / 缠绕 / 长均线缠绕会被共享层和引擎各判一次，现在只判一次（按过滤器写回的参数）。同一份配置下，这类腿的拦截会比以前少一些。这是修正重复判定，但确实改变了顺大逆小的开仓结果，需要单独留意。
+
+### 新增「离交叉最远根数」
+
+`max_bars_from_cross`（参数页 · 信号发生器，默认 0=不限）：从信号三线交叉那根算 0，之后每根 +1；超过上限就不开，等下一次交叉。拦截阶段记 `cross_age_filter`，理由里写明距交叉几根、上限多少。用于避免在一段行情的末尾追进去。
+
+- 新增 `_signal_run()`：只数信号三线排列的连续根数，不掺方向均线。
+- 闸门位置在缠绕之后、子类扩展点（顺大逆推回踩）之前，顺序不影响原有各闸门的判定结果。
+
+### 验证
+
+- `python -m pytest tests/test_entry_layer.py tests/test_ema_swing.py tests/test_qt_smoke.py tests/test_cta_bundle.py tests/test_strategy_params.py -q`：**180 项通过**，退出码 0。
+- `python -m pytest -q`：全量执行至 **100%**、退出码 **0**，无 FAILED。
+- 新增用例：共享过滤器能拦其它引擎、均线波段不重复判、老存档从参数抄、写回同步、交叉距离超限拦截、参数页不再重复显示、过滤器面板四个口径与默认值。
+- `python -m ruff check src tests`：全仓通过。
+
+### 未验证
+
+- 没有做收益 A/B 回测，不能断言「离交叉最远根数」取多少更好，也不能断言发散对其它策略是否有效。默认 0 与默认关，现有策略腿行为不变。
+
+## 68.2.4 — 2026-12-23
+
+### 「发散判据」说明只留一句
+
+上一版还剩「整体宽度一阶差分最宽松，两段斜率+显著性最严格；出厂 slope_segments」，仍然太长。改成：
+
+> 根据信号均线是否发散拦截开仓信号
+
+同时去掉这一项末尾自动追加的「出厂 …」标签：下拉里四个口径已经摆在眼前，出厂值等于默认项（`两段斜率+显著性`），标签纯属占位置。
+
+- `param_meta.PARAM_HINTS_CN["divergence_mode"]` 只留这一句。
+- `param_form` 新增 `NO_FACTORY_TAG = ("divergence_mode",)`，只对这一项跳过出厂标签，其他参数的标签照旧。
+- 逻辑、默认值、档位都没有改动。
+
+### 验证
+
+- `python -m pytest tests/test_qt_smoke.py tests/test_ema_swing.py -q`：退出码 **0**，无 failed/error。本轮 pytest 输出没有打印汇总行，因此不提供通过条数，不做估算。
+- `python -m ruff check src tests`：全仓通过。
+- offscreen 实跑面板核对，说明文字现在恰好是「根据信号均线是否发散拦截开仓信号」，无后缀。
+
+## 68.2.3 — 2026-12-23
+
+### 「发散判据」说明文本精简
+
+原来那一长串把四种口径逐条解释了一遍，挤在参数行右边读不动。改成一句概括：
+
+> 根据信号均线是否发散拦截开仓信号，整体宽度一阶差分最宽松，两段斜率+显著性最严格
+
+具体每种口径的含义仍在 `docs/配置说明书.md` 和 README 里，界面只留“它干什么 + 松紧两端”。
+
+- 只改 `param_meta.PARAM_HINTS_CN` 一处文案，不动逻辑、默认值和其他参数。
+- 面板仍按既有约定在末尾自动追加「出厂 …」。
+
+### 验证
+
+- `python -m pytest -q`：全量执行完、退出码 **0**，收集 **3911 项**。
+- `python -m ruff check src tests`：通过。
+- 用 offscreen 实跑面板核对渲染文本，确认新文案已生效。
+
+## 68.2.2 — 2026-12-23
+
+### 去掉重复的「关闭」档，开关只留一处
+
+68.2.0 给 `divergence_mode` 加了 `off`，但「开仓：三线发散」本身已经有一个「启用」勾选框，两者串在一起判断：
+
+```text
+divergence_gate_on = use_ema_divergence_filter AND divergence_mode != "off"
+```
+
+结果同一个功能有两个入口，而且会出现「勾了却选关闭 → 不拦」这种自相矛盾的状态。这违反本项目「同一配置只在一个地方设置」的约定。
+
+- `divergence_mode` 回到四种口径：`delta` / `segments` / `slope` / `slope_segments`；`off` 及其中文别名不再识别，残留写法一律回退到默认 `slope_segments`。
+- `divergence_gate_on` 简化为 `use_ema_divergence_filter`，判据不再兼做开关。
+- 面板「发散判据」下拉从 5 项变回 4 项，不再出现「关闭（不做发散判断）」。
+- 对照做法不变：不勾「启用」就是基线，不必再动判据。
+
+### 验证
+
+- `python -m pytest tests/test_ema_swing.py tests/test_qt_smoke.py::test_ema_swing_params_grouped_by_series -q`：**59 项通过**。
+- `python -m pytest -q`：全量执行完、退出码 **0**；收集统计仍为 **3911 项**（本轮只重写既有测试，未新增用例）。
+- 测试改为「同一判据、只切换启用开关」验证拦截确实由开关唯一决定；面板断言下拉恰为 4 项且不含「关闭」。
+- `python -m ruff check src tests`：全仓通过；`python tools/check_doc_versions.py` 版本与代码统计一致。
+
+## 68.2.1 — 2026-12-23
+
+### 修复：「开仓：三线发散」开关在参数界面完全不显示
+
+68.1.0 新增这个开关时，把它误加进了 `param_form.INLINE_FLAGS`。这个集合里的键会被**从普通行里隐藏**，只在 `flags_map` 指定的那一行内联成小勾选框显示；而它没被列进任何 `flags_map`，于是被隐藏后也没地方渲染，参数界面上根本看不到。
+
+- 从 `INLINE_FLAGS` 移除 `use_ema_divergence_filter`，它恢复成独立一行：标签「开仓：三线发散」+ 文字为「启用」的勾选框，位置在「信号发生器（3根）」正下方、「发散判据」上方。
+- 68.2.0 的 `off` 档、判据组合、`divergence_gate_on` 逻辑本身没问题，只是入口看不见；这次只改显示。
+
+### 为什么之前没测出来
+
+原来的 UI 测试只断言 `form.values()["use_ema_divergence_filter"] is False`。但 `values()` 会把**未渲染的默认值**也一并返回，所以键被隐藏时测试照样通过——测试给的是假保证。
+
+- 测试补上两条硬断言：`QLabel` 里必须真的出现「开仓：三线发散」与「发散判据」文本；`_widgets` 里必须真的有这个键对应的控件。
+- 用 offscreen 实际构建面板核对过渲染顺序：`信号发生器 → 信号发生器（3根）→ 开仓：三线发散 → 发散判据 → 发散回看根数`。
+
+### 验证
+
+- `python -m pytest tests/test_qt_smoke.py::test_ema_swing_params_grouped_by_series tests/test_ema_swing.py -q`：**59 项通过**。
+- `python -m ruff check`：修改文件通过。
+- 未做全量回归（本次只动了界面隐藏集合与一个测试），下一轮完整更新时一并复跑。
+
+## 68.2.0 — 2026-12-23
+
+### 发散判据新增「关闭」档
+
+68.1.0 的四种判据只能选一种拦截，想跟「不做发散判断」对照就得另外去动开关，回测和优化的参数网格里不好放。这次给 `divergence_mode` 加一档 `off`：
+
+- 选 `off` 时，即使「开仓：三线发散」勾着也不做任何判断，与开关不勾等价。
+- 开关勾着 + 判据 `off`，和开关不勾，两条路径都返回 `divergence_gate_on=False`；持仓、平仓、止损完全不受影响。
+- `off` 时不向执行层要开仓即时K线（`uses_forming_for_entry_filter=False`），实盘和回测都不会多取一根。
+- 开仓说明里也不会再写「三线发散」这一项，避免日志看起来像开了闸门。
+- 中文别名「关闭 / 不判 / 关 / none」都收下；认不出的仍按默认 `slope_segments`。
+
+这样五档可直接放进同一张参数网格做对照：`off / delta / segments / slope / slope_segments`。
+
+### 验证
+
+- `python -m pytest tests/test_ema_swing.py tests/test_qt_smoke.py::test_ema_swing_params_grouped_by_series -q`：**59 项通过**。
+- `python -m pytest -q`：全量执行到 **100%**、退出码 **0**；`pytest --collect-only` 汇总 **3911 项**。
+- 新增覆盖：`off` 与中文别名解析、`off` 下收敛快照照常开仓且理由不含「三线发散」、两处「关」等价、参数面板能回读 `off`。
+- `python -m ruff check src tests`：全仓通过；`python tools/check_doc_versions.py` 版本与代码统计一致。
+
+## 68.1.0 — 2026-12-23
+
+### 三线发散判据拆成四种口径
+
+68.0.0 只用一种判断：整体宽度 `max(EMAa,EMAb,EMAc) − min(...)` 比上一时点大就算发散。它有两个明显弱点——宽度是价格单位，ATR 放大时三线自然拉开会被误判；而且只比两个点，一根K线的抖动就能决定开不开。
+
+这次把「量什么」和「怎么判」拆开，新增 `divergence_mode`：
+
+| 模式 | 量 | 判 |
+|---|---|---|
+| `delta` | 整体宽度 | 一阶差分 > 0（68.0.0 原口径，保留） |
+| `segments` | 快中、中慢两段 | 各自一阶差分 > 0 |
+| `slope` | 整体宽度 | 归一化后回归，斜率/t/R² 三条都过 |
+| `slope_segments` | 快中、中慢两段 | 两段各自回归，两段都过（默认，最严） |
+
+- **归一化**：`slope` 与 `slope_segments` 先把宽度除以 ATR（沿用 `bias_atr_period`，只用已收盘K线算），避免波动放大被当成发散。
+- **显著性**：回归口径与 `slope.measure_slope` 一致，新增 `regression_stats`、`divergence_slope_ok` 两个纯函数；三条门槛分别是 `divergence_min_slope`（ATR/根）、`divergence_min_t`（t 值）、`divergence_min_r2`（拟合度），任一填 0 即取消该条。
+- **分段**：整体宽度会被最慢那根线拖着走；`segments` 系要求快中、中慢两段同时扩张，专治「慢线还在走、快线已经收」被当成发散。
+- 新增参数全部在「策略腿 → 参数 → 信号发生器」，开关仍默认关；旧配置行为不变，`delta` 模式与 68.0.0 完全一致。
+- 决策记录新增 `divergence_mode`、`divergence_atr`、`divergence_slope/t/r2`、`divergence_seg_*`，收敛拦截仍在 `divergence_filter` 阶段。
+- 实盘与回测的时序口径不变：实盘读未收线K线最新价，回测次根开盘只构造开盘瞬间快照。
+
+### 验证
+
+- `python -m pytest tests/test_ema_swing.py tests/test_qt_smoke.py::test_ema_swing_params_grouped_by_series -q`：**58 项通过**。
+- `python -m pytest -q`：全量执行到 **100%**、退出码 **0**；`pytest --collect-only` 汇总 **3910 项**（较 68.0.0 增 6 项）。
+- 新增覆盖：回归纯函数（线性/全平/门槛收紧）、四种模式各自的放行与拦截、未知口径回退到默认、默认口径接进 `evaluate` 的整条开仓链路。
+- `python -m ruff check src tests`：全仓通过；`python tools/check_doc_versions.py` 版本与代码统计一致。
+
+**未做**：没有跑四种口径的收益 A/B 回测，因此不能宣称新口径更赚钱；`slope_segments` 只是默认值，需按 TODO 里的对照实验确认。
+
+## 68.0.0 — 2026-12-23
+
+### 均线波段新增「三线发散」开仓确认
+
+- 「策略腿 → 参数 → 信号发生器」新增 **开仓：三线发散**，配置键 `strategy.ema_swing.use_ema_divergence_filter`，默认 **关**；旧配置的开仓结果不变。
+- 开启后，仍先满足原方向、三线排列、SAR、乖离等开仓条件，再比较当前信号三线的整体宽度：`max(EMAa, EMAb, EMAc) - min(EMAa, EMAb, EMAc)`。开仓即时宽度 **变大** 才开；变小或持平都放弃本次信号。它只看进场，不改变持仓和平仓。
+- 与现有 `use_ema_spread_filter` 独立：前者比较相邻时点的宽度变化，后者判断单根 K 线的绝对缠绕宽度，两个开关可单独或组合使用。
+
+### 实盘与回测采用同一时序口径
+
+- 实盘收盘信号仍由已收 K 线产生；发散开关额外读取下一根未收 K 线的最新价计算即时 EMA。第一次确认收敛/持平就消费本次信号，不留到同根后续反复等待；即时价尚未取得时允许下一轮补数据。
+- 回测次根开盘成交时，只构造四价均为下一根开盘价的开盘瞬间快照，不读取该根后续最高、最低或收盘。当根收盘成交时，以本根收盘为即时价、前一根已收 K 线为参照。
+- 决策记录新增 `ema_spread_before`、`ema_spread_now`、`ema_spread_delta`、`divergence_bar_id`；拦截阶段为 `divergence_filter`，便于在「没开成」和回测记录里核对。
+
+### 验证
+
+- `python -m pytest tests/test_ema_swing.py tests/test_backtest_fill.py tests/test_runner_guard.py -q`：**119 项通过**。
+- `python -m pytest tests/test_qt_smoke.py::test_ema_swing_params_grouped_by_series -q`：**1 项通过**。
+- 新增覆盖：下一根发散/收敛、宽度持平、即时价缺失、收敛信号防重、当根参照前一根，以及回测只使用下一根开盘价的端到端断言。
+- `python -m pytest -q`：全量执行到 **100%**、退出码 **0**；随后按 `pytest --collect-only` 的分文件统计汇总为 **3904 项**。
+- `python -m ruff check src tests`：全仓静态检查通过；`python tools/check_doc_versions.py` 文档版本与代码统计检查通过。
+
+## 67.24.0 — 2026-12-23
+
+**新增策略引擎「顺大逆小」（`pullback_trend`）：方向不翻只做顺势，等短期三线逆过来、价格回到止损均线附近再进。**
+
+原来的「均线波段」是方向、三线排列、SAR 都顺着大方向时才开，开仓价可能离止损均线还有 2.5 倍 ATR（乖离率上限），止损距离天然大。这次按「顺大逆小」的思路加了一套引擎：方向还由方向选择器说了算，但进场点反过来找——等短期三线逆着大方向（回调），价格回到止损均线附近才顺势进，止损就贴在结构外侧，同样的止损口径下止损距离小、盈亏比高。
+
+规则（全部写在 [params.py](src/strategy/params.py) 的 `pullback_trend` 小节，界面「策略参数」页自动带出）：
+
+1. **方向**：沿用均线波段的 EMA60/120 方向选择器与 `cross_buffer_atr` 缓冲，方向没翻之前只做这一边，不反手、不做逆势单。方向均线缠绕的百分比门槛（`use_dir_gap_filter`）在这里关掉，改用 ATR 缓冲。
+2. **进场（两条同时成立）**：
+   - 逆小趋势：短期 EMA5/10/30 已经反向排列（`pullback_rule=opposite`，出厂）；放宽成 `loose` 时，只要不再顺势排列就算回调。
+   - 回踩到位：收盘离止损均线 EMA120 不超过 `pullback_touch_atr`（出厂 0.6）倍 ATR，且没有穿到均线另一侧（穿过去算结构破，不接）。
+3. **固定止损（口径三选一，`stop_source`）**：`ema`=止损均线再让 `stop_buffer_atr`（出厂 0.3）倍 ATR；`atr`=进场价±`stop_atr_mult` 倍 ATR；`sar`=进场那根 SAR（回踩时 SAR 常在另一侧，站错边自动退回均线）。开仓时定死，之后不移动。
+4. **离场**：方向均线反交叉（带缓冲）平仓；「三线排列破坏」这条默认关闭——进场时三线本来就是逆的，打开会一开就平。
+5. 空仓时日盘/夜盘收盘前 30 分钟不再开新仓（沿均线波段，可改）；接管柜台仓按 ATR 倍数兜底。
+
+实现方式：新引擎 [pullback_trend.py](src/strategy/pullback_trend.py) 继承均线波段，复用方向、指标预热、持仓管理、开仓记录与止损触发；只在 [ema_swing.py](src/strategy/ema_swing.py) 里加了两处最小扩展——`DISPLAY_NAME`（成交记录/持仓提示显示「顺大逆小」而不是「均线波段」）和开仓前钩子 `_entry_extra_gate`（默认返回 `None`，均线波段原有判据与止损一个字节都没变）。
+
+配套改动：
+
+- 注册：`factory.REGISTRY` / `ENGINE_LABELS`（顺大逆小）/ `ENGINE_MARKET_FILTER_MODES`；策略档案 [profile.py](src/strategy/profile.py) 与 [docs/系统评估升级/策略档案.md](docs/系统评估升级/策略档案.md) 补规则卡。
+- 参数：`ENGINE_SECTION_DEFAULTS` 新增小节；参数名/取值中文标签（`pullback_rule`、`pullback_touch_atr`、`stop_source`、`stop_buffer_atr`）与提示补进 [param_meta.py](src/backtest/param_meta.py)；参数面板按「方向选择器 / 信号发生器（逆小趋势回调）/ 出场逻辑」分块，方向和三线的分开旧键不再重复显示。
+- 优化：`default_grid_for_engine` 增加精简/标准两档网格（主要搜回踩深度与止损松紧）；`optimizer` 的均线家族写回名单加上 `pullback_trend`，参数表里改方向/三线/止损均线/加速因子会正确落到本节。
+- 示例配置：[config.example.yaml](config/config.example.yaml) 补 `pullback_trend` 小节（整节注释说明每条判据），避免加载时被判「示例里没有的键」。
+
+验证：新增 `tests/test_pullback_trend.py` 16 条——四条开仓门槛（顺势排列不开 / 回踩没到位 / 跌破止损均线 / 方向缓冲不足 / 反向不做）、多空两侧对称、三种止损口径（含 SAR 站错边退回均线）、`loose` 与 `opposite` 的差别、端到端（缓涨 380 根后每根回调 0.6，第 10 根回踩到 0.53×ATR 时开多，止损距离 0.83×ATR，远小于均线波段的 2.5×ATR 上限）、方向反交叉平仓、引擎注册/默认值/解析兜底。相关子集（腿、工厂、参数、档案、优化、界面冒烟等 86 个文件 854 条）全过，`ruff`、`mypy` 通过。
+
+未验证的部分要说清：这次没有用真实行情跑这套引擎的回测（没出过任何盈亏数字），参数出厂值是按结构推的（回踩 0.6×ATR、均线外扩 0.3×ATR），实际该调多深得用回测页自己扫；极端单边行情里可能长期等不到回踩、开不出仓，这一点只能靠回测的「没开成」列表看。
+
+---
+
+## 67.23.0 — 2026-12-23
+
+**「AI 分析」页新增代码级策略审查。**
+
+原来这一页只能看「成绩单」：行情画像、分段绩效、过拟合检验、同行对比。这些都是一份回测跑完之后算出来的数字，说不出「策略想做的事在理论上站不站得住」「代码有没有把想法写全」。这次把源码也交给模型审。
+
+新增内容：
+
+- 页面右侧多一个「代码级审查」按钮。选中一份回测归档后点它，程序会：
+  1. 从归档里还原这份回测**实际跑的那条策略腿**（品种、引擎、周期、止损周期、参数、风险/止损/清仓/过滤模块）。取腿规则与「恢复当时策略腿」共用同一份实现（挪到 `src/strategy/leg_config.leg_from_bundle`，不再两处各写一遍）。
+  2. 按引擎名在 `src/strategy/factory.REGISTRY` 里找到实现类，读它的源文件，逐行加「行号| 」前缀，模型才能引用到具体行。
+  3. 解析这份源码里 `from src... import` 引到的仓库内文件，按「策略/指标 → 因子/内核 → 数据/合约/时钟」的顺序装进材料，预算用完就停，没装进来的文件写进材料末尾的「材料说明」，避免模型误以为代码里没有。
+  4. 附上该引擎的出厂默认参数（`src/strategy/params.py` 里那一节）和这份回测的完整摘要（复用 `src/backtest/ai_digest.build_digest`，不重算绩效）。
+- 新提示词 `src/llm/skills/strategy_code_review.py`：固定七段输出——思想复原、理论可行性、代码与思想逐条对照、实现隐患、和绩效交叉验证、迭代进化路径、无法判断的事项。要求引用「文件名 + 函数名 + 行号」，并区分「代码里没有 / 有但走不到 / 有但和参数对不上 / 有且生效」四种情况；不改配置、不下单、不预测点位。
+- 回答长度和等待时间按模块单独放开：`Skill` 增加 `max_tokens`、`timeout_sec`，这个模块用 4000 token、300 秒（原来全局硬编码 1800 token / 90 秒，写七段会被截在半句话）。
+- 审查结果在页面显示，同时自动存到 `data/strategy_reviews/<实验编号>__<引擎>.md`，文件头写清实验编号、品种/周期、引擎源文件、生成时间，并标明「模型意见，不是下单指令」。
+
+材料大小：默认上限 16 万字符（约 5 万 token），够装下 ema_swing 这种 2000 行引擎加一两个辅助模块和一整份回测摘要。配置 `llm.code_review_max_chars` 可改，范围 6 万~20 万；超出部分截断并在材料里写明。
+
+调用前提不变：仍用「复盘」页保存的那把密钥，`llm.enabled_skills` 里有 `review` 就允许调用本模块（和复盘追问、回测分析一致，都要人点一下才发请求）。
+
+验证：新增 `tests/test_strategy_code_review.py` 7 条（材料含腿参数/引擎源码/行号/绩效证据；预算裁剪时写明缺了什么；无腿归档直接报错；配置上下界夹取；模块已登记且 4000 token、允许名单生效；真正发请求时带上 4000 token 与材料；结果落到 data/strategy_reviews）；`tests/test_qt_smoke.py` 新增 1 条（AI 页有「代码级审查」入口且忙碌时禁用）。相关 5 个测试文件 92 条全过，`ruff`、`mypy` 通过。
+
+未验证的部分要说清：真实请求没有发出去（要花你的调用额度），所以「模型对这七段提示的遵守程度」「16 万字符材料在 deepseek-chat 上会不会超上下文」这两件事，只做了材料组装和参数传递的验证，没有端到端跑过。
+
+---
+
 ## 67.22.5 — 2026-12-23
 
 **所有下拉框右侧补上向下箭头，看得出能点。**

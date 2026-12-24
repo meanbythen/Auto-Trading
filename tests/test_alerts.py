@@ -24,6 +24,23 @@ def test_emit_alert_writes_and_cools_down(tmp_path, monkeypatch) -> None:
     assert "超限" in row["message"]
 
 
+def test_protective_orphan_alert_can_be_recovered(tmp_path, monkeypatch) -> None:
+    """遗留条件止损已经查不到/撤掉了：补一条恢复行，运行页红字自动撤掉。"""
+    monkeypatch.setattr("src.ops.alerts._last_emit", {})
+    assert (
+        emit_alert(
+            "protective_orphan",
+            "重启清理条件止损失败：17（没有这一笔报单）",
+            level="error",
+            root=tmp_path,
+        )
+        is True
+    )
+    assert last_alert(tmp_path)["code"] == "protective_orphan"
+    assert emit_recovery("protective_orphans_ok", "没有遗留单", root=tmp_path) is True
+    assert last_alert(tmp_path)["recovered"] is True
+
+
 def test_guardian_halt_emits_alert(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr("src.ops.alerts._last_emit", {})
     monkeypatch.setattr("src.utils.paths.project_root", lambda: tmp_path)

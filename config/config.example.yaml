@@ -77,7 +77,7 @@ schedule:
 # ---------- 策略引擎（见文件顶部路线菜单） ----------
 strategy:
   # 切换策略：daily_body | trend_follow | supertrend |
-  # dual_ma | ema_swing | bollinger | sar_trend | multi_factor | swing_trend |
+  # dual_ma | ema_swing | pullback_trend | bollinger | sar_trend | multi_factor | swing_trend |
   # dual_donchian | dual_fractal | swing_box |
   # rule_dsl（自己写的规则文件，见本文件底部 rule_dsl 小节）
   engine: "daily_body"
@@ -292,6 +292,25 @@ strategy:
     # 开仓逻辑开关：勾上才用这一条。全关时只按方向均线兜底。
     use_dir_filter: true
     use_sig_filter: true
+    # 距三线交叉最多还能追多少根：交叉那根算 0，之后每根 +1；超了等下一次交叉。0=不限。
+    max_bars_from_cross: 0
+    # 三线发散确认：默认关。开启后，开仓即时三线宽度要按下面的口径确认在扩张才开；
+    # 收敛或持平都放弃本次信号，不留到同根后续反复尝试。
+    # 界面入口已搬到策略腿「信号过滤器 · 三线发散」，这里只是引擎读的参数位，
+    # 保存策略腿时由过滤器写回，不要在配置文件里另改一套。
+    use_ema_divergence_filter: false
+    # 判据口径（开关只看上面 use_ema_divergence_filter，这里只管用哪种口径）：
+    #   delta           整体宽度 max-min 一阶差分 > 0（68.0.0 原口径，最宽松）
+    #   segments        快中、中慢两段各自一阶差分 > 0（避免整体宽度只被最慢那根拖着走）
+    #   slope           整体宽度除以 ATR 后回归，斜率/t/R² 三条都要过
+    #   slope_segments  快中、中慢两段各自回归，两段都要过（最严，默认）
+    divergence_mode: slope_segments
+    # 回归看最近多少根；越大越稳、反应越慢。
+    divergence_lookback: 5
+    # 扩张门槛：每根至少扩大多少倍 ATR、t 值下限、拟合度下限。任一填 0 即取消该条。
+    divergence_min_slope: 0.02
+    divergence_min_t: 1.5
+    divergence_min_r2: 0.3
     # 当前信号周期 SAR 红绿点确认：做多要红点（价在上方），做空要绿点。
     use_sar: true
     sar_af_start: 0.02
@@ -331,6 +350,50 @@ strategy:
     exit_on_dir: true
     exit_on_sig: true
     exit_on_sar: true
+    no_open_before_close_min: 30
+    flatten_at_close: false
+
+  # 顺大逆小（engine=pullback_trend）。以均线波段为基础：
+  # 方向选择器判了多空就只做顺那个方向；进场反过来找——等短期三线逆着大方向（回调）、
+  # 价格回到止损均线附近再进，止损贴着结构放，止损距离比均线波段小。
+  pullback_trend:
+    dir_ema_pair: 60/120
+    dir_ema_fast: 60
+    dir_ema_slow: 120
+    # 方向站稳缓冲：快慢线差值要超过 该倍数×ATR 才算这一段方向成立。
+    cross_buffer_atr: 0.1
+    use_dir_gap_filter: false
+    dir_gap_min_pct: 0.0
+    sig_ema_triple: 5/10/30
+    sig_ema_a: 5
+    sig_ema_b: 10
+    sig_ema_c: 30
+    # 逆小趋势判据：opposite=短期三线完全反向排列；loose=只要不再顺势排列。
+    pullback_rule: opposite
+    # 回踩参照线（止损均线）。分界线不填时跟它同一根。
+    stop_ema: 120
+    # 回踩到位：收盘离止损均线不超过这么多倍 ATR（0=不限深度，只要求不破线）。
+    pullback_touch_atr: 0.6
+    # 固定止损口径：ema=止损均线再让 stop_buffer_atr 倍ATR（默认）；
+    # atr=进场价±stop_atr_mult 倍ATR；sar=进场那根 SAR（站错边退回均线）。
+    stop_source: ema
+    stop_buffer_atr: 0.3
+    stop_atr_mult: 1.0
+    bias_atr_period: 20
+    stop_style: fixed
+    sar_af_start: 0.02
+    sar_af_step: 0.02
+    sar_af_max: 0.2
+    # 开仓闸门：只留方向选择器（分界线站错边不开）；三线排列 / SAR / 乖离这里不用。
+    use_dir_filter: true
+    use_sig_filter: false
+    use_sar: false
+    max_entry_bias_atr: 0
+    # 离场：方向均线反交叉（带缓冲）就平；三线排列破坏这条不能用（进场时本来逆着）。
+    exit_on_dir: true
+    exit_on_sig: false
+    exit_on_sar: false
+    logical_exit_boundary: false
     no_open_before_close_min: 30
     flatten_at_close: false
 

@@ -212,6 +212,41 @@ def test_ema_di_and_direction_pair_write_where_the_strategy_reads() -> None:
     assert period.levels == (10, 14, 20)
 
 
+def test_ema_swing_ofat_lists_divergence_and_arms(tmp_path) -> None:
+    """均线波段的控制变量里要有三线发散：写策略参数、归三线发散组、改数字会开闸。"""
+    from src.backtest.ofat import ofat_section
+
+    rows = {f.id: f for f in builtin_factors(engine="ema_swing")}
+    expected = {
+        "ema_swing.use_ema_divergence_filter",
+        "ema_swing.divergence_mode",
+        "ema_swing.divergence_lookback",
+        "ema_swing.divergence_min_slope",
+        "ema_swing.divergence_min_t",
+        "ema_swing.divergence_min_r2",
+    }
+    assert expected <= set(rows)
+    for factor_id in expected:
+        assert ofat_section(rows[factor_id]) == "三线发散"
+    assert rows["ema_swing.divergence_lookback"].levels == (3, 5, 10)
+    assert rows["ema_swing.divergence_min_r2"].levels == (0.0, 0.3, 0.6)
+
+    cfg = {"strategy": {"ema_swing": {"use_ema_divergence_filter": False}, "entry_filters": {}}}
+    tuned = apply_factor(cfg, rows["ema_swing.divergence_min_slope"], 0.05)
+    assert tuned["strategy"]["ema_swing"]["divergence_min_slope"] == 0.05
+    # 开关还关着时这一档和基线一样，改数字要把它打开。
+    assert tuned["strategy"]["ema_swing"]["use_ema_divergence_filter"] is True
+
+
+def test_engine_owned_gates_are_not_listed_as_shared_filters() -> None:
+    """引擎自己判的闸门不进共享过滤器清单，避免列出来却改了不生效。"""
+    ids = {f.id for f in catalog_factors(engine="pullback_trend")}
+    for factor_id in ("flt_divg_enabled", "flt_sar_enabled", "flt_adx_threshold"):
+        assert factor_id not in ids
+    # DI 和量能不在这两个引擎内部，仍由共享层判。
+    assert {"flt_di_enabled", "flt_volume_mult"} <= ids
+
+
 def test_apply_factor_risk_path_isolated() -> None:
     """对照只改拷贝，不改原配置；风控路径可写入。"""
     cfg = {"risk": {"risk_per_trade_pct": 1.0}}

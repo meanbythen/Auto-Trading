@@ -86,6 +86,7 @@ _SIMPLE_PARAM_ENGINES = {
     "supertrend",
     "dual_ma",
     "ema_swing",
+    "pullback_trend",
     "bollinger",
     "sar_trend",
     "multi_factor",
@@ -94,6 +95,9 @@ _SIMPLE_PARAM_ENGINES = {
     "dual_donchian",
     "dual_fractal",
 }
+
+# 均线家族：方向/信号三线、止损均线、SAR 加速因子这些键的写回口径完全一样。
+_EMA_FAMILY_ENGINES = ("ema_swing", "macd_swing", "pullback_trend")
 
 # 默认网格跟主策略日内实体一致
 DEFAULT_GRID = GRID_BODY
@@ -1725,15 +1729,15 @@ def _apply_params(cfg: dict[str, Any], params: dict[str, Any], engine: str | Non
                 fallback = "D" if engine in ("swing_box", "dual_donchian", "dual_fractal") else "60"
                 st["trail_timeframe"] = str(v).strip() or st.get("timeframe") or fallback
                 continue
-            if engine in ("ema_swing", "macd_swing") and k == "timeframe":
+            if engine in _EMA_FAMILY_ENGINES and k == "timeframe":
                 tf = str(v).strip() or "5"
                 st["timeframe"] = tf
                 st["trail_timeframe"] = tf
                 continue
-            if engine in ("ema_swing", "macd_swing") and k == "stop_mode":
+            if engine in _EMA_FAMILY_ENGINES and k == "stop_mode":
                 st["stop_mode"] = normalize_stop_mode(v)
                 continue
-            if engine in ("ema_swing", "macd_swing") and k in (
+            if engine in _EMA_FAMILY_ENGINES and k in (
                 "dir_ema_pair",
                 "dir_ema_fast",
                 "dir_ema_slow",
@@ -1761,7 +1765,7 @@ def _apply_params(cfg: dict[str, Any], params: dict[str, Any], engine: str | Non
                 box["ema_fast"] = a
                 box["ema_slow"] = b
                 continue
-            if engine in ("ema_swing", "macd_swing") and k in (
+            if engine in _EMA_FAMILY_ENGINES and k in (
                 "sig_ema_triple",
                 "sig_ema_a",
                 "sig_ema_b",
@@ -1784,42 +1788,42 @@ def _apply_params(cfg: dict[str, Any], params: dict[str, Any], engine: str | Non
                 box["sig_ema_c"] = c
                 box["sig_ema_triple"] = format_sig_triple(a, b, c)
                 continue
-            if engine in ("ema_swing", "macd_swing") and k == "no_open_before_close_min":
+            if engine in _EMA_FAMILY_ENGINES and k == "no_open_before_close_min":
                 from src.strategy.ema_swing import parse_close_guard_min
 
                 box["no_open_before_close_min"] = parse_close_guard_min(v, 30)
                 continue
-            if engine in ("ema_swing", "macd_swing") and k in ("stop_ema", "side_ema"):
+            if engine in _EMA_FAMILY_ENGINES and k in ("stop_ema", "side_ema"):
                 from src.strategy.ema_swing import parse_ema_len
 
                 box[k] = parse_ema_len(v, 120)
                 continue
-            if engine in ("ema_swing", "macd_swing") and k == "use_sar":
+            if engine in _EMA_FAMILY_ENGINES and k == "use_sar":
                 box["use_sar"] = _opt_bool(v, True)
                 continue
-            if engine in ("ema_swing", "macd_swing") and k == "max_entry_bias_atr":
+            if engine in _EMA_FAMILY_ENGINES and k == "max_entry_bias_atr":
                 from src.strategy.ema_swing import parse_bias_atr
 
                 box["max_entry_bias_atr"] = parse_bias_atr(v, 2.5)
                 continue
-            if engine in ("ema_swing", "macd_swing") and k == "bias_atr_period":
+            if engine in _EMA_FAMILY_ENGINES and k == "bias_atr_period":
                 try:
                     box["bias_atr_period"] = max(2, min(200, int(float(v))))
                 except (TypeError, ValueError):
                     box["bias_atr_period"] = 20
                 continue
-            if engine in ("ema_swing", "macd_swing") and k == "bias_quantile":
+            if engine in _EMA_FAMILY_ENGINES and k == "bias_quantile":
                 from src.strategy.ema_swing import parse_bias_quantile
 
                 box["bias_quantile"] = parse_bias_quantile(v, 0.90)
                 continue
-            if engine in ("ema_swing", "macd_swing") and k == "bias_quantile_window":
+            if engine in _EMA_FAMILY_ENGINES and k == "bias_quantile_window":
                 try:
                     box["bias_quantile_window"] = max(50, min(5000, int(float(v))))
                 except (TypeError, ValueError):
                     box["bias_quantile_window"] = 500
                 continue
-            if engine in ("ema_swing", "macd_swing") and k in (
+            if engine in _EMA_FAMILY_ENGINES and k in (
                 "sar_af_start",
                 "sar_af_step",
                 "sar_af_max",

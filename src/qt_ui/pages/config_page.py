@@ -301,7 +301,11 @@ class ConfigPage(QWidget):
         capital.setSuffix(" 元")
         capital.setReadOnly(True)
         capital.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        form.add("账户权益(元)", capital, "当前账户余额；要改去「账户分析」或「风控管理」")
+        form.add(
+            "账户权益(元)",
+            capital,
+            "当前启用账户的余额，和「账户分析」的当前余额同源；要改去「账户分析」或「风控管理」",
+        )
 
         form.add_full(self._build_universe_row())
 
@@ -824,6 +828,10 @@ class ConfigPage(QWidget):
         self.status.setText("修改后点「保存当前页配置」写回 config.yaml；切到其他页会自动保存")
         self.status.setStyleSheet("")
         values = read_combo(self.context.cfg)
+        # 显示当前启用账本的权益，和「账户分析」的当前余额同一个数。
+        # 配置里的 risk.capital 只在登录、成交入账时写盘；持仓时动态权益随行情跳，
+        # 只读这一格不该停在上一次写盘的数字上。
+        values["capital"] = self._display_capital(float(values["capital"]))
         self._loading = True
         try:
             self._fill_combo(values)
@@ -831,6 +839,21 @@ class ConfigPage(QWidget):
             self._loading = False
         self._refresh_universe_summary()
         self._refresh_presets(keep_preset)
+
+    def _display_capital(self, stored: float) -> float:
+        """当前启用账本的权益；读不到账本时退回配置里的账户权益。
+
+        华泰账取柜台动态权益，同花顺账取资金变动合计，口径与「账户分析」一致。
+        """
+        try:
+            from src.risk.dynamic import live_equity_and_peak
+
+            equity, _peak = live_equity_and_peak(self.context.root_dir)
+        except Exception:  # noqa: BLE001 - 读账本失败只影响这一格显示
+            return stored
+        if equity is not None and float(equity) > 0:
+            return round(float(equity), 2)
+        return stored
 
     def _fill_combo(self, values: dict[str, Any]) -> None:
         source = self._combo_widgets["source"]

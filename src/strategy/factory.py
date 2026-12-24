@@ -37,6 +37,7 @@ from .spread_rule import SpreadRuleStrategy
 from .option_hedge import OptionHedgeStrategy
 from .option_long import OptionLongStrategy
 from .params import DEFAULT_ENGINE, ENGINE_SECTION_DEFAULTS, StrategyParams
+from .pullback_trend import PullbackTrendStrategy
 from .rule_dsl import RuleConfigError, RuleStrategy, rule_engine_stem
 from .sar_trend import SarTrendStrategy
 from .turtle import TurtleStrategy
@@ -204,6 +205,7 @@ ENGINE_LABELS: dict[str, str] = {
     "multi_vote": "多因子投票",
     "dual_ma": "双均线趋势",
     "ema_swing": "均线波段",
+    "pullback_trend": "顺大逆小",
     "bollinger": "布林带突破",
     "liq_stop": "以损定开",
     "kelly_break": "凯利突破",
@@ -261,6 +263,7 @@ ENGINE_MARKET_FILTER_MODES: dict[str, MarketFilterMode | None] = {
     "dual_ma": "trend",
     "ma_cross": "trend",    # 别名
     "ema_swing": None,
+    "pullback_trend": None,
     "macd_swing": None,
     "bollinger": "trend",
     "boll": "trend",        # 别名
@@ -306,6 +309,8 @@ REGISTRY: dict[str, StrategyFactory] = {
     "ma_cross": DualMaStrategy,
     "ema_swing": EmaSwingStrategy,
     "macd_swing": EmaSwingStrategy,
+    # 顺大逆小：方向不翻只做顺势，等短期三线逆过来、价格回到止损均线附近再进。
+    "pullback_trend": PullbackTrendStrategy,
     "bollinger": BollingerBreakStrategy,
     "boll": BollingerBreakStrategy,
     "liq_stop": LiquidityStopStrategy,

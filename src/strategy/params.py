@@ -124,6 +124,20 @@ ENGINE_SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         # 开仓逻辑开关：勾上才用这一条。全关时只按方向均线兜底定方向。
         "use_dir_filter": True,
         "use_sig_filter": True,
+        # 三线发散确认：开仓即时整体宽度大于信号K线才开；收敛/持平放弃本次信号。
+        "use_ema_divergence_filter": False,
+        # 判据口径：delta=整体宽度一阶差分（68.0.0 原口径）；
+        # segments=快中/中慢两段都要扩张；slope=整体宽度归一化回归斜率+显著性；
+        # slope_segments=两段各自回归斜率+显著性（B 与 C 合并）。
+        # 开/关只看 use_ema_divergence_filter，判据不再兼做开关。
+        "divergence_mode": "slope_segments",
+        # 回归窗口根数与三条门槛：斜率按 ATR/根 计，t 与 R² 衡量这段扩张有多稳。
+        "divergence_lookback": 5,
+        "divergence_min_slope": 0.02,
+        "divergence_min_t": 1.5,
+        "divergence_min_r2": 0.3,
+        # 距三线交叉最多还能追多少根：交叉那根算 0，之后每根 +1。0=不限。
+        "max_bars_from_cross": 0,
         # SAR 红绿点确认：做多要红点（价在 SAR 上方），做空要绿点。
         "use_sar": True,
         "sar_af_start": 0.02,
@@ -181,6 +195,54 @@ ENGINE_SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         # 和上面的 ema_spread_filter 是两回事：这里看 EMA60/120 差距百分比，上面看信号 EMA 排列宽度。
         "use_dir_gap_filter": True,
         "dir_gap_min_pct": 0.1,
+        "no_open_before_close_min": 30,
+        "flatten_at_close": False,
+    },
+    # 顺大逆小：方向选择器判了多空就只做顺势；等短期三线逆过来（回调）、
+    # 价格回到止损均线附近再进，止损贴着结构放，止损距离比均线波段小。
+    # 全部口径与均线波段同一套，只是进场条件反过来、止损口径单独配。
+    "pullback_trend": {
+        # 方向选择器：出厂 EMA60/120。方向没翻之前只做这一边，不反手。
+        "dir_ema_pair": "60/120",
+        "dir_ema_fast": 60,
+        "dir_ema_slow": 120,
+        # 方向站稳缓冲：快慢线差值超过 cross_buffer_atr×ATR 才算方向成立。
+        "cross_buffer_atr": 0.1,
+        # 大级别缠绕的百分比门槛在这里用不上（改用上面的 ATR 缓冲），关掉。
+        "use_dir_gap_filter": False,
+        "dir_gap_min_pct": 0.0,
+        # 短期三线（逆小趋势就看这三根）。
+        "sig_ema_triple": "5/10/30",
+        "sig_ema_a": 5,
+        "sig_ema_b": 10,
+        "sig_ema_c": 30,
+        # 逆小趋势判据：opposite=三线完全反向排列（出厂）；loose=只要不再顺势排列。
+        "pullback_rule": "opposite",
+        # 回踩参照线：止损均线。分界线不单独填，默认跟它同一根。
+        "stop_ema": 120,
+        # 回踩到位：收盘离止损均线不超过这么多倍 ATR（0=不限深度，只要求不破线）。
+        "pullback_touch_atr": 0.6,
+        # 止损口径：ema=止损均线再让 buffer（出厂）；atr=进场价±倍数ATR；sar=进场那根 SAR。
+        "stop_source": "ema",
+        # 均线止损外扩：挂在均线外侧这么多倍 ATR，防一根插针把单扫掉。
+        "stop_buffer_atr": 0.3,
+        "stop_atr_mult": 1.0,
+        "bias_atr_period": 20,
+        # 固定止损：开仓时定死，之后不移动。
+        "stop_style": "fixed",
+        "sar_af_start": 0.02,
+        "sar_af_step": 0.02,
+        "sar_af_max": 0.2,
+        # 开仓闸门：只留方向选择器（分界线站错边不开）；三线排列、SAR、乖离在这里不用。
+        "use_dir_filter": True,
+        "use_sig_filter": False,
+        "use_sar": False,
+        "max_entry_bias_atr": 0.0,
+        # 逻辑止损：方向均线反交叉（带缓冲）就平；三线排列破坏这条不能用，进场时本来就是逆的。
+        "exit_on_dir": True,
+        "exit_on_sig": False,
+        "exit_on_sar": False,
+        "logical_exit_boundary": False,
         "no_open_before_close_min": 30,
         "flatten_at_close": False,
     },

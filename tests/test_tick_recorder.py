@@ -106,6 +106,35 @@ def test_product_without_resolve_is_rejected(tmp_path) -> None:
         recorder._resolve_instruments(object())
 
 
+def test_continuous_alias_is_skipped_not_resolved(tmp_path, monkeypatch) -> None:
+    """「au主力连续」是回测展示名，不该拿去问主连，也不该拖垮其它合约。"""
+    recorder = TickRecorder(_cfg(tmp_path, ["fu2701", "au主力连续"]))
+
+    def _fail(*_a, **_k):
+        raise AssertionError("主力连续展示名不该走 main_contract")
+
+    monkeypatch.setattr(recorder_module, "main_contract", _fail)
+    assert recorder._resolve_instruments(object()) == ["SHFE.fu2701"]
+
+
+def test_one_bad_symbol_does_not_block_the_rest(tmp_path, monkeypatch) -> None:
+    """单条合约解析失败只跳过这一条，其它合约照常订阅。"""
+    recorder = TickRecorder(_cfg(tmp_path, ["xx", "fu2701"]))
+
+    def _unknown(text, *_a, **_k):
+        raise ValueError(f"还不知道 {text} 属于哪家交易所")
+
+    monkeypatch.setattr(recorder_module, "main_contract", _unknown)
+    assert recorder._resolve_instruments(object()) == ["SHFE.fu2701"]
+
+
+def test_all_symbols_invalid_reports_reason(tmp_path) -> None:
+    """全部都不可订阅时才报错，并把原因说清楚，不是一句「没有有效合约」。"""
+    recorder = TickRecorder(_cfg(tmp_path, ["au主力连续"]))
+    with pytest.raises(RuntimeError, match="主力连续"):
+        recorder._resolve_instruments(object())
+
+
 def test_append_dedupes_and_flush(tmp_path) -> None:
     recorder = TickRecorder(_cfg(tmp_path, ["fu2701"]))
     frame = _FakeApi().get_tick_serial("SHFE.fu2701")

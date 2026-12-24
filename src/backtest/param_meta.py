@@ -65,6 +65,26 @@ GRID_MACD_SWING: dict[str, list[Any]] = {
     "stop_mode": ["touch", "close"],
 }
 
+# 顺大逆小网格。方向和三线用出厂，主要搜「回踩多深才进」和「止损松紧」。
+# 停损均线换根数时，分界线跟着走（side_ema 不填就等同 stop_ema）。
+GRID_PULLBACK_LIGHT: dict[str, list[Any]] = {
+    "dir_ema_pair": ["60/120"],
+    "sig_ema_triple": ["5/10/30"],
+    "pullback_touch_atr": [0.4, 0.6, 0.8],
+    "stop_buffer_atr": [0.2, 0.3, 0.5],
+}
+GRID_PULLBACK: dict[str, list[Any]] = {
+    "dir_ema_pair": ["20/60", "60/120"],
+    "sig_ema_triple": ["5/10/20", "5/10/30"],
+    "pullback_rule": ["opposite", "loose"],
+    "stop_ema": [60, 120],
+    "pullback_touch_atr": [0.4, 0.6, 0.8, 1.1],
+    "stop_source": ["ema", "atr"],
+    "stop_buffer_atr": [0.2, 0.3, 0.5],
+    "stop_atr_mult": [0.8, 1.0, 1.5],
+    "stop_mode": ["touch", "close"],
+}
+
 # 布林突破：轨道宽度和止损倍数。轨道周期只在常用档里比（20/26/30）。
 GRID_BOLL_LIGHT: dict[str, list[Any]] = {
     "boll_window": [20, 30],
@@ -359,6 +379,10 @@ PARAM_LABELS_CN: dict[str, str] = {
     "use_dir_filter": "开仓：方向选择器",
     "use_sig_filter": "开仓：信号发生器",
     "use_bias_filter": "开仓：乖离率过滤",
+    "pullback_rule": "逆小趋势判据",
+    "pullback_touch_atr": "回踩离止损均线几倍ATR",
+    "stop_source": "固定止损口径",
+    "stop_buffer_atr": "均线止损外扩（倍ATR）",
     "exit_on_dir": "逻辑止损：方向选择器",
     "exit_on_sig": "逻辑止损：信号发生器",
     "exit_on_sar": "逻辑止损：SAR确认",
@@ -397,6 +421,13 @@ PARAM_LABELS_CN: dict[str, str] = {
     "adx_threshold_mode": "ADX阈值口径",
     "adx_quantile_window": "ADX分位回看",
     "use_ema_spread_filter": "EMA缠绕过滤",
+    "max_bars_from_cross": "离交叉最远根数",
+    "use_ema_divergence_filter": "开仓：三线发散",
+    "divergence_mode": "发散判据",
+    "divergence_lookback": "发散回看根数",
+    "divergence_min_slope": "最小扩张斜率（ATR/根）",
+    "divergence_min_t": "斜率t值下限",
+    "divergence_min_r2": "斜率拟合R²下限",
     "ema_spread_atr_mult": "信号均线缠绕阈值（ATR倍）",
     "use_dir_gap_filter": "方向均线缠绕过滤",
     "dir_gap_min_pct": "方向均线缠绕阈值（%）",
@@ -466,6 +497,8 @@ def default_grid_for_engine(engine: str, depth: str = "标准") -> dict[str, lis
         return _depth_grid(GRID_DUAL_MA_LIGHT, GRID_DUAL_MA, None, d)
     if e in ("ema_swing", "macd_swing"):
         return _depth_grid(GRID_MACD_SWING_LIGHT, GRID_MACD_SWING, None, d)
+    if e == "pullback_trend":
+        return _depth_grid(GRID_PULLBACK_LIGHT, GRID_PULLBACK, None, d)
     if e in ("bollinger", "boll"):
         return _depth_grid(GRID_BOLL_LIGHT, GRID_BOLL, None, d)
     if e in ("sar_trend", "parabolic_sar"):
@@ -525,6 +558,14 @@ PARAM_VALUE_LABELS_CN: dict[str, dict[str, str]] = {
     "use_sar": {"true": "SAR红绿点确认", "false": "不用SAR"},
     "stop_style": {"fixed": "固定止损", "trail": "移动止损"},
     "price_stop": {"atr": "ATR", "sar": "SAR"},
+    "stop_source": {"ema": "止损均线（让一点）", "atr": "进场价±倍数ATR", "sar": "进场SAR"},
+    "pullback_rule": {"opposite": "三线反向排列", "loose": "只要不再顺势排列"},
+    "divergence_mode": {
+        "delta": "整体宽度一阶差分",
+        "segments": "两段都要扩张",
+        "slope": "整体斜率+显著性",
+        "slope_segments": "两段斜率+显著性",
+    },
     "bias_mode": {"fixed": "固定阈值", "quantile": "分位自适应"},
     "adx_mode": {"wilder": "Wilder (TA-Lib)", "tdx": "同花顺/通达信"},
     "adx_threshold_mode": {"fixed": "固定数值", "percentile": "滚动分位"},
@@ -538,6 +579,10 @@ PARAM_HINTS_CN: dict[str, str] = {
     "sar_af_max": "加速因子封顶",
     "price_stop": "ATR=开仓价±倍数×ATR；SAR=开仓SAR；移动止损也按这条线逐根重算",
     "stop_atr_mult": "止损取线=ATR 时用，0.2~10",
+    "pullback_touch_atr": "越小越贴着止损均线进，止损更近；0=不限深度",
+    "stop_buffer_atr": "均线外侧再让这么多倍 ATR，防插针",
+    "stop_source": "ema=止损均线外扩；atr=进场价±倍数；sar=进场那根 SAR",
+    "pullback_rule": "opposite 要三线完全反向；loose 只要不再顺势排列",
     "max_entry_bias_atr": "离止损均线超过这么多倍 ATR 就不追；0=关",
     "bias_atr_period": "算乖离率用几根 ATR；ATR 止损取线也共用这个根数",
     "bias_mode": "固定倍数=用「乖离率上限」；分位自适应=用最近窗口 |乖离| 的历史分位",
@@ -583,6 +628,13 @@ PARAM_HINTS_CN: dict[str, str] = {
     "adx_threshold_mode": "fixed=直接用数值；percentile=当滚动分位（10~90）",
     "adx_quantile_window": "percentile 模式下的回看窗口，默认 500 根",
     "use_ema_spread_filter": "三根信号 EMA 挤在一起（缠绕）时不开新仓；单独开几乎无效果，建议搭配 ADX 使用",
+    "max_bars_from_cross": "距信号三线交叉的根数上限，交叉那根算 0；超过就不再追这一段，等下一次交叉。0=不限",
+    "use_ema_divergence_filter": "开仓即时三线宽度确认在扩张才开；收敛或持平放弃本次信号。已在策略腿「信号过滤器 · 三线发散」里设，默认关",
+    "divergence_mode": "根据信号均线是否发散拦截开仓信号",
+    "divergence_lookback": "回归看最近多少根宽度；越大越稳、反应越慢。2 ~ 60，默认 5",
+    "divergence_min_slope": "宽度每根至少扩大多少倍 ATR 才算发散；0~1，默认 0.02。填 0 取消这一条",
+    "divergence_min_t": "回归斜率的 t 值下限，衡量这段扩张有多稳；默认 1.5。填 0 取消这一条",
+    "divergence_min_r2": "回归拟合度下限，太低说明宽度上下乱跳不像稳定扩张；默认 0.3。填 0 取消这一条",
     "ema_spread_atr_mult": "spread < 此值 × ATR 判定为缠绕；0.25 ~ 1.5，默认 0.5",
     "use_dir_gap_filter": "启用 EMA60/120 大级别均线收敛（缠绕）时不开新仓；默认开",
     "dir_gap_min_pct": "EMA60/120 差距 < 此百分比判定缠绕；黑色系 0.1~0.2，农产品 0.05~0.1，默认 0.1",

@@ -2385,7 +2385,11 @@ class TradingBot(
                     trend_bars=eval_trend,
                     now=_eval_now(eval_bars, closed, catch_up=catch_up_used),
                     forming=None
-                    if catch_up_used or entry_mode != ENTRY_MODE_TRIGGER
+                    if catch_up_used
+                    or (
+                        entry_mode != ENTRY_MODE_TRIGGER
+                        and not getattr(leg, "uses_forming_for_entry_filter", False)
+                    )
                     else forming,
                 )
             decision = self._explain_if_already_processed(symbol, decision, _eval_bar_label)

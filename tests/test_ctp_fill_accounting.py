@@ -58,7 +58,9 @@ def _volume(bot: TradingBot, symbol: str = "bu2612") -> int:
 @pytest.fixture(autouse=True)
 def _no_capital_write(monkeypatch):
     """记账成功会写真实配置文件，测试里一律挡住。"""
-    monkeypatch.setattr("src.account.signal_book.write_capital_to_config", lambda balance: None)
+    monkeypatch.setattr(
+        "src.account.signal_book.write_capital_to_config", lambda balance, **kwargs: None
+    )
 
 
 def test_concurrent_same_fill_is_booked_once(tmp_path):

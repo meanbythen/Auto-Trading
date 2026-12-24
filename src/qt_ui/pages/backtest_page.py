@@ -273,61 +273,12 @@ def sync_after_config_write(window: Any) -> str:
 def leg_from_report_bundle(bundle: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
     """从回测归档的配置快照里取出跟这份报告对应的那条策略腿。
 
-    返回 (leg, 说明)。取不到时 leg 为 None，说明写不能恢复的原因。
-    快照里带 legs 的按品种/策略/周期挑最贴近的那条；老快照没有 legs 的，
-    按 symbol+全局策略合成，参数取 strategy 里那一节，清仓时刻从全局抄。
+    取腿的规则放在 src/strategy/leg_config.leg_from_bundle（不依赖 Qt），
+    AI 分析页做代码级审查时也调用同一个实现，避免两处挑腿规则跑偏。
     """
-    from src.strategy.leg_config import parse_legs, snapshot_leg_params
+    from src.strategy.leg_config import leg_from_bundle
 
-    cfg = bundle.get("config_snapshot") or {}
-    strategy = cfg.get("strategy") if isinstance(cfg.get("strategy"), dict) else {}
-    if not strategy:
-        return None, "这条归档里没有配置快照，取不到当时的策略腿。"
-    symbol = str(bundle.get("symbol") or "").strip()
-    engine = str(bundle.get("engine") or "").strip()
-    timeframe = str(bundle.get("timeframe") or "").strip()
-    legs = [item for item in parse_legs(cfg) if isinstance(item, dict)]
-    if not legs:
-        return None, "这份快照里没有可用的策略腿。"
-
-    def _score(leg: dict[str, Any]) -> int:
-        score = 0
-        if symbol and str(leg.get("symbol") or "").strip() == symbol:
-            score += 4
-        if engine and str(leg.get("engine") or "") == engine:
-            score += 2
-        if timeframe and str(leg.get("timeframe") or "") == timeframe:
-            score += 1
-        return score
-
-    best = max(legs, key=_score)
-    if _score(best) == 0:
-        return None, "这条归档的策略腿跟报告对不上，没法恢复。"
-    leg = json.loads(json.dumps(best, ensure_ascii=False, default=str))
-    had_legs = isinstance(strategy.get("legs"), list) and bool(strategy.get("legs"))
-    if symbol and (not had_legs or not str(leg.get("symbol") or "").strip()):
-        # 老快照是按 symbols 合成的，合约直接用报告上的那个。
-        leg["symbol"] = symbol
-    if engine:
-        leg["engine"] = engine
-    if timeframe:
-        leg["timeframe"] = timeframe
-        if not str(leg.get("trail_timeframe") or "").strip():
-            leg["trail_timeframe"] = str(strategy.get("trail_timeframe") or timeframe)
-    if not leg.get("params"):
-        leg["params"] = snapshot_leg_params(strategy)
-    modules = dict(leg.get("modules") or {})
-    if "flatten" not in modules and (
-        "flatten_at_close" in strategy or "flatten_times" in strategy
-    ):
-        flatten: dict[str, Any] = {}
-        if "flatten_at_close" in strategy:
-            flatten["flatten_at_close"] = strategy.get("flatten_at_close")
-        if "flatten_times" in strategy:
-            flatten["flatten_times"] = strategy.get("flatten_times")
-        modules["flatten"] = flatten
-    leg["modules"] = modules
-    return leg, ""
+    return leg_from_bundle(bundle)
 
 
 class _OfatNameLabel(QLabel):

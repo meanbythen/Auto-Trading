@@ -1324,17 +1324,28 @@ def save_manual(root: str | Path, book: dict[str, Any]) -> float:
         return balance_of(book)
 
 
-def write_capital_to_config(balance: float) -> None:
+def write_capital_to_config(
+    balance: float, *, config_path: str | Path | None = None
+) -> bool:
     """
-    把余额写进配置文件的账户权益。
+    把余额写进配置文件的账户权益，返回是否真的写了。
 
     先读磁盘上的整份配置，只改这一项再保存，避免把界面上还没保存的别的设置盖掉。
+    和磁盘上已经是同一个数时不写，免得盯市每跳刷一遍盘。
     """
     from src.utils.config_assemble import load_runtime_config, save_runtime_config
 
-    disk = load_runtime_config()
-    disk.setdefault("risk", {})["capital"] = round(float(balance), 2)
-    save_runtime_config(disk)
+    disk = load_runtime_config(config_path)
+    target = round(float(balance), 2)
+    try:
+        current = float((disk.get("risk") or {}).get("capital") or 0)
+    except (TypeError, ValueError):
+        current = 0.0
+    if abs(current - target) < 0.01:
+        return False
+    disk.setdefault("risk", {})["capital"] = target
+    save_runtime_config(disk, config_path)
+    return True
 
 
 def _stamp(text: str) -> str:

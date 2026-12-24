@@ -34,6 +34,7 @@ def run_skill(
 
     skill_id 必须已经登记，并且出现在配置的允许名单里。
     失败抛 LlmError。调用方应保留原来的业务结果。
+    回答长度按模块自己的上限走（代码级审查比一句话解读要长）。
     """
     skill = get_skill(skill_id)
     settings = settings_from_cfg(cfg)
@@ -51,4 +52,11 @@ def run_skill(
         {"role": "system", "content": skill.system_prompt},
         {"role": "user", "content": text},
     ]
-    return chat(settings, messages, api_key=key, opener=opener)
+    return chat(
+        settings,
+        messages,
+        api_key=key,
+        opener=opener,
+        max_tokens=skill.max_tokens,
+        timeout_sec=skill.timeout_sec,
+    )

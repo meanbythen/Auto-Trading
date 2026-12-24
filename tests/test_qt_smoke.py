@@ -903,8 +903,8 @@ def test_leg_symbol_and_timeframe_columns_trimmed_without_clipping(qapp, tmp_pat
     qapp.processEvents()
 
 
-def test_leg_action_combo_copies_all_settings(qapp, tmp_path) -> None:
-    """操作列：复制＝整套照抄插在下一行（合约留空），移除＝还是删掉这一行。"""
+def test_leg_context_menu_copies_and_removes(qapp, tmp_path) -> None:
+    """没有「操作」列：右键菜单里复制＝整套照抄插在下一行（合约留空），移除＝删掉这一行。"""
     import copy
 
     from src.qt_ui.context import AppContext
@@ -920,20 +920,23 @@ def test_leg_action_combo_copies_all_settings(qapp, tmp_path) -> None:
     page = StrategyLegsPage(AppContext(root=tmp_path, cfg=cfg))
     page.show()
     qapp.processEvents()
-    assert len(page._header_labels) == 11
+    # 「操作」列已并进右键菜单，表头只剩 10 列。
+    assert len(page._header_labels) == 10
     assert page._header_labels[1].text() == "序号"
     assert page._header_labels[2].text() == "合约"
-    assert page._header_labels[-1].text() == "操作"
+    assert page._header_labels[-1].text() == "清仓"
+    assert not hasattr(page.rows[0], "action_combo")
 
     row = page.rows[0]
-    combo = row.action_combo
-    assert [combo.itemText(i) for i in range(combo.count())] == ["移除", "复制"]
-    # 默认停在占位符「操作」，不误触删除
-    assert combo.currentIndex() == -1
-    assert combo.placeholderText() == "操作"
+    actions = [a for a in row._build_menu().actions() if not a.isSeparator()]
+    assert [a.text() for a in actions] == ["上移", "下移", "置顶", "置底", "移除", "复制"]
+    # 只有一行时，四个改顺序的动作都在边界，点不动。
+    for action in actions[:4]:
+        assert not action.isEnabled()
+    assert actions[4].isEnabled() and actions[5].isEnabled()
 
     # 复制：插在下面一行，参数/过滤器/头寸/风险层/清仓整套照抄，合约留空
-    page.duplicate_row(row)
+    next(a for a in row._build_menu().actions() if a.text() == "复制").trigger()
     qapp.processEvents()
     assert len(page.rows) == 2
     copy_row = page.rows[1]
@@ -952,14 +955,89 @@ def test_leg_action_combo_copies_all_settings(qapp, tmp_path) -> None:
     assert copied["modules"]["filters"]["sar"]["enabled"] is True
     # 除了合约，整条腿逐键一致（策略参数/过滤器/头寸/风险层/清仓都在 modules 里）
     assert {**copied, "symbol": original["symbol"]} == original
-    # 复制完下拉复位，同一行还能接着操作
-    assert copy_row.action_combo.currentIndex() == -1
+    assert [item.seq_label.text() for item in page.rows] == ["1", "2"]
 
-    # 移除：还是删掉被选中的那一行
-    row._on_action_picked(0)
+    # 移除：删掉点右键的那一行，序号跟着重排
+    next(a for a in row._build_menu().actions() if a.text() == "移除").trigger()
     qapp.processEvents()
     assert len(page.rows) == 1
     assert page.rows[0] is copy_row
+    assert page.rows[0].seq_label.text() == "1"
+    page.close()
+    qapp.processEvents()
+
+
+def test_leg_context_menu_reorders_and_renumbers(qapp, tmp_path) -> None:
+    """右键上移/下移/置顶/置底改顺序：行列表、布局、序号列、保存顺序一起变。"""
+    import copy
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.strategy_legs_page import StrategyLegsPage
+
+    cfg = copy.deepcopy(MIN_CFG)
+    for symbol in ("fu2703", "lh2701"):
+        extra = copy.deepcopy(cfg["strategy"]["legs"][0])
+        extra["symbol"] = symbol
+        cfg["strategy"]["legs"].append(extra)
+    page = StrategyLegsPage(AppContext(root=tmp_path, cfg=cfg))
+    page.show()
+    qapp.processEvents()
+
+    def order() -> list[str]:
+        return [row.symbol_text() for row in page.rows]
+
+    assert order() == ["fu2701", "fu2703", "lh2701"]
+    assert [row.seq_label.text() for row in page.rows] == ["1", "2", "3"]
+
+    # 首行不能上移/置顶，末行不能下移/置底，其余可点。
+    first = {a.text(): a for a in page.rows[0]._build_menu().actions() if not a.isSeparator()}
+    assert not first["上移"].isEnabled() and not first["置顶"].isEnabled()
+    assert first["下移"].isEnabled() and first["置底"].isEnabled()
+    last = {a.text(): a for a in page.rows[-1]._build_menu().actions() if not a.isSeparator()}
+    assert not last["下移"].isEnabled() and not last["置底"].isEnabled()
+    assert last["上移"].isEnabled() and last["置顶"].isEnabled()
+
+    keep = page.rows[1]
+    page.select(keep, "params")
+    # 末行上移 → 变成第 2 条；序号按新顺序重排，选中的腿不丢。
+    page.move_row(page.rows[2], -1)
+    qapp.processEvents()
+    assert order() == ["fu2701", "lh2701", "fu2703"]
+    assert [row.seq_label.text() for row in page.rows] == ["1", "2", "3"]
+    assert page.active_row is keep
+    # 布局里的控件顺序必须和 rows 一致，否则界面显示的序号会和数据错位。
+    assert [page.rows_layout.itemAt(i).widget() for i in range(page.rows_layout.count())] == page.rows
+
+    # 置顶 / 置底
+    page.move_to_edge(page.rows[2], True)
+    qapp.processEvents()
+    assert order() == ["fu2703", "fu2701", "lh2701"]
+    page.move_to_edge(page.rows[0], False)
+    qapp.processEvents()
+    assert order() == ["fu2701", "lh2701", "fu2703"]
+    assert [row.seq_label.text() for row in page.rows] == ["1", "2", "3"]
+
+    # 已经在边界上再挪一次，顺序不动、序号不乱。
+    page.move_row(page.rows[0], -1)
+    page.move_to_edge(page.rows[0], True)
+    page.move_row(page.rows[-1], 1)
+    page.move_to_edge(page.rows[-1], False)
+    qapp.processEvents()
+    assert order() == ["fu2701", "lh2701", "fu2703"]
+    assert [row.seq_label.text() for row in page.rows] == ["1", "2", "3"]
+
+    # 挪完算改过，保存后配置里的 legs 顺序跟着变。
+    assert page._dirty
+    page.save()
+    qapp.processEvents()
+    assert [leg["symbol"] for leg in page.context.cfg["strategy"]["legs"]] == [
+        "fu2701",
+        "lh2701",
+        "fu2703",
+    ]
+    # 第一条腿决定默认引擎/周期/合约。
+    assert page.context.cfg["strategy"]["symbols"][0] == "fu2701"
+    assert page.context.cfg["trade"]["symbol"] == "fu2701"
     page.close()
     qapp.processEvents()
 
@@ -1829,6 +1907,27 @@ def test_setting_widgets_keep_old_free_inputs(qapp, tmp_path) -> None:
     assert slip_points.maximum() >= 100_000.0
 
 
+def test_config_page_equity_follows_active_book(qapp, tmp_path, monkeypatch) -> None:
+    """交易配置页的账户权益显示当前账本权益，和「账户分析」的当前余额同一个数。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.config_page import ConfigPage
+
+    monkeypatch.setattr(
+        "src.risk.dynamic.live_equity_and_peak", lambda root: (47966.85, 50000.0)
+    )
+    context = AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG))
+    page = ConfigPage(context)
+    page.reload()
+    assert page._combo_widgets["capital"].value() == pytest.approx(47966.85)
+
+    # 账本读不到（新装的、或还没开过账）时退回配置里的数，不能显示 0。
+    monkeypatch.setattr("src.risk.dynamic.live_equity_and_peak", lambda root: (None, None))
+    page.reload()
+    assert page._combo_widgets["capital"].value() == pytest.approx(
+        float(MIN_CFG["risk"]["capital"])
+    )
+
+
 def test_vol_margin_checkbox_does_not_change_live_config(qapp, tmp_path) -> None:
     """研究页勾选只进这一次副本。风控页要保存才写交易配置，默认不勾。"""
     from src.qt_ui.context import AppContext
@@ -1985,7 +2084,7 @@ def test_cta_filter_groups_switch_with_its_settings(qapp) -> None:
 
 
 def test_ema_swing_params_grouped_by_series(qapp) -> None:
-    """均线波段参数分成方向、信号、出场。开仓闸门改到策略腿的过滤器，不在这里再排一遍。"""
+    """方向、信号、出场分组；三线发散已搬到信号过滤器，参数页不再重复出现。"""
     from PySide6.QtWidgets import QLabel
 
     from src.qt_ui.models.param_form import ParamForm
@@ -1997,6 +2096,40 @@ def test_ema_swing_params_grouped_by_series(qapp) -> None:
         assert title in texts
     assert "乖离率过滤" not in texts
     assert not any(text.startswith("乖离率") for text in texts)
+    # 发散只在过滤器里设一处；参数页仍要把值原样带回去，不能被清掉。
+    assert form.values()["use_ema_divergence_filter"] is False
+    assert form.values()["divergence_mode"] == "slope_segments"
+    assert "开仓：三线发散" not in texts
+    assert "发散判据" not in texts
+    assert not any(
+        path[-1] in {"use_ema_divergence_filter", "divergence_mode"} for path in form._widgets
+    )
+    # 新增的交叉距离限制要真的渲染出来。
+    assert "离交叉最远根数" in texts
+    assert any(path[-1] == "max_bars_from_cross" for path in form._widgets)
+
+
+def test_filter_editor_exposes_divergence_for_any_engine(qapp) -> None:
+    """三线发散在过滤器里可开、可换口径，四个口径都能选，默认关。"""
+    from src.qt_ui.pages.strategy_legs_page import FilterEditor
+
+    editor = FilterEditor({}, engine="turtle")
+    assert editor.divg_on.isChecked() is False
+    labels = [editor.divg_mode.itemText(i) for i in range(editor.divg_mode.count())]
+    assert labels == [
+        "整体宽度一阶差分（最宽松）",
+        "两段都要扩张",
+        "整体斜率+显著性",
+        "两段斜率+显著性（最严格）",
+    ]
+    assert not any("关闭" in text for text in labels)
+    collected = editor.collect()["divergence"]
+    assert collected["enabled"] is False
+    assert collected["mode"] == "slope_segments"
+    # 非均线波段引擎可以单独给三根线和 ATR 根数。
+    assert editor.divg_a.value() == 5
+    assert editor.divg_c.value() == 30
+    assert editor.divg_atr.value() == 20
 
 
 def test_symbol_combo_reads_enabled_universe_contracts(qapp, tmp_path) -> None:
@@ -2947,7 +3080,7 @@ def test_rule_editor_backtest_uses_engine_override(qapp, tmp_path, monkeypatch) 
 
 def test_data_page_keeps_old_features(qapp, tmp_path) -> None:
     """旧版数据管理页的读图、tick、库存与质检入口都要在新版保留。"""
-    from PySide6.QtCore import QDate
+    from PySide6.QtCore import QDate, QTime
 
     from src.qt_ui.context import AppContext
     from src.qt_ui.pages.data_page import DataPage
@@ -3013,7 +3146,9 @@ def test_data_page_keeps_old_features(qapp, tmp_path) -> None:
     with pytest.raises(ValueError, match="开始时间必须早于结束时间"):
         page._dm_range()
     page.end_date.setDate(QDate.currentDate())
-    page.end_time.setTime(page.start_time.time().addSecs(3600))
+    # 固定钟点，别用「当前时间 +1 小时」：23 点后跑会跨天，开始反而晚于结束。
+    page.start_time.setTime(QTime(10, 0))
+    page.end_time.setTime(QTime(11, 0))
     start, end = page._dm_range()
     assert start < end
     page.shutdown()
@@ -3074,3 +3209,21 @@ def test_combo_dropdown_arrow_visible(qapp) -> None:
     combo.close()
     qapp.processEvents()
     assert hits >= 8, f"下拉箭头没画出来，命中像素 {hits}"
+
+
+def test_ai_page_has_code_review_entry(qapp, tmp_path) -> None:
+    """AI 分析页要有「代码级审查」入口，跑起来时和其他按钮一起禁用。"""
+    import copy
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.ai_analysis_page import AiAnalysisPage
+
+    page = AiAnalysisPage(AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG)))
+    assert page.review_btn.text() == "代码级审查"
+    assert page.review_btn.isEnabled()
+    page._set_busy(True, "跑着")
+    assert not page.review_btn.isEnabled()
+    page._set_busy(False)
+    assert page.review_btn.isEnabled()
+    page.close()
+    qapp.processEvents()

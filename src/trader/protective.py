@@ -10,6 +10,12 @@ from typing import Any, Protocol
 
 from loguru import logger
 
+# 柜台回这几句，说明这张单已经不在了（成交、已撤、或本地报单表里没有它），
+# 都没法再撤，也不该继续占着「遗留单」反复重试、反复报红字。
+# 「没有这一笔报单」是 gateway.cancel() 在本地报单表找不到 ref 时的原话：
+# 重启后条件单不在委托表里，手动平仓后柜台也会把它撤掉，属于已经结束。
+_GONE_HINTS = ("已全成交", "已撤销", "不存在", "找不到", "没有这一笔报单", "已经结束")
+
 
 class ProtectiveOrderAdapter(Protocol):
     """柜台侧止损单。side 只取 "long" / "short"。"""
@@ -213,7 +219,8 @@ class CtpNativeStopAdapter:
         """重启后撤掉上一次进程留下的条件单，返回 [(ref, 成功, 说明)]。
 
         柜台委托查询不返回条件单，所以只能按落盘记录的 ref 逐张撤。
-        柜台回「已全成交或已撤销」视为已经结束，不算失败。
+        柜台回「已全成交 / 已撤销 / 没有这一笔报单」都视为已经结束，不算失败：
+        手动平仓后柜台会撤掉对应条件单，重启后本地报单表里也可能根本没有它。
         """
         gateway = getattr(self.trader, "gateway", None)
         if gateway is None or not getattr(getattr(gateway, "session", None), "ready", False):
@@ -230,10 +237,17 @@ class CtpNativeStopAdapter:
             except Exception as exc:  # noqa: BLE001
                 ok, message = False, str(exc)
             text = str(message or "")
-            done = ok or any(hint in text for hint in ("已全成交", "已撤销", "不存在", "找不到"))
+            gone = any(hint in text for hint in _GONE_HINTS)
+            done = ok or gone
             results.append((ref, done, text))
-            if done:
+            if ok:
                 logger.info("🧹 重启清理遗留 CTP 条件止损 ref={} {}：{}", ref, row.get("symbol"), text)
+            elif gone:
+                # 柜台查不到不等于撤单成功，但它已经不占仓位，记录可以放下了。
+                logger.info(
+                    "🧹 遗留 CTP 条件止损 ref={} {} 柜台已查不到（{}），按已结束处理，不再重试",
+                    ref, row.get("symbol"), text,
+                )
             else:
                 remaining.append(row)
                 failed_symbols.add(str(row.get("symbol") or ""))

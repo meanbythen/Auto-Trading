@@ -18,6 +18,7 @@ from src.llm.skills import (
     optimize_guide,
     review,
     review_followup,
+    strategy_code_review,
 )
 
 
@@ -28,6 +29,10 @@ class Skill:
     skill_id: str
     title: str
     system_prompt: str
+    # 这一次回答最多写多少 token。代码级审查要写满七段，默认的 1800 不够。
+    max_tokens: int = 1800
+    # 等多久算超时。读大段代码再写长回答，比一句话解读慢得多。
+    timeout_sec: int = 90
 
 
 _SKILLS: dict[str, Skill] = {
@@ -55,6 +60,13 @@ _SKILLS: dict[str, Skill] = {
         skill_id=backtest_followup.SKILL_ID,
         title=backtest_followup.TITLE,
         system_prompt=backtest_followup.SYSTEM_PROMPT,
+    ),
+    strategy_code_review.SKILL_ID: Skill(
+        skill_id=strategy_code_review.SKILL_ID,
+        title=strategy_code_review.TITLE,
+        system_prompt=strategy_code_review.SYSTEM_PROMPT,
+        max_tokens=strategy_code_review.MAX_TOKENS,
+        timeout_sec=strategy_code_review.TIMEOUT_SEC,
     ),
 }
 

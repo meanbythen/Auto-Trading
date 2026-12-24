@@ -7,6 +7,7 @@ import pandas as pd
 from src.strategy.breakeven import tighten_breakeven
 from src.strategy.entry_filters import (
     apply_entry_filters,
+    filters_for_leg,
     filters_from_ema,
     sync_ema_params,
 )
@@ -68,6 +69,96 @@ def test_ema_swing_owned_gates_are_not_applied_twice() -> None:
     decision = StrategyDecision(StrategyAction.BUY_OPEN, "fu2703", "均线", stop_price=1)
     out = apply_entry_filters(decision, bars, filters, engine="ema_swing")
     assert out.action == StrategyAction.BUY_OPEN
+
+
+def _converged_bars() -> pd.DataFrame:
+    """先单边涨、后横住，EMA5/10/20 会在尾段收敛。"""
+    closes = [10.0 + i for i in range(20)] + [29.0] * 12
+    return pd.DataFrame(
+        {
+            "open": closes,
+            "high": [c + 0.5 for c in closes],
+            "low": [c - 0.5 for c in closes],
+            "close": closes,
+        }
+    )
+
+
+def test_divergence_filter_works_for_other_engines() -> None:
+    """三线发散是共享过滤器：任何引擎勾上都能拦，默认关时不改变结果。"""
+    bars = _converged_bars()
+    decision = StrategyDecision(StrategyAction.BUY_OPEN, "fu2703", "突破")
+    on = {"divergence": {"enabled": True, "mode": "delta", "a": 5, "b": 10, "c": 20}}
+    blocked = apply_entry_filters(decision, bars, on, engine="turtle")
+    assert blocked.action == StrategyAction.HOLD
+    assert "三线" in blocked.reason
+
+    off = {"divergence": {"enabled": False, "mode": "delta", "a": 5, "b": 10, "c": 20}}
+    passed = apply_entry_filters(decision, bars, off, engine="turtle")
+    assert passed.action == StrategyAction.BUY_OPEN
+
+
+def test_ema_swing_divergence_is_not_judged_twice() -> None:
+    """均线波段自己带即时价快照判发散，共享层不再判第二遍。"""
+    decision = StrategyDecision(StrategyAction.BUY_OPEN, "fu2703", "均线")
+    filters = {"divergence": {"enabled": True, "mode": "delta", "a": 5, "b": 10, "c": 20}}
+    out = apply_entry_filters(decision, _converged_bars(), filters, engine="ema_swing")
+    assert out.action == StrategyAction.BUY_OPEN
+
+
+def test_divergence_slope_mode_actually_judges() -> None:
+    """斜率口径在共享层真的会判：宽度线性扩张放行，收敛或达不到门槛就拦。
+
+    回归点：早前 regression_stats 的导入路径写错，异常被 fail-open 吞掉，
+    斜率两档在回测里与「不勾」结果完全一样，等于静默失效。
+    """
+    from src.strategy.entry_filters import _divergence_ok
+
+    rising = pd.Series([1.0, 1.2, 1.4, 1.6, 1.8, 2.0])
+    fast = pd.Series([0.3, 0.36, 0.42, 0.48, 0.54, 0.6])
+    slow = pd.Series([0.7, 0.84, 0.98, 1.12, 1.26, 1.4])
+    kw = {"lookback": 5, "min_slope": 0.02, "min_t": 1.5, "min_r2": 0.3}
+    assert _divergence_ok(rising, fast, slow, 1.5, mode="slope", **kw)[0] is True
+    assert _divergence_ok(rising, fast, slow, 1.5, mode="slope_segments", **kw)[0] is True
+
+    falling = pd.Series([2.0, 1.8, 1.6, 1.4, 1.2, 1.0])
+    ok, reason = _divergence_ok(falling, fast, slow, 1.5, mode="slope", **kw)
+    assert ok is False
+    assert "斜率" in reason
+
+    # 门槛抬到 1.0×ATR/根，同样的扩张也过不了，证明不是恒放行。
+    assert _divergence_ok(rising, fast, slow, 1.5, mode="slope", **dict(kw, min_slope=1.0))[0] is False
+
+
+def test_divergence_seeds_from_ema_params_for_old_saved_filters() -> None:
+    """老存档的 filters 里没有发散这一块时，从策略参数抄一次，界面与引擎不会打架。"""
+    leg = {
+        "engine": "ema_swing",
+        "modules": {"filters": {"sar": {"enabled": False}}},
+        "params": {
+            "ema_swing": {
+                "use_ema_divergence_filter": True,
+                "divergence_mode": "delta",
+                "sig_ema_a": 5,
+                "sig_ema_b": 10,
+                "sig_ema_c": 20,
+                "bias_atr_period": 22,
+            }
+        },
+    }
+    out = filters_for_leg(leg)
+    assert out["divergence"]["enabled"] is True
+    assert out["divergence"]["mode"] == "delta"
+    assert out["divergence"]["c"] == 20
+    assert out["divergence"]["atr_period"] == 22
+
+    synced = sync_ema_params(
+        leg["params"],
+        {"divergence": {"enabled": False, "mode": "slope", "lookback": 7}},
+    )
+    assert synced["ema_swing"]["use_ema_divergence_filter"] is False
+    assert synced["ema_swing"]["divergence_mode"] == "slope"
+    assert synced["ema_swing"]["divergence_lookback"] == 7
 
 
 def test_sync_keeps_direction_lengths_and_slope_sentinel() -> None:

@@ -19,6 +19,8 @@ from typing import Any, Callable, Sequence
 
 from loguru import logger
 
+from src.strategy.filter_specs import gate_owned, gate_specs
+
 # 进度回调：(已完成轮次, 总轮次, 当前说明)
 ProgressFn = Callable[[int, int, str], None]
 
@@ -149,6 +151,7 @@ _SECTION_ORDER: tuple[str, ...] = (
     "斜率",
     "方向缠绕",
     "信号缠绕",
+    "三线发散",
     "ADX",
     "DI",
     "量能",
@@ -193,6 +196,13 @@ _SECTION_BY_LEAF: dict[str, str] = {
     "slope_method": "斜率",
     "slope_adaptive": "斜率",
     "slope_adaptive_quantile": "斜率",
+    # 均线波段的三线发散写在自己的参数里，对照分组和共享闸门一致。
+    "use_ema_divergence_filter": "三线发散",
+    "divergence_mode": "三线发散",
+    "divergence_lookback": "三线发散",
+    "divergence_min_slope": "三线发散",
+    "divergence_min_t": "三线发散",
+    "divergence_min_r2": "三线发散",
     "slope_adaptive_window": "斜率",
     "slope_adaptive_daily": "斜率",
     "use_dir_gap_filter": "方向缠绕",
@@ -223,24 +233,20 @@ _SECTION_BY_LEAF: dict[str, str] = {
     "slippage_ticks": "成交",
 }
 
-_SECTION_BY_PREFIX: tuple[tuple[str, str], ...] = (
-    ("flt_close_guard", "收盘"),
-    ("flt_sar_", "SAR"),
-    ("flt_bias_", "乖离"),
-    ("flt_slope_", "斜率"),
-    ("flt_adx_", "ADX"),
-    ("flt_spread_", "信号缠绕"),
-    ("flt_dir_gap_", "方向缠绕"),
-    ("flt_di_", "DI"),
-    ("flt_volume_", "量能"),
-)
+# 共享闸门的 flt_* 因素归哪一组，直接读策略那边的注册表，不在这里再写一张前缀表。
+_FILTER_SECTION_BY_ID: dict[str, str] = {
+    param.ofat_id: gate.section
+    for gate in gate_specs()
+    for param in gate.fields
+    if param.ofat_id
+}
 
 
 def ofat_section(factor: OfatFactor) -> str:
     """这一行该跟哪一组放在一起。开关和它的数字用同一个组名。"""
-    for prefix, name in _SECTION_BY_PREFIX:
-        if factor.id.startswith(prefix):
-            return name
+    named = _FILTER_SECTION_BY_ID.get(factor.id)
+    if named:
+        return named
     leaf = factor.path[-1] if factor.path else ""
     named = _SECTION_BY_LEAF.get(str(leaf))
     if named:
@@ -620,6 +626,22 @@ _EMA_FILTER_KEYS = frozenset(
     }
 )
 
+# 三线发散同样在均线波段自己的参数里判，共享闸门对这一族跳过。
+# 这几项要进默认对照：不列出来，界面上开着发散却找不到可对照的变量。
+_EMA_DIVERGENCE_KEYS = frozenset(
+    {
+        "use_ema_divergence_filter",
+        "divergence_mode",
+        "divergence_lookback",
+        "divergence_min_slope",
+        "divergence_min_t",
+        "divergence_min_r2",
+    }
+)
+
+# 改发散的数字或判据时顺手打开开关，否则这一档和基线一样。
+_EMA_DIVERGENCE_ARM_KEYS = _EMA_DIVERGENCE_KEYS - {"use_ema_divergence_filter"}
+
 # 出厂值附近自动取的三档不好用时，改成和过滤器面板同一套档。
 _EMA_LEVEL_OVERRIDE: dict[str, tuple[Any, ...]] = {
     "slope_ema": (0, 20, 60, 120),
@@ -628,6 +650,11 @@ _EMA_LEVEL_OVERRIDE: dict[str, tuple[Any, ...]] = {
     "slow_trend_bars": (4, 8, 16),
     "bias_atr_period": (14, 20, 60),
     "ema_spread_atr_mult": (0.3, 0.5, 0.8),
+    # 和过滤器面板三线发散那几档一致，别让对照档和界面对不上。
+    "divergence_lookback": (3, 5, 10),
+    "divergence_min_slope": (0.0, 0.02, 0.05),
+    "divergence_min_t": (0.0, 1.5, 2.5),
+    "divergence_min_r2": (0.0, 0.3, 0.6),
 }
 
 
@@ -643,89 +670,63 @@ def _dedupe_factors(items: Sequence[OfatFactor]) -> list[OfatFactor]:
     return out
 
 
-def _filter_factors() -> list[OfatFactor]:
-    """信号过滤器的开关和数字。路径写在 strategy.entry_filters，回测开仓前会读。
+def _filter_factors(*, engine: str | None = None) -> list[OfatFactor]:
+    """信号过滤器的开关和数字，全部从策略那边的闸门注册表生成。
 
-    均线波段的这些闸门在策略自己的参数里，不走这份清单，避免改了过滤器却不生效。
+    路径写在 strategy.entry_filters，回测开仓前会读。
+    这个引擎自己判的闸门不列：共享层会跳过，改了也不生效。
     """
     group = "过滤器"
     root = ("strategy", "entry_filters")
-
-    def item(
-        fid: str,
-        label: str,
-        path: tuple[str, ...],
-        levels: tuple[Any, ...],
-        kind: str,
-        note: str = "",
-    ) -> OfatFactor:
-        return OfatFactor(fid, label, group, root + path, levels, kind, note)
-
-    return [
-        item("flt_sar_enabled", "SAR确认", ("sar", "enabled"), (False, True), "bool", "红点才做多，绿点才做空"),
-        item("flt_sar_af_step", "SAR加速步长", ("sar", "af_step"), (0.01, 0.02, 0.04), "number", "改数字时会打开 SAR 确认"),
-        item("flt_sar_af_max", "SAR速度上限", ("sar", "af_max"), (0.1, 0.2, 0.3), "number", "改数字时会打开 SAR 确认"),
-        item("flt_bias_enabled", "乖离过滤", ("bias", "enabled"), (False, True), "bool", "离止损太远不追"),
-        item(
-            "flt_bias_max_atr",
-            "乖离上限×ATR",
-            ("bias", "max_atr"),
-            (0.0, 2.5, 3.5, 5.0),
-            "number",
-            "大于 0 时会打开乖离过滤；0 表示不按距离拦",
-        ),
-        item("flt_bias_atr_period", "乖离ATR根数", ("bias", "atr_period"), (14, 20, 60), "number", "改数字时会打开乖离过滤"),
-        item("flt_slope_enabled", "斜率门", ("slope", "enabled"), (False, True), "bool", "均线太平或方向相反就不开"),
-        item("flt_slope_ema", "斜率均线根数", ("slope", "ema"), (20, 60, 120), "number", "改数字时会打开斜率门"),
-        item("flt_slope_min_deg", "斜率最小倾角°", ("slope", "min_deg"), (3.0, 5.0, 8.0), "number", "改数字时会打开斜率门"),
-        item("flt_slope_lookback", "斜率回看根数", ("slope", "lookback"), (10, 20, 40), "number", "改数字时会打开斜率门"),
-        item(
-            "flt_adx_mode",
-            "ADX过滤",
-            ("adx", "mode"),
-            ("off", "low", "high"),
-            "enum",
-            "off=不拦；low=低于阈值不开；high=高于阈值不开",
-        ),
-        item("flt_adx_period", "ADX周期", ("adx", "period"), (10, 14, 20), "number", "模式还关着时，改数字会改成低于阈值不开"),
-        item("flt_adx_threshold", "ADX阈值", ("adx", "threshold"), (20.0, 25.0, 30.0), "number", "模式还关着时，改数字会改成低于阈值不开"),
-        item("flt_spread_enabled", "短均线缠绕", ("spread", "enabled"), (False, True), "bool", "三根短均线挤在一起就不开"),
-        item("flt_spread_atr_mult", "缠绕ATR倍数", ("spread", "atr_mult"), (0.3, 0.5, 0.8), "number", "改数字时会打开短均线缠绕"),
-        item("flt_spread_a", "缠绕均线A", ("spread", "a"), (5, 8, 10), "number", "改数字时会打开短均线缠绕"),
-        item("flt_spread_b", "缠绕均线B", ("spread", "b"), (10, 20, 30), "number", "改数字时会打开短均线缠绕"),
-        item("flt_spread_c", "缠绕均线C", ("spread", "c"), (20, 30, 60), "number", "改数字时会打开短均线缠绕"),
-        item("flt_dir_gap_enabled", "长均线缠绕", ("dir_gap", "enabled"), (False, True), "bool", "两根长均线贴太近就不开"),
-        item("flt_dir_gap_min_pct", "长均线最小相差%", ("dir_gap", "min_pct"), (0.05, 0.1, 0.2), "number", "改数字时会打开长均线缠绕"),
-        item("flt_dir_gap_fast", "长均线快线", ("dir_gap", "fast"), (20, 60, 120), "number", "改数字时会打开长均线缠绕"),
-        item("flt_dir_gap_slow", "长均线慢线", ("dir_gap", "slow"), (60, 120, 200), "number", "改数字时会打开长均线缠绕"),
-        item("flt_di_enabled", "DI方向", ("di", "enabled"), (False, True), "bool", "DI 要和开仓方向一致"),
-        item("flt_di_period", "DI周期", ("di", "period"), (10, 14, 20), "number", "改数字时会打开 DI"),
-        item("flt_volume_mult", "量能倍数", ("volume", "mult"), (0.0, 0.8, 1.0, 1.2), "number", "0=不看量；大于 0 时成交量低于均量×倍数就不开"),
-        item("flt_volume_lookback", "量能回看", ("volume", "lookback"), (10, 20, 40), "number", "倍数仍是 0 时，只改回看不会开始看量"),
-        item("flt_close_guard_min", "收盘前停开分钟", ("close_guard_min",), (0, 15, 30), "number", "0=不拦。只挡新开仓"),
-    ]
+    eng = str(engine or "").strip().lower()
+    out: list[OfatFactor] = []
+    for gate in gate_specs():
+        if eng and gate_owned(gate, eng):
+            continue
+        for param in gate.fields:
+            if not param.ofat_id or not param.ofat_levels:
+                continue
+            path = root + ((gate.key,) if gate.flat else (gate.key, param.name))
+            kind = "bool" if param.kind == "bool" else ("enum" if param.kind == "enum" else "number")
+            out.append(
+                OfatFactor(
+                    param.ofat_id,
+                    param.ofat_label or param.label or param.name,
+                    group,
+                    path,
+                    tuple(param.ofat_levels),
+                    kind,
+                    param.ofat_note,
+                )
+            )
+    return out
 
 
 # 改过滤器里的数字时，顺手把对应开关打开，否则这一档回测看不出差别。
-# 值是 (闸门名, 要写入的键, 写入的值)。ADX 用 mode=low，其它用 enabled=True。
+# 值是 (闸门键, 要写入的键, 写入的值)，来源仍是注册表；ADX 用 mode=low，其它用 enabled=True。
+# 乖离上限这类「数值本身就是开关」的项，标了 arm_positive，0 不打开。
 _FILTER_ARM: dict[str, tuple[str, str, Any]] = {
-    "flt_sar_af_step": ("sar", "enabled", True),
-    "flt_sar_af_max": ("sar", "enabled", True),
-    "flt_bias_atr_period": ("bias", "enabled", True),
-    "flt_slope_ema": ("slope", "enabled", True),
-    "flt_slope_min_deg": ("slope", "enabled", True),
-    "flt_slope_lookback": ("slope", "enabled", True),
-    "flt_adx_period": ("adx", "mode", "low"),
-    "flt_adx_threshold": ("adx", "mode", "low"),
-    "flt_spread_atr_mult": ("spread", "enabled", True),
-    "flt_spread_a": ("spread", "enabled", True),
-    "flt_spread_b": ("spread", "enabled", True),
-    "flt_spread_c": ("spread", "enabled", True),
-    "flt_dir_gap_min_pct": ("dir_gap", "enabled", True),
-    "flt_dir_gap_fast": ("dir_gap", "enabled", True),
-    "flt_dir_gap_slow": ("dir_gap", "enabled", True),
-    "flt_di_period": ("di", "enabled", True),
+    param.ofat_id: (gate.key, param.ofat_arm[0], param.ofat_arm[1])
+    for gate in gate_specs()
+    for param in gate.fields
+    if param.ofat_id and param.ofat_arm
 }
+
+_FILTER_ARM_POSITIVE: frozenset[str] = frozenset(
+    param.ofat_id
+    for gate in gate_specs()
+    for param in gate.fields
+    if param.ofat_id and param.arm_positive
+)
+
+# 均线波段的 evaluate 不判这些闸门（DI、量能），开仓前才看共享层，所以要单独列进默认行。
+_SHARED_FILTER_IDS: frozenset[str] = frozenset(
+    param.ofat_id
+    for gate in gate_specs()
+    if "ema_swing" not in gate.owned_by
+    for param in gate.fields
+    if param.ofat_id
+)
 
 
 def _number_levels(value: int | float) -> tuple[Any, ...]:
@@ -856,13 +857,24 @@ def _ema_factor_split(engine: str) -> tuple[list[OfatFactor], list[OfatFactor]]:
                 group="过滤器",
                 note="写在均线波段自己的参数里。对应开关关着时，这一档和基线一样",
             )
-        if leaf in _EMA_DEFAULT_EXTRA_KEYS or leaf in _EMA_FILTER_KEYS:
+        elif leaf in _EMA_DIVERGENCE_KEYS:
+            fac = replace(
+                fac,
+                group="三线发散",
+                note="写在均线波段自己的参数里。三线发散开关关着时，这一档和基线一样",
+            )
+        if (
+            leaf in _EMA_DEFAULT_EXTRA_KEYS
+            or leaf in _EMA_FILTER_KEYS
+            or leaf in _EMA_DIVERGENCE_KEYS
+        ):
             default_rows.append(fac)
         else:
             catalog_rows.append(fac)
     # DI 和量能不在均线波段内部，开仓前才看共享闸门。
-    shared_ids = {"flt_di_enabled", "flt_di_period", "flt_volume_mult", "flt_volume_lookback"}
-    default_rows.extend(fac for fac in _filter_factors() if fac.id in shared_ids)
+    default_rows.extend(
+        fac for fac in _filter_factors(engine="ema_swing") if fac.id in _SHARED_FILTER_IDS
+    )
     return default_rows, catalog_rows
 
 
@@ -880,7 +892,7 @@ def builtin_factors(*, engine: str | None = None) -> list[OfatFactor]:
     else:
         want = {"flatten_at_close", "slippage_ticks"}
         trade = [fac for fac in COMMON_TRADE_FACTORS if fac.id in want]
-        rest = [*_strategy_param_factors(eng), *_filter_factors(), *trade]
+        rest = [*_strategy_param_factors(eng), *_filter_factors(engine=eng), *trade]
     return arrange_factors(
         _dedupe_factors([_signal_timeframe_factor(eng), _trail_timeframe_factor(), *rest])
     )
@@ -997,24 +1009,27 @@ def apply_factor(cfg: dict[str, Any], factor: OfatFactor, value: Any) -> dict[st
             else:
                 box["max_entry_bias_atr"] = 0
                 box["use_bias_filter"] = False
+    if factor.path and factor.path[-1] in _EMA_DIVERGENCE_ARM_KEYS:
+        # 均线波段的发散开关在策略参数里：改判据或门槛时一并打开，否则这一档没有差别。
+        box = (out.get("strategy") or {}).get("ema_swing")
+        if isinstance(box, dict):
+            box["use_ema_divergence_filter"] = True
     # 过滤器只改数字、开关仍关着时，这一档和基线一样。顺手打开对应闸门。
     _arm_filter(out, factor, value)
     return out
 
 
 def _arm_filter(cfg: dict[str, Any], factor: OfatFactor, value: Any) -> None:
-    """改过滤器数字时打开对应闸门。乖离上限为 0 时不打开。"""
-    gate_key: tuple[str, str, Any] | None = None
-    if factor.id == "flt_bias_max_atr":
-        try:
-            if float(value) > 0:
-                gate_key = ("bias", "enabled", True)
-        except (TypeError, ValueError):
-            return
-    else:
-        gate_key = _FILTER_ARM.get(factor.id)
+    """改过滤器数字时打开对应闸门。乖离上限这种「数值即开关」的，0 不打开。"""
+    gate_key = _FILTER_ARM.get(factor.id)
     if gate_key is None:
         return
+    if factor.id in _FILTER_ARM_POSITIVE:
+        try:
+            if float(value) <= 0:
+                return
+        except (TypeError, ValueError):
+            return
     strategy = cfg.get("strategy")
     if not isinstance(strategy, dict):
         return

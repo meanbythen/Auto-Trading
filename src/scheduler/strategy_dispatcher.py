@@ -488,7 +488,10 @@ class StrategyDispatcherMixin:
 
         # HOLD/FLATTEN 也算有效返回，标记防重但不立即执行（清仓走 scan_symbol 自己的清仓逻辑）
         if getattr(decision, "action", None) in (StrategyAction.HOLD, StrategyAction.FLATTEN):
-            self._bar_closed_this_scan.add(bar_key)
+            # 发散判断缺开仓即时价时，让紧接的定时扫描补 forming 快照；收敛本身
+            # 不带这个标记，仍按「本根已处理」结束，避免同根反复等待。
+            if not (getattr(decision, "meta", None) or {}).get("retry_same_bar"):
+                self._bar_closed_this_scan.add(bar_key)
             return
         # 先标记防重，再排队发单：避免扫描线程与调度线程对同一根重复开仓。
         self._bar_closed_this_scan.add(bar_key)

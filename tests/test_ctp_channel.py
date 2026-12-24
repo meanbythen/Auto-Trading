@@ -1747,7 +1747,9 @@ def test_duplicate_ctp_fill_report_is_not_booked_twice(tmp_path, monkeypatch) ->
     from src.scheduler.runner import TradingBot
 
     # 记账成功后会把余额写进真实配置文件，测试里必须挡住。
-    monkeypatch.setattr("src.account.signal_book.write_capital_to_config", lambda balance: None)
+    monkeypatch.setattr(
+        "src.account.signal_book.write_capital_to_config", lambda balance, **kwargs: None
+    )
     cfg = {
         "dry_run": False,
         "trade": {"symbol": "bu2612", "executor": "sim", "volume": 1},

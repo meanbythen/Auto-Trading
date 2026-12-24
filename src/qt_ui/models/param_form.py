@@ -78,7 +78,18 @@ HIDDEN_KEYS: dict[str, frozenset[str]] = {
             "ema_spread_atr_mult",
             "dir_gap_min_pct",
             "no_open_before_close_min",
+            # 三线发散已搬到「信号过滤器」，这里只留配置位，不再重复显示。
+            "use_ema_divergence_filter",
+            "divergence_mode",
+            "divergence_lookback",
+            "divergence_min_slope",
+            "divergence_min_t",
+            "divergence_min_r2",
         }
+    ),
+    # 顺大逆小：方向和三线的根数用「方向选择器 / 信号发生器」两行改，分开的旧键不再重复显示。
+    "pullback_trend": frozenset(
+        {"dir_ema_fast", "dir_ema_slow", "sig_ema_a", "sig_ema_b", "sig_ema_c"}
     ),
 }
 
@@ -86,7 +97,10 @@ HIDDEN_KEYS: dict[str, frozenset[str]] = {
 SECTION_GROUPS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
     "ema_swing": (
         ("方向选择器", ("dir_ema_pair",)),
-        ("信号发生器", ("sig_ema_triple",)),
+        (
+            "信号发生器",
+            ("sig_ema_triple", "max_bars_from_cross"),
+        ),
         (
             "出场逻辑",
             (
@@ -101,6 +115,14 @@ SECTION_GROUPS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
                 "slope_exit",
             ),
         ),
+    ),
+    "pullback_trend": (
+        ("方向选择器", ("dir_ema_pair", "cross_buffer_atr")),
+        (
+            "信号发生器（逆小趋势回调）",
+            ("sig_ema_triple", "pullback_rule", "stop_ema", "pullback_touch_atr"),
+        ),
+        ("出场逻辑", ("stop_source", "stop_buffer_atr", "stop_atr_mult")),
     ),
     "multi_factor": (
         ("方向选择器", ("trend_timeframe", "bias_ma")),

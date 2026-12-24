@@ -42,6 +42,12 @@ from src.backtest.ai_comment import (
     strip_comment,
 )
 from src.backtest.ai_digest import build_digest, digest_meta
+from src.backtest.strategy_code_review import (
+    build_review_material,
+    max_chars_from_cfg,
+    review_strategy_code,
+    save_review,
+)
 from src.backtest.param_history import strategy_display_name
 from src.data.periods import period_label
 from src.qt_ui.context import AppContext
@@ -101,6 +107,8 @@ class AiAnalysisPage(QWidget):
         outer.addWidget(title)
         tip = QLabel(
             "挑一份历史回测归档，把行情画像、分段绩效、过拟合检验和同品种其他策略一起交给大模型分析。"
+            "「代码级审查」再进一步：把这条腿的引擎源码、引擎直接引用的辅助模块和回测绩效一起送审，"
+            "判断理论是否站得住、代码有没有写全，并给出分阶段的迭代路径。"
             "只给判断和建议，不会下单，也不会预测点位。密钥沿用复盘页的接入设置。"
         )
         tip.setWordWrap(True)
@@ -155,7 +163,7 @@ class AiAnalysisPage(QWidget):
         card.body().addWidget(self.table, 1)
         splitter.addWidget(card)
 
-        result_card = Card("AI 分析", "先选一行，再点「生成分析」。追问只针对当前这份回测")
+        result_card = Card("AI 分析", "先选一行，再点「生成分析」或「代码级审查」；追问只针对当前这份回测")
         self.provider_label = QLabel("")
         self.provider_label.setStyleSheet(f"color: {tokens.TEXT_MUTED};")
         result_card.body().addWidget(self.provider_label)
@@ -186,8 +194,10 @@ class AiAnalysisPage(QWidget):
         btn_row = QHBoxLayout()
         self.analyze_btn = QPushButton("生成分析")
         self.analyze_btn.setObjectName("Primary")
+        self.review_btn = QPushButton("代码级审查")
         self.save_btn = QPushButton("保存分析")
         btn_row.addWidget(self.analyze_btn)
+        btn_row.addWidget(self.review_btn)
         btn_row.addWidget(self.save_btn)
         btn_row.addStretch(1)
         result_card.body().addLayout(btn_row)
@@ -200,6 +210,7 @@ class AiAnalysisPage(QWidget):
 
         self.query_btn.clicked.connect(self.refresh)
         self.analyze_btn.clicked.connect(self.analyze)
+        self.review_btn.clicked.connect(self.review_code)
         self.save_btn.clicked.connect(self.save_analysis)
         self.ask_btn.clicked.connect(self.ask)
         self.ask_edit.returnPressed.connect(self.ask)
@@ -326,6 +337,7 @@ class AiAnalysisPage(QWidget):
     def _set_busy(self, flag: bool, text: str = "") -> None:
         self._busy = flag
         self.analyze_btn.setEnabled(not flag)
+        self.review_btn.setEnabled(not flag)
         self.ask_btn.setEnabled(not flag)
         self.query_btn.setEnabled(not flag)
         if text:
@@ -378,6 +390,71 @@ class AiAnalysisPage(QWidget):
         except Exception:  # noqa: BLE001
             session = {"turns": []}
         self.chat_output.setPlainText(format_transcript(session))
+
+    # ---------- 代码级审查 ----------
+
+    @wrap_slot
+    def review_code(self) -> None:
+        """把这份回测实际跑的那条策略腿的源码交给大模型做代码级审查。
+
+        材料里带引擎源码（含行号）、它直接引用的辅助模块、这条腿的参数和回测绩效；
+        回答会同时存到 data/strategy_reviews/。
+        """
+        if self._busy:
+            return
+        row = self._check_ready()
+        if row is None:
+            return
+        exp = str(row.get("experiment_id") or "")
+        if not exp:
+            warn(self, "这份归档没有编号", "归档索引缺少 experiment_id，没法定位策略源码。")
+            return
+        self._set_busy(True, "正在整理策略源码并送审…（引擎全文加辅助模块，比生成分析慢）")
+        cfg = self.context.clone_cfg()
+
+        def _finish(text: str, meta: dict[str, Any]) -> None:
+            saved = ""
+            try:
+                path = save_review(
+                    self.context.root_dir,
+                    str(meta.get("experiment_id") or exp),
+                    str(meta.get("engine") or ""),
+                    text,
+                    meta=meta,
+                )
+                saved = f" 已存 {path}"
+            except OSError as exc:
+                saved = f" 保存失败：{exc}"
+            self._set_busy(False, "代码级审查完成。" + saved)
+            self.output.setPlainText(text)
+            self._current_exp = exp
+            self._current_symbol = str(meta.get("symbol") or "")
+            self._current_engine = str(meta.get("engine") or "")
+            self._current_tf = str(meta.get("timeframe") or "")
+            self.context.emit_log(
+                f"策略代码级审查完成 {self._current_engine} {self._current_symbol} {exp}"
+                f"（材料 {meta.get('chars')} 字）"
+            )
+            self._refresh_chat(exp)
+
+        def _fail(message: str) -> None:
+            self._set_busy(False, "代码级审查失败，原有内容没有改动")
+            error(self, "代码级审查失败", message)
+
+        def _work() -> None:
+            try:
+                material, meta = build_review_material(
+                    self.context.root_dir,
+                    exp,
+                    max_chars=max_chars_from_cfg(cfg),
+                )
+                text = review_strategy_code(material, cfg=cfg)
+                self.context.post_to_main(lambda t=text, m=meta: _finish(t, m))
+            except Exception as exc:  # noqa: BLE001 - 失败要显示原因，不能静默
+                message = str(exc)
+                self.context.post_to_main(lambda e=message: _fail(e))
+
+        threading.Thread(target=_work, name="QtStrategyCodeReview", daemon=True).start()
 
     # ---------- 追问 ----------
 

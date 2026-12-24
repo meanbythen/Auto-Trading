@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from loguru import logger
 
@@ -269,8 +270,36 @@ class LoginFlowMixin:
                     continue
                 item.capital = primary.capital if primary is not None else item.capital
                 item.cash_available = getattr(primary, "cash_available", None)
+            self._sync_capital_once()
         except Exception as exc:  # noqa: BLE001
             logger.warning("按柜台资金改本地账失败，开平仓规则不变: {}", exc)
+
+    def _sync_capital_once(self) -> None:
+        """登录后第一次拿到柜台权益，把账户权益写回配置文件。
+
+        风控页那行写着「实盘对账后会按柜台余额自动改写这里」；不写盘的话，
+        交易配置页重启后还停在开户本金，和「账户分析」的当前余额对不上。
+        只写一次，之后靠成交入账再写，避免盯市每跳刷盘。
+        """
+        if getattr(self, "_capital_written", False):
+            return
+        try:
+            equity = float(getattr(self.sizer, "capital", 0) or 0)
+        except (TypeError, ValueError):
+            return
+        if equity <= 0:
+            return
+        root = getattr(self, "root", None)
+        path = Path(root) / "config" / "config.yaml" if root else None
+        if path is not None and not path.exists():
+            return
+        try:
+            from src.account.signal_book import write_capital_to_config
+
+            write_capital_to_config(equity, config_path=path)
+            self._capital_written = True
+        except Exception as exc:  # noqa: BLE001 - 写盘失败不影响开平仓
+            logger.warning("账户权益写回配置失败: {}", exc)
 
     _ctp_retry_sec = 60.0
 
@@ -390,6 +419,7 @@ class LoginFlowMixin:
         # 撤掉。留着它们既占委托，又会在触发时被柜台按「可平不足」拒掉。
         failed_symbols |= self._cancel_stale_conditionals(trader)
         if not results:
+            self._clear_orphan_alert()
             return failed_symbols
         failed = [item for item in results if not item[1]]
         if failed:
@@ -409,7 +439,34 @@ class LoginFlowMixin:
                 pass
         else:
             logger.info("启动清理遗留条件止损：已撤 {} 张", len(results))
+            self._clear_orphan_alert()
         return failed_symbols
+
+    def _clear_orphan_alert(self) -> None:
+        """这次没有遗留单、或全部清理完：补一条恢复行，把上次的红色告警撤掉。
+
+        只在确实还挂着 related 告警时才写，避免每次启动都往告警文件里塞一行。
+        """
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        try:
+            from src.ops.alerts import active_alert, emit_recovery
+
+            active = active_alert(
+                root,
+                codes=("protective_orphan",),
+                run_id=getattr(self, "run_id", None),
+            )
+            if not isinstance(active, dict):
+                return
+            emit_recovery(
+                "protective_orphans_ok",
+                "重启清理遗留条件止损：没有遗留单，或已全部撤掉/柜台已查不到",
+                root=root,
+            )
+        except Exception as exc:  # noqa: BLE001 - 恢复记录是旁路，不影响开平仓
+            logger.debug("运行页遗留条件止损告警恢复写入失败: {}", exc)
 
     def _cancel_stale_conditionals(self, trader: object) -> set[str]:
         """撤掉柜台里「本进程没发过、合约又没有持仓」的条件止损/平仓单。

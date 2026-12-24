@@ -39,6 +39,7 @@ from .slope import (
     adaptive_threshold_from_bars,
     latest_atr,
     measure_slope,
+    regression_stats,
     slope_angle_series,
 )
 from .types import (
@@ -98,6 +99,8 @@ class EmaSwingStrategy(StrategyBase):
 
     SIGNAL_NAME = "ema_swing"  # 成交记录、回测表上的引擎名
     SECTION = "ema_swing"  # 配置文件里这一节的名字
+    # 开仓说明、持仓提示里显示的策略名。子类（顺大逆小）只改这一行。
+    DISPLAY_NAME = "均线波段"
     # 空仓时，离日盘/夜盘收盘不到这么多分钟就不开。已有仓继续拿。出厂 30。
     NO_OPEN_BEFORE_CLOSE_MIN = 30
     # 本策略只用「固定价格 + 逻辑」两层止损，不再叠加通用止损。
@@ -133,6 +136,27 @@ class EmaSwingStrategy(StrategyBase):
             box.get("sig_ema_b", 10),
             box.get("sig_ema_c", 30),
         )
+        # 开仓时比较即时三线整体宽度与信号K线；默认关，不改变旧配置的开仓结果。
+        self.use_ema_divergence_filter = config_flag(
+            box.get("use_ema_divergence_filter", False), default=False
+        )
+        # 判据口径与门槛。delta 保留 68.0.0 原口径（整体宽度一阶差分），
+        # 其余模式先把宽度按 ATR 归一化，再判斜率/显著性，避免波动放大被当成发散。
+        self.divergence_mode = parse_divergence_mode(
+            box.get("divergence_mode", "slope_segments")
+        )
+        self.divergence_lookback = _period(box.get("divergence_lookback", 5), 5, 2, 60)
+        self.divergence_min_slope = _non_negative_float(
+            box.get("divergence_min_slope", 0.02), 0.02
+        )
+        self.divergence_min_t = _non_negative_float(
+            box.get("divergence_min_t", 1.5), 1.5
+        )
+        self.divergence_min_r2 = _non_negative_float(
+            box.get("divergence_min_r2", 0.3), 0.3
+        )
+        # 距三线交叉的根数上限：交叉那根算 0，之后每根 +1；超了就不追，等下一次交叉。0=不限。
+        self.max_bars_from_cross = _period(box.get("max_bars_from_cross", 0), 0, 0, 500)
         # 止损、多空分界线默认同一根。旧配置只写了 stop_ema 时，分界线跟着它。
         self.stop_ema = parse_ema_len(box.get("stop_ema", 120), 120)
         self.side_ema = parse_ema_len(box.get("side_ema", self.stop_ema), self.stop_ema)
@@ -312,6 +336,16 @@ class EmaSwingStrategy(StrategyBase):
     def spread_gate_on(self) -> bool:
         """EMA 缠绕度过滤器是否真的生效。"""
         return self.use_ema_spread_filter and self.ema_spread_atr_mult > 0
+
+    @property
+    def divergence_gate_on(self) -> bool:
+        """发散拦截是否真的生效。只有「启用」勾选框一个开关，判据只管口径。"""
+        return self.use_ema_divergence_filter
+
+    @property
+    def uses_forming_for_entry_filter(self) -> bool:
+        """发散拦截生效时，收盘信号之外还要一根开仓时刻的即时K线。"""
+        return self.divergence_gate_on
 
     @property
     def required_bars(self) -> int:
@@ -639,7 +673,7 @@ class EmaSwingStrategy(StrategyBase):
                 stop_in=float(stop_in or 0.0),
                 atr=atr_v,
                 atr_mult=float(self.stop_atr_mult or 2.0),
-                log_ctx=f"symbol={symbol} engine=ema_swing",
+                log_ctx=f"symbol={symbol} engine={self.SIGNAL_NAME}",
             )
             when = pending.get("time") or datetime.now()
             pos.opened_at = when.isoformat(timespec="seconds")
@@ -681,10 +715,12 @@ class EmaSwingStrategy(StrategyBase):
         now: datetime | None = None,
         trail_bars: pd.DataFrame | None = None,
         trend_bars: pd.DataFrame | None = None,
+        forming: pd.DataFrame | None = None,
     ) -> StrategyDecision:
         """空仓看信号排列 + SAR 红绿点 + 乖离率；有仓时止损跟止损均线，方向反向交叉则平。
 
         trend_bars 只在 ADX 另选了 K 线周期时使用，开仓和止损仍看 bars。
+        forming 只供三线发散开关读取开仓即时价，不参与方向、排列或止损计算。
         """
         _ = trail_bars
         now = now or datetime.now()
@@ -936,7 +972,9 @@ class EmaSwingStrategy(StrategyBase):
             return _fallback_atr(side)  # should-not-happen
 
         if pos.side != "flat" and self.is_flatten_time(now):
-            return self._close_decision(symbol, pos, now, bar_id, "收盘清仓时间到，均线波段强制平仓")
+            return self._close_decision(
+                symbol, pos, now, bar_id, f"收盘清仓时间到，{self.DISPLAY_NAME}强制平仓"
+            )
 
         if pos.side != "flat":
             # 方向反了要看确认：快慢线的差要越过 cross_buffer_atr×ATR 才算死叉/金叉，
@@ -1166,7 +1204,83 @@ class EmaSwingStrategy(StrategyBase):
                 return self._hold_filter_block(
                     symbol, bar_id, "spread_filter", msg, side, close, entry_stop(side), atr=atr_v,
                 )
+        if self.max_bars_from_cross > 0:
+            # 交叉那根算第 1 根，age=0；离交叉越远，这笔越可能是在追行情末尾。
+            age = max(0, self._signal_run(bars, side) - 1)
+            if age > self.max_bars_from_cross:
+                msg = (
+                    f"距 EMA{self.sig_a}/{self.sig_b}/{self.sig_c} 交叉已 {age} 根，"
+                    f"超过上限 {self.max_bars_from_cross} 根，不追这一段，等下一次交叉"
+                )
+                atr_v = self._ensure_atr(bars, atr_now)
+                return self._hold_filter_block(
+                    symbol,
+                    bar_id,
+                    "cross_age_filter",
+                    msg,
+                    side,
+                    close,
+                    entry_stop(side),
+                    atr=atr_v,
+                )
         _atr_for_snap = self._ensure_atr(bars, atr_now)
+        # 子类扩展点：顺大逆小在这里判「逆小趋势 + 回踩到位」，并用自己的止损口径。
+        # 均线波段没覆盖这个方法，返回 None，下面与旧版一字不差。
+        extra = self._entry_extra_gate(
+            side,
+            close,
+            va=va,
+            vb=vb,
+            vc=vc,
+            e_fast=e_fast,
+            e_slow=e_slow,
+            e_stop=e_stop,
+            e_side=e_side,
+            atr=_atr_for_snap,
+            sar_now=sar_now,
+            symbol=symbol,
+            bar_id=bar_id,
+            bars=bars,
+        )
+        open_stop: float | None = None
+        if extra is not None:
+            block_stage, block_reason, extra_stop = extra
+            if block_reason:
+                return self._hold_filter_block(
+                    symbol,
+                    bar_id,
+                    block_stage or "pullback",
+                    block_reason,
+                    side,
+                    close,
+                    extra_stop if extra_stop > 0 else entry_stop(side),
+                    atr=_atr_for_snap,
+                )
+            if extra_stop > 0:
+                open_stop = float(extra_stop)
+        if open_stop is None:
+            open_stop = entry_stop(side, announce=True)
+        divergence_meta: dict[str, Any] = {}
+        if self.divergence_gate_on:
+            status, reason, divergence_meta = self._entry_divergence_status(bars, forming)
+            if status != "pass":
+                held = self._hold_filter_block(
+                    symbol,
+                    bar_id,
+                    "divergence_filter",
+                    reason,
+                    side,
+                    close,
+                    open_stop,
+                    atr=_atr_for_snap,
+                )
+                held.meta.update(divergence_meta)
+                if status == "wait":
+                    # 还没拿到开仓即时价时允许下一轮补数据；收敛本身不留待重试。
+                    held.meta["retry_same_bar"] = True
+                else:
+                    self._signaled_bar[symbol] = bar_id
+                return held
         snap = self._build_factor_snapshot(
             atr=_atr_for_snap,
             e_fast=e_fast, e_slow=e_slow, e_stop=e_stop, e_side=e_side,
@@ -1174,11 +1288,189 @@ class EmaSwingStrategy(StrategyBase):
             sar_bull=sar_bull, sar_now=sar_now,
             slope_deg=slope_deg, adx_now=adx_now, spread_atr=spread_atr_now,
         )
+        snap.update(divergence_meta)
         return self._open(
-            symbol, now, bar_id, close, side, entry_stop(side, announce=True), va, vb, vc,
+            symbol, now, bar_id, close, side, open_stop, va, vb, vc,
             factor_snapshot=snap,
             slow_note=slow_note,
         )
+
+    def _entry_divergence_status(
+        self,
+        bars: pd.DataFrame,
+        forming: pd.DataFrame | None,
+    ) -> tuple[str, str, dict[str, Any]]:
+        """比较开仓即时三线宽度与参照K线，返回 pass / block / wait。
+
+        下一根开仓K线以信号K线为参照；当根成交口径则用本根最新价替换收盘价，
+        参照前一根已收K线。只读取 forming 最新收盘价，不读取其未来高低点。
+
+        量什么由 divergence_mode 决定：
+          delta          整体宽度 max-min，一阶差分 > 0（68.0.0 原口径）
+          segments       快中、中慢两段各自一阶差分 > 0
+          slope          整体宽度先除以 ATR，回归斜率/t/R² 三条都要过
+          slope_segments 快中、中慢两段各自回归，两段都要过（B 与 C 合并）
+        """
+        if (
+            bars is None
+            or len(bars) == 0
+            or forming is None
+            or len(forming) == 0
+            or "close" not in bars.columns
+            or "close" not in forming.columns
+        ):
+            return "wait", "等待开仓K线即时价，暂不能判断三线是否发散", {}
+        live_close = float(pd.to_numeric(forming["close"], errors="coerce").iloc[-1])
+        if not math.isfinite(live_close) or live_close <= 0:
+            return "wait", "开仓即时价无效，暂不能判断三线是否发散", {}
+
+        same_bar = forming.index[-1] == bars.index[-1]
+        if same_bar:
+            # 本根收盘就是开仓即时价，前一根已收K线自然成为参照点。
+            current = bars.copy()
+            current.iloc[-1, current.columns.get_loc("close")] = live_close
+        else:
+            current = pd.concat([bars, forming.iloc[-1:]])
+        closes = pd.to_numeric(current["close"], errors="coerce")
+        if len(closes) < 3:
+            return "block", "K线不足 3 根，无法判断三线是否发散，本次不开仓", {}
+
+        e_a = ema_series(closes, self.sig_a)
+        e_b = ema_series(closes, self.sig_b)
+        e_c = ema_series(closes, self.sig_c)
+        stack = pd.concat([e_a, e_b, e_c], axis=1)
+        width = stack.max(axis=1) - stack.min(axis=1)
+        # 快中、中慢两段分开看：整体宽度可能只被最慢那根拖着走。
+        seg_fast = (e_a - e_b).abs()
+        seg_slow = (e_b - e_c).abs()
+        before = float(width.iloc[-2])
+        now = float(width.iloc[-1])
+        if not (math.isfinite(before) and math.isfinite(now)):
+            return "block", "三线宽度算不出，无法确认发散，本次不开仓", {}
+
+        # ATR 只用已收盘K线算，live 与回测取到的是同一根，归一化尺度才可比。
+        atr = latest_atr(bars, pd.to_numeric(bars["close"], errors="coerce"), self.bias_atr_period)
+        meta: dict[str, Any] = {
+            "divergence_mode": self.divergence_mode,
+            "divergence_atr": atr,
+            "ema_spread_before": before,
+            "ema_spread_now": now,
+            "ema_spread_delta": now - before,
+            "divergence_bar_id": str(forming.index[-1]),
+        }
+        mode = self.divergence_mode
+        if mode == "delta":
+            if now > before:
+                return "pass", "", meta
+            state = "收敛" if now < before else "持平"
+            return "block", (
+                f"EMA{self.sig_a}/{self.sig_b}/{self.sig_c} 整体宽度 "
+                f"{before:.6f} → {now:.6f}（{state} {now - before:+.6f}），"
+                "开仓即时未发散，放弃本次信号"
+            ), meta
+
+        if mode == "segments":
+            fast_before, fast_now = float(seg_fast.iloc[-2]), float(seg_fast.iloc[-1])
+            slow_before, slow_now = float(seg_slow.iloc[-2]), float(seg_slow.iloc[-1])
+            meta.update(
+                {
+                    "divergence_seg_fast": fast_now,
+                    "divergence_seg_slow": slow_now,
+                }
+            )
+            if fast_now > fast_before and slow_now > slow_before:
+                return "pass", "", meta
+            stuck = "快中" if fast_now <= fast_before else "中慢"
+            return "block", (
+                f"EMA{self.sig_a}/{self.sig_b}/{self.sig_c} {stuck}段没有继续扩张"
+                f"（快中 {fast_before:.6f}→{fast_now:.6f}，"
+                f"中慢 {slow_before:.6f}→{slow_now:.6f}），"
+                "开仓即时未发散，放弃本次信号"
+            ), meta
+
+        window = self.divergence_lookback + 1
+        if len(width) < window:
+            return (
+                "block",
+                f"K线不足 {window} 根，无法算三线扩张斜率，本次不开仓",
+                meta,
+            )
+        scale = atr if math.isfinite(atr) and atr > 1e-12 else max(abs(now), abs(before), 1e-6)
+
+        def judge(series: pd.Series) -> tuple[bool, float, float, float]:
+            values = [float(v) / scale for v in series.iloc[-window:]]
+            return divergence_slope_ok(
+                values,
+                min_slope=self.divergence_min_slope,
+                min_t=self.divergence_min_t,
+                min_r2=self.divergence_min_r2,
+            )
+
+        gate = (
+            f"门槛 斜率>{self.divergence_min_slope:.4f}×ATR/根、"
+            f"t≥{self.divergence_min_t:.2f}、R²≥{self.divergence_min_r2:.2f}"
+        )
+        if mode == "slope":
+            ok, slope, t_stat, r2 = judge(width)
+            meta.update(
+                {"divergence_slope": slope, "divergence_t": t_stat, "divergence_r2": r2}
+            )
+            if ok:
+                return "pass", "", meta
+            return "block", (
+                f"EMA{self.sig_a}/{self.sig_b}/{self.sig_c} 整体宽度最近 {window} 根"
+                f"斜率 {slope:+.4f}×ATR/根（t={t_stat:.2f}，R²={r2:.2f}），"
+                f"未达{gate}，放弃本次信号"
+            ), meta
+
+        ok_fast, slope_fast, t_fast, r2_fast = judge(seg_fast)
+        ok_slow, slope_slow, t_slow, r2_slow = judge(seg_slow)
+        meta.update(
+            {
+                "divergence_seg_fast_slope": slope_fast,
+                "divergence_seg_slow_slope": slope_slow,
+                "divergence_seg_fast_r2": r2_fast,
+                "divergence_seg_slow_r2": r2_slow,
+            }
+        )
+        if ok_fast and ok_slow:
+            return "pass", "", meta
+        stuck = "快中" if not ok_fast else "中慢"
+        return "block", (
+            f"EMA{self.sig_a}/{self.sig_b}/{self.sig_c} {stuck}段扩张不成立"
+            f"（快中 斜率 {slope_fast:+.4f} t={t_fast:.2f} R²={r2_fast:.2f}；"
+            f"中慢 斜率 {slope_slow:+.4f} t={t_slow:.2f} R²={r2_slow:.2f}），"
+            f"{gate}，放弃本次信号"
+        ), meta
+
+    def _entry_extra_gate(
+        self,
+        side: str,
+        close: float,
+        *,
+        va: float,
+        vb: float,
+        vc: float,
+        e_fast: float,
+        e_slow: float,
+        e_stop: float,
+        e_side: float,
+        atr: float | None,
+        sar_now: float | None,
+        symbol: str,
+        bar_id: str,
+        bars: pd.DataFrame,
+    ) -> tuple[str, str, float] | None:
+        """开仓前最后一道扩展：子类可在这里改判据、换止损口径。
+
+        返回 (拦截阶段, 拦截说明, 止损价)：
+          说明非空 → 这一根不开，按拦截记录返回 HOLD（止损价只写进记录）；
+          说明为空 → 放行，止损价 >0 时用它，否则用下面的默认止损。
+        返回 None → 不做额外判断（均线波段自己就是这一种）。
+        """
+        _ = (side, close, va, vb, vc, e_fast, e_slow, e_stop, e_side)
+        _ = (atr, sar_now, symbol, bar_id, bars)
+        return None
 
     def _slow_trend_status(
         self, bars: pd.DataFrame, side: str
@@ -1197,6 +1489,25 @@ class EmaSwingStrategy(StrategyBase):
         if not agreed:
             return False, why, run
         return True, "", run
+
+    def _signal_run(self, bars: pd.DataFrame, side: str) -> int:
+        """从最新一根往回数，信号三线保持同向排列的连续根数，交叉那根算第 1 根。"""
+        if "close" not in bars.columns or len(bars) == 0 or side not in {"long", "short"}:
+            return 0
+        close_s = pd.to_numeric(bars["close"], errors="coerce")
+        line_a = ema_series(close_s, self.sig_a)
+        line_b = ema_series(close_s, self.sig_b)
+        line_c = ema_series(close_s, self.sig_c)
+        count = 0
+        for i in range(len(close_s) - 1, -1, -1):
+            values = (line_a.iloc[i], line_b.iloc[i], line_c.iloc[i])
+            if any(pd.isna(item) for item in values):
+                break
+            va, vb, vc = (float(item) for item in values)
+            if not _fast_stacked(side, va, vb, vc):
+                break
+            count += 1
+        return count
 
     def _aligned_run(self, bars: pd.DataFrame, side: str) -> int:
         """从最新一根往回数，方向均线和信号排列同时成立的连续根数。"""
@@ -1595,7 +1906,7 @@ class EmaSwingStrategy(StrategyBase):
         return StrategyDecision(
             StrategyAction.HOLD,
             symbol,
-            f"均线波段持有{'多' if pos.side == 'long' else '空'}，"
+            f"{self.DISPLAY_NAME}持有{'多' if pos.side == 'long' else '空'}，"
             f"{stop_word}止损 {self._stop_label()}={judge_stop:.2f}{stop_note}",
             stop_price=judge_stop,
             entry_price=pos.entry_price,
@@ -1631,12 +1942,14 @@ class EmaSwingStrategy(StrategyBase):
                 parts.append(f"EMA{self.fast_ma}/{self.slow_ma}方向")
             if self.use_sig_filter:
                 parts.append(f"EMA{self.sig_a}/{self.sig_b}/{self.sig_c}排列")
+            if self.divergence_gate_on:
+                parts.append("三线发散")
             if self.use_sar:
                 parts.append("SAR红点" if side == "long" else "SAR绿点")
             if self.use_bias_filter:
                 parts.append("乖离率通过")
             text = (
-                f"均线波段（{' + '.join(parts) or '仅价格止损'}），开"
+                f"{self.DISPLAY_NAME}（{' + '.join(parts) or '仅价格止损'}），开"
                 f"{'多' if side == 'long' else '空'} "
                 f"（EMA{self.sig_a}={e_a:.2f} {self.sig_b}={e_b:.2f} {self.sig_c}={e_c:.2f}），"
                 f"止损 {self._stop_label()}={stop:.2f}"
@@ -1781,6 +2094,9 @@ class EmaSwingStrategy(StrategyBase):
           slope_filter 均线倾角不够陡
           adx_filter  ADX 太低震荡
           spread_filter EMA 三线挤一起
+          divergence_filter 开仓即时三线宽度未按 divergence_mode 口径确认扩张
+          cross_age_filter 距三线交叉的根数超过 max_bars_from_cross
+          pullback    顺大逆小：逆小趋势/回踩没到位（子类给的拦截阶段）
         """
         meta: dict[str, Any] = {
             "blocked": True,
@@ -1895,6 +2211,44 @@ def parse_bias_atr(value: Any, default: float = 2.5) -> float:
     if not math.isfinite(out):
         return float(default)
     return max(0.0, min(20.0, out))
+
+
+# 只管口径，「开/关」由 use_ema_divergence_filter 一个开关决定，不再有第二处。
+DIVERGENCE_MODES = ("delta", "segments", "slope", "slope_segments")
+
+
+def parse_divergence_mode(value: Any) -> str:
+    """三线发散判据口径。认不出的按 slope_segments（两段各自回归）。"""
+    text = str(value or "").strip().lower()
+    if text in DIVERGENCE_MODES:
+        return text
+    aliases = {
+        "差分": "delta",
+        "一阶差分": "delta",
+        "两段": "segments",
+        "分段": "segments",
+        "斜率": "slope",
+        "两段斜率": "slope_segments",
+    }
+    return aliases.get(text, "slope_segments")
+
+
+def divergence_slope_ok(
+    values: Any,
+    *,
+    min_slope: float,
+    min_t: float,
+    min_r2: float,
+) -> tuple[bool, float, float, float]:
+    """这段宽度是不是「稳定扩张」：斜率够陡、t 够大、拟合够好，三条同时成立。
+
+    斜率单位是 ATR/根，调用方先把宽度除以 ATR 再传进来。
+    """
+    slope, t_stat, r2 = regression_stats(values)
+    if not math.isfinite(slope):
+        return False, slope, t_stat, r2
+    ok = slope > float(min_slope) and t_stat >= float(min_t) and r2 >= float(min_r2)
+    return ok, slope, t_stat, r2
 
 
 def parse_bias_mode(value: Any) -> str:

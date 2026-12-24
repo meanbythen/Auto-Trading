@@ -333,6 +333,52 @@ def test_cancel_orphans_after_restart(tmp_path) -> None:
     assert saved["pending"] == []
 
 
+def test_cancel_orphans_treats_missing_order_as_gone(tmp_path) -> None:
+    """手动平仓后柜台回「没有这一笔报单」：这张单已经不在了，不该一直报红字。"""
+    settings = _settings()
+    settings.project_root = str(tmp_path)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "protective_stops.json").write_text(
+        json.dumps({"pending": [{"symbol": "fu2703", "side": "long", "ref": "17"}]}),
+        encoding="utf-8",
+    )
+    gateway = SimpleNamespace(
+        session=SimpleNamespace(ready=True),
+        settings=settings,
+        cancel=lambda ref: (False, f"没有这一笔报单：{ref}"),
+    )
+    adapter = CtpNativeStopAdapter(SimpleNamespace(gateway=gateway, cfg={}))
+    results = adapter.cancel_orphans()
+    assert results == [("17", True, "没有这一笔报单：17")]
+    saved = json.loads((data_dir / "protective_stops.json").read_text(encoding="utf-8"))
+    assert saved["pending"] == []
+    assert adapter._failed_orphan_symbols == set()
+
+
+def test_cancel_orphans_keeps_real_failure(tmp_path) -> None:
+    """真撤不掉（柜台未就绪、网络断）仍留在记录里，下次启动接着撤。"""
+    settings = _settings()
+    settings.project_root = str(tmp_path)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "protective_stops.json").write_text(
+        json.dumps({"pending": [{"symbol": "fu2703", "side": "long", "ref": "8"}]}),
+        encoding="utf-8",
+    )
+    gateway = SimpleNamespace(
+        session=SimpleNamespace(ready=True),
+        settings=settings,
+        cancel=lambda ref: (False, "撤单发送失败：柜台未就绪"),
+    )
+    adapter = CtpNativeStopAdapter(SimpleNamespace(gateway=gateway, cfg={}))
+    results = adapter.cancel_orphans()
+    assert results == [("8", False, "撤单发送失败：柜台未就绪")]
+    saved = json.loads((data_dir / "protective_stops.json").read_text(encoding="utf-8"))
+    assert [row["ref"] for row in saved["pending"]] == ["8"]
+    assert adapter._failed_orphan_symbols == {"fu2703"}
+
+
 def test_protective_stop_switch_off() -> None:
     """protective_stop 关掉后开仓不再往柜台挂条件单。"""
     trader, gateway = _trader()

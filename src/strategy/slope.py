@@ -64,6 +64,33 @@ def latest_atr(bars: pd.DataFrame, close: pd.Series, period: int = 14) -> float:
     return float(atr_s.iloc[-1]) if len(atr_s) else 0.0
 
 
+def regression_stats(values: Any) -> tuple[float, float, float]:
+    """一元回归：返回 (每根斜率, t 值, R²)。样本不足或全平时斜率按 0 处理。
+
+    口径与 measure_slope 的 reg 分支一致，只是这里喂的是「宽度」而不是均线本身，
+    所以斜率门和发散门（三线扩张）说的是同一种统计语言，共享层和各引擎共用一份实现。
+    """
+    seq = [float(v) for v in values]
+    m = len(seq)
+    if m < 3:
+        return float("nan"), float("nan"), float("nan")
+    mean_x = (m - 1) / 2.0
+    mean_y = sum(seq) / m
+    den = sum((i - mean_x) ** 2 for i in range(m))
+    if den <= 0:
+        return float("nan"), float("nan"), float("nan")
+    slope = sum((i - mean_x) * (v - mean_y) for i, v in enumerate(seq)) / den
+    ss_res = sum((v - (mean_y + slope * (i - mean_x))) ** 2 for i, v in enumerate(seq))
+    ss_tot = sum((v - mean_y) ** 2 for v in seq)
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-18 else (1.0 if ss_res <= 1e-18 else 0.0)
+    se = math.sqrt((ss_res / (m - 2)) / den)
+    if se > 0:
+        t_stat = slope / se
+    else:
+        t_stat = float("inf") if abs(slope) > 0 else 0.0
+    return slope, t_stat, r2
+
+
 def measure_slope(
     ema: pd.Series,
     atr: float,

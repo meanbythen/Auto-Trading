@@ -40,16 +40,23 @@ def _friendly_http_error(label: str, status: int, body: str) -> str:
     return f"{label} 返回错误 {status}。原来的内容还在。"
 
 
-def build_payload(settings: LlmSettings, messages: list[dict[str, str]]) -> dict[str, Any]:
+def build_payload(
+    settings: LlmSettings,
+    messages: list[dict[str, str]],
+    *,
+    max_tokens: int = 1800,
+) -> dict[str, Any]:
     """
     组装请求正文。
 
     只带各家都认识的字段。DeepSeek 额外关掉思考。Kimi 不传 temperature。
+    max_tokens 由各模块的提示词决定：一句话解读留 1800，代码级审查要写满七八段，
+    按模块自己的上限给，不然会被截在半句话。
     """
     payload: dict[str, Any] = {
         "model": settings.model,
         "stream": False,
-        "max_tokens": 1800,
+        "max_tokens": int(max_tokens),
         "messages": messages,
     }
     if settings.provider.send_temperature:
@@ -65,6 +72,8 @@ def chat(
     *,
     api_key: str,
     opener: Any = None,
+    max_tokens: int = 1800,
+    timeout_sec: float = _TIMEOUT_SEC,
 ) -> str:
     """
     发一次对话，返回模型文字。
@@ -78,7 +87,7 @@ def chat(
     if not messages:
         raise LlmError("没有要发给模型的内容。")
 
-    payload = build_payload(settings, messages)
+    payload = build_payload(settings, messages, max_tokens=max_tokens)
     raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         settings.url,
@@ -92,7 +101,7 @@ def chat(
     open_url = opener or urllib.request.urlopen
     logger.info("开始调用大模型，服务商 {}，模型 {}", label, settings.model)
     try:
-        with open_url(request, timeout=_TIMEOUT_SEC) as response:
+        with open_url(request, timeout=float(timeout_sec)) as response:
             body = response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         detail = ""

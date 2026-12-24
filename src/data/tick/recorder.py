@@ -664,30 +664,50 @@ class TickRecorder:
             logger.debug("关闭天勤采集连接时出错，已忽略")
 
     def _resolve_instruments(self, client: Any) -> list[str]:
-        """品种代码解析成当前主力真实合约；具体合约原样订阅。"""
+        """品种代码解析成当前主力真实合约；具体合约原样订阅。
+
+        单条写错只跳过这一条并告警，不再让整批采集连不上。
+        「au主力连续」是回测换月的展示名，不是能订阅的合约，直接跳过。
+        """
         raw_list = self.symbols_in
         if not raw_list:
             raise TickConfigError(
                 "没有要采集的合约：请在配置页填关注品种，或在 data.tick.symbols 里写真实合约"
             )
         out: list[str] = []
+        failures: list[str] = []
         for raw in raw_list:
             text = str(raw).strip()
             if not text:
                 continue
-            if "." in text or any(ch.isdigit() for ch in text):
-                instrument = tq_symbol(text)
-            elif self.resolve_main:
-                contract = main_contract(text, user=self.user, password=self.password, api=client)
-                instrument = tq_symbol(contract)
-            else:
-                raise RuntimeError(
-                    f"tick 采集只存真实合约：{text} 只写了品种。请填具体合约，或打开 data.tick.resolve_main"
+            if "主力连续" in text:
+                failures.append(f"{text} 是回测主力连续的展示名，不能订阅")
+                logger.warning(
+                    "tick 采集跳过 {}：这是回测换月的展示名，不是真实合约；"
+                    "请写品种代码（如 au，自动跟当前主力）或具体合约（如 au2702）",
+                    text,
                 )
+                continue
+            try:
+                if "." in text or any(ch.isdigit() for ch in text):
+                    instrument = tq_symbol(text)
+                elif self.resolve_main:
+                    contract = main_contract(text, user=self.user, password=self.password, api=client)
+                    instrument = tq_symbol(contract)
+                else:
+                    raise RuntimeError(
+                        f"tick 采集只存真实合约：{text} 只写了品种。请填具体合约，或打开 data.tick.resolve_main"
+                    )
+            except Exception as exc:  # noqa: BLE001
+                # 交易所不认识、主连查不到、网络断，都只影响这一条，其余合约照常订阅。
+                failures.append(f"{text}：{exc}")
+                logger.warning("tick 采集跳过 {}：{}", text, exc)
+                continue
             if instrument not in out:
                 out.append(instrument)
         if not out:
-            raise RuntimeError("data.tick.symbols 里没有有效合约")
+            detail = "；".join(failures) if failures else "没有填写合约"
+            raise RuntimeError(f"tick 采集没有可订阅的合约：{detail}")
         return out
 
     def _refresh_subscriptions(self, client: Any, serials: dict[str, Any]) -> None:

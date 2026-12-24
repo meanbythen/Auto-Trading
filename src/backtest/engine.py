@@ -1053,6 +1053,30 @@ def _decide_bar(run: _BacktestRun, i: int, view: Any) -> _BarContext:
         and len(signal_df)
         else None
     )
+    if (
+        forming is None
+        and getattr(strategy, "uses_forming_for_entry_filter", False)
+        and signal_df is not None
+        and len(signal_df)
+    ):
+        if run.fill.on_next_open and next_open is not None:
+            idx = next_index if next_index is not None else i + 1
+            if 0 <= idx < len(run.bars_signal):
+                # 次根开盘只构造开盘瞬间：四价同为 next_open，不能让过滤器偷看
+                # 该根后续最高、最低或收盘。这与实盘开仓即时 EMA 的比较口径一致。
+                forming = pd.DataFrame(
+                    {
+                        "open": [next_open],
+                        "high": [next_open],
+                        "low": [next_open],
+                        "close": [next_open],
+                        "volume": [0.0],
+                    },
+                    index=[run.bars_signal.index[idx]],
+                )
+        else:
+            # 当根收盘成交时，本根收盘就是开仓即时价，参照前一根已收K线。
+            forming = signal_df.iloc[-1:]
     # evaluate 会更新尾随止损。止损判定和成交都用这根之前已知的止损，
     # 这根新算出来的止损只对下一根生效，避免用当根K线自己算出的线平自己。
     pos_before = strategy.positions.get(symbol)
@@ -1685,14 +1709,16 @@ def _open_position(run: _BacktestRun, ctx: _BarContext) -> bool | None:
             timeframe=str(_st.get("timeframe") or ""),
         )
         if filtered.action not in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN):
+            # 过滤器自己会说清是哪条闸门拦的；没有就说统称，回报表仍能归到「信号过滤」。
+            stage = str((filtered.meta or {}).get("filter_stage") or "信号过滤")
             run.note_reject(
-                "信号过滤",
+                stage,
                 filtered.reason,
                 "多" if want == "long" else "空",
                 at=now,
                 price=entry,
                 stop=stop,
-                key="信号过滤",
+                key=stage,
             )
             return None
         decision = filtered

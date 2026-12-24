@@ -183,6 +183,15 @@ PROFILES: dict[str, EngineProfile] = {
         public_filter="无（只用均线自身，不接公共 ADX）",
         weak_market="5 分钟级别影线密集、倾角反复",
     ),
+    "pullback_trend": EngineProfile(
+        code="pullback_trend",
+        entry="方向均线定多空后只做顺势；短期三线逆过来（回调）且收盘回到止损均线附近才进",
+        exit_rule="方向均线反交叉（带缓冲）平仓；固定止损开仓时定死（均线外扩 / 倍数ATR / SAR 三选一）",
+        timeframe="建议信号与止损都用 15 分钟，5 分钟容易被影线扫",
+        close_default=False,
+        public_filter="无（只用均线自身，不接公共 ADX）",
+        weak_market="长期不回调的单边急拉（等不到回踩），或深度回调直接破止损均线",
+    ),
     "bollinger": EngineProfile(
         code="bollinger",
         entry="收盘突破布林上 / 下轨才顺势开仓，不做轨道反转",

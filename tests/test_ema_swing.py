@@ -3,6 +3,7 @@
 from datetime import datetime
 from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 from loguru import logger
 
@@ -869,3 +870,293 @@ def test_blocked_short_does_not_warn_stop_conflict() -> None:
             found = decision
             break
     assert found is not None
+
+
+def _opening_snapshot(bars: pd.DataFrame, price: float, *, same_bar: bool = False) -> pd.DataFrame:
+    row = bars.iloc[-1:].copy()
+    if not same_bar:
+        row.index = [bars.index[-1] + pd.Timedelta(minutes=15)]
+    row.loc[:, ["open", "high", "low", "close"]] = price
+    return row
+
+
+def _accel_up(accel: float = 0.002) -> list[float]:
+    """加速上涨：三线间距持续拉开，用来验证斜率口径（匀速上涨的间距是常数）。"""
+    return [80 + i * 0.6 + accel * i * i for i in range(420)]
+
+
+def test_divergence_gate_compares_opening_snapshot_with_signal_bar() -> None:
+    """开仓K线只看即时价：三线整体宽度变大才放行，变小就拦。"""
+    bars = _frame(_steady_up())
+    s = EmaSwingStrategy(_cfg(use_ema_divergence_filter=True, divergence_mode="delta"))
+
+    status, _, meta = s._entry_divergence_status(
+        bars, _opening_snapshot(bars, float(bars["close"].iloc[-1]) + 12)
+    )
+    assert status == "pass"
+    assert meta["ema_spread_delta"] > 0
+    assert meta["ema_spread_now"] > meta["ema_spread_before"]
+
+    status, reason, meta = s._entry_divergence_status(
+        bars, _opening_snapshot(bars, float(bars["close"].iloc[-1]) - 12)
+    )
+    assert status == "block"
+    assert "收敛" in reason
+    assert meta["ema_spread_delta"] < 0
+
+
+def test_divergence_gate_same_bar_uses_previous_closed_bar_and_blocks_flat_width() -> None:
+    """当根成交口径参照前一根；宽度不变也不算发散。"""
+    jumped = _frame([100.0] * 419 + [110.0])
+    s = EmaSwingStrategy(_cfg(use_ema_divergence_filter=True, divergence_mode="delta"))
+    status, _, meta = s._entry_divergence_status(
+        jumped, _opening_snapshot(jumped, 110.0, same_bar=True)
+    )
+    assert status == "pass"
+    assert meta["ema_spread_before"] == 0
+    assert meta["ema_spread_now"] > 0
+
+    flat = _frame([100.0] * 420)
+    status, reason, meta = s._entry_divergence_status(
+        flat, _opening_snapshot(flat, 100.0)
+    )
+    assert status == "block"
+    assert "持平" in reason
+    assert meta["ema_spread_delta"] == 0
+
+
+def test_divergence_gate_waits_without_snapshot_and_consumes_converged_signal() -> None:
+    """没即时价可等下一轮；确认收敛后本根不再反复尝试。"""
+    bars = _frame(_steady_up())
+    now = bars.index[-1].to_pydatetime()
+    waiting = EmaSwingStrategy(_cfg(use_ema_divergence_filter=True, divergence_mode="delta"))
+    decision = waiting.evaluate("bu2612", bars, now=now)
+    assert decision.action == StrategyAction.HOLD
+    assert decision.meta["block_stage"] == "divergence_filter"
+    assert decision.meta["retry_same_bar"] is True
+    assert waiting.get_signaled_bar("bu2612") == ""
+
+    converged = EmaSwingStrategy(_cfg(use_ema_divergence_filter=True, divergence_mode="delta"))
+    forming = _opening_snapshot(bars, float(bars["close"].iloc[-1]) - 12)
+    decision = converged.evaluate("bu2612", bars, now=now, forming=forming)
+    assert decision.action == StrategyAction.HOLD
+    assert decision.meta["block_stage"] == "divergence_filter"
+    assert "收敛" in decision.reason
+    assert "retry_same_bar" not in decision.meta
+    assert converged.get_signaled_bar("bu2612") == decision.meta["bar_id"]
+
+
+def test_divergence_gate_passes_open_with_snapshot_metrics() -> None:
+    bars = _frame(_steady_up())
+    forming = _opening_snapshot(bars, float(bars["close"].iloc[-1]) + 12)
+    s = EmaSwingStrategy(_cfg(use_ema_divergence_filter=True, divergence_mode="delta"))
+    decision = s.evaluate(
+        "bu2612", bars, now=bars.index[-1].to_pydatetime(), forming=forming
+    )
+    assert decision.action == StrategyAction.BUY_OPEN
+    assert "三线发散" in decision.reason
+    assert decision.meta["ema_spread_delta"] > 0
+    assert decision.meta["divergence_bar_id"] == str(forming.index[-1])
+
+
+def test_divergence_backtest_snapshot_contains_only_next_open(monkeypatch) -> None:
+    """端到端检查：回测发给发散过滤器的不是下一根完整K线。"""
+    from src.backtest.engine import run_backtest
+
+    original = EmaSwingStrategy.evaluate
+    seen: list[dict[str, object]] = []
+
+    def spy(self, symbol, bars, **kwargs):
+        forming = kwargs.get("forming")
+        if forming is not None and len(forming):
+            seen.append(
+                {
+                    "stamp": forming.index[-1],
+                    "signal_stamp": bars.index[-1],
+                    **{name: float(forming[name].iloc[-1]) for name in ("open", "high", "low", "close")},
+                }
+            )
+        return original(self, symbol, bars, **kwargs)
+
+    monkeypatch.setattr(EmaSwingStrategy, "evaluate", spy)
+    index = pd.date_range("2026-10-16 09:00", periods=420, freq="15min")
+    close = 100.0 + np.arange(420, dtype=float) * 0.6
+    open_ = close + 7.0
+    bars = pd.DataFrame(
+        {
+            "open": open_,
+            "high": np.maximum(open_, close) + 1.0,
+            "low": np.minimum(open_, close) - 1.0,
+            "close": close,
+            "volume": 100.0,
+        },
+        index=index,
+    )
+    cfg = _cfg(
+        use_ema_divergence_filter=True,
+        divergence_mode="delta",
+        no_open_before_close_min=0,
+    )
+    cfg["dry_run"] = True
+    cfg["strategy"]["flatten_at_close"] = False
+    cfg["trade"] = {"volume": 1, "symbol": "bu2612", "ctp": {"price_tick": 1}}
+    cfg["schedule"] = {"trading_sessions": [["00:00", "23:59"]]}
+    cfg["risk"] = {"capital": 14000, "contracts": {"bu": {"multiplier": 10}}}
+    cfg["backtest"] = {"fill_on_next_open": True, "slippage_ticks": 0}
+
+    run_backtest(cfg, symbol="bu2612", bars_signal=bars, warmup=360, volume=1)
+
+    next_open_snapshots = [item for item in seen if item["stamp"] != item["signal_stamp"]]
+    assert next_open_snapshots
+    for snapshot in next_open_snapshots:
+        stamp = snapshot["stamp"]
+        expected_open = float(bars.loc[stamp, "open"])
+        for name in ("open", "high", "low", "close"):
+            assert snapshot[name] == expected_open, (name, snapshot)
+        assert snapshot["close"] != float(bars.loc[stamp, "close"])
+
+
+def test_regression_stats_and_slope_gate_are_pure() -> None:
+    """回归口径：线性上台阶斜率为正，门槛可单独收紧，全平不算扩张。"""
+    from src.strategy.ema_swing import divergence_slope_ok, regression_stats
+
+    slope, t_stat, r2 = regression_stats([0.0, 1.0, 2.0, 3.0, 4.0])
+    assert slope == 1.0
+    assert r2 == 1.0
+    assert t_stat == float("inf")
+
+    rising = [0.0, 0.25, 0.5, 0.75, 1.0]
+    assert divergence_slope_ok(rising, min_slope=0.1, min_t=1.5, min_r2=0.9)[0] is True
+    # 斜率门槛抬到 0.5，同一段过不了；R² 门槛抬到 1.01 同理。
+    assert divergence_slope_ok(rising, min_slope=0.5, min_t=1.5, min_r2=0.9)[0] is False
+    assert divergence_slope_ok(rising, min_slope=0.1, min_t=1.5, min_r2=1.01)[0] is False
+    # 全平：斜率 0，即使门槛全填 0 也不算扩张。
+    assert regression_stats([3.0, 3.0, 3.0, 3.0])[0] == 0.0
+    assert divergence_slope_ok([3.0] * 5, min_slope=0.0, min_t=0.0, min_r2=0.0)[0] is False
+
+
+def test_divergence_mode_defaults_and_aliases() -> None:
+    """认不出口径时按最严的两段斜率；中文别名也能收下。"""
+    from src.strategy.ema_swing import parse_divergence_mode
+
+    assert parse_divergence_mode("delta") == "delta"
+    assert parse_divergence_mode("差分") == "delta"
+    assert parse_divergence_mode("两段斜率") == "slope_segments"
+    assert parse_divergence_mode("不认识") == "slope_segments"
+    # 已经没有「关闭」这个档，残留写法一律回退到默认口径。
+    assert parse_divergence_mode("off") == "slope_segments"
+    assert parse_divergence_mode("关闭") == "slope_segments"
+    assert EmaSwingStrategy(_cfg()).divergence_mode == "slope_segments"
+
+
+def test_cross_age_limit_stops_chasing_late_entries() -> None:
+    """离三线交叉太远就不追：0=不限时照常开，设了上限就拦在 cross_age_filter。"""
+    bars = _frame(_steady_up())
+    base = EmaSwingStrategy(_cfg())
+    assert base.max_bars_from_cross == 0
+    run = base._signal_run(bars, "long")
+    assert 0 < run < len(bars)
+    assert base._signal_run(bars, "short") == 0
+    opened = base.evaluate("bu2612", bars, now=bars.index[-1].to_pydatetime())
+    assert opened.action == StrategyAction.BUY_OPEN
+
+    # 交叉那根算第 1 根，age = run - 1；上限设成 age-1 就一定超。
+    limit = max(1, run - 2)
+    late = EmaSwingStrategy(_cfg(max_bars_from_cross=limit))
+    blocked = late.evaluate("bu2612", bars, now=bars.index[-1].to_pydatetime())
+    assert blocked.action == StrategyAction.HOLD
+    assert blocked.meta["block_stage"] == "cross_age_filter"
+    assert "不追这一段" in blocked.reason
+
+
+def test_divergence_gate_has_single_switch() -> None:
+    """开/关只有一个入口：use_ema_divergence_filter，判据不再兼做开关。"""
+    bars = _frame(_steady_up())
+    # 收敛的即时价：闸门一开就一定被拦。
+    forming = _opening_snapshot(bars, float(bars["close"].iloc[-1]) - 12)
+    closed = EmaSwingStrategy(_cfg(use_ema_divergence_filter=False))
+    assert closed.divergence_gate_on is False
+    assert closed.uses_forming_for_entry_filter is False
+    decision = closed.evaluate(
+        "bu2612", bars, now=bars.index[-1].to_pydatetime(), forming=forming
+    )
+    assert decision.action == StrategyAction.BUY_OPEN
+    assert "三线发散" not in decision.reason
+
+    # 同一个判据、只把开关打开，就必须拦下来——证明口径本身不带「关闭」语义。
+    opened = EmaSwingStrategy(
+        _cfg(use_ema_divergence_filter=True, divergence_mode="slope_segments")
+    )
+    assert opened.divergence_gate_on is True
+    assert opened.uses_forming_for_entry_filter is True
+    blocked = opened.evaluate(
+        "bu2612", bars, now=bars.index[-1].to_pydatetime(), forming=forming
+    )
+    assert blocked.action == StrategyAction.HOLD
+    assert blocked.meta["block_stage"] == "divergence_filter"
+
+
+def test_divergence_slope_mode_needs_sustained_expansion() -> None:
+    """斜率口径：加速上涨三线持续拉开才放行；全平宽度斜率为 0，拦下。"""
+    accel = _frame(_accel_up())
+    s = EmaSwingStrategy(_cfg(use_ema_divergence_filter=True, divergence_mode="slope"))
+    status, _, meta = s._entry_divergence_status(
+        accel, _opening_snapshot(accel, float(accel["close"].iloc[-1]) + 12)
+    )
+    assert status == "pass"
+    assert meta["divergence_mode"] == "slope"
+    assert meta["divergence_slope"] > s.divergence_min_slope
+    assert meta["divergence_r2"] >= s.divergence_min_r2
+
+    flat = _frame([100.0] * 420)
+    status, reason, meta = s._entry_divergence_status(flat, _opening_snapshot(flat, 100.0))
+    assert status == "block"
+    assert "斜率" in reason
+    assert meta["divergence_slope"] == 0.0
+
+
+def test_divergence_slope_segments_mode_checks_both_segments() -> None:
+    """两段口径（B+C）：两段都在拉开才放行；全平两段都不扩张。"""
+    accel = _frame(_accel_up())
+    s = EmaSwingStrategy(
+        _cfg(use_ema_divergence_filter=True, divergence_mode="slope_segments")
+    )
+    status, _, meta = s._entry_divergence_status(
+        accel, _opening_snapshot(accel, float(accel["close"].iloc[-1]) + 12)
+    )
+    assert status == "pass"
+    assert meta["divergence_seg_fast_slope"] > 0
+    assert meta["divergence_seg_slow_slope"] > 0
+
+    flat = _frame([100.0] * 420)
+    status, reason, _ = s._entry_divergence_status(flat, _opening_snapshot(flat, 100.0))
+    assert status == "block"
+    assert "段" in reason
+
+
+def test_divergence_segments_mode_blocks_when_segment_stalls() -> None:
+    """分段口径：有一段没继续扩张就不开；两段都拉开才放行。"""
+    s = EmaSwingStrategy(_cfg(use_ema_divergence_filter=True, divergence_mode="segments"))
+    flat = _frame([100.0] * 420)
+    status, reason, _ = s._entry_divergence_status(flat, _opening_snapshot(flat, 100.0))
+    assert status == "block"
+    assert "没有继续扩张" in reason
+
+    jumped = _frame([100.0] * 419 + [110.0])
+    status, _, _ = s._entry_divergence_status(
+        jumped, _opening_snapshot(jumped, 110.0, same_bar=True)
+    )
+    assert status == "pass"
+
+
+def test_divergence_slope_segments_wires_into_open_decision() -> None:
+    """默认口径接进开仓决策：加速拉开时给 BUY_OPEN，理由写明三线发散。"""
+    accel = _frame(_accel_up())
+    forming = _opening_snapshot(accel, float(accel["close"].iloc[-1]) + 12)
+    s = EmaSwingStrategy(_cfg(use_ema_divergence_filter=True))
+    decision = s.evaluate(
+        "bu2612", accel, now=accel.index[-1].to_pydatetime(), forming=forming
+    )
+    assert decision.action == StrategyAction.BUY_OPEN
+    assert "三线发散" in decision.reason
+    assert decision.meta["divergence_mode"] == "slope_segments"

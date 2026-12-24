@@ -34,6 +34,8 @@ RECOVERY_OF: dict[str, tuple[str, ...]] = {
     "ctp_up": ("ctp_down", "ctp_book_mismatch"),
     "window_up": ("window_lost",),
     "leg_alloc_ok": ("leg_margin_missing", "leg_alloc_overflow"),
+    # 遗留条件止损撤掉了、或柜台说这张单根本查不到，红色告警就不该继续挂着。
+    "protective_orphans_ok": ("protective_orphan",),
     "reconcile_ok": (
         "exit_with_positions",
         "reconcile_unavailable",
