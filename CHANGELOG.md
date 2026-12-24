@@ -10,7 +10,7 @@
 
 鼠标拖动排序的方案不做了（拖拽本身有风险：误拖、落在别处、松手后不知道挪到哪儿）。改成在策略腿列表的**任意一行上点右键**唤出菜单：
 
-- **上移 / 下移 / 置顶 / 置底**：改这条腿在列表里的位置。第一行的「上移 / 置顶」和最后一行的「下移 / 置底」按位置置灰，点不动。
+- **上移 / 下移 / 置顶 / 置底**：改这条腿在列表里的位置。第一行的「上移 / 置顶」和最后一行的「下移 / 置底」按位置置灰，点不动。**只要这次移动会换掉第一条腿**（原第一条被挪走，或别的腿被挪到第一位），先弹一次确认，把「现在 / 移动后」的合约 · 策略 · 周期列出来；点取消就原地不动，状态栏写「没有移动」。
 - **移除 / 复制**：原来「操作」下拉里的两个动作整进来。复制仍是「策略参数、过滤器、头寸规模、风险层、清仓整套抄到下一行，合约换成一张还没被占用的」。
 
 改完把最后一列「操作」整个列删掉，表头从 11 列变 10 列（启用、序号、合约、策略、策略参数、周期、过滤器、头寸规模、风险层、清仓），列宽计算 `_COL_FLOORS` / `_HEADER_TITLES` / `column_content_widths()` / `apply_column_widths()` 一起减了一项。
@@ -30,8 +30,10 @@
 
 ### 实盘链路影响核查（不改行为，只记录结论）
 
+核查后按「只加护栏」处理：`derive_from_legs()` 一行没动，默认腿仍由 `legs[0]` 决定，新增的只有移动前的确认和状态栏提示。曾考虑过「让 `trade.symbol` 始终指向原来那条腿」，放弃的原因记在下面第 2 条。
+
 - 实盘按合约名路由：`create_leg_router()` 建的是 `dict[symbol → 策略实例]`，`LegStrategyRouter.strategy_for/cfg_for` 都按 symbol（含郑商所 `SH703`↔`SH2703` 归并）查表，`parse_legs` / `cfg_for_leg` 也不看下标。全仓没有 `legs[index]`、`leg_index` 或按序号落盘的状态，所以改顺序不会让两条腿的信号、持仓、止损串到对方身上。
-- 顺序只影响「第一条腿」的默认语义：`derive_from_legs()` 把 `strategy.engine / timeframe / trail_timeframe`、`strategy.symbols[0]`、`trade.symbol`、`live.multi_symbol.symbols` 按 `legs[0]` 重写；`LegStrategyRouter._primary` 是兜底腿（按合同名查不到时用），`runner._primary_symbol()` 还把 `trade.symbol` 当默认品种。这是 68.5.0 之前就有的语义（以前只能靠删掉再添加间接改顺序），本次只是把入口变简单，没有新增字段。
+- 顺序只影响「第一条腿」的默认语义：`derive_from_legs()` 把 `strategy.engine / timeframe / trail_timeframe`、`strategy.symbols[0]`、`trade.symbol`、`live.multi_symbol.symbols` 按 `legs[0]` 重写；`LegStrategyRouter._primary` 是兜底腿（按合约名查不到时用），`runner._primary_symbol()` 还把 `trade.symbol` 当默认品种。这是 68.5.0 之前就有的语义（以前只能靠删掉再添加间接改顺序），本次只是把入口变简单。**没有改成「保留原 `trade.symbol`」**：`derive_from_legs()` 读到的 `cfg["trade"]["symbol"]` 早被 `apply_universe_table_to_cfg()` 改写成品种表启用清单的第一项（`universe_table.py` 的 `_put_universe_into_cfg`），保留它等于锁存 Excel 第一项，每次启动都可能换人，反而多一个漂移源；而且 `strategy.engine` 仍来自 `legs[0]`，两者会指向不同腿，`_health_check`、`review/consistency._mirror_snapshot`、发布单都会拿 A 腿的引擎比 B 腿的合约。
 - 保存不会热推给运行中的常驻机器人：`AppContext.save()` 只写盘并刷新飞书遥控，`apply_runtime_config()` 只在「风控管理」页保存时调用。所以改顺序后要重启常驻（或下次风控页保存推送）才影响运行中的实例；届时 `_refresh_leg_runtime()` 仍按 symbol 重建 sizer/通用止损并保留权益、现金、腿配额，`self.symbols`、策略实例、持仓恢复清单都不重建。
 - 运行中推送时唯一会跟着变的判定是健康度对照（`_health_check` 用 `trade.symbol` + `strategy.engine` 找最近回测），默认只报警，`runtime.health_block_entry` 打开才拦开仓。
 - 界面侧长度一致：`_COL_FLOORS`、`_HEADER_TITLES`、`column_content_widths()`、`apply_column_widths()`、`selected_text_widths()` 都是 10 项，`_sync_column_widths()` 里本来就有「表头数与列定义不等就跳过」的守卫，不会出现长度错位写宽。
@@ -39,10 +41,10 @@
 
 ### 验证
 
-- `tests/test_qt_smoke.py`：原 `test_leg_action_combo_copies_all_settings` 改写成两项——`test_leg_context_menu_copies_and_removes`（表头 10 列、菜单项顺序恰好是「上移/下移/置顶/置底/移除/复制」、单行时四个改顺序项全灰、经菜单「复制」后逐键一致且序号 1/2、经菜单「移除」后序号重排）和 `test_leg_context_menu_reorders_and_renumbers`（首行上移/置顶灰、末行下移/置底灰；上移、置顶、置底后 `rows`、布局控件顺序、序号标签、`active_row` 都对；边界再挪不动；保存后 `strategy.legs` 顺序、`strategy.symbols[0]`、`trade.symbol` 跟着第一条腿走）。
-- `python -m pytest tests/test_qt_smoke.py -q`：70 项通过。
+- `tests/test_qt_smoke.py`：原 `test_leg_action_combo_copies_all_settings` 改写成两项——`test_leg_context_menu_copies_and_removes`（表头 10 列、菜单项顺序恰好是「上移/下移/置顶/置底/移除/复制」、单行时四个改顺序项全灰、经菜单「复制」后逐键一致且序号 1/2、经菜单「移除」后序号重排）和 `test_leg_context_menu_reorders_and_renumbers`（首行上移/置顶灰、末行下移/置底灰；上移、置顶、置底后 `rows`、布局控件顺序、序号标签、`active_row` 都对；换默认腿时状态栏写明「默认腿改为」；边界再挪不动；保存后 `strategy.legs` 顺序、`strategy.symbols[0]`、`trade.symbol` 跟着第一条腿走）。另新增 `test_leg_move_across_first_leg_asks_and_can_be_cancelled`（取消则顺序/序号/脏标记都不动、不换默认腿的移动不弹确认、确认后默认腿换成新第一条且状态栏写明）。
+- `python -m pytest tests/test_qt_smoke.py -q`：71 项通过。
 - `python -m ruff check src tests`：通过。
-- 全量 `python -m pytest -q`：**3943 项**（`--collect-only` 统计，本次净增 1 项），退出码 **0**，无 FAILED。第一次全量跑在改 `VERSION` 的同时启动，`src/version.py` 的 `__version__` 是导入时缓存，`tests/test_version.py` 拿旧的 `68.4.4` 和磁盘上的 `68.5.0` 比，报了一次；版本号定稿后重跑通过。
+- 全量 `python -m pytest -q`：**3944 项**（`--collect-only` 统计，本次净增 2 项），退出码 **0**，无 FAILED（2026-12-24 20:24 跑完，含新增的确认护栏用例）。中途有一次全量跑在改 `VERSION` 的同时启动，`src/version.py` 的 `__version__` 是导入时缓存，`tests/test_version.py` 拿旧的 `68.4.4` 和磁盘上的 `68.5.0` 比，报了一次；版本号定稿后重跑通过。
 
 ## 68.4.4 — 2026-12-24
 

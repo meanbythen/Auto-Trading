@@ -1423,8 +1423,9 @@ class StrategyLegsPage(QWidget):
     def _reorder(self, row: LegRow, target: int) -> None:
         """把这一行挪到第 target 个位置：行列表、布局、序号一起改。
 
-        顺序不是纯显示：第一条腿决定默认引擎、周期和合约，
-        所以挪完照常标脏，保存时按新顺序写回配置。
+        顺序不是纯显示：`derive_from_legs()` 保存时按 `legs[0]` 回写
+        `strategy.engine / timeframe / trail_timeframe` 和 `trade.symbol`，
+        所以移动一旦换了第一条腿，先确认一次再动。
         """
         try:
             index = self.rows.index(row)
@@ -1432,6 +1433,13 @@ class StrategyLegsPage(QWidget):
             return
         target = max(0, min(target, len(self.rows) - 1))
         if target == index:
+            return
+        old_first = self.rows[0]
+        new_first = self._first_after(row, target)
+        changes_default = new_first is not None and new_first is not old_first
+        if changes_default and not self._confirm_default_leg(row, old_first, new_first):
+            self.status.setText("没有移动：第一条腿决定默认引擎、周期和合约，换默认腿要先确认")
+            self.status.setStyleSheet("color: #FF9F0A;")
             return
         self._flush()
         self.rows.pop(index)
@@ -1441,8 +1449,37 @@ class StrategyLegsPage(QWidget):
         self._renumber()
         self.mark_dirty()
         self._sync_column_widths()
-        self.status.setText(f"「{row.symbol_text() or '这条腿'}」已移到第 {target + 1} 条，保存后生效")
+        note = f"「{row.symbol_text() or '这条腿'}」已移到第 {target + 1} 条，保存后生效"
+        if changes_default and new_first is not None:
+            note += f"；默认腿改为「{new_first.symbol_text() or '（未填合约）'}」，默认引擎/周期/合约跟着换"
+        self.status.setText(note)
         self.status.setStyleSheet("color: #FF9F0A;")
+
+    def _first_after(self, row: LegRow, target: int) -> LegRow | None:
+        """按移动后的顺序算第一条腿（默认腿）。"""
+        others = [item for item in self.rows if item is not row]
+        others.insert(max(0, min(target, len(others))), row)
+        return others[0] if others else None
+
+    def _confirm_default_leg(self, row: LegRow, old_first: LegRow, new_first: LegRow) -> bool:
+        """换默认腿前的确认：第一条腿决定默认引擎、周期和交易合约。"""
+        return confirm(
+            self,
+            "会改变默认策略腿",
+            "第一条腿决定默认引擎、周期和交易合约，保存后会写回 strategy.engine / trade.symbol，"
+            "整条实盘链路和默认回测口径都按它。\n\n"
+            f"现在：{self._leg_line(old_first)}\n"
+            f"移动后：{self._leg_line(new_first)}\n\n"
+            f"把「{row.symbol_text() or '这条腿'}」挪过去吗？",
+        )
+
+    @staticmethod
+    def _leg_line(row: LegRow) -> str:
+        """确认框里一行腿的摘要：合约 · 策略 · 周期。"""
+        return (
+            f"{row.symbol_text() or '（未填合约）'} · "
+            f"{row.engine.currentText()} · {row.timeframe.currentText()}"
+        )
 
     def _sync_column_widths(self) -> None:
         """按表头和每一行里最长的内容撑开列宽，所有行同一列对齐。

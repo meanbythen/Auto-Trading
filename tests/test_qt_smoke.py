@@ -967,12 +967,17 @@ def test_leg_context_menu_copies_and_removes(qapp, tmp_path) -> None:
     qapp.processEvents()
 
 
-def test_leg_context_menu_reorders_and_renumbers(qapp, tmp_path) -> None:
-    """右键上移/下移/置顶/置底改顺序：行列表、布局、序号列、保存顺序一起变。"""
+def test_leg_context_menu_reorders_and_renumbers(qapp, tmp_path, monkeypatch) -> None:
+    """右键上移/下移/置顶/置底改顺序：行列表、布局、序号列、保存顺序一起变。
+
+    跨过第一条腿（换默认腿）会弹确认，这里统一按「确认」处理。
+    """
     import copy
 
     from src.qt_ui.context import AppContext
     from src.qt_ui.pages.strategy_legs_page import StrategyLegsPage
+
+    monkeypatch.setattr("src.qt_ui.pages.strategy_legs_page.confirm", lambda *a, **k: True)
 
     cfg = copy.deepcopy(MIN_CFG)
     for symbol in ("fu2703", "lh2701"):
@@ -1012,6 +1017,8 @@ def test_leg_context_menu_reorders_and_renumbers(qapp, tmp_path) -> None:
     page.move_to_edge(page.rows[2], True)
     qapp.processEvents()
     assert order() == ["fu2703", "fu2701", "lh2701"]
+    # 换掉默认腿时状态栏要讲明白，别让人以为只是换了个显示位置。
+    assert "默认腿改为" in page.status.text()
     page.move_to_edge(page.rows[0], False)
     qapp.processEvents()
     assert order() == ["fu2701", "lh2701", "fu2703"]
@@ -1038,6 +1045,57 @@ def test_leg_context_menu_reorders_and_renumbers(qapp, tmp_path) -> None:
     # 第一条腿决定默认引擎/周期/合约。
     assert page.context.cfg["strategy"]["symbols"][0] == "fu2701"
     assert page.context.cfg["trade"]["symbol"] == "fu2701"
+    page.close()
+    qapp.processEvents()
+
+
+def test_leg_move_across_first_leg_asks_and_can_be_cancelled(qapp, tmp_path, monkeypatch) -> None:
+    """移动会换掉默认腿时先确认：取消就原地不动，确认才真的挪。"""
+    import copy
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.strategy_legs_page import StrategyLegsPage
+
+    cfg = copy.deepcopy(MIN_CFG)
+    for symbol in ("fu2703", "lh2701"):
+        extra = copy.deepcopy(cfg["strategy"]["legs"][0])
+        extra["symbol"] = symbol
+        cfg["strategy"]["legs"].append(extra)
+    page = StrategyLegsPage(AppContext(root=tmp_path, cfg=cfg))
+    page.show()
+    qapp.processEvents()
+
+    def order() -> list[str]:
+        return [row.symbol_text() for row in page.rows]
+
+    # 取消：置顶第三条腿会换默认腿，用户点取消 → 顺序、序号、脏标记都不动。
+    monkeypatch.setattr("src.qt_ui.pages.strategy_legs_page.confirm", lambda *a, **k: False)
+    page.move_to_edge(page.rows[2], True)
+    qapp.processEvents()
+    assert order() == ["fu2701", "fu2703", "lh2701"]
+    assert [row.seq_label.text() for row in page.rows] == ["1", "2", "3"]
+    assert not page._dirty
+    assert "没有移动" in page.status.text()
+
+    # 不换默认腿的移动（第 3 条上移到第 2 条）不问，直接生效。
+    asked: list[str] = []
+
+    def _deny(*_args, **_kwargs) -> bool:
+        asked.append("asked")
+        return False
+
+    monkeypatch.setattr("src.qt_ui.pages.strategy_legs_page.confirm", _deny)
+    page.move_row(page.rows[2], -1)
+    qapp.processEvents()
+    assert asked == []
+    assert order() == ["fu2701", "lh2701", "fu2703"]
+
+    # 确认：把第一条腿置底，默认腿换成 fu2703，状态栏写明。
+    monkeypatch.setattr("src.qt_ui.pages.strategy_legs_page.confirm", lambda *a, **k: True)
+    page.move_to_edge(page.rows[0], False)
+    qapp.processEvents()
+    assert order() == ["lh2701", "fu2703", "fu2701"]
+    assert "默认腿改为「lh2701」" in page.status.text()
     page.close()
     qapp.processEvents()
 
