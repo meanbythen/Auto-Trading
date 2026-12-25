@@ -515,6 +515,8 @@ class FilterEditor(_Editor):
             return self._own_lengths
         if param.scope == "ema_swing":
             return self._engine == "ema_swing"
+        if param.scope == "ema_family":
+            return self._engine in EMA_FAMILY
         return True
 
     @staticmethod

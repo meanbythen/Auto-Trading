@@ -2068,6 +2068,12 @@ class BacktestPanel(QWidget):
         query_btn = QPushButton("查询")
         query_btn.setObjectName("Primary")
         query_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        # 查询右侧的空白区放整页级操作；单条操作走表格右键菜单。
+        open_folder_btn = QPushButton("打开归档文件夹")
+        batch_del_btn = QPushButton("批量删除")
+        batch_del_btn.setObjectName("Ghost")
+        batch_del_btn.setToolTip("删除勾选的报告（全文、配置、归档目录），不可恢复")
+        close_btn = QPushButton("关闭")
         filters.addWidget(QLabel("品种"))
         filters.addWidget(sym_box)
         filters.addWidget(QLabel("策略"))
@@ -2075,6 +2081,10 @@ class BacktestPanel(QWidget):
         filters.addWidget(QLabel("周期"))
         filters.addWidget(tf_box)
         filters.addWidget(query_btn)
+        filters.addSpacing(20)
+        filters.addWidget(open_folder_btn)
+        filters.addWidget(batch_del_btn)
+        filters.addWidget(close_btn)
         filters.addStretch(1)
         lay.addLayout(filters)
 
@@ -2186,28 +2196,8 @@ class BacktestPanel(QWidget):
 
         viewer = QPlainTextEdit()
         viewer.setReadOnly(True)
-        viewer.setPlaceholderText("选中一行后点「看报告」或「看当时配置」")
+        viewer.setPlaceholderText("右键表格任意一行：看报告、看当时配置、恢复策略腿或删除")
         lay.addWidget(viewer, 2)
-
-        btn_row = QHBoxLayout()
-        view_report_btn = QPushButton("看报告")
-        view_cfg_btn = QPushButton("看当时配置")
-        restore_leg_btn = QPushButton("恢复当时策略腿")
-        restore_leg_btn.setObjectName("Ghost")
-        restore_leg_btn.setToolTip("把这条回测当时的策略腿加到「策略腿」页；已经有一模一样的会提示序号")
-        open_folder_btn = QPushButton("打开归档文件夹")
-        batch_del_btn = QPushButton("批量删除")
-        batch_del_btn.setObjectName("Ghost")
-        batch_del_btn.setToolTip("删除勾选的报告（全文、配置、归档目录），不可恢复")
-        close_btn = QPushButton("关闭")
-        btn_row.addWidget(view_report_btn)
-        btn_row.addWidget(view_cfg_btn)
-        btn_row.addWidget(restore_leg_btn)
-        btn_row.addWidget(open_folder_btn)
-        btn_row.addWidget(batch_del_btn)
-        btn_row.addStretch(1)
-        btn_row.addWidget(close_btn)
-        lay.addLayout(btn_row)
 
         rows_cache: list[dict[str, Any]] = []
         # 默认按「时间」列（下标 2）从新到旧
@@ -2380,7 +2370,7 @@ class BacktestPanel(QWidget):
             n_checked = len(_checked_ids())
             viewer.setPlainText(
                 f"共 {len(rows_cache)} 条（按「{label}」{arrow}），已勾选 {n_checked} 条。"
-                f"点表头可换排序；右键一行可删除单条；勾选后可批量删除。"
+                f"点表头可换排序；右键一行可看当时配置、恢复策略腿或删除单条；勾选后可批量删除。"
             )
 
         def _toggle_all_checks() -> None:
@@ -2456,7 +2446,7 @@ class BacktestPanel(QWidget):
             _do_query()
 
         def _row_menu(pos) -> None:
-            """右键单行：只删这一条报告（全文、配置快照、归档目录）。"""
+            """右键单行：看报告、看当时配置、恢复当时的策略腿，或删除这一条。"""
             row = table.indexAt(pos).row()
             if row < 0 or row >= len(rows_cache):
                 return
@@ -2465,8 +2455,18 @@ class BacktestPanel(QWidget):
                 return
             table.selectRow(row)
             menu = QMenu(table)
+            act_show = menu.addAction("看报告")
+            act_restore = menu.addAction("恢复当时策略腿")
+            act_cfg = menu.addAction("看当时配置")
             act_del = menu.addAction("删除这条报告")
-            if menu.exec(table.viewport().mapToGlobal(pos)) is act_del:
+            chosen = menu.exec(table.viewport().mapToGlobal(pos))
+            if chosen is act_show:
+                _show_report()
+            elif chosen is act_restore:
+                _restore_leg()
+            elif chosen is act_cfg:
+                _show_cfg()
+            elif chosen is act_del:
                 _delete_one(eid)
 
         table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -2555,9 +2555,6 @@ class BacktestPanel(QWidget):
 
         query_btn.clicked.connect(_do_query)
         header.sectionClicked.connect(_on_header_clicked)
-        view_report_btn.clicked.connect(_show_report)
-        view_cfg_btn.clicked.connect(_show_cfg)
-        restore_leg_btn.clicked.connect(_restore_leg)
         open_folder_btn.clicked.connect(_open_folder)
         batch_del_btn.clicked.connect(_delete_batch)
         close_btn.clicked.connect(dlg.accept)

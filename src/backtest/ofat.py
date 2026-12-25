@@ -623,6 +623,7 @@ _EMA_FILTER_KEYS = frozenset(
         "slow_trend_release",
         "slow_trend_bars",
         "ema_spread_atr_mult",
+        "max_bars_from_cross",
     }
 )
 
@@ -650,6 +651,8 @@ _EMA_LEVEL_OVERRIDE: dict[str, tuple[Any, ...]] = {
     "slow_trend_bars": (4, 8, 16),
     "bias_atr_period": (14, 20, 60),
     "ema_spread_atr_mult": (0.3, 0.5, 0.8),
+    # 和 68.7.0 的「离交叉最远根数」A/B 同一套档，0=不限。
+    "max_bars_from_cross": (0, 3, 5, 9, 13),
     # 和过滤器面板三线发散那几档一致，别让对照档和界面对不上。
     "divergence_lookback": (3, 5, 10),
     "divergence_min_slope": (0.0, 0.02, 0.05),

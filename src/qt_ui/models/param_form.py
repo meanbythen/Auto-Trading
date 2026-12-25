@@ -78,6 +78,8 @@ HIDDEN_KEYS: dict[str, frozenset[str]] = {
             "ema_spread_atr_mult",
             "dir_gap_min_pct",
             "no_open_before_close_min",
+            # 离交叉根数已搬到「信号过滤器」，这里只留配置位，不再重复显示。
+            "max_bars_from_cross",
             # 三线发散已搬到「信号过滤器」，这里只留配置位，不再重复显示。
             "use_ema_divergence_filter",
             "divergence_mode",

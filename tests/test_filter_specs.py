@@ -52,6 +52,7 @@ SHIPPED = {
         "atr_period": 20,
     },
     "dir_gap": {"enabled": False, "fast": 60, "slow": 120, "min_pct": 0.1},
+    "cross_age": {"max_bars": 0},
     "di": {"enabled": False, "period": 14},
     "volume": {"mult": 0.0, "lookback": 20},
     "close_guard_min": 0,
@@ -251,11 +252,47 @@ def test_engine_param_map_round_trips() -> None:
             elif gate.switch == "enum":
                 turned[gate.key][gate.switch_key] = gate.switch_on[0]
             elif gate.switch == "positive":
-                turned[gate.key]["max_atr"] = 1.0
-                turned[gate.key]["enabled"] = True
+                turned[gate.key][gate.switch_key] = 5
             else:
                 turned[gate.key][gate.switch_key] = True
             synced = sync_ema_params(params, turned, engine)
             assert set(synced) == {engine}, (engine, gate.key)
             back = filters_from_ema(synced[engine])
             assert gate_is_on(gate, back) is True, (engine, gate.key)
+
+
+def test_cross_age_gate_writes_engine_param() -> None:
+    """「离交叉最远根数」在过滤器面板改，写回引擎自己的 max_bars_from_cross。"""
+    filters = empty_filters()
+    filters["cross_age"]["max_bars"] = 5
+    for engine in EMA_FAMILY:
+        params = {engine: dict(ENGINE_SECTION_DEFAULTS[engine])}
+        synced = sync_ema_params(params, filters, engine)
+        assert synced[engine]["max_bars_from_cross"] == 5
+        back = filters_from_ema(synced[engine])
+        assert back["cross_age"]["max_bars"] == 5
+
+
+def test_cross_age_gate_is_ema_only() -> None:
+    """共享层没有这条判定：不算「开了闸门」，也不进别的引擎的对照清单。"""
+    assert gates_by_key()["cross_age"].scan is False
+    assert _indicator_gates_on({"cross_age": {"max_bars": 5}}, "turtle") is False
+    other = {fac.path[-1] for fac in builtin_factors(engine="bollinger")}
+    assert "max_bars_from_cross" not in other
+    ema = {fac.path[-1]: fac for fac in builtin_factors(engine="ema_swing")}
+    assert ema["max_bars_from_cross"].levels == (0, 3, 5, 9, 13)
+    assert ofat_section(ema["max_bars_from_cross"]) == "过滤器"
+
+
+def test_filter_editor_shows_cross_age_only_for_ema_family(qapp) -> None:
+    """离交叉根数只在均线波段/顺大逆小的过滤器面板出现。"""
+    from src.qt_ui.pages.strategy_legs_page import FilterEditor
+
+    param = gates_by_key()["cross_age"].fields[0]
+    assert FilterEditor({}, engine="turtle")._shown(param) is False
+    assert FilterEditor({}, engine="ema_swing")._shown(param) is True
+    assert FilterEditor({}, engine="pullback_trend")._shown(param) is True
+    ema = FilterEditor({}, engine="ema_swing")
+    assert ema.collect()["cross_age"] == {"max_bars": 0}
+    ema.cross_age_max.setValue(5)
+    assert ema.collect()["cross_age"]["max_bars"] == 5

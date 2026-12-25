@@ -648,6 +648,36 @@ _GATES: tuple[GateSpec, ...] = (
         ui_order=60,
     ),
     GateSpec(
+        key="cross_age",
+        title="离交叉根数",
+        section="离交叉",
+        stage="离交叉",
+        # 只有均线波段/顺大逆小的 evaluate 会数「距信号三线交叉几根」，
+        # 共享层没有这条判定；scan=False 表示不进共享层，也不进非该族的对照清单。
+        switch="positive",
+        switch_key="max_bars",
+        scan=False,
+        fields=(
+            ParamSpec(
+                "max_bars",
+                0,
+                label="离交叉最远根数",
+                kind="int",
+                widget="cross_age_max",
+                scope="ema_family",
+                low=0,
+                high=500,
+                note="距信号三线交叉的根数上限，交叉那根算 0；超过就不再追这一段，等下一次交叉。0=不限",
+                ui_pos=10,
+            ),
+        ),
+        engine_fields=(
+            EngineParam("max_bars", "max_bars_from_cross", kind="int", default=0),
+        ),
+        owned_by=_EMA_OWNED,
+        ui_order=65,
+    ),
+    GateSpec(
         key="dir_gap",
         title="均线缠绕",
         section="方向缠绕",

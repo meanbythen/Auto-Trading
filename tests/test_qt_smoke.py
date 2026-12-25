@@ -2162,9 +2162,10 @@ def test_ema_swing_params_grouped_by_series(qapp) -> None:
     assert not any(
         path[-1] in {"use_ema_divergence_filter", "divergence_mode"} for path in form._widgets
     )
-    # 新增的交叉距离限制要真的渲染出来。
-    assert "离交叉最远根数" in texts
-    assert any(path[-1] == "max_bars_from_cross" for path in form._widgets)
+    # 离交叉根数也搬到信号过滤器；参数页只保留值、不再摆控件（68.13.0）。
+    assert form.values()["max_bars_from_cross"] == 0
+    assert "离交叉最远根数" not in texts
+    assert not any(path[-1] == "max_bars_from_cross" for path in form._widgets)
 
 
 def test_filter_editor_exposes_divergence_for_any_engine(qapp) -> None:
