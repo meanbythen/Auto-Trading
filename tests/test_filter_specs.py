@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+
 import pandas as pd
 
 from src.backtest.ofat import (
@@ -14,12 +16,15 @@ from src.backtest.ofat import (
 )
 from src.strategy.entry_filters import _JUDGES, _indicator_gates_on, apply_entry_filters
 from src.strategy.entry_filters import empty_filters as filters_empty
+from src.strategy.entry_filters import filters_from_ema, sync_ema_params
 from src.strategy.filter_specs import (
+    EMA_FAMILY,
     empty_filters,
     gate_is_on,
     gate_specs,
     gates_by_key,
 )
+from src.strategy.params import ENGINE_SECTION_DEFAULTS
 from src.strategy.types import StrategyAction, StrategyDecision
 
 SHIPPED = {
@@ -218,3 +223,39 @@ def test_reasons_report_gate_and_keep_text() -> None:
     assert out.action == StrategyAction.HOLD
     assert out.reason == "乖离超过 3.5 倍 ATR，不追"
     assert out.meta["filter_stage"] == "信号过滤·乖离"
+
+
+def test_engine_owned_gates_declare_their_param_map() -> None:
+    """引擎自己判的闸门都要在注册表里写明参数对应；漏写以后会静默落到「关」。"""
+    for gate in gate_specs():
+        if gate.owned_by:
+            assert gate.engine_fields, gate.key
+        else:
+            assert not gate.engine_fields, gate.key
+        names = {param.name for param in gate.fields}
+        for item in gate.engine_fields:
+            assert item.field in names, (gate.key, item.field)
+
+
+def test_engine_param_map_round_trips() -> None:
+    """打开一条闸门 → 写回引擎参数 → 再抄出来仍是开的；写回只动引擎自己那一节。"""
+    for engine in EMA_FAMILY:
+        params = {engine: dict(ENGINE_SECTION_DEFAULTS[engine])}
+        base = filters_from_ema(params[engine])
+        for gate in gate_specs():
+            if not gate.engine_fields:
+                continue
+            turned = copy.deepcopy(base)
+            if gate.flat:
+                turned[gate.key] = 45
+            elif gate.switch == "enum":
+                turned[gate.key][gate.switch_key] = gate.switch_on[0]
+            elif gate.switch == "positive":
+                turned[gate.key]["max_atr"] = 1.0
+                turned[gate.key]["enabled"] = True
+            else:
+                turned[gate.key][gate.switch_key] = True
+            synced = sync_ema_params(params, turned, engine)
+            assert set(synced) == {engine}, (engine, gate.key)
+            back = filters_from_ema(synced[engine])
+            assert gate_is_on(gate, back) is True, (engine, gate.key)

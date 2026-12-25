@@ -88,8 +88,21 @@ HIDDEN_KEYS: dict[str, frozenset[str]] = {
         }
     ),
     # 顺大逆小：方向和三线的根数用「方向选择器 / 信号发生器」两行改，分开的旧键不再重复显示。
+    # 三线发散同样只在「信号过滤器」改，这里不重复摆一份控件。
     "pullback_trend": frozenset(
-        {"dir_ema_fast", "dir_ema_slow", "sig_ema_a", "sig_ema_b", "sig_ema_c"}
+        {
+            "dir_ema_fast",
+            "dir_ema_slow",
+            "sig_ema_a",
+            "sig_ema_b",
+            "sig_ema_c",
+            "use_ema_divergence_filter",
+            "divergence_mode",
+            "divergence_lookback",
+            "divergence_min_slope",
+            "divergence_min_t",
+            "divergence_min_r2",
+        }
     ),
 }
 

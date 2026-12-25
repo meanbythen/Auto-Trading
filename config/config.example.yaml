@@ -368,6 +368,13 @@ strategy:
     sig_ema_a: 5
     sig_ema_b: 10
     sig_ema_c: 30
+    # 三线发散：和均线波段同一套键，由引擎自己判；界面只在「信号过滤器」改。
+    use_ema_divergence_filter: false
+    divergence_mode: slope_segments
+    divergence_lookback: 5
+    divergence_min_slope: 0.02
+    divergence_min_t: 1.5
+    divergence_min_r2: 0.3
     # 逆小趋势判据：opposite=短期三线完全反向排列；loose=只要不再顺势排列。
     pullback_rule: opposite
     # 回踩参照线（止损均线）。分界线不填时跟它同一根。

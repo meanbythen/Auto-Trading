@@ -19,6 +19,7 @@ import pandas as pd
 
 from src.strategy.filter_specs import (
     EMA_FAMILY,
+    EngineParam,
     empty_filters,
     gate_is_on,
     gate_owned,
@@ -74,56 +75,38 @@ def _merge_defaults(raw: dict[str, Any] | None) -> dict[str, Any]:
 
 
 
+def _read_engine(src: dict[str, Any], spec: EngineParam) -> Any:
+    """按注册表从引擎参数里读一项，缺键用出厂默认。"""
+    if spec.kind == "positive":
+        return _num(src.get(spec.key), spec.default) > 0
+    raw = src.get(spec.key)
+    if spec.fallback_key and raw in (None, "", 0, 0.0, "0"):
+        raw = src.get(spec.fallback_key)
+    if spec.kind == "flag":
+        return _flag(raw, bool(spec.default))
+    if spec.kind == "enum":
+        return str(raw or spec.default)
+    if spec.kind == "enum_flag":
+        return spec.on_value if _flag(raw) else "off"
+    if spec.kind == "int":
+        return int(_num(raw, spec.default))
+    return _num(raw, spec.default)
+
+
 def filters_from_ema(box: dict[str, Any] | None) -> dict[str, Any]:
-    """把均线波段现有开关抄成过滤器，数字保持原样。"""
+    """把均线波段现有开关抄成过滤器，数字保持原样。
+
+    每项对应哪个引擎参数写在 `filter_specs` 的 `engine_fields` 里，这里不再逐条手写。
+    """
     src = _box(box)
     out = empty_filters()
-    out["sar"]["enabled"] = _flag(src.get("use_sar"), True)
-    out["sar"]["af_start"] = _num(src.get("sar_af_start"), 0.02)
-    out["sar"]["af_step"] = _num(src.get("sar_af_step"), 0.02)
-    out["sar"]["af_max"] = _num(src.get("sar_af_max"), 0.2)
-    # 乖离没有单独的勾选。上限大于 0 就是开，0 就是关。
-    bias_limit = _num(src.get("max_entry_bias_atr"), 2.5)
-    out["bias"]["enabled"] = bias_limit > 0
-    out["bias"]["max_atr"] = bias_limit
-    out["bias"]["atr_period"] = int(_num(src.get("bias_atr_period"), 20))
-    out["slope"]["enabled"] = _flag(src.get("use_slope_filter"), False)
-    # 0 表示跟止损均线，不能改写成另一根，否则勾上斜率门后参考线会变。
-    raw_slope = src.get("slope_ema")
-    if raw_slope in (None, "", 0, 0.0, "0"):
-        out["slope"]["ema"] = int(_num(src.get("stop_ema"), 120))
-    else:
-        out["slope"]["ema"] = int(_num(raw_slope, 120))
-    out["slope"]["min_deg"] = _num(src.get("slope_min_deg"), 3.0)
-    out["slope"]["lookback"] = int(_num(src.get("slope_lookback"), 20))
-    if _flag(src.get("use_adx_filter"), False):
-        out["adx"]["mode"] = "low"
-    out["adx"]["period"] = int(_num(src.get("adx_period"), 14))
-    out["adx"]["threshold"] = _num(src.get("adx_flat"), 20.0)
-    out["adx"]["slow_release"] = _flag(src.get("slow_trend_release"), False)
-    out["adx"]["slow_bars"] = int(_num(src.get("slow_trend_bars"), 8))
-    out["spread"]["enabled"] = _flag(src.get("use_ema_spread_filter"), False)
-    out["spread"]["atr_mult"] = _num(src.get("ema_spread_atr_mult"), 0.5)
-    out["spread"]["a"] = int(_num(src.get("sig_ema_a"), 5))
-    out["spread"]["b"] = int(_num(src.get("sig_ema_b"), 10))
-    out["spread"]["c"] = int(_num(src.get("sig_ema_c"), 30))
-    # 发散只用均线波段自己的信号均线和乖离 ATR，过滤器这边不另存一份。
-    dvg = out["divergence"]
-    dvg["enabled"] = _flag(src.get("use_ema_divergence_filter"), False)
-    dvg["mode"] = str(src.get("divergence_mode") or "slope_segments")
-    dvg["lookback"] = int(_num(src.get("divergence_lookback"), 5))
-    dvg["min_slope"] = _num(src.get("divergence_min_slope"), 0.02)
-    dvg["min_t"] = _num(src.get("divergence_min_t"), 1.5)
-    dvg["min_r2"] = _num(src.get("divergence_min_r2"), 0.3)
-    dvg["a"] = int(_num(src.get("sig_ema_a"), 5))
-    dvg["b"] = int(_num(src.get("sig_ema_b"), 10))
-    dvg["c"] = int(_num(src.get("sig_ema_c"), 30))
-    dvg["atr_period"] = int(_num(src.get("bias_atr_period"), 20))
-    out["dir_gap"]["enabled"] = _flag(src.get("use_dir_gap_filter"), True)
-    out["dir_gap"]["fast"] = int(_num(src.get("dir_ema_fast"), 60))
-    out["dir_gap"]["slow"] = int(_num(src.get("dir_ema_slow"), 120))
-    out["dir_gap"]["min_pct"] = _num(src.get("dir_gap_min_pct"), 0.1)
-    out["close_guard_min"] = int(_num(src.get("no_open_before_close_min"), 30))
+    for gate in gate_specs():
+        for spec in gate.engine_fields:
+            value = _read_engine(src, spec)
+            if gate.flat:
+                out[gate.key] = value
+            else:
+                out[gate.key][spec.field] = value
     return out
 
 
@@ -162,50 +145,44 @@ def prune_filters(raw: dict[str, Any] | None) -> dict[str, Any]:
     return _merge_defaults(raw if isinstance(raw, dict) else {})
 
 
-def sync_ema_params(params: dict[str, Any] | None, filters: dict[str, Any] | None) -> dict[str, Any]:
-    """均线波段仍用自己的 evaluate 跑这些闸门，所以保存时把过滤器写回原参数。
+def sync_ema_params(
+    params: dict[str, Any] | None,
+    filters: dict[str, Any] | None,
+    engine: str = "ema_swing",
+) -> dict[str, Any]:
+    """均线波段/顺大逆小仍用自己的 evaluate 跑这些闸门，所以保存时把过滤器写回原参数。
 
+    写回引擎自己的配置节（`engine`），不要一律写 ema_swing：
+    顺大逆小的参数在 `strategy.pullback_trend`，写到 ema_swing 会串味。
     方向、信号、出场的键不动。这样改过滤器不会改 60/120 或 5/10/30。
     """
     out = copy.deepcopy(_box(params))
-    box = _box(out.get("ema_swing"))
+    section = str(engine or "ema_swing")
+    box = _box(out.get(section))
     flt = _merge_defaults(filters)
-    sar = _box(flt.get("sar"))
-    bias = _box(flt.get("bias"))
-    slope = _box(flt.get("slope"))
-    adx = _box(flt.get("adx"))
-    spread = _box(flt.get("spread"))
-    gap = _box(flt.get("dir_gap"))
-    # 加速因子仍放在出场逻辑里，入场确认和翻向止损共用，这里只同步开关。
-    box["use_sar"] = bool(sar.get("enabled"))
-    bias_limit = _num(bias.get("max_atr"), 2.5)
-    box["max_entry_bias_atr"] = bias_limit
-    box["use_bias_filter"] = bias_limit > 0
-    box["bias_atr_period"] = int(_num(bias.get("atr_period"), 20))
-    box["use_slope_filter"] = bool(slope.get("enabled"))
-    if slope.get("enabled"):
-        box["slope_ema"] = int(_num(slope.get("ema"), 120))
-    box["slope_min_deg"] = _num(slope.get("min_deg"), 3.0)
-    box["slope_lookback"] = int(_num(slope.get("lookback"), 20))
-    box["use_adx_filter"] = str(adx.get("mode") or "off") == "low"
-    box["adx_period"] = int(_num(adx.get("period"), 14))
-    box["adx_flat"] = _num(adx.get("threshold"), 20.0)
-    # 慢跌放行写回均线波段自己的参数。关着时不改变原来的 ADX 拦截。
-    box["slow_trend_release"] = bool(adx.get("slow_release"))
-    box["slow_trend_bars"] = int(_num(adx.get("slow_bars"), 8))
-    box["use_ema_spread_filter"] = bool(spread.get("enabled"))
-    box["ema_spread_atr_mult"] = _num(spread.get("atr_mult"), 0.5)
-    dvg = _box(flt.get("divergence"))
-    box["use_ema_divergence_filter"] = bool(dvg.get("enabled"))
-    box["divergence_mode"] = str(dvg.get("mode") or "slope_segments")
-    box["divergence_lookback"] = int(_num(dvg.get("lookback"), 5))
-    box["divergence_min_slope"] = _num(dvg.get("min_slope"), 0.02)
-    box["divergence_min_t"] = _num(dvg.get("min_t"), 1.5)
-    box["divergence_min_r2"] = _num(dvg.get("min_r2"), 0.3)
-    box["use_dir_gap_filter"] = bool(gap.get("enabled"))
-    box["dir_gap_min_pct"] = _num(gap.get("min_pct"), 0.1)
-    box["no_open_before_close_min"] = int(_num(flt.get("close_guard_min"), 0))
-    out["ema_swing"] = box
+    # 每一项写回哪个引擎参数，同样只读 filter_specs 的 engine_fields。
+    # 加速因子、信号三线、方向长短均线是 write=False，仍归引擎自己。
+    for gate in gate_specs():
+        if not gate.engine_fields:
+            continue
+        on = gate_is_on(gate, flt)
+        for spec in gate.engine_fields:
+            if not spec.write or (spec.only_when_on and not on):
+                continue
+            raw = flt[gate.key] if gate.flat else _box(flt.get(gate.key)).get(spec.field)
+            if spec.kind == "flag":
+                box[spec.key] = bool(raw)
+            elif spec.kind == "enum_flag":
+                box[spec.key] = str(raw or "") == spec.on_value
+            elif spec.kind == "enum":
+                box[spec.key] = str(raw or spec.default)
+            elif spec.kind == "int":
+                box[spec.key] = int(_num(raw, spec.default))
+            else:
+                box[spec.key] = _num(raw, spec.default)
+            if spec.mirror:
+                box[spec.mirror] = on
+    out[section] = box
     return out
 
 

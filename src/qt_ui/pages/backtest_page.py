@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -2077,7 +2078,7 @@ class BacktestPanel(QWidget):
         filters.addStretch(1)
         lay.addLayout(filters)
 
-        # 最左：复选框、序号；最右：操作。点表头可排序（勾选/序号/操作除外）
+        # 最左：复选框、序号。点表头可排序（勾选/序号除外）；删单条走表格右键菜单
         check_col = 0
         seq_col = 1
         col_labels = [
@@ -2103,9 +2104,8 @@ class BacktestPanel(QWidget):
             "日波动",
             "VaR95",
             "实验编号",
-            "操作",
         ]
-        # (字段名, 类型 num/str) —— 与 col_labels 一一对应；勾选/序号/操作列为 None
+        # (字段名, 类型 num/str) —— 与 col_labels 一一对应；勾选/序号列为 None
         col_sort_spec: list[tuple[str, str] | None] = [
             None,
             None,
@@ -2129,10 +2129,8 @@ class BacktestPanel(QWidget):
             ("vol_daily", "num"),
             ("var95", "num"),
             ("experiment_id", "str"),
-            None,
         ]
-        op_col = len(col_labels) - 1
-        id_col = op_col - 1
+        id_col = len(col_labels) - 1
 
         table = QTableWidget(0, len(col_labels))
         table.setHorizontalHeaderLabels(col_labels)
@@ -2176,13 +2174,11 @@ class BacktestPanel(QWidget):
         header.setSectionsClickable(True)
         header.setSortIndicatorShown(True)
         header.setIconSize(QSize(15, 15))
-        # 勾选 / 序号 / 操作：固定窄列
+        # 勾选 / 序号：固定窄列
         header.setSectionResizeMode(check_col, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(seq_col, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(op_col, QHeaderView.ResizeMode.Fixed)
         table.setColumnWidth(check_col, 40)
         table.setColumnWidth(seq_col, 48)
-        table.setColumnWidth(op_col, 56)
         table.verticalHeader().setDefaultSectionSize(28)
         table.setAlternatingRowColors(True)
         header.setCascadingSectionResizes(False)
@@ -2268,10 +2264,10 @@ class BacktestPanel(QWidget):
             return ids
 
         def _sync_sort_indicator() -> None:
-            """只在可排序列上画三角；勾选/序号/操作列永远不显示升降序箭头。"""
+            """只在可排序列上画三角；勾选/序号列永远不显示升降序箭头。"""
             sort_col = int(sort_state["col"])
             if (
-                sort_col in {check_col, seq_col, op_col}
+                sort_col in {check_col, seq_col}
                 or sort_col < 0
                 or sort_col >= len(col_sort_spec)
                 or col_sort_spec[sort_col] is None
@@ -2363,35 +2359,12 @@ class BacktestPanel(QWidget):
                 ]
                 for offset, text in enumerate(vals):
                     table.setItem(i, seq_col + 1 + offset, QTableWidgetItem(text))
-                del_btn = QPushButton("删除")
-                del_btn.setObjectName("Ghost")
-                del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                del_btn.setToolTip("删除本条报告全文、配置快照和归档目录，不可恢复")
-                # 盖过 QDialog QPushButton { min-width:72px }，按钮按两字收窄，列宽跟着自适应
-                del_btn.setStyleSheet(
-                    "QPushButton#Ghost {"
-                    "  min-width: 0px; padding: 1px 8px;"
-                    "  min-height: 18px; max-height: 22px;"
-                    "  font-size: 12px;"
-                    "}"
-                )
-                del_btn.clicked.connect(
-                    lambda _checked=False, eid=exp_id: _delete_one(eid)
-                )
-                cell = QWidget()
-                cell_lay = QHBoxLayout(cell)
-                cell_lay.setContentsMargins(6, 2, 6, 2)
-                cell_lay.setSpacing(0)
-                cell_lay.addStretch(1)
-                cell_lay.addWidget(del_btn)
-                cell_lay.addStretch(1)
-                table.setCellWidget(i, op_col, cell)
             # 列宽 = max(内容宽, 表头文字宽) + 固定余量（给排序三角箭头留空）
             sort_arrow_pad = 28
             side_pad = 12
             fm = header.fontMetrics()
             for c, label in enumerate(col_labels):
-                if c in {check_col, seq_col, op_col}:
+                if c in {check_col, seq_col}:
                     continue
                 table.resizeColumnToContents(c)
                 content_w = int(table.columnWidth(c))
@@ -2402,18 +2375,12 @@ class BacktestPanel(QWidget):
                 table.setColumnWidth(c, width)
             table.setColumnWidth(check_col, 40)
             table.setColumnWidth(seq_col, max(48, int(fm.horizontalAdvance("序号")) + 16))
-            sample = table.cellWidget(0, op_col)
-            if sample is not None:
-                op_w = max(int(sample.sizeHint().width()) + 4, 52)
-            else:
-                op_w = 56
-            table.setColumnWidth(op_col, op_w)
             arrow = "↑" if sort_state["asc"] else "↓"
             label = col_labels[int(sort_state["col"])]
             n_checked = len(_checked_ids())
             viewer.setPlainText(
                 f"共 {len(rows_cache)} 条（按「{label}」{arrow}），已勾选 {n_checked} 条。"
-                f"点表头可换排序；点「□」可全选/取消；勾选后可批量删除。"
+                f"点表头可换排序；右键一行可删除单条；勾选后可批量删除。"
             )
 
         def _toggle_all_checks() -> None:
@@ -2456,8 +2423,8 @@ class BacktestPanel(QWidget):
                 # Qt 点表头有时会事后改指示器，延后一拍再拨回真正排序列
                 QTimer.singleShot(0, _sync_sort_indicator)
                 return
-            # 序号、操作列：不排序、不显示升降序箭头
-            if section in {seq_col, op_col} or col_sort_spec[section] is None:
+            # 序号列：不排序、不显示升降序箭头
+            if section in {seq_col} or col_sort_spec[section] is None:
                 _sync_sort_indicator()
                 QTimer.singleShot(0, _sync_sort_indicator)
                 return
@@ -2487,6 +2454,23 @@ class BacktestPanel(QWidget):
                 return
             viewer.setPlainText(f"已删除 {eid}")
             _do_query()
+
+        def _row_menu(pos) -> None:
+            """右键单行：只删这一条报告（全文、配置快照、归档目录）。"""
+            row = table.indexAt(pos).row()
+            if row < 0 or row >= len(rows_cache):
+                return
+            eid = str(rows_cache[row].get("experiment_id") or "").strip()
+            if not eid:
+                return
+            table.selectRow(row)
+            menu = QMenu(table)
+            act_del = menu.addAction("删除这条报告")
+            if menu.exec(table.viewport().mapToGlobal(pos)) is act_del:
+                _delete_one(eid)
+
+        table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        table.customContextMenuRequested.connect(_row_menu)
 
         def _delete_batch() -> None:
             ids = _checked_ids()

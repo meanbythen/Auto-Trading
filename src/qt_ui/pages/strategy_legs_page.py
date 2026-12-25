@@ -1000,7 +1000,7 @@ class LegRow(QFrame):
         if self.engine_code() in EMA_FAMILY and isinstance(modules.get("filters"), dict):
             from src.strategy.entry_filters import sync_ema_params
 
-            params = sync_ema_params(params, modules.get("filters"))
+            params = sync_ema_params(params, modules.get("filters"), self.engine_code())
         return {
             "symbol": self.symbol_text(),
             "engine": self.engine_code(),

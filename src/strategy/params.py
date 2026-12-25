@@ -216,6 +216,14 @@ ENGINE_SECTION_DEFAULTS: dict[str, dict[str, Any]] = {
         "sig_ema_a": 5,
         "sig_ema_b": 10,
         "sig_ema_c": 30,
+        # 三线发散：和均线波段同一套键，由引擎自己判，共享层因 owned_by 跳过。
+        # 界面只在「信号过滤器 → 三线发散」改，保存时由 sync_ema_params 写回这一节。
+        "use_ema_divergence_filter": False,
+        "divergence_mode": "slope_segments",
+        "divergence_lookback": 5,
+        "divergence_min_slope": 0.02,
+        "divergence_min_t": 1.5,
+        "divergence_min_r2": 0.3,
         # 逆小趋势判据：opposite=三线完全反向排列（出厂）；loose=只要不再顺势排列。
         "pullback_rule": "opposite",
         # 回踩参照线：止损均线。分界线不单独填，默认跟它同一根。

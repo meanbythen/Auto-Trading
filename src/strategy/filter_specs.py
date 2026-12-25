@@ -45,6 +45,25 @@ class ParamSpec:
 
 
 @dataclass(frozen=True)
+class EngineParam:
+    """「引擎自己判」的闸门里，过滤器的一项对应引擎参数里的哪个键。
+
+    filters_from_ema / sync_ema_params 都只读这张映射，不再各写一份。
+    新增一条引擎自己判的闸门时，在 GateSpec 里补 engine_fields 就够了。
+    """
+
+    field: str  # filters 里的参数名
+    key: str  # 引擎参数名
+    kind: str = "num"  # num / int / flag / positive / enum / enum_flag
+    default: Any = 0
+    write: bool = True  # False=只读（长度跟信号发生器或方向选择器走）
+    only_when_on: bool = False  # 只在闸门打开时才写（斜率均线）
+    on_value: str = ""  # enum_flag：等于这个取值时写成 True（ADX 只支持 low）
+    fallback_key: str = ""  # 原值是 0/空时改用这根（斜率均线跟止损均线）
+    mirror: str = ""  # 额外写的镜像键，值=这条闸门是否算打开（use_bias_filter）
+
+
+@dataclass(frozen=True)
 class GateSpec:
     """一条闸门：开关怎么判、有哪些参数、界面与对照怎么分组。"""
 
@@ -57,6 +76,7 @@ class GateSpec:
     switch_on: tuple[Any, ...] = (True,)
     mirror: str = ""  # 跟着数学值走的镜像键（bias.enabled）
     fields: tuple[ParamSpec, ...] = ()
+    engine_fields: tuple[EngineParam, ...] = ()  # 引擎自己判的闸门：参数对应关系
     owned_by: tuple[str, ...] = ()  # 这些引擎自己判过，共享层跳过
     scan: bool = True  # 缺 K 线时算不算「开了闸门」
     flat: bool = False  # filters 里是标量（收盘前分钟）
@@ -118,6 +138,13 @@ _GATES: tuple[GateSpec, ...] = (
                 ofat_arm=("enabled", True),
             ),
         ),
+        engine_fields=(
+            EngineParam("enabled", "use_sar", kind="flag", default=True),
+            # 加速因子仍归出场逻辑，这里只读不算改。
+            EngineParam("af_start", "sar_af_start", default=0.02, write=False),
+            EngineParam("af_step", "sar_af_step", default=0.02, write=False),
+            EngineParam("af_max", "sar_af_max", default=0.2, write=False),
+        ),
         owned_by=_EMA_OWNED,
         ui_order=10,
     ),
@@ -171,6 +198,12 @@ _GATES: tuple[GateSpec, ...] = (
                 ofat_levels=(14, 20, 60),
                 ofat_note="乖离上限填 0 时，这一档和基线一样",
             ),
+        ),
+        engine_fields=(
+            # 乖离没有单独勾选：上限大于 0 就是开。
+            EngineParam("enabled", "max_entry_bias_atr", kind="positive", default=2.5, write=False),
+            EngineParam("max_atr", "max_entry_bias_atr", default=2.5, mirror="use_bias_filter"),
+            EngineParam("atr_period", "bias_atr_period", kind="int", default=20),
         ),
         owned_by=_EMA_OWNED,
         ui_order=20,
@@ -240,6 +273,13 @@ _GATES: tuple[GateSpec, ...] = (
                 ofat_note="改数字时会打开斜率门",
                 ofat_arm=("enabled", True),
             ),
+        ),
+        engine_fields=(
+            EngineParam("enabled", "use_slope_filter", kind="flag"),
+            # 0=跟止损均线：勾上斜率门也不能把参考线换成另一根。
+            EngineParam("ema", "slope_ema", kind="int", default=120, only_when_on=True, fallback_key="stop_ema"),
+            EngineParam("min_deg", "slope_min_deg", default=3.0),
+            EngineParam("lookback", "slope_lookback", kind="int", default=20),
         ),
         owned_by=_EMA_OWNED,
         ui_order=30,
@@ -327,6 +367,14 @@ _GATES: tuple[GateSpec, ...] = (
                 ui_pos=50,
             ),
         ),
+        engine_fields=(
+            # 引擎只有「低于门槛不开」这一种，high 在引擎里等于关（和旧保存一致）。
+            EngineParam("mode", "use_adx_filter", kind="enum_flag", on_value="low"),
+            EngineParam("period", "adx_period", kind="int", default=14),
+            EngineParam("threshold", "adx_flat", default=20.0),
+            EngineParam("slow_release", "slow_trend_release", kind="flag"),
+            EngineParam("slow_bars", "slow_trend_bars", kind="int", default=8),
+        ),
         owned_by=_EMA_OWNED,
         ui_order=40,
     ),
@@ -410,6 +458,14 @@ _GATES: tuple[GateSpec, ...] = (
                 ofat_note="改数字时会打开短均线缠绕",
                 ofat_arm=("enabled", True),
             ),
+        ),
+        engine_fields=(
+            EngineParam("enabled", "use_ema_spread_filter", kind="flag"),
+            EngineParam("atr_mult", "ema_spread_atr_mult", default=0.5),
+            # 短均线长度跟信号三线走，这里只读。
+            EngineParam("a", "sig_ema_a", kind="int", default=5, write=False),
+            EngineParam("b", "sig_ema_b", kind="int", default=10, write=False),
+            EngineParam("c", "sig_ema_c", kind="int", default=30, write=False),
         ),
         owned_by=_EMA_OWNED,
         ui_order=50,
@@ -575,6 +631,19 @@ _GATES: tuple[GateSpec, ...] = (
                 ofat_arm=("enabled", True),
             ),
         ),
+        engine_fields=(
+            EngineParam("enabled", "use_ema_divergence_filter", kind="flag"),
+            EngineParam("mode", "divergence_mode", kind="enum", default="slope_segments"),
+            EngineParam("lookback", "divergence_lookback", kind="int", default=5),
+            EngineParam("min_slope", "divergence_min_slope", default=0.02),
+            EngineParam("min_t", "divergence_min_t", default=1.5),
+            EngineParam("min_r2", "divergence_min_r2", default=0.3),
+            # 三线用引擎自己的信号三线、ATR 用乖离根数，这里只读不另存。
+            EngineParam("a", "sig_ema_a", kind="int", default=5, write=False),
+            EngineParam("b", "sig_ema_b", kind="int", default=10, write=False),
+            EngineParam("c", "sig_ema_c", kind="int", default=30, write=False),
+            EngineParam("atr_period", "bias_atr_period", kind="int", default=20, write=False),
+        ),
         owned_by=_EMA_OWNED,
         ui_order=60,
     ),
@@ -644,6 +713,13 @@ _GATES: tuple[GateSpec, ...] = (
                 ofat_note="改数字时会打开长均线缠绕",
                 ofat_arm=("enabled", True),
             ),
+        ),
+        engine_fields=(
+            EngineParam("enabled", "use_dir_gap_filter", kind="flag", default=True),
+            # 长短均线长度跟方向选择器走，这里只读。
+            EngineParam("fast", "dir_ema_fast", kind="int", default=60, write=False),
+            EngineParam("slow", "dir_ema_slow", kind="int", default=120, write=False),
+            EngineParam("min_pct", "dir_gap_min_pct", default=0.1),
         ),
         owned_by=_EMA_OWNED,
         ui_order=55,
@@ -754,6 +830,9 @@ _GATES: tuple[GateSpec, ...] = (
                 ofat_levels=(0, 15, 30),
                 ofat_note="0=不拦。只挡新开仓",
             ),
+        ),
+        engine_fields=(
+            EngineParam("close_guard_min", "no_open_before_close_min", kind="int", default=30),
         ),
         owned_by=_EMA_OWNED,
         ui_order=90,

@@ -12,6 +12,7 @@ from datetime import datetime
 
 import pandas as pd
 
+from src.strategy.entry_filters import filters_for_leg, sync_ema_params
 from src.strategy.factory import create_strategy, engine_label, sanitize_strategy_config
 from src.strategy.indicators import average_true_range
 from src.strategy.params import ENGINE_SECTION_DEFAULTS
@@ -301,6 +302,42 @@ def test_sanitize_fills_new_section() -> None:
     assert box["pullback_touch_atr"] == 0.6
     assert box["stop_buffer_atr"] == 0.3
     assert box["exit_on_dir"] is True
+    # 68.8.0：三线发散六键补进本节，旧配置补默认（关），引擎才能读到自己那一份。
+    assert box["use_ema_divergence_filter"] is False
+    assert box["divergence_mode"] == "slope_segments"
+
+
+def test_engine_reads_divergence_from_own_section() -> None:
+    """发散开关写在 pullback_trend 小节时，引擎真的会打开它。"""
+    s = PullbackTrendStrategy(
+        _cfg(use_ema_divergence_filter=True, divergence_mode="delta", divergence_lookback=3)
+    )
+    assert s.use_ema_divergence_filter is True
+    assert s.divergence_mode == "delta"
+    assert s.divergence_lookback == 3
+
+
+def test_divergence_filter_round_trips_in_pullback_section() -> None:
+    """过滤器面板的发散设置写回 pullback_trend，不新建也不改 ema_swing。"""
+    leg = {
+        "engine": "pullback_trend",
+        "params": {"pullback_trend": dict(ENGINE_SECTION_DEFAULTS["pullback_trend"])},
+        "modules": {},
+    }
+    filters = filters_for_leg(leg)
+    assert filters["divergence"]["enabled"] is False
+    # 三线就用顺大逆小自己的信号三线，不再另存一组。
+    assert (filters["divergence"]["a"], filters["divergence"]["b"], filters["divergence"]["c"]) == (5, 10, 30)
+
+    filters["divergence"].update({"enabled": True, "mode": "slope", "lookback": 7})
+    synced = sync_ema_params(leg["params"], filters, "pullback_trend")
+    assert synced["pullback_trend"]["use_ema_divergence_filter"] is True
+    assert synced["pullback_trend"]["divergence_mode"] == "slope"
+    assert synced["pullback_trend"]["divergence_lookback"] == 7
+    assert "ema_swing" not in synced
+    # 方向选择器与信号三线根数不动。
+    assert synced["pullback_trend"]["sig_ema_a"] == 5
+    assert synced["pullback_trend"]["sig_ema_c"] == 30
 
 
 def test_parsers_fall_back_on_bad_input() -> None:
