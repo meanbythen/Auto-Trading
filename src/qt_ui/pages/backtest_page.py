@@ -2253,6 +2253,23 @@ class BacktestPanel(QWidget):
                     ids.append(eid)
             return ids
 
+        _check_icons = Path(__file__).resolve().parent.parent / "theme"
+        _icon_checked = QIcon(str(_check_icons / "checkbox_checked.svg"))
+        _icon_blank = QIcon(str(_check_icons / "checkbox_unchecked.svg"))
+
+        def _sync_check_header() -> None:
+            """表头全选框跟着行状态走：全勾上显示勾，只要有一条没勾就空白。"""
+            boxes = [_row_checkbox(r) for r in range(table.rowCount())]
+            boxes = [box for box in boxes if box is not None]
+            all_on = bool(boxes) and all(box.isChecked() for box in boxes)
+            item = table.horizontalHeaderItem(check_col)
+            if item is None:
+                return
+            item.setIcon(_icon_checked if all_on else _icon_blank)
+            item.setToolTip(
+                "已全选：再点一次取消勾选" if all_on else "点这里：全选/取消勾选"
+            )
+
         def _sync_sort_indicator() -> None:
             """只在可排序列上画三角；勾选/序号列永远不显示升降序箭头。"""
             sort_col = int(sort_state["col"])
@@ -2307,6 +2324,9 @@ class BacktestPanel(QWidget):
                         exp_id=exp_id, checked=exp_id in kept_checks
                     ),
                 )
+                row_box = _row_checkbox(i)
+                if row_box is not None:
+                    row_box.toggled.connect(_sync_check_header)
                 seq_item = QTableWidgetItem(str(i + 1))
                 seq_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 seq_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
@@ -2372,6 +2392,7 @@ class BacktestPanel(QWidget):
                 f"共 {len(rows_cache)} 条（按「{label}」{arrow}），已勾选 {n_checked} 条。"
                 f"点表头可换排序；右键一行可看当时配置、恢复策略腿或删除单条；勾选后可批量删除。"
             )
+            _sync_check_header()
 
         def _toggle_all_checks() -> None:
             """点「□」表头：全选或全不选。"""
@@ -2381,6 +2402,7 @@ class BacktestPanel(QWidget):
                 box = _row_checkbox(r)
                 if box is not None:
                     box.setChecked(turn_on)
+            _sync_check_header()
 
         def _do_query() -> None:
             nonlocal rows_cache
