@@ -10,8 +10,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from datetime import datetime, time as dtime, timedelta
+from collections.abc import Iterable, Sequence
+from datetime import date, datetime, time as dtime, timedelta
 from functools import lru_cache
 from typing import Any
 
@@ -250,6 +250,45 @@ def flatten_times_for_symbol(cfg: dict[str, Any] | None, symbol: Any) -> list[st
     if out:
         return out
     return flatten_times_from_sessions(sessions_for_symbol(cfg, symbol))
+
+
+class FlattenClocks(list):
+    """
+    清仓钟点列表，附带这条腿「怎么清仓」的两个附加信息。
+
+    为什么挂在列表上：各引擎只把 self.flatten_times 原样交给 in_flatten_window，
+    没有别的参数可传。把「只在长休市前清仓」和额外休市日挂在这里，
+    实盘、回测、复盘才会用同一套判断，不必改十几个引擎。
+    """
+
+    weekend_only: bool = False
+    closed_days: frozenset[date] = frozenset()
+    # 外置节假日表；回测在配好日历后补上，保证「节前最后一段」和实盘同口径。
+    calendar: Any = None
+
+    def __init__(
+        self,
+        clocks: Iterable[Any] = (),
+        *,
+        weekend_only: bool = False,
+        closed_days: Iterable[date] | None = None,
+        calendar: Any = None,
+    ) -> None:
+        super().__init__(clocks)
+        self.weekend_only = bool(weekend_only)
+        self.closed_days = frozenset(closed_days or ())
+        self.calendar = calendar
+
+
+def flatten_on_weekend_only(cfg: dict[str, Any] | None) -> bool:
+    """这条腿是不是只在周末/长假前的最后一段收盘清仓（strategy.flatten_on_friday）。"""
+    st = ((cfg or {}).get("strategy") or {}) if isinstance(cfg, dict) else {}
+    if not isinstance(st, dict):
+        return False
+    raw = st.get("flatten_on_friday")
+    if isinstance(raw, str):
+        return raw.strip().lower() not in {"", "0", "false", "no", "off", "关"}
+    return bool(raw)
 
 
 def extend_night_close(sessions: list[Any] | None) -> list[list[str]]:
@@ -631,8 +670,17 @@ def session_close_minutes(
 
 
 def flatten_clocks_for_symbol(cfg: dict[str, Any] | None, symbol: Any) -> list[dtime]:
-    """策略收盘清仓用的钟点列表。"""
-    return [parse_hhmm(x) for x in flatten_times_for_symbol(cfg, symbol)]
+    """策略收盘清仓用的钟点列表。带上这条腿的清仓方式，引擎不用另读配置。"""
+    from src.utils.trading_day import parse_closed_days
+
+    closed = parse_closed_days(
+        (((cfg or {}).get("schedule") or {}).get("closed_days") if isinstance(cfg, dict) else None)
+    )
+    return FlattenClocks(
+        (parse_hhmm(x) for x in flatten_times_for_symbol(cfg, symbol)),
+        weekend_only=flatten_on_weekend_only(cfg),
+        closed_days=closed,
+    )
 
 
 def add_clock_minutes(base: dtime, minutes: int) -> dtime:
@@ -650,28 +698,168 @@ def clock_reached(now: datetime, session_open: dtime, edge: dtime) -> bool:
     return now >= at
 
 
+# 钟点在 08:00 之前或 20:00 之后算夜盘那一段，其余算日盘（含午后的 14:55）。
+_DAY_CLOCK_FROM = dtime(8, 0)
+_NIGHT_CLOCK_FROM = dtime(20, 0)
+
+
+def is_night_clock(clock: dtime) -> bool:
+    """这个清仓钟点属于夜盘那一段（22:55、00:55、02:25）。"""
+    return clock >= _NIGHT_CLOCK_FROM or clock < _DAY_CLOCK_FROM
+
+
+def _is_open_day(day: date, extra_closed: Iterable[date] | None, calendar: Any) -> bool:
+    from src.utils.trading_day import is_trading_day
+
+    return is_trading_day(day, extra_closed=extra_closed, calendar=calendar)
+
+
+def _closed_run_days(
+    day: date,
+    extra_closed: Iterable[date] | None,
+    calendar: Any,
+    *,
+    limit: int = 30,
+) -> int:
+    """从这一天起连着休市几天（周末、节假日、临时休市都算）。"""
+    count = 0
+    cursor = day
+    while count < limit and not _is_open_day(cursor, extra_closed, calendar):
+        count += 1
+        cursor += timedelta(days=1)
+    return count
+
+
+def _next_open_day(
+    day: date,
+    extra_closed: Iterable[date] | None,
+    calendar: Any,
+    *,
+    limit: int = 30,
+) -> date | None:
+    """这一天之后的下一个交易日。翻不到返回 None，调用方按「算不准」处理。"""
+    cursor = day
+    for _ in range(limit):
+        cursor += timedelta(days=1)
+        if _is_open_day(cursor, extra_closed, calendar):
+            return cursor
+    return None
+
+
+def night_session_exists(
+    session_day: date,
+    extra_closed: Iterable[date] | None = None,
+    calendar: Any = None,
+) -> bool:
+    """
+    这个交易日晚上还有没有夜盘。
+
+    夜盘归下一个交易日：正常周五晚上照开（周末只休两天），
+    节前那晚交易所会停夜盘——再往前要连休三天以上。
+    """
+    return _closed_run_days(session_day + timedelta(days=1), extra_closed, calendar) <= 2
+
+
+def _long_gap_close_impl(
+    clock: dtime,
+    day: date,
+    has_night: bool,
+    extra_closed: Iterable[date] | None,
+    calendar: Any,
+) -> bool:
+    """is_long_gap_close 的实际判断；钟点落在非交易日时一律不算。"""
+    session_day = day if not (clock < _DAY_CLOCK_FROM) else day - timedelta(days=1)
+    if not _is_open_day(session_day, extra_closed, calendar):
+        return False
+    nxt = _next_open_day(session_day, extra_closed, calendar)
+    if nxt is None:
+        return False
+    tomorrow = session_day + timedelta(days=1)
+    if is_night_clock(clock):
+        if not night_session_exists(session_day, extra_closed, calendar):
+            return False
+        return nxt > tomorrow
+    if nxt <= tomorrow:
+        return False
+    return not (has_night and night_session_exists(session_day, extra_closed, calendar))
+
+
+@lru_cache(maxsize=4096)
+def _long_gap_close_cached(
+    clock: dtime,
+    day: date,
+    has_night: bool,
+    closed: tuple[date, ...],
+) -> bool:
+    """没配外置休假历时的缓存版本：回测几十万根 K 线不必每次都翻日历。"""
+    return _long_gap_close_impl(clock, day, has_night, closed, None)
+
+
+def is_long_gap_close(
+    clock: dtime,
+    day: date,
+    *,
+    has_night: bool,
+    extra_closed: Iterable[date] | None = None,
+    calendar: Any = None,
+) -> bool:
+    """
+    这个钟点是不是「周末/长假前最后一段收盘」。
+
+    日盘：下一个交易日不是明天，而且今晚没有夜盘，才算最后一段。
+          周五晚上照常有夜盘，所以有夜盘的品种要一直拿到夜盘收盘。
+    夜盘：这段夜盘之后要隔整整一天以上才开盘（周五夜盘到周一），才算最后一段。
+    算不出来的情况宁可不清，交给后面正常的到点清仓。
+    """
+    if calendar is None:
+        return _long_gap_close_cached(
+            clock, day, bool(has_night), tuple(sorted(extra_closed or ()))
+        )
+    return _long_gap_close_impl(clock, day, bool(has_night), extra_closed, calendar)
+
+
 def in_flatten_window(
     clocks: list[Any] | None,
     now: datetime | None = None,
     *,
     minutes: int = 10,
+    weekend_only: bool | None = None,
+    closed_days: Iterable[date] | None = None,
+    calendar: Any = None,
 ) -> bool:
     """
     现在是否落在某个清仓钟点后面的几分钟里。
 
     同时看昨天/今天/明天：清仓写 02:25 或 23:55 时，跨零点那几分钟也能平。
+    weekend_only=真时只在周末/长假前的最后一段收盘才认（见 is_long_gap_close）；
+    不传时按钟点列表自己带的清仓方式（FlattenClocks）。
     """
     now = now or datetime.now()
     current = now.replace(second=0, microsecond=0)
     span = max(1, int(minutes))
-    for item in clocks or []:
-        if not isinstance(item, dtime):
-            item = parse_hhmm(item)
+    items = [item if isinstance(item, dtime) else parse_hhmm(item) for item in clocks or []]
+    if weekend_only is None:
+        weekend_only = bool(getattr(clocks, "weekend_only", False))
+    if closed_days is None:
+        closed_days = getattr(clocks, "closed_days", None)
+    if calendar is None:
+        calendar = getattr(clocks, "calendar", None)
+    has_night = any(is_night_clock(item) for item in items)
+    for item in items:
         for days in (-1, 0, 1):
             start = datetime.combine(current.date() + timedelta(days=days), item)
             end = start + timedelta(minutes=span)
-            if start <= current <= end:
-                return True
+            if not (start <= current <= end):
+                continue
+            if weekend_only and not is_long_gap_close(
+                item,
+                start.date(),
+                has_night=has_night,
+                extra_closed=closed_days,
+                calendar=calendar,
+            ):
+                continue
+            return True
     return False
 
 

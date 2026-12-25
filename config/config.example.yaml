@@ -117,6 +117,8 @@ strategy:
   #     risk: {sizing_mode: fixed, fixed_volume: 2}
   #     stop: {stop_mode: close, generic_stop: {kind: sar, lookback: 20}}
   #     flatten: {flatten_at_close: true, flatten_times: ["14:55", "22:55"]}
+  #     flatten 里再加 flatten_on_friday: true = 周内隔夜，只在周末/长假前最后一段收盘强平
+  #       （有夜盘的品种拿到周五夜盘收盘前，没有夜盘的按周五日盘 14:55）
   # 交叉测试要跑的策略。不写就用程序里的每一套。正在用的策略仍是上面的 engine。
   cross_engines:
     - daily_body

@@ -145,6 +145,26 @@ def test_leg_flatten_switch_reaches_engines_that_default_off() -> None:
     assert create_strategy(out).flatten_at_close is False
 
 
+def test_prune_keeps_friday_only_flatten_switch() -> None:
+    cleaned = prune_leg_modules({"flatten": {"flatten_at_close": True, "flatten_on_friday": True}})
+    assert cleaned == {"flatten": {"flatten_at_close": True, "flatten_on_friday": True}}
+
+
+def test_cfg_for_leg_reaches_engine_with_friday_only_flatten() -> None:
+    """腿勾了「周五/长假前才平」，单腿 cfg 和引擎拿到的清仓钟点都要带上这个意图。"""
+    from src.strategy.factory import create_strategy
+    from src.utils.session_clock import flatten_clocks_for_symbol
+
+    cfg = _cfg({"flatten": {"flatten_at_close": True, "flatten_on_friday": True}})
+    out = cfg_for_leg(cfg, parse_legs(cfg)[0])
+    assert out["strategy"]["flatten_on_friday"] is True
+    assert flatten_clocks_for_symbol(out, "fu2701").weekend_only is True
+
+    strategy = create_strategy(out)
+    assert strategy.flatten_at_close is True
+    assert getattr(strategy.flatten_times, "weekend_only", False) is True
+
+
 def test_normalize_keeps_modules_and_parse_round_trips() -> None:
     cfg = _cfg({"stop": {"stop_mode": "close"}})
     normalize_strategy_legs(cfg)

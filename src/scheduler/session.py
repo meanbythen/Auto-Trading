@@ -39,6 +39,7 @@ class SessionMixin:
     def _refresh_sessions(self) -> None:
         """每轮按当前扫描清单读各品种的时段和清仓时刻。"""
         from src.utils.session_clock import (
+            flatten_clocks_for_symbol,
             flatten_times_for_symbol,
             format_session_text,
             parse_hhmm,
@@ -48,10 +49,13 @@ class SessionMixin:
         symbols = list(getattr(self, "scan_symbols", None) or []) or [self.default_symbol]
         symbol_sessions: dict[str, list[list[str]]] = {}
         symbol_flats: dict[str, list[str]] = {}
+        symbol_modes: dict[str, str] = {}
         for name in symbols:
             symbol_sessions[name] = sessions_for_symbol(self.cfg, name)
             leg_cfg = self._leg_cfg_for(name) or self.cfg
             symbol_flats[name] = flatten_times_for_symbol(leg_cfg, name)
+            if self._leg_flatten_on_friday(name):
+                symbol_modes[name] = "仅周末/长假前"
         self._symbol_sessions = symbol_sessions
         self._symbol_flatten_times = symbol_flats
 
@@ -64,27 +68,33 @@ class SessionMixin:
                 (parse_hhmm(a), parse_hhmm(b)) for a, b in self.sessions
             ]
         if hasattr(self.strategy, "flatten_times"):
-            self.strategy.flatten_times = [parse_hhmm(x) for x in flats]
+            # 用带清仓方式的列表（周内隔夜 / 只在周末前平）刷新，引擎判断才跟配置一致。
+            clocks = flatten_clocks_for_symbol(primary_cfg, symbol)
+            clocks.calendar = getattr(self, "holiday_calendar", None)
+            self.strategy.flatten_times = clocks
         if hasattr(self.strategy, "bind_symbol_sessions"):
             self.strategy.bind_symbol_sessions(symbol)
         key = "|".join(
-            f"{name}:{symbol_sessions.get(name)}:{symbol_flats.get(name)}" for name in symbols
+            f"{name}:{symbol_sessions.get(name)}:{symbol_flats.get(name)}:{symbol_modes.get(name)}"
+            for name in symbols
         )
         if key != self._live_session_key:
             if self._multi_symbol_enabled():
                 for name in symbols:
                     logger.info(
-                        "{} 交易时段 {} ，清仓 {}",
+                        "{} 交易时段 {} ，清仓 {}{}",
                         name,
                         format_session_text(symbol_sessions.get(name)) or "未写",
                         ",".join(symbol_flats.get(name) or []) or "未写",
+                        f"（{symbol_modes[name]}）" if symbol_modes.get(name) else "",
                     )
             else:
                 logger.info(
-                    "{} 交易时段 {} ，清仓 {}",
+                    "{} 交易时段 {} ，清仓 {}{}",
                     symbol,
                     format_session_text(self.sessions) or "未写",
                     ",".join(flats) or "未写",
+                    f"（{symbol_modes[symbol]}）" if symbol_modes.get(symbol) else "",
                 )
             self._live_session_key = key
 
@@ -127,7 +137,13 @@ class SessionMixin:
             from src.utils.session_clock import SCOPE_NIGHT, session_kind
 
             clocks = [clock for clock in clocks if session_kind(clock) != SCOPE_NIGHT]
-        return in_flatten_window(clocks, now or datetime.now())
+        return in_flatten_window(
+            clocks,
+            now or datetime.now(),
+            weekend_only=self._leg_flatten_on_friday(symbol),
+            closed_days=self._closed_days(),
+            calendar=getattr(self, "holiday_calendar", None),
+        )
 
     def _any_flatten_due(self, now: datetime | None = None) -> bool:
         """任一扫描品种到清仓钟点就算。多品种关闭时仍问策略自己。"""

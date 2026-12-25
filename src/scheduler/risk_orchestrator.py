@@ -351,6 +351,22 @@ class RiskOrchestratorMixin:
         # 4. 保守默认：没写就不清仓
         return False
 
+    def _leg_flatten_on_friday(self, symbol: str | None) -> bool:
+        """这条腿是不是只在周末/长假前最后一段收盘强平（腿 modules.flatten.flatten_on_friday）。
+
+        没写就是普通到点平仓，不猜全局意图：清仓开关本身就是按腿隔离的。
+        """
+        leg_cfg = self._leg_cfg_for(symbol)
+        if leg_cfg is not None:
+            direct = leg_cfg.get("flatten_on_friday")
+            if direct is not None:
+                return bool(direct)
+            st = leg_cfg.get("strategy") or {}
+            value = st.get("flatten_on_friday")
+            if value is not None:
+                return bool(value)
+        return False
+
     def _refresh_leg_runtime(self, cfg: dict[str, Any]) -> None:
         """配置保存后重建每腿 sizer/通用止损，保留权益、可用资金与腿配额。"""
         from src.strategy.leg_config import cfg_for_leg, parse_legs

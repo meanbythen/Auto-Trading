@@ -611,9 +611,14 @@ class DailyBodyStrategy(StrategyBase):
         now = _naive(now or datetime.now())
         if self._linked():
             # 夜日连续：夜盘 22:55 不平仓，只在日盘收盘清仓。周末白天的 14:55 不是交易日。
-            day_clocks = [
-                clock for clock in self.flatten_times if session_kind(clock) != SCOPE_NIGHT
-            ]
+            from src.utils.session_clock import FlattenClocks
+
+            day_clocks = FlattenClocks(
+                [clock for clock in self.flatten_times if session_kind(clock) != SCOPE_NIGHT],
+                weekend_only=getattr(self.flatten_times, "weekend_only", False),
+                closed_days=getattr(self.flatten_times, "closed_days", None),
+                calendar=getattr(self.flatten_times, "calendar", None),
+            )
             if not in_flatten_window(day_clocks, now):
                 return False
             if now.weekday() >= 5:

@@ -35,7 +35,7 @@ LEG_RISK_KEYS = {
 }
 
 LEG_STOP_KEYS = {"stop_mode", "generic_stop", "breakeven", "breakeven_r"}
-LEG_FLATTEN_KEYS = {"flatten_at_close", "flatten_times"}
+LEG_FLATTEN_KEYS = {"flatten_at_close", "flatten_times", "flatten_on_friday"}
 GENERIC_STOP_KEYS = {
     "kind",
     "type",
@@ -91,6 +91,8 @@ def prune_leg_modules(modules: dict[str, Any] | None) -> dict[str, dict[str, Any
         cleaned = {}
         if "flatten_at_close" in flatten:
             cleaned["flatten_at_close"] = bool(flatten.get("flatten_at_close"))
+        if "flatten_on_friday" in flatten:
+            cleaned["flatten_on_friday"] = bool(flatten.get("flatten_on_friday"))
         times = flatten.get("flatten_times")
         if isinstance(times, (list, tuple)):
             clocks = [str(item).strip() for item in times if str(item).strip()]
@@ -157,6 +159,9 @@ def _apply_leg_modules(cfg: dict[str, Any], leg: dict[str, Any], symbol: str) ->
             # 腿里显式选过「到点平仓 / 隔夜」，引擎这一层也按腿走；
             # 趋势跟随等默认不平仓的引擎只认这个标记，不会被全局开关带跑。
             st["_flatten_from_leg"] = True
+        if "flatten_on_friday" in flatten_mod:
+            # 只在周末/长假前最后一段收盘强平；周内照常隔夜。
+            st["flatten_on_friday"] = bool(flatten_mod.get("flatten_on_friday"))
         times = flatten_mod.get("flatten_times")
         if isinstance(times, (list, tuple)) and times:
             clocks = [str(item).strip() for item in times if str(item).strip()]
@@ -410,13 +415,17 @@ def leg_from_bundle(bundle: dict[str, Any]) -> tuple[dict[str, Any] | None, str]
         leg["params"] = snapshot_leg_params(strategy)
     modules = dict(leg.get("modules") or {})
     if "flatten" not in modules and (
-        "flatten_at_close" in strategy or "flatten_times" in strategy
+        "flatten_at_close" in strategy
+        or "flatten_times" in strategy
+        or "flatten_on_friday" in strategy
     ):
         flatten: dict[str, Any] = {}
         if "flatten_at_close" in strategy:
             flatten["flatten_at_close"] = strategy.get("flatten_at_close")
         if "flatten_times" in strategy:
             flatten["flatten_times"] = strategy.get("flatten_times")
+        if "flatten_on_friday" in strategy:
+            flatten["flatten_on_friday"] = strategy.get("flatten_on_friday")
         modules["flatten"] = flatten
     leg["modules"] = modules
     return leg, ""

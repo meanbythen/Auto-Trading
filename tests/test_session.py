@@ -172,3 +172,75 @@ def test_near_session_close_overnight_uses_next_morning() -> None:
     assert near_session_close(datetime(2026, 11, 13, 22, 55), sessions, minutes=10) is False
     assert near_session_close(datetime(2026, 11, 14, 2, 20), sessions, minutes=10) is True
     assert near_session_close(datetime(2026, 11, 14, 2, 10), sessions, minutes=10) is False
+
+
+def test_weekend_only_flatten_leaves_weekdays_overnight() -> None:
+    """只在周末/长假前清仓：没有夜盘的生猪，周一到周四 14:55 不平，周五 14:55 才平。"""
+    from src.utils.session_clock import FlattenClocks, in_flatten_window
+
+    lh = FlattenClocks([dtime(14, 55)], weekend_only=True)
+    # 2026-11-02 周一 … 11-06 周五
+    for day in (2, 3, 4, 5):
+        assert in_flatten_window(lh, datetime(2026, 11, day, 14, 55)) is False
+    assert in_flatten_window(lh, datetime(2026, 11, 6, 14, 55)) is True
+    # 周六下午不是交易时段，也不该认成清仓点。
+    assert in_flatten_window(lh, datetime(2026, 11, 7, 14, 55)) is False
+
+
+def test_weekend_only_keeps_friday_night_session() -> None:
+    """有夜盘的燃油：周五日盘先不平，等周五夜盘 22:55 再平。"""
+    from src.utils.session_clock import FlattenClocks, in_flatten_window
+
+    fu = FlattenClocks([dtime(14, 55), dtime(22, 55)], weekend_only=True)
+    assert in_flatten_window(fu, datetime(2026, 11, 6, 14, 55)) is False
+    assert in_flatten_window(fu, datetime(2026, 11, 6, 22, 55)) is True
+    # 平时周二夜盘照常隔夜。
+    assert in_flatten_window(fu, datetime(2026, 11, 3, 22, 55)) is False
+    assert in_flatten_window(fu, datetime(2026, 11, 3, 14, 55)) is False
+
+
+def test_weekend_only_uses_early_morning_clock_for_late_night_products() -> None:
+    """黄金白银夜盘收到次日 02:30：周五那一段的清仓钟点落在周六 02:25。"""
+    from src.utils.session_clock import FlattenClocks, in_flatten_window
+
+    au = FlattenClocks([dtime(14, 55), dtime(2, 25)], weekend_only=True)
+    assert in_flatten_window(au, datetime(2026, 11, 7, 2, 25)) is True  # 周五夜盘
+    assert in_flatten_window(au, datetime(2026, 11, 4, 2, 25)) is False  # 周二夜盘
+    assert in_flatten_window(au, datetime(2026, 11, 6, 14, 55)) is False  # 周五日盘
+
+
+def test_weekend_only_flattens_before_a_long_holiday() -> None:
+    """国庆连休前的最后一个交易日：日盘收盘就平；那晚交易所停夜盘，22:55 不算。"""
+    from src.utils.session_clock import FlattenClocks, in_flatten_window
+
+    lh = FlattenClocks([dtime(14, 55)], weekend_only=True)
+    fu = FlattenClocks([dtime(14, 55), dtime(22, 55)], weekend_only=True)
+    # 2026-09-30 周三，10-01 起连休到 10-07，10-08 才开市。
+    assert in_flatten_window(lh, datetime(2026, 9, 30, 14, 55)) is True
+    assert in_flatten_window(fu, datetime(2026, 9, 30, 14, 55)) is True
+    assert in_flatten_window(fu, datetime(2026, 9, 30, 22, 55)) is False
+
+
+def test_weekend_only_flattens_before_a_one_day_closure() -> None:
+    """临时休市一天也算长休市：休市前一节收盘平掉。"""
+    from datetime import date
+
+    from src.utils.session_clock import FlattenClocks, in_flatten_window
+
+    lh = FlattenClocks([dtime(14, 55)], weekend_only=True, closed_days=[date(2026, 11, 3)])
+    assert in_flatten_window(lh, datetime(2026, 11, 2, 14, 55)) is True
+    # 11-03 休市，11-04 开盘后下一个交易日就是 11-05，不算长休市。
+    assert in_flatten_window(lh, datetime(2026, 11, 4, 14, 55)) is False
+
+
+def test_flatten_clocks_carry_the_friday_only_switch() -> None:
+    """腿里勾了「周五/长假前才平」，引擎拿到的清仓钟点列表要带上这个意图。"""
+    from src.utils.session_clock import flatten_clocks_for_symbol
+
+    plain = flatten_clocks_for_symbol({}, "fu2701")
+    assert list(plain) == [dtime(14, 55), dtime(22, 55)]
+    assert plain.weekend_only is False
+
+    friday = flatten_clocks_for_symbol({"strategy": {"flatten_on_friday": True}}, "fu2701")
+    assert friday.weekend_only is True
+    assert list(friday) == [dtime(14, 55), dtime(22, 55)]

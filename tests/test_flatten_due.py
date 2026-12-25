@@ -188,6 +188,25 @@ def test_flatten_skips_configured_closed_days() -> None:
     assert calls == []
 
 
+def test_symbol_flatten_due_respects_friday_only_switch() -> None:
+    """腿勾了「周五/长假前才平」：周内 14:55 不清仓，周五 14:55 才清。"""
+    bot = TradingBot.__new__(TradingBot)
+    bot.cfg = {"live": {"multi_symbol": {"enabled": True}}}
+    bot._leg_cfgs = {
+        "lh2701": {"strategy": {"flatten_at_close": True, "flatten_on_friday": True}}
+    }
+    bot._symbol_flatten_times = {}
+
+    # 2026-11-03 周二、11-05 周四、11-06 周五
+    assert bot._symbol_flatten_due("lh2701", datetime(2026, 11, 3, 14, 55)) is False
+    assert bot._symbol_flatten_due("lh2701", datetime(2026, 11, 5, 14, 55)) is False
+    assert bot._symbol_flatten_due("lh2701", datetime(2026, 11, 6, 14, 55)) is True
+
+    # 没勾这个开关的普通腿，周内照旧到点清仓。
+    bot._leg_cfgs = {"lh2701": {"strategy": {"flatten_at_close": True}}}
+    assert bot._symbol_flatten_due("lh2701", datetime(2026, 11, 3, 14, 55)) is True
+
+
 def test_next_flatten_at_is_none_when_close_rule_is_off() -> None:
     bot = TradingBot.__new__(TradingBot)
     bot.strategy = _Strategy(False, {}, at_close=False)

@@ -61,6 +61,7 @@ from src.strategy.generic_stop import GenericStopOverlay, generic_stop_snapshot
 from src.strategy.session_scope import session_kind
 from src.strategy.types import ENTRY_MODE_TRIGGER, PositionState, entry_mode_from_cfg
 from src.utils.trading_day import futures_trading_day
+from src.utils.session_clock import FlattenClocks
 
 if TYPE_CHECKING:
     from src.utils.holidays import HolidayCalendar
@@ -863,6 +864,11 @@ def _prepare_backtest(
     from src.utils.holidays import calendar_from_config
 
     calendar = calendar_from_config(cfg, cfg.get("_project_root"))
+    # 只在周末/长假前清仓时，要按节假日表认「节前最后一段收盘」；
+    # 把回测这份外置日历交给策略，口径才和实盘一致。
+    clocks = getattr(strategy, "flatten_times", None)
+    if isinstance(clocks, FlattenClocks):
+        clocks.calendar = calendar
     return _BacktestSetup(
         cfg=cfg,
         st=st,

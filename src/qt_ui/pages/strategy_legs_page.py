@@ -380,7 +380,7 @@ class StopEditor(_Editor):
 
 
 class FlattenEditor(_Editor):
-    """这条腿的清仓：留空按品种表；不勾到点平仓就隔夜持有。"""
+    """这条腿的清仓：留空按品种表；不勾到点平仓就隔夜持有，勾周末清仓就只在周末/长假前平。"""
 
     def __init__(self, value: dict[str, Any], defaults: dict[str, Any], parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -395,10 +395,21 @@ class FlattenEditor(_Editor):
         self.at_close = QCheckBox("到点平仓")
         self.at_close.setChecked(bool(base.get("flatten_at_close")))
         form.add("收盘清仓", self.at_close, "不勾=隔夜持有，只靠止损和策略信号离场")
+        self.on_friday = QCheckBox("周五/长假前才平")
+        self.on_friday.setChecked(bool(base.get("flatten_on_friday")))
+        form.add(
+            "周末清仓",
+            self.on_friday,
+            "周一到周四照常隔夜；只在周末或长假前最后一段收盘强平。"
+            "有夜盘的品种拿到夜盘收盘前，没有夜盘按日盘收盘（各按品种表的交易时段）",
+        )
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(form)
-        note = QLabel("不勾「到点平仓」时，这条腿可以持过收盘；勾上才按上面的时刻强平。")
+        note = QLabel(
+            "不勾「到点平仓」时，这条腿可以持过收盘；勾上才按上面的时刻强平。"
+            "再勾「周五/长假前才平」就只在周末和长假前强平，周内仍可隔夜。"
+        )
         note.setObjectName("CardNote")
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -406,12 +417,16 @@ class FlattenEditor(_Editor):
         self.times.textEdited.connect(self.changed)
         self.at_close.toggled.connect(self.changed)
         self.at_close.toggled.connect(self._sync_times_enabled)
+        self.on_friday.toggled.connect(self.changed)
+        self.on_friday.toggled.connect(self._sync_times_enabled)
         self._sync_times_enabled()
 
     @wrap_slot
     def _sync_times_enabled(self, *_args: object) -> None:
         """隔夜持有时时刻用不上，灰掉避免误以为还会平仓。"""
-        self.times.setEnabled(self.at_close.isChecked())
+        on = self.at_close.isChecked()
+        self.times.setEnabled(on)
+        self.on_friday.setEnabled(on)
 
     def collect(self) -> dict[str, Any]:
         from src.qt_ui.models.config_model import text_to_clocks
@@ -419,6 +434,7 @@ class FlattenEditor(_Editor):
         return {
             "flatten_times": text_to_clocks(self.times.text()),
             "flatten_at_close": bool(self.at_close.isChecked()),
+            "flatten_on_friday": bool(self.on_friday.isChecked()),
         }
 
 
@@ -935,6 +951,8 @@ class LegRow(QFrame):
             return self._filter_summary(data)
         if not data.get("flatten_at_close"):
             return "隔夜"
+        if data.get("flatten_on_friday"):
+            return "周五/节前"
         times = [str(x) for x in (data.get("flatten_times") or [])]
         if not times:
             # 本腿没填时刻时，直接把真正会生效的钟点显示出来（品种表优先于全局兜底）。
@@ -1204,6 +1222,7 @@ class StrategyLegsPage(QWidget):
             "stop_mode": strategy.get("stop_mode", "close"),
             "generic_stop": dict(generic),
             "flatten_at_close": bool(strategy.get("flatten_at_close")),
+            "flatten_on_friday": bool(strategy.get("flatten_on_friday")),
         }
 
     def create_editor(

@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -898,11 +899,17 @@ class ReviewPage(QWidget):
         _fit_combo_width(tf_box)
         query_btn = QPushButton("查询")
         query_btn.setObjectName("Primary")
+        # 查询右侧的空白区放整页级操作；单条报告的操作走表格右键菜单。
+        folder_btn = QPushButton("打开归档文件夹")
+        close_btn = QPushButton("关闭")
         filters.addWidget(QLabel("品种"))
         filters.addWidget(sym_box)
         filters.addWidget(QLabel("周期"))
         filters.addWidget(tf_box)
         filters.addWidget(query_btn)
+        filters.addSpacing(20)
+        filters.addWidget(folder_btn)
+        filters.addWidget(close_btn)
         filters.addStretch(1)
         lay.addLayout(filters)
 
@@ -922,7 +929,7 @@ class ReviewPage(QWidget):
 
         viewer = QPlainTextEdit()
         viewer.setReadOnly(True)
-        viewer.setPlaceholderText("选中一行后点「看报告」")
+        viewer.setPlaceholderText("双击一行看全文，或右键选「看报告」")
         lay.addWidget(viewer, 2)
 
         chat_output = QPlainTextEdit()
@@ -939,22 +946,9 @@ class ReviewPage(QWidget):
         ask_row.addWidget(ask_btn)
         lay.addLayout(ask_row)
 
-        hint = QLabel("")
+        hint = QLabel("右键表格任意一行：看报告、让大模型解读。双击一行也能直接看全文。")
         hint.setWordWrap(True)
         lay.addWidget(hint)
-
-        btn_row = QHBoxLayout()
-        view_btn = QPushButton("看报告")
-        view_btn.setObjectName("Primary")
-        interpret_btn = QPushButton("让大模型解读")
-        folder_btn = QPushButton("打开归档文件夹")
-        close_btn = QPushButton("关闭")
-        btn_row.addWidget(view_btn)
-        btn_row.addWidget(interpret_btn)
-        btn_row.addWidget(folder_btn)
-        btn_row.addStretch(1)
-        btn_row.addWidget(close_btn)
-        lay.addLayout(btn_row)
 
         rows_cache: list[dict[str, Any]] = []
         busy = {"on": False}
@@ -1000,7 +994,9 @@ class ReviewPage(QWidget):
             if not found:
                 viewer.setPlainText("这个范围里还没有复盘。先在左边点「生成复盘」。")
             else:
-                viewer.setPlainText(f"共 {len(found)} 篇。选中一行后点「看报告」。")
+                viewer.setPlainText(
+                    f"共 {len(found)} 篇。双击一行看全文，或右键选「看报告」。"
+                )
 
         def _show_selected() -> None:
             row_index = table.currentRow()
@@ -1040,7 +1036,6 @@ class ReviewPage(QWidget):
 
         def _set_busy(flag: bool, text: str = "") -> None:
             busy["on"] = flag
-            interpret_btn.setEnabled(not flag)
             ask_btn.setEnabled(not flag)
             if text:
                 hint.setText(text)
@@ -1114,7 +1109,7 @@ class ReviewPage(QWidget):
                 return
             report = viewer.toPlainText().strip()
             if not report:
-                warn(dlg, "还没有报告", "先点「看报告」或「让大模型解读」，再追问。")
+                warn(dlg, "还没有报告", "先双击一行看报告或右键选「让大模型解读」，再追问。")
                 return
             symbol = str(row.get("symbol") or "")
             raw_day = _day_text(row)
@@ -1155,9 +1150,24 @@ class ReviewPage(QWidget):
 
             threading.Thread(target=_work, name="QtReviewArchiveFollowup", daemon=True).start()
 
+        def _row_menu(pos) -> None:
+            """右键单行：看这篇报告，或让大模型解读这一篇。"""
+            row_index = table.indexAt(pos).row()
+            if row_index < 0 or row_index >= len(rows_cache):
+                return
+            table.selectRow(row_index)
+            menu = QMenu(table)
+            act_show = menu.addAction("看报告")
+            act_interpret = menu.addAction("让大模型解读")
+            chosen = menu.exec(table.viewport().mapToGlobal(pos))
+            if chosen is act_show:
+                _show_selected()
+            elif chosen is act_interpret:
+                _interpret()
+
+        table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        table.customContextMenuRequested.connect(_row_menu)
         query_btn.clicked.connect(_fill)
-        view_btn.clicked.connect(_show_selected)
-        interpret_btn.clicked.connect(_interpret)
         ask_btn.clicked.connect(_ask)
         ask_edit.returnPressed.connect(_ask)
         table.itemDoubleClicked.connect(lambda *_args: _show_selected())
