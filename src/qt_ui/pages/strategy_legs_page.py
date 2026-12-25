@@ -396,19 +396,20 @@ class FlattenEditor(_Editor):
         self.at_close.setChecked(bool(base.get("flatten_at_close")))
         form.add("收盘清仓", self.at_close, "不勾=隔夜持有，只靠止损和策略信号离场")
         self.on_friday = QCheckBox("周五/长假前才平")
-        self.on_friday.setChecked(bool(base.get("flatten_on_friday")))
+        self.on_friday.setChecked(bool(base.get("flatten_on_friday")) and self.at_close.isChecked())
         form.add(
             "周末清仓",
             self.on_friday,
             "周一到周四照常隔夜；只在周末或长假前最后一段收盘强平。"
+            "点这个勾会自动带上「到点平仓」；"
             "有夜盘的品种拿到夜盘收盘前，没有夜盘按日盘收盘（各按品种表的交易时段）",
         )
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(form)
         note = QLabel(
-            "不勾「到点平仓」时，这条腿可以持过收盘；勾上才按上面的时刻强平。"
-            "再勾「周五/长假前才平」就只在周末和长假前强平，周内仍可隔夜。"
+            "「到点平仓」= 每段收盘按上面的时刻强平；不勾就是隔夜持有。"
+            "勾「周五/长假前才平」会自动勾上「到点平仓」，但只在周末和长假前强平，周内仍可隔夜。"
         )
         note.setObjectName("CardNote")
         note.setWordWrap(True)
@@ -418,15 +419,25 @@ class FlattenEditor(_Editor):
         self.at_close.toggled.connect(self.changed)
         self.at_close.toggled.connect(self._sync_times_enabled)
         self.on_friday.toggled.connect(self.changed)
-        self.on_friday.toggled.connect(self._sync_times_enabled)
+        self.on_friday.toggled.connect(self._on_friday_toggled)
         self._sync_times_enabled()
+
+    @wrap_slot
+    def _on_friday_toggled(self, checked: bool) -> None:
+        """周末清仓是「到点平仓」的窄档：勾上它就把主开关一起打开。"""
+        if checked and not self.at_close.isChecked():
+            self.at_close.setChecked(True)
 
     @wrap_slot
     def _sync_times_enabled(self, *_args: object) -> None:
         """隔夜持有时时刻用不上，灰掉避免误以为还会平仓。"""
         on = self.at_close.isChecked()
         self.times.setEnabled(on)
-        self.on_friday.setEnabled(on)
+        if not on and self.on_friday.isChecked():
+            # 主开关关掉就是「隔夜持有」，窄档跟着失效，别留一个不生效的勾。
+            blocked = self.on_friday.blockSignals(True)
+            self.on_friday.setChecked(False)
+            self.on_friday.blockSignals(blocked)
 
     def collect(self) -> dict[str, Any]:
         from src.qt_ui.models.config_model import text_to_clocks

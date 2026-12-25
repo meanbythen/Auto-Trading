@@ -132,6 +132,55 @@ def test_next_flatten_at_skips_clocks_the_strategy_rejects() -> None:
     assert bot._next_flatten_at(datetime(2026, 11, 2, 15, 0)) == datetime(2026, 11, 3, 14, 55)
 
 
+def test_real_engine_keeps_weekdays_overnight_with_friday_only_switch() -> None:
+    """真引擎核对：勾了「到点平仓 + 周末清仓」，周一到周四不清仓，周五夜盘才清。"""
+    from src.strategy.factory import create_strategy
+
+    cfg = {
+        "strategy": {
+            "engine": "ema_swing",
+            "timeframe": "15",
+            "trail_timeframe": "15",
+            "symbols": ["fu2701"],
+            "flatten_at_close": True,
+            "flatten_on_friday": True,
+            "flatten_times": ["14:55", "22:55"],
+        }
+    }
+    strategy = create_strategy(cfg)
+    assert strategy.flatten_at_close is True
+    # 2026-11-03 周二、11-04 周三、11-05 周四：日盘和夜盘清仓点都不认
+    for day in (3, 4, 5):
+        assert strategy.is_flatten_time(datetime(2026, 11, day, 14, 55)) is False
+        assert strategy.is_flatten_time(datetime(2026, 11, day, 22, 55)) is False
+    # 周五日盘先不平，等周五夜盘 22:55
+    assert strategy.is_flatten_time(datetime(2026, 11, 6, 14, 55)) is False
+    assert strategy.is_flatten_time(datetime(2026, 11, 6, 22, 55)) is True
+
+
+def test_linked_engine_flattens_at_friday_day_close() -> None:
+    """夜日连续只做日盘：周末前最后一段就是周五日盘收盘，所以周五 14:55 平，周内不平。"""
+    from src.strategy.factory import create_strategy
+
+    cfg = {
+        "schedule": {"session_scope": "linked"},
+        "strategy": {
+            "engine": "daily_body",
+            "timeframe": "15",
+            "trail_timeframe": "15",
+            "symbols": ["fu2701"],
+            "flatten_at_close": True,
+            "flatten_on_friday": True,
+            "flatten_times": ["14:55", "22:55"],
+        },
+    }
+    strategy = create_strategy(cfg)
+    assert strategy.is_flatten_time(datetime(2026, 11, 3, 14, 55)) is False
+    assert strategy.is_flatten_time(datetime(2026, 11, 5, 14, 55)) is False
+    assert strategy.is_flatten_time(datetime(2026, 11, 6, 14, 55)) is True
+    assert strategy.is_flatten_time(datetime(2026, 11, 6, 22, 55)) is False
+
+
 def test_next_flatten_at_skips_the_weekend() -> None:
     """周五收盘后不能把清仓预约到周六；要找到下一个交易日。"""
     bot = TradingBot.__new__(TradingBot)
