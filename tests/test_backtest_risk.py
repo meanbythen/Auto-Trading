@@ -147,6 +147,80 @@ def test_fixed_volume_caps_risk_sized_lots() -> None:
     assert "无止损价" in no_stop.reason
 
 
+def test_max_trade_risk_pct_blocks_instead_of_scaling() -> None:
+    """单笔风险上限只拦不缩：1 手止损金额超上限就整笔不开；0=不限；缺止损也拒绝。"""
+    from src.risk.sizing import PositionSizer
+
+    def _sizer(cap: float) -> PositionSizer:
+        return PositionSizer(
+            {
+                "risk": {
+                    "sizing_mode": "fixed",
+                    "capital": 100_000,
+                    "risk_per_trade_pct": 20,
+                    "max_trade_risk_pct": cap,
+                    "ignore_margin_cap": True,
+                    "contracts": {"bu": {"multiplier": 10}},
+                },
+                "trade": {"volume": 1},
+                "backtest": {"slippage_ticks": 0},
+            }
+        )
+
+    # 止损 200 点 × 乘数 10 = 2000 元，占权益 2%。
+    assert _sizer(0).calc_open("bu2612", 4000.0, 3800.0).volume == 1
+    blocked = _sizer(1.0).calc_open("bu2612", 4000.0, 3800.0)
+    assert blocked.volume == 0
+    assert "单笔止损金额" in blocked.reason
+    assert "超过上限1%" in blocked.reason
+    # 止损 50 点 × 10 = 500 元，在上限内，仍然照常开。
+    assert _sizer(1.0).calc_open("bu2612", 4000.0, 3950.0).volume == 1
+    # 打开上限后，无止损价不允许按固定手数裸开。
+    no_stop = _sizer(1.0).calc_open("bu2612", 4000.0, None)
+    assert no_stop.volume == 0
+    assert "单笔风险上限" in no_stop.reason
+
+
+def test_max_trade_risk_skip_summary_uses_one_category() -> None:
+    """单笔风险上限拦截：不同金额归到同一类，摘要里只有一类，不会写成七十多段。"""
+    from src.backtest.limits import skip_reason_key
+    from src.backtest.report_text import format_skipped
+
+    key_a = skip_reason_key(
+        "单笔止损金额≈2580元（1手×每手≈2580元），占权益40938的6.30%，超过上限5%（2047元），不开。"
+    )
+    key_b = skip_reason_key(
+        "单笔止损金额≈5076元（1手×每手≈5076元），占权益40938的12.40%，超过上限5%（2047元），不开。"
+    )
+    assert key_a == key_b == "单笔风险超上限"
+    no_stop = skip_reason_key("没有有效止损价，算不出这笔最多亏多少；已设「单笔风险上限」时不开无止损仓。")
+    assert no_stop == "单笔风险超上限"
+    assert skip_reason_key("波动预算只允许1手（波动大），低于最小1手。波动大的品种少占保证金，不够就不做。") == "波动预算不够"
+
+    result = run_backtest(
+        _cfg(capital=14000, risk_per_trade_pct=20, max_trade_risk_pct=1),
+        symbol="bu",
+        bars_signal=_wide_stop_bars(),
+        warmup=20,
+    )
+    assert result.performance.trades == 0
+    skipped = result.params_snapshot["skipped_opens"]
+    assert list(skipped) == ["单笔风险超上限"]
+    assert skipped["单笔风险超上限"] >= 1
+    # 明细里仍保留带具体金额的原始原因，摘要只给总数和类别。
+    assert result.rejected and "单笔止损金额≈" in result.rejected[0].reason
+    assert result.rejected[0].stage == "风控手数"
+
+    assert format_skipped({}) == "跳过开仓  无"
+    line = format_skipped({"单笔风险超上限": 117, "止损过宽，手数不够": 3})
+    assert line == "跳过开仓  120 次（单笔风险超上限117次，止损过宽，手数不够3次）"
+    # 类别再多也最多列 4 类，其余并入「其他」，不再出现几十段长串。
+    many = format_skipped({f"原因{i}": 1 for i in range(117)})
+    assert many.startswith("跳过开仓  117 次（")
+    assert "其他113次" in many
+    assert len(many) < 80
+
+
 def test_allow_open_uses_guardian_interval() -> None:
     """回测开仓判定直接走同一个 Guardian，间隔和实盘一致。"""
     limits = BacktestLimits(_cfg(min_order_interval_sec=60))

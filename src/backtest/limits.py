@@ -13,8 +13,16 @@ from src.utils.trading_day import futures_trading_day
 
 
 def skip_reason_key(reason: str) -> str:
-    """把没开成的原因归成稳定的类别，同一时段同一类只记一次。"""
+    """把没开成的原因归成稳定的类别，同一时段同一类只记一次。
+
+    类别里不能带金额/手数/点位这类每次都会变的数字，否则同一类拦截会被拆成
+    几十个「不同类型」，摘要行越拉越长。明细里的原始原因仍然带具体数字。
+    """
     text = (reason or "未开仓").strip()
+    if "单笔止损金额" in text or "单笔风险上限" in text:
+        return "单笔风险超上限"
+    if "波动预算" in text:
+        return "波动预算不够"
     if "止损过宽" in text or "低于最小" in text or "只允许约" in text:
         return "止损过宽，手数不够"
     if "熔断" in text or "当日亏损" in text:
@@ -23,6 +31,8 @@ def skip_reason_key(reason: str) -> str:
         return "当天开仓次数达到上限"
     if "间隔" in text:
         return "两笔开仓间隔太近"
+    if "停手线" in text or "人工复核" in text:
+        return "账户回撤/风险预算暂停"
     if "保证金比例" in text or "拒绝开仓" in text:
         return "保证金比例缺失，拒绝开仓"
     if "仓位上限" in text or "保证金" in text:
@@ -88,6 +98,12 @@ class BacktestLimits:
         self.equity: float = 0.0
         self.peak_equity: float = 0.0
         self.cfg = cfg
+        # 账户级风险预算（与实盘同一个 compute_budget）：单品种回测用本合约日收益估波动目标。
+        from src.risk.risk_budget import BudgetPolicy
+
+        self._budget_enabled = bool(BudgetPolicy.from_config(cfg).enabled)
+        self._base_risk_pct = float(getattr(self.sizer, "risk_pct", 0.0) or 0.0)
+        self._budget: Any = None
 
     def note_equity(self, equity: float) -> None:
         """记下当前权益；创新高就抬峰值。回撤按峰值往下量。"""
@@ -108,17 +124,56 @@ class BacktestLimits:
         self.guard.halted = False
         self.guard.halt_reason = ""
 
+    def _refresh_budget(self, symbol: str, bars: Any = None) -> Any:
+        """按回测自己的权益/峰值与该合约日收益刷新风险预算，返回预算结果。"""
+        from src.risk.risk_budget import compute_budget
+
+        returns: dict[str, Any] = {}
+        if bars is not None and len(bars) > 5:
+            try:
+                close = bars["close"].astype(float)
+                daily = close.resample("1D").last().dropna()
+                ret = daily.pct_change().dropna().tail(60)
+                if len(ret) >= 5:
+                    returns[symbol] = ret
+            except Exception:  # noqa: BLE001 - 非时间索引/缺列时只按回撤阶梯算
+                returns = {}
+        equity = float(self.equity or self.start_capital)
+        peak = float(self.peak_equity or self.start_capital)
+        budget = compute_budget(
+            self.cfg,
+            None,
+            returns=returns,
+            equity=equity,
+            peak=peak,
+        )
+        self._budget = budget
+        if budget.enabled and budget.leg_risk_pct:
+            base = self._base_risk_pct
+            leg_pct = float(budget.leg_risk_pct.get(symbol, base))
+            floor = min(float(budget.min_risk_pct), base)
+            self.sizer.risk_pct = max(floor, min(base, leg_pct))
+        else:
+            self.sizer.risk_pct = self._base_risk_pct
+        return budget
+
     def size_open(
         self,
         symbol: str,
         entry: float | None,
         stop: float | None,
+        *,
+        bars: Any = None,
     ) -> tuple[int, str]:
         """按每笔风险和止损距离算手数。算不出 1 手就返回 0。限制关掉时固定 1 手。"""
         if not self.apply:
             return 1, "未启用开仓限制，固定1手"
         if self.force_volume is not None:
             return max(0, self.force_volume), f"回测指定{self.force_volume}手（对照用）"
+        if self._budget_enabled:
+            budget = self._refresh_budget(symbol, bars)
+            if budget is not None and budget.paused:
+                return 0, budget.pause_reason or "账户风险预算暂停开新仓"
         # 真实账户口径开：这一笔按当前剩余权益算（前面赚了可能多开、亏多了可能开不了）。
         # 关：这一段从头到尾都用起始资金，便于和当时实盘、和单合约对照。净值曲线仍跟着盈亏走。
         if self.chain_capital and self.equity > 1e-9:

@@ -1441,7 +1441,9 @@ class AccountsPage(QWidget):
             self._metrics["closed"].setText("-")
             self.positions.setRowCount(0)
             self.closes.setRowCount(0)
-            self.stats_panel.set_book(None, self.context.cfg)
+            self.stats_panel.set_book(
+                None, self.context.cfg, root=self.context.root_dir
+            )
             self.ledger_table.setRowCount(0)
             self.cashflow_table.setRowCount(0)
             return
@@ -1533,7 +1535,7 @@ class AccountsPage(QWidget):
 
         self._fill_trade_records(book, multipliers)
         self._fill_cashflows(book, multipliers)
-        self.stats_panel.set_book(book, self.context.cfg)
+        self.stats_panel.set_book(book, self.context.cfg, root=self.context.root_dir)
 
     def _fill_trade_records(
         self, book: dict[str, Any], multipliers: dict[str, float]

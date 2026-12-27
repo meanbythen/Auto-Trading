@@ -130,7 +130,7 @@ def merge_risk_preset(risk: dict[str, Any] | None, patch: dict[str, Any]) -> dic
     """把起步包合并进现有 risk 字典（保留 contracts 等未触及键）。"""
     out: dict[str, Any] = dict(risk) if isinstance(risk, dict) else {}
     for key, value in patch.items():
-        if key in ("leg", "symbol", "portfolio", "kelly", "dynamic") and isinstance(value, dict):
+        if key in ("leg", "symbol", "portfolio", "kelly", "dynamic", "budget") and isinstance(value, dict):
             raw_base = out.get(key)
             base: dict[str, Any] = raw_base if isinstance(raw_base, dict) else {}
             merged = dict(base)

@@ -788,6 +788,9 @@ class AccountStatsPanel(QWidget):
         self._return_mode = "累计收益率"
         self._pnl_mode = "当日盈亏"
         self._cal_mode = "金额"
+        # 日历口径：逐日盯市（默认，对齐同花顺/结算单）｜平仓落账（只在平仓日记整笔）。
+        self._cal_basis = "逐日盯市"
+        self._root: Any = None
         self._structure_tab = "按成交额"  # 按成交额 / 按盈利占比 / 按亏损占比
         self._report: SignalReport | None = None
         self._cal_month = futures_trading_day().replace(day=1)
@@ -1129,7 +1132,33 @@ class AccountStatsPanel(QWidget):
         return card
 
     def _build_calendar_card(self) -> Card:
-        card = Card("盈亏日历", "按期货交易日；红为赚、绿为亏。")
+        card = Card(
+            "盈亏日历",
+            "按期货交易日；红为赚、绿为亏。逐日盯市=按每天结算价把持仓浮盈浮亏记到当天"
+            "（对齐同花顺/期货公司结算单）；平仓落账=只在平仓日记整笔实际盈亏（含手续费）。",
+        )
+        basis_row = QHBoxLayout()
+        basis_row.setSpacing(18)
+        basis_row.addStretch(1)
+        self._cal_basis_radios: dict[str, QRadioButton] = {}
+        basis_group = QButtonGroup(card)
+        for name in ("逐日盯市", "平仓落账"):
+            radio = QRadioButton(name)
+            radio.setChecked(name == self._cal_basis)
+            radio.setToolTip(
+                "逐日盯市：每天按结算价重估持仓，隔夜仓位浮动也记当天；对齐同花顺/结算单"
+                if name == "逐日盯市"
+                else "平仓落账：只在平仓当天记这笔的真实盈亏（实际开平点位＋手续费），持仓期间不记"
+            )
+            radio.toggled.connect(
+                lambda checked=False, key=name: self._on_cal_basis(key, checked)
+            )
+            basis_group.addButton(radio)
+            self._cal_basis_radios[name] = radio
+            basis_row.addWidget(radio)
+        basis_row.addStretch(1)
+        card.body().addLayout(basis_row)
+
         mode_row = QHBoxLayout()
         mode_row.setSpacing(18)
         mode_row.addStretch(1)
@@ -1191,9 +1220,15 @@ class AccountStatsPanel(QWidget):
             button.style().polish(button)
 
     # ---------- 刷新 ----------
-    def set_book(self, book: dict[str, Any] | None, cfg: dict[str, Any]) -> None:
+    def set_book(
+        self,
+        book: dict[str, Any] | None,
+        cfg: dict[str, Any],
+        root: Any = None,
+    ) -> None:
         self._book = book if isinstance(book, dict) else None
         self._cfg = cfg or {}
+        self._root = root
         self.refresh()
 
     def refresh(self) -> None:
@@ -1225,7 +1260,14 @@ class AccountStatsPanel(QWidget):
             return
 
         rates = self._margin_rates()
-        report = analyze_book(book, start=start, end=end, margin_rates=rates)
+        settlements = self._settlements(book)
+        report = analyze_book(
+            book,
+            start=start,
+            end=end,
+            margin_rates=rates,
+            settlements=settlements,
+        )
         apply_ctp_override(report, book, start, end, margin_rates=rates)
         self._report = report
         self._fill_overview(report)
@@ -1393,10 +1435,12 @@ class AccountStatsPanel(QWidget):
                 "这段时间还没有权益数据",
             )
             return
+        # 盈亏柱/累计盈亏跟日历默认口径一致：有逐日盯市数据就用盯市，没有退回平仓落账。
+        daily = report.daily_pnl_mtm or report.daily_pnl
         if self._pnl_mode == "累计盈亏":
             points: list[tuple[datetime, float]] = []
             total = 0.0
-            for day, value in sorted(report.daily_pnl.items()):
+            for day, value in sorted(daily.items()):
                 if not self._in_span(day):
                     continue
                 total = round(total + value, 2)
@@ -1407,7 +1451,7 @@ class AccountStatsPanel(QWidget):
             return
         points = [
             (day, value)
-            for day, value in sorted(report.daily_pnl.items())
+            for day, value in sorted(daily.items())
             if self._in_span(day)
         ]
         self.chart.set_bars("当日盈亏", points, False, "这段时间还没有平仓盈亏")
@@ -1556,6 +1600,33 @@ class AccountStatsPanel(QWidget):
         self._cal_mode = name
         self._render_calendar()
 
+    def _on_cal_basis(self, name: str, checked: bool) -> None:
+        if not checked:
+            return
+        self._cal_basis = name
+        self._render_calendar()
+
+    def _settlements(self, book: dict[str, Any]) -> dict[str, dict[str, float]]:
+        """逐日盯市用的每日结算价；没有根目录（如测试直接塞账本）就返回空。"""
+        if self._root is None:
+            return {}
+        try:
+            from src.account.settlement import settlements_for_book
+
+            return settlements_for_book(book, self._root)
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _calendar_maps(
+        self, report: SignalReport | None
+    ) -> tuple[dict[date, float], dict[date, float], bool]:
+        """按当前口径取日历用的每日盈亏和日收益率；返回 (daily, returns, 是否退回平仓落账)。"""
+        if report is None:
+            return {}, {}, False
+        if self._cal_basis == "逐日盯市" and report.daily_pnl_mtm:
+            return report.daily_pnl_mtm, report.daily_returns_mtm, False
+        return report.daily_pnl, report.daily_returns, self._cal_basis == "逐日盯市"
+
     def _shift_month(self, delta: int) -> None:
         total = self._cal_month.year * 12 + self._cal_month.month - 1 + delta
         self._cal_month = date(total // 12, total % 12 + 1, 1)
@@ -1571,8 +1642,7 @@ class AccountStatsPanel(QWidget):
         shown = self._cal_month
         self.cal_month_label.setText(f"{shown.year}年{shown.month}月")
         report = self._report
-        daily = report.daily_pnl if report is not None else {}
-        returns = report.daily_returns if report is not None else {}
+        daily, returns, fell_back = self._calendar_maps(report)
         month_days = [
             day
             for day in daily
@@ -1599,6 +1669,10 @@ class AccountStatsPanel(QWidget):
             self.cal_total_label.setText(
                 f"{shown.month}月累计收益："
                 f'<span style="color:{tone};">{month_pnl:+,.2f}</span>'
+            )
+        if fell_back:
+            self.cal_total_label.setText(
+                self.cal_total_label.text() + "（缺结算价，暂按平仓落账）"
             )
         self.cal_total_label.setTextFormat(Qt.TextFormat.RichText)
 

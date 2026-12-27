@@ -514,6 +514,7 @@ def simulate_shared_capital(
     slippage_by_symbol: dict[str, float] | None = None,
     allowed_slip_ticks: float = 2.0,
     max_heat_pct: float | None = None,
+    budget_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """共享资金账：所有腿抢同一个保证金池，开不起就记「拒开」。
 
@@ -525,6 +526,9 @@ def simulate_shared_capital(
     → 滑点余量（预计滑点 ÷ 允许滑点，大的先做）→「交易日 + 品种」稳定哈希。
     日亏达到 daily_loss_limit 后，当天后续开仓全部拒绝（对应 D6 只做日亏熔断）。
     配置 max_heat_pct 后，已持仓 + 本笔的预计风险不得超过该比例权益，超了拒开。
+    传入 budget_cfg 且 risk.budget.enabled=true 时，再套一层与实盘相同的账户风险预算闸门：
+    回撤到停手线/人工复核线拒开，回撤减半档按 max_concurrent_legs 限制同时持仓腿数，
+    并按预算给出的逐腿风险%缩放热度占用（只降不升）。
     """
     capital = _number(initial_capital)
     rates = dict(margin_rates or {})
@@ -588,11 +592,39 @@ def simulate_shared_capital(
                 }
             )
 
+    from src.risk.risk_budget import BudgetPolicy, compute_budget
+
+    budget_policy = BudgetPolicy.from_config(budget_cfg)
+    budget_on = bool(budget_cfg and budget_policy.enabled)
+    budget_returns_series: dict[str, Any] = {}
+    if budget_on:
+        try:
+            import pandas as pd
+
+            for sym, ret_map in returns_by_symbol.items():
+                if len(ret_map) < 10:
+                    continue
+                series = pd.Series(ret_map, dtype=float).sort_index()
+                series.index = pd.to_datetime(series.index)
+                budget_returns_series[sym] = series
+        except Exception:  # noqa: BLE001 - 收益序列算不出时预算仍按回撤阶梯生效
+            budget_returns_series = {}
+    budget_summary: dict[str, Any] = {
+        "enabled": budget_on,
+        "paused_days": [],
+        "paused_day_count": 0,
+        "max_concurrent_legs_limit": None,
+        "min_effective_risk_pct": None,
+        "min_vol_scale": None,
+        "min_corr_scale": None,
+    }
+
     if not items:
         return {
             "initial_capital": capital,
             "margin_budget": budget,
             "margin_usage_pct": usage,
+            "risk_budget": budget_summary,
             "trades_total": 0,
             "trades_accepted": 0,
             "trades_rejected": 0,
@@ -638,6 +670,7 @@ def simulate_shared_capital(
     realized = 0.0
     peak = 0.0
     heat_peak = 0.0
+    peak_equity = capital
     blocked_days: list[str] = []
     equity: list[float] = []
     equity_days: list[str] = []
@@ -646,11 +679,77 @@ def simulate_shared_capital(
         # 昨天及以前已平仓的，今天释放保证金。
         open_items = [item for item in open_items if item["exit"] >= day]
         used = sum(item["margin"] for item in open_items)
-        used_heat = sum(_number(item.get("risk")) for item in open_items)
         day_realized = sum(
             item["pnl"] for item in items if item["id"] in accepted and item["exit"] == day
         )
         realized += day_realized
+        equity_now = capital + realized
+        peak_equity = max(peak_equity, equity_now)
+        budget_now = None
+        if budget_on:
+            day_stamp = day.strftime("%Y-%m-%d")
+            returns_upto: dict[str, Any] = {}
+            for sym, series in budget_returns_series.items():
+                try:
+                    sub = series[series.index <= day]
+                except Exception:  # noqa: BLE001
+                    sub = series
+                if len(sub) >= 10:
+                    returns_upto[sym] = sub
+            try:
+                budget_now = compute_budget(
+                    budget_cfg,
+                    None,
+                    base_risk_pct=risk_rate * 100.0,
+                    returns=returns_upto,
+                    equity=equity_now,
+                    peak=peak_equity,
+                    now=datetime.combine(day, datetime.min.time()),
+                )
+            except Exception:  # noqa: BLE001 - 预算算不出来不拦
+                budget_now = None
+            if budget_now is not None and budget_now.enabled:
+                if budget_now.paused:
+                    budget_summary["paused_days"].append(day_stamp)
+                if budget_now.max_concurrent_legs is not None:
+                    budget_summary["max_concurrent_legs_limit"] = int(
+                        budget_now.max_concurrent_legs
+                    )
+                eff = float(budget_now.effective_risk_pct)
+                prev_eff = budget_summary["min_effective_risk_pct"]
+                budget_summary["min_effective_risk_pct"] = (
+                    eff if prev_eff is None else min(float(prev_eff), eff)
+                )
+                prev_vol = budget_summary["min_vol_scale"]
+                budget_summary["min_vol_scale"] = (
+                    float(budget_now.vol_scale)
+                    if prev_vol is None
+                    else min(float(prev_vol), float(budget_now.vol_scale))
+                )
+                prev_corr = budget_summary["min_corr_scale"]
+                budget_summary["min_corr_scale"] = (
+                    float(budget_now.corr_scale)
+                    if prev_corr is None
+                    else min(float(prev_corr), float(budget_now.corr_scale))
+                )
+
+        def _budget_scale(symbol: str) -> float:
+            """预算给出的逐腿风险%相对基准的比例（0~1，只降不升）。"""
+            if budget_now is None or not budget_now.enabled or risk_rate <= 0:
+                return 1.0
+            pct = budget_now.leg_risk_pct.get(
+                symbol, budget_now.effective_risk_pct
+            )
+            try:
+                scale = (float(pct) / 100.0) / risk_rate
+            except (TypeError, ValueError):
+                return 1.0
+            return max(0.0, min(1.0, scale))
+
+        used_heat = sum(
+            _number(item.get("risk")) * _budget_scale(str(item.get("symbol") or ""))
+            for item in open_items
+        )
         blocked = loss_limit > 0 and day_realized <= -loss_limit
         if blocked:
             blocked_days.append(day.strftime("%Y-%m-%d"))
@@ -671,6 +770,28 @@ def simulate_shared_capital(
             if blocked:
                 rejected.append({**item, "reason": "日亏熔断"})
                 continue
+            if budget_now is not None and budget_now.enabled:
+                if budget_now.paused:
+                    reason = budget_now.pause_reason or "账户风险预算暂停开新仓"
+                    rejected.append({**item, "reason": f"风险预算暂停：{reason}"})
+                    continue
+                cap = budget_now.max_concurrent_legs
+                if cap is not None:
+                    held = len(
+                        {
+                            str(other.get("symbol") or "")
+                            for other in open_items
+                            if str(other.get("symbol") or "") != item["symbol"]
+                        }
+                    )
+                    if held >= int(cap):
+                        rejected.append(
+                            {
+                                **item,
+                                "reason": f"风险预算同时持仓腿数超限（已持 {held}/{int(cap)} 腿）",
+                            }
+                        )
+                        continue
             if used + item["margin"] > budget + 1e-9:
                 rejected.append(
                     {
@@ -680,7 +801,8 @@ def simulate_shared_capital(
                     }
                 )
                 continue
-            if heat_budget > 0 and used_heat + _number(item.get("risk")) > heat_budget + 1e-9:
+            risk_now = _number(item.get("risk")) * _budget_scale(item["symbol"])
+            if heat_budget > 0 and used_heat + risk_now > heat_budget + 1e-9:
                 rejected.append(
                     {
                         **item,
@@ -693,7 +815,7 @@ def simulate_shared_capital(
             open_items.append(item)
             open_symbols.add(item["symbol"])
             used += item["margin"]
-            used_heat += _number(item.get("risk"))
+            used_heat += risk_now
         peak = max(peak, used)
         heat_peak = max(heat_peak, used_heat)
         equity.append(capital + realized)
@@ -733,10 +855,12 @@ def simulate_shared_capital(
                 "reason": item["reason"],
             }
         )
+    budget_summary["paused_day_count"] = len(budget_summary["paused_days"])
     return {
         "initial_capital": capital,
         "margin_budget": budget,
         "margin_usage_pct": usage,
+        "risk_budget": budget_summary,
         "trades_total": len(items),
         "trades_accepted": len(accepted_items),
         "trades_rejected": len(rejected),
@@ -775,6 +899,7 @@ def combine_results(
     slippage_by_symbol: dict[str, float] | None = None,
     allowed_slip_ticks: float = 2.0,
     max_heat_pct: float | None = None,
+    budget_cfg: dict[str, Any] | None = None,
     note: str = "",
 ) -> dict[str, Any]:
     """按权重合并多条单品种权益，输出组合层面的汇总。
@@ -1026,6 +1151,7 @@ def combine_results(
         slippage_by_symbol=slippage_by_symbol,
         allowed_slip_ticks=allowed_slip_ticks,
         max_heat_pct=max_heat_pct,
+        budget_cfg=budget_cfg,
     )
     result["shared_capital"] = shared_result
     # ── 60.22.6: mode="shared" — 让共享资金撮合结果成为主输出 ────
@@ -1326,6 +1452,7 @@ def run_portfolio_backtest(
         slippage_by_symbol=slip_map,
         allowed_slip_ticks=allowed_slip,
         max_heat_pct=heat_value if heat_value > 0 else None,
+        budget_cfg=cfg,
         note=str(allocated.get("note") or ""),
     )
     combined["skipped"] = skipped + list(combined.get("skipped") or [])

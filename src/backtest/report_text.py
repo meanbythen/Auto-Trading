@@ -46,12 +46,26 @@ def cost_calibration_lines(snap: dict[str, Any]) -> list[str]:
     return lines
 
 
-def format_skipped(skipped: dict[str, Any]) -> str:
-    """把没开成的原因收成一行。没有跳过就写明这次限制没有挡掉信号。"""
+def format_skipped(skipped: dict[str, Any], *, max_items: int = 4) -> str:
+    """把没开成的原因收成一行：只报总数和前几类，明细在下方「有开仓信号但没做」。"""
     if not skipped:
         return "跳过开仓  无"
-    parts = [f"{name}{count}次" for name, count in skipped.items()]
-    total = sum(int(v) for v in skipped.values())
+    items: list[tuple[str, int]] = []
+    for name, count in skipped.items():
+        try:
+            value = int(count or 0)
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            items.append((str(name), value))
+    if not items:
+        return "跳过开仓  无"
+    items.sort(key=lambda kv: (-kv[1], kv[0]))
+    total = sum(value for _, value in items)
+    parts = [f"{name}{count}次" for name, count in items[:max_items]]
+    rest = sum(value for _, value in items[max_items:])
+    if rest > 0:
+        parts.append(f"其他{rest}次")
     return f"跳过开仓  {total} 次（" + "，".join(parts) + "）"
 
 

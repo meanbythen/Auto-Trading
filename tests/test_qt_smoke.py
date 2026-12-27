@@ -265,6 +265,7 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     risk_page.capital.setValue(120_000)
     risk_page.l1_max_loss.setValue(6_000)
     risk_page.risk_pct.setValue(0.6)
+    risk_page.max_trade_risk_pct.setValue(2.5)
     risk_page.margin_pct.setValue(70)
     risk_page.kelly_enabled.setChecked(True)
     risk_page.kelly_source.setCurrentText("手填")
@@ -280,12 +281,16 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     assert risk["capital"] == 120_000
     assert risk["max_daily_loss"] == 6_000
     assert risk["risk_per_trade_pct"] == 0.6
+    assert risk["max_trade_risk_pct"] == 2.5
     assert risk["margin_usage_pct"] == 70
     assert risk["kelly"]["enabled"] is True
     assert risk["kelly"]["auto_from_ledger"] is False
     assert risk["kelly"]["win_rate_pct"] == 46
     assert risk["dynamic"]["dd_half_pct"] == 4.5
     assert window.context.cfg["trade"]["ctp"]["max_order_volume"] == 10
+    assert window.context.cfg["ui"]["risk_splitter"] == [
+        int(x) for x in risk_page._splitter.sizes()
+    ]
 
     current = window.context.cfg
     example = {
@@ -616,6 +621,18 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
         assert not isinstance(window._pages[key], PlaceholderPage), key
         assert window.stack.currentWidget() is window._pages[key]
 
+    # 「风险金额」卡：百分比当场换成金额；没有本地K线时只标「无K线」，不编金额。
+    window.navigate("risk_manage")
+    qapp.processEvents()
+    assert risk_page.rc_equity.text() == "120,000"
+    assert risk_page.rc_budget.text() == "720"  # 0.6% × 12 万
+    assert risk_page.rc_max_trade.text() == "3,000"  # 2.5% × 12 万
+    assert risk_page.rc_heat.text() == "不限"
+    risk_page.refresh_risk_cash()
+    assert risk_page.rc_table.rowCount() == 1
+    assert risk_page.rc_table.item(0, 2).text() == "无K线"
+    assert "合计" in risk_page.rc_summary.text()
+
     window.navigate("account_analysis")
     qapp.processEvents()
     accounts = window._pages["account_analysis"]
@@ -851,7 +868,7 @@ def test_leg_columns_fit_button_text(qapp, tmp_path) -> None:
     assert row.param_btn.width() >= need
     assert page._header_labels[4].width() == row.param_btn.width()
     assert page.rows[1].param_btn.width() == row.param_btn.width()
-    # 清仓时刻比「＋ 清仓」长时，这一列跟着变宽，另一行也对齐。
+    # 清仓取值比列宽下限长时，这一列跟着变宽，另一行也对齐。
     row.flatten_btn.setText("14:55、22:55、02:30")
     page._sync_column_widths()
     assert row.flatten_btn.width() >= _text_px(row.flatten_btn, row.flatten_btn.text()) + _BUTTON_CHROME
@@ -1244,7 +1261,7 @@ def test_leg_independent_risk_and_stop_panels(qapp, tmp_path) -> None:
 
 
 def test_leg_flatten_cell_shows_effective_times_and_overnight(qapp, tmp_path) -> None:
-    """清仓格显示真正会生效的钟点；关掉到点平仓就显示「隔夜」。"""
+    """清仓格显示真正会生效的钟点；选「隔夜持有」就显示「隔夜」，时刻框跟着灰掉。"""
     import copy
 
     from src.qt_ui.context import AppContext
@@ -1268,13 +1285,76 @@ def test_leg_flatten_cell_shows_effective_times_and_overnight(qapp, tmp_path) ->
     row = page.rows[0]
     assert row.flatten_btn.text() == "14:55、22:55"
     editor = row.modules["flatten"]
+    assert editor.mode() == editor.MODE_DAILY
     assert editor.times.isEnabled()
-    editor.at_close.setChecked(False)
+    editor.modes[editor.MODE_OVERNIGHT].setChecked(True)
     qapp.processEvents()
     assert row.flatten_btn.text() == "隔夜"
     assert not editor.times.isEnabled()
-    editor.at_close.setChecked(True)
+    editor.modes[editor.MODE_DAILY].setChecked(True)
     assert editor.times.isEnabled()
+    page.close()
+    qapp.processEvents()
+
+
+def test_leg_flatten_three_modes_map_to_two_keys(qapp) -> None:
+    """三档单选落到 flatten_at_close / flatten_on_friday：周末档不再需要先勾别的开关。"""
+    from src.qt_ui.pages.strategy_legs_page import FlattenEditor
+
+    editor = FlattenEditor({"flatten_at_close": True, "flatten_times": ["14:55"]}, {})
+    assert editor.mode() == editor.MODE_DAILY
+    assert editor.collect()["flatten_on_friday"] is False
+
+    editor.modes[editor.MODE_WEEKEND].setChecked(True)
+    values = editor.collect()
+    assert values["flatten_at_close"] is True
+    assert values["flatten_on_friday"] is True
+    assert values["flatten_times"] == ["14:55"]
+
+    editor.modes[editor.MODE_OVERNIGHT].setChecked(True)
+    values = editor.collect()
+    assert values["flatten_at_close"] is False
+    assert values["flatten_on_friday"] is False
+    # 隔夜不留用不上的清仓钟点。
+    assert values["flatten_times"] == []
+
+    # 旧配置「到点平仓=关 + 周末=开」是死组合，打开时按隔夜显示，保存后清掉周末键。
+    legacy = FlattenEditor({"flatten_at_close": False, "flatten_on_friday": True}, {})
+    assert legacy.mode() == legacy.MODE_OVERNIGHT
+    assert legacy.collect()["flatten_on_friday"] is False
+
+
+def test_leg_flatten_cell_shows_inherited_global_value(qapp, tmp_path) -> None:
+    """没添加「清仓方式」的腿，格子里显示跟随全局后真正会执行的清仓方式。"""
+    import copy
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.strategy_legs_page import StrategyLegsPage
+
+    def _first_row(cfg):
+        page = StrategyLegsPage(AppContext(root=tmp_path, cfg=cfg))
+        page.show()
+        qapp.processEvents()
+        row = page.rows[0]
+        assert "flatten" not in row.modules
+        return page, row
+
+    cfg = copy.deepcopy(MIN_CFG)
+    cfg["strategy"]["flatten_at_close"] = True
+    cfg["strategy"]["flatten_times"] = ["14:55", "22:55"]
+    page, row = _first_row(cfg)
+    assert row.flatten_btn.text() == "全局·14:55、22:55"
+    page.close()
+
+    cfg["strategy"]["flatten_at_close"] = False
+    page, row = _first_row(cfg)
+    assert row.flatten_btn.text() == "全局·隔夜"
+    page.close()
+
+    cfg["strategy"]["flatten_at_close"] = True
+    cfg["strategy"]["flatten_on_friday"] = True
+    page, row = _first_row(cfg)
+    assert row.flatten_btn.text() == "全局·周末/节前"
     page.close()
     qapp.processEvents()
 
@@ -3286,3 +3366,220 @@ def test_ai_page_has_code_review_entry(qapp, tmp_path) -> None:
     assert page.review_btn.isEnabled()
     page.close()
     qapp.processEvents()
+
+
+def test_risk_page_remembers_splitter_width(qapp, tmp_path) -> None:
+    """风控页分栏宽度：拖动后会提示保存，保存进 ui.risk_splitter，重载后按它恢复。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.risk_page import RiskPage
+
+    page = RiskPage(AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG)))
+    page.resize(1400, 800)
+    page.show()
+    qapp.processEvents()
+    # 打开页面本身不能把分栏算成「用户改过」。
+    assert not page._splitter_dirty
+
+    page._splitter.moveSplitter(600, 1)
+    qapp.processEvents()
+    dragged = [int(x) for x in page._splitter.sizes()]
+    assert page._splitter_dirty
+    assert page.context.cfg.get("ui", {}).get("risk_splitter") is None
+
+    page.save()
+    qapp.processEvents()
+    assert not page._splitter_dirty
+    assert page.context.cfg["ui"]["risk_splitter"] == dragged
+
+    # 重开一页（按已保存的配置）：分栏宽度按记录恢复，不是默认 3:2。
+    page.close()
+    fresh = RiskPage(AppContext(root=tmp_path, cfg=copy.deepcopy(page.context.cfg)))
+    fresh.resize(1400, 800)
+    fresh.show()
+    qapp.processEvents()
+    restored = [int(x) for x in fresh._splitter.sizes()]
+    assert abs(restored[0] - dragged[0]) <= 2
+    assert abs(restored[1] - dragged[1]) <= 2
+    fresh.close()
+    qapp.processEvents()
+
+
+def test_risk_cash_table_last_column_fills_after_refresh(qapp, tmp_path) -> None:
+    """风险金额表：首次载入和点重算后，最后一列都铺到表格右边，不留空白。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.risk_page import RiskPage
+
+    page = RiskPage(AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG)))
+    page.resize(2200, 900)
+    page.show()
+    qapp.processEvents()
+    table = page.rc_table
+    header = table.horizontalHeader()
+
+    def fills() -> bool:
+        return abs(header.length() - table.viewport().width()) <= 2
+
+    page.refresh_risk_cash()
+    qapp.processEvents()
+    assert not table.horizontalScrollBar().isVisible()
+    assert fills(), (header.length(), table.viewport().width())
+    first_last = table.columnWidth(table.columnCount() - 1)
+
+    # 再点一次重算：列宽不能缩回去、右边不能露出空白。
+    page.refresh_risk_cash()
+    qapp.processEvents()
+    assert not table.horizontalScrollBar().isVisible()
+    assert fills(), (header.length(), table.viewport().width())
+    assert table.columnWidth(table.columnCount() - 1) == first_last
+
+    # 拖宽右栏：末列跟着变宽铺满，而不是停在内容宽度。
+    page.resize(2500, 900)
+    qapp.processEvents()
+    assert fills(), (header.length(), table.viewport().width())
+    assert table.columnWidth(table.columnCount() - 1) > first_last
+    page.close()
+    qapp.processEvents()
+
+
+def test_calendar_defaults_to_mtm_and_toggles_to_realized(qapp, tmp_path) -> None:
+    """盈亏日历默认逐日盯市；可切到平仓落账，两种口径取各自数据。"""
+    import json
+    from datetime import date
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.accounts_page import AccountsPage
+    from src.account.signal_book import append_trade, new_book
+
+    book = new_book(10000, version="test", started_at="2026-11-02 09:00:00")
+    for offset, price, when in (
+        ("开仓", 100, "2026-11-02 09:00:00"),
+        ("平仓", 110, "2026-11-03 10:00:00"),
+    ):
+        append_trade(
+            book,
+            symbol="bu2612",
+            offset=offset,
+            direction="多",
+            price=price,
+            volume=1,
+            multiplier=10,
+            bar_id=offset + when,
+            when=when,
+        )
+    cache = tmp_path / "data" / "settlement_prices.json"
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(
+        json.dumps({"bu2612": {"2026-11-02": 105.0, "2026-11-03": 108.0}}),
+        encoding="utf-8",
+    )
+    page = AccountsPage(AppContext(root=tmp_path, cfg=MIN_CFG))
+    panel = page.stats_panel
+    panel.set_book(book, MIN_CFG, root=tmp_path)
+    report = panel._report
+    assert panel._cal_basis == "逐日盯市"
+    assert panel._cal_basis_radios["逐日盯市"].isChecked()
+    assert report.daily_pnl_mtm == {
+        date(2026, 11, 2): 50.0,
+        date(2026, 11, 3): 50.0,
+    }
+    assert report.daily_pnl == {date(2026, 11, 3): 100.0}
+    daily, _returns, fell_back = panel._calendar_maps(report)
+    assert not fell_back
+    assert daily == report.daily_pnl_mtm
+
+    panel._cal_basis_radios["平仓落账"].setChecked(True)
+    qapp.processEvents()
+    assert panel._cal_basis == "平仓落账"
+    daily, _returns, fell_back = panel._calendar_maps(report)
+    assert not fell_back
+    assert daily == report.daily_pnl
+    page.close()
+
+
+def test_smart_risk_dialog_preview_and_apply(qapp, tmp_path) -> None:
+    """智能风控：三档可切、先预览，点应用才改表单/写盘。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.risk_page import RiskPage
+    from src.qt_ui.widgets.smart_risk_dialog import SmartRiskDialog
+
+    context = AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG))
+    page = RiskPage(context)
+    dialog = SmartRiskDialog(context, page, backtest_page=None, parent=page)
+    assert dialog.profile_combo.count() == 3
+    assert dialog._plan is not None
+    assert dialog._plan.profile_key == "balanced"
+    assert dialog.leg_table.rowCount() == 1
+    assert "智能风控·平衡" in dialog.summary_edit.toPlainText()
+    # 构造/预览不改配置、不改表单。
+    assert not page._dirty
+    assert context.cfg["risk"]["risk_per_trade_pct"] == pytest.approx(0.8)
+
+    idx = dialog.profile_combo.findData("conservative")
+    dialog.profile_combo.setCurrentIndex(idx)
+    qapp.processEvents()
+    assert dialog._plan is not None and dialog._plan.profile_key == "conservative"
+    plan = dialog._plan
+
+    dialog.apply_to_form(save=False)
+    qapp.processEvents()
+    assert page._dirty
+    assert page.risk_pct.value() == pytest.approx(plan.risk_patch["risk_per_trade_pct"])
+    assert page.margin_pct.value() == pytest.approx(plan.risk_patch["margin_usage_pct"])
+    assert page.dyn_dd_half.value() == pytest.approx(plan.risk_patch["dynamic"]["dd_half_pct"])
+    assert page.max_volume.value() == plan.max_order_volume
+    assert context.cfg["risk"]["risk_per_trade_pct"] == pytest.approx(0.8)  # 只填表未写盘
+
+    dialog.apply_to_form(save=True)
+    qapp.processEvents()
+    assert not page._dirty
+    saved = context.cfg["risk"]
+    assert saved["risk_per_trade_pct"] == pytest.approx(plan.risk_patch["risk_per_trade_pct"])
+    assert saved["portfolio"]["mode"] == "enforce"
+    assert saved["leg"]["default"]["max_daily_loss"] == pytest.approx(
+        plan.risk_patch["leg"]["default"]["max_daily_loss"]
+    )
+    assert (tmp_path / "config" / "config.yaml").exists()
+    dialog.close()
+    page.close()
+
+
+def test_backtest_smart_scheme_only_changes_backtest_copy(qapp, tmp_path) -> None:
+    """回测页选智能风控方案：只写本次回测副本，不改实盘配置，并写进开跑日志。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.backtest_page import BacktestPanel
+
+    context = AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG))
+    panel = BacktestPanel(context)
+    assert panel.smart_scheme.count() == 4
+    panel._refresh_symbols()
+    panel.symbol.setCurrentText("fu2701")
+    panel._load_from_cfg()
+    idx = panel.smart_scheme.findData("balanced")
+    assert idx > 0
+    panel.smart_scheme.setCurrentIndex(idx)
+    prepared = panel._prepare()
+    assert prepared is not None
+    cfg, symbol, start, end, engine = prepared
+    assert symbol == "fu2701"
+    plan = panel._last_smart_plan
+    assert plan is not None and plan.profile_key == "balanced"
+    assert cfg["risk"]["risk_per_trade_pct"] == pytest.approx(
+        plan.risk_patch["risk_per_trade_pct"]
+    )
+    assert cfg["risk"]["portfolio"]["mode"] == "enforce"
+    assert cfg["risk"]["apply_limits"] is True
+    assert cfg["trade"]["ctp"]["max_order_volume"] == plan.max_order_volume
+    assert cfg["trade"]["volume"] == plan.max_order_volume
+    # 原配置不变
+    assert context.cfg["risk"]["risk_per_trade_pct"] == pytest.approx(0.8)
+    summary = panel._limits_run_summary(cfg, symbol, start, end, engine, False)
+    assert "智能风控=平衡" in summary
+
+    # 切回「当前页面」：不套用智能方案
+    panel.smart_scheme.setCurrentIndex(0)
+    prepared2 = panel._prepare()
+    assert prepared2 is not None
+    assert panel._last_smart_plan is None
+    cfg2 = prepared2[0]
+    assert "enforce" not in str(cfg2.get("risk", {}).get("portfolio", {}).get("mode"))
+    panel.close()

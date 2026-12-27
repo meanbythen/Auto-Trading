@@ -24,6 +24,8 @@ class SizingPolicy:
 
     sizing_mode: str = "risk_pct"
     risk_per_trade_pct: float = 0.5
+    # 单笔止损金额占权益的硬上限%（含开平费与滑点）；超过就整笔不开。0=不限。
+    max_trade_risk_pct: float = 0.0
     margin_usage_pct: float = DEFAULT_MARGIN_USAGE_PCT
     min_volume: int = 1
     fixed_volume: int = 1
@@ -58,6 +60,10 @@ class SizingPolicy:
             margin_pct = float(risk.get("margin_usage_pct", DEFAULT_MARGIN_USAGE_PCT))
         except (TypeError, ValueError):
             margin_pct = DEFAULT_MARGIN_USAGE_PCT
+        try:
+            max_trade_risk = float(risk.get("max_trade_risk_pct", 0.0))
+        except (TypeError, ValueError):
+            max_trade_risk = 0.0
         try:
             min_vol = int(risk.get("min_volume", 1))
         except (TypeError, ValueError):
@@ -112,6 +118,7 @@ class SizingPolicy:
         return cls(
             sizing_mode=mode,
             risk_per_trade_pct=risk_pct,
+            max_trade_risk_pct=max(0.0, max_trade_risk),
             margin_usage_pct=margin_pct,
             min_volume=max(0, min_vol),
             fixed_volume=max(1, fixed),
@@ -133,6 +140,7 @@ class SizingPolicy:
             cfg["trade"] = trade
         risk["sizing_mode"] = self.sizing_mode
         risk["risk_per_trade_pct"] = float(self.risk_per_trade_pct)
+        risk["max_trade_risk_pct"] = float(self.max_trade_risk_pct)
         risk["margin_usage_pct"] = float(self.margin_usage_pct)
         risk["min_volume"] = int(self.min_volume)
         risk["ignore_margin_cap"] = bool(self.ignore_margin_cap)

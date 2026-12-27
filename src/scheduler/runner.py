@@ -353,6 +353,46 @@ class TradingBot(
                     self.global_risk.register_leg(name_key)
         # 挂到旧 RiskService 上，让 risk_chain._global_risk gate 能取到
         self.risk.global_mgr = self.global_risk
+        # 用本地 K 线最新收盘价初始化每手价值 proxy（Layer 2/3 统一按合约价值算敞口）
+        self._seed_global_risk_prices()
+        try:
+            _grm_cfg = self.global_risk.config
+            _sym_pol = _grm_cfg.symbol_policy
+            _port_pol = _grm_cfg.portfolio_policy
+            _risk_cfg = self.cfg.get("risk") or {}
+            _budget_on = bool((_risk_cfg.get("budget") or {}).get("enabled", False))
+            _kelly_on = bool((_risk_cfg.get("kelly") or {}).get("enabled", False))
+            _leg_sectors = ", ".join(
+                f"{leg.get('symbol')}→{_sym_pol.sector_of(str(leg.get('symbol') or ''))}"
+                for leg in active_legs
+            )
+            logger.info(
+                "风控配置已加载 | Layer2 单品种净/毛={}/{}手 板块限额={}% | "
+                "Layer3 VaR/CVaR={}%/{}% 样本门槛={} | 板块映射={}个品种 | "
+                "启用腿板块: {} | 风险预算={} | 凯利={}",
+                _sym_pol.max_net_exposure_per_symbol,
+                _sym_pol.max_gross_exposure_per_symbol,
+                _sym_pol.max_sector_concentration_pct,
+                _port_pol.max_var_95_pct,
+                _port_pol.max_cvar_95_pct,
+                _port_pol.var_min_samples,
+                len(_grm_cfg.symbol_policy.sector_overrides),
+                _leg_sectors or "无",
+                _budget_on,
+                _kelly_on,
+            )
+        except Exception as exc:  # noqa: BLE001 - 仅启动日志，失败不影响运行
+            logger.debug("风控配置启动摘要失败（忽略）: {}", exc)
+        try:
+            init_equity = float(
+                getattr(self.sizer, "capital", 0)
+                or (cfg.get("risk") or {}).get("capital")
+                or 0
+            )
+            if init_equity > 0:
+                self.global_risk.update_equity(init_equity)
+        except Exception as exc:  # noqa: BLE001 - 权益同步失败不拦启动
+            logger.warning("[GlobalRiskManager] 初始权益同步失败（不阻断）: {}", exc)
         self.risk.primary_leg = next(
             (
                 str(leg.get("symbol") or "")
@@ -803,6 +843,56 @@ class TradingBot(
                 + "、".join(sorted(duplicated))
             )
 
+    def _seed_var_history(self) -> None:
+        """补齐 Layer 3 的 VaR/CVaR 历史样本：优先用账本 CTP 日盈亏，缺失时退回已实现平仓。"""
+        mgr = getattr(self, "global_risk", None)
+        seeder = getattr(mgr, "seed_daily_pnl_history", None)
+        if not callable(seeder):
+            return
+        try:
+            from src.account.signal_book import load_book, matched_closes
+            from src.utils.trading_day import futures_trading_day
+
+            book = load_book(self.root)
+            if not book:
+                return
+            # 账本里的 CTP 日盈亏（结算口径）优先，按日期覆盖旧样本，避免与已实现平仓口径混用
+            ctp_daily = book.get("ctp_daily")
+            daily: dict[str, float] = {}
+            source = ""
+            if isinstance(ctp_daily, dict):
+                for day, value in ctp_daily.items():
+                    key = str(day or "")[:10]
+                    try:
+                        daily[key] = float(value)
+                    except (TypeError, ValueError):
+                        continue
+                if daily:
+                    source = "ctp_daily"
+            if not daily:
+                for row in matched_closes(book):
+                    day = futures_trading_day(row.get("exit_time"))
+                    value = row.get("net_pnl")
+                    if value is None:
+                        value = float(row.get("pnl") or 0) - float(row.get("commission") or 0)
+                    key = day.isoformat()
+                    daily[key] = round(daily.get(key, 0.0) + float(value), 2)
+                source = "matched_closes"
+            if not daily:
+                return
+            try:
+                added = seeder(daily, overwrite=(source == "ctp_daily"))
+            except TypeError:
+                added = seeder(daily)
+            if added:
+                logger.info(
+                    "[GlobalRiskManager] 从账本 {} 补齐 {} 天历史日盈亏，用于 VaR/CVaR 样本",
+                    source,
+                    added,
+                )
+        except Exception as exc:  # noqa: BLE001 - 样本补齐失败不阻断启动
+            logger.warning("[GlobalRiskManager] 账本历史日盈亏补齐失败（不阻断）: {}", exc)
+
     def _primary_symbol(self) -> str:
         """当前选中品种：界面/配置指定的那个；找不到就用关注列表第一个。"""
         symbols = list(getattr(self, "symbols", None) or [])
@@ -849,6 +939,8 @@ class TradingBot(
         self._restore_used_sessions(st)
         # 以信号账户为准对一次账：持仓、风控净仓、当日盈亏都和账本对齐。
         self._reconcile_books()
+        # 用账本已实现日盈亏补齐 Layer 3 VaR/CVaR 历史样本（不覆盖已有日期）。
+        self._seed_var_history()
         # 再和柜台对一次：柜台有、账本没有的仓要冻结，等人工认领。
         self._reconcile_broker_at_startup()
         # 恢复出来的隔夜仓也要纳入扫描，否则没人管它的止损和收盘清仓。
@@ -1065,6 +1157,20 @@ class TradingBot(
             logger.info("柜台账当日盈亏跟柜台，不对账本改日亏（当前 {:.2f}）", old_daily)
         else:
             apply_fuse(self.risk, fuse_pnl(book), log=True)
+        # 三层风控的 Layer 2/3 敞口%与 VaR 需要权益分母，对账后同步一次。
+        mgr = getattr(self, "global_risk", None)
+        if mgr is not None:
+            try:
+                sizer = getattr(self, "sizer", None)
+                equity = float(
+                    getattr(sizer, "capital", 0)
+                    or (self.cfg.get("risk") or {}).get("capital")
+                    or 0
+                )
+                if equity > 0:
+                    mgr.update_equity(equity)
+            except Exception as exc:  # noqa: BLE001 - 同步失败不阻断对账
+                logger.warning("[GlobalRiskManager] 对账后权益同步失败（不阻断）: {}", exc)
         if changed:
             self._record_event(
                 "ledger_reconcile",
@@ -2304,6 +2410,19 @@ class TradingBot(
         trend_closed = self._closed_trend_bars(symbol, leg)
 
         self._last_bars[str(symbol).lower()] = (closed, trail_closed, trend_closed)
+        # 同步最新价给三层风控，Layer 2 板块集中度与 Layer 3 组合敞口统一按合约价值计算。
+        mgr = getattr(self, "global_risk", None)
+        if mgr is not None and hasattr(mgr, "update_price"):
+            try:
+                px = 0.0
+                if forming is not None and len(forming) > 0:
+                    px = float(forming["close"].iloc[-1])
+                elif closed is not None and len(closed) > 0:
+                    px = float(closed["close"].iloc[-1])
+                if px > 0:
+                    mgr.update_price(symbol, px)
+            except Exception as exc:  # noqa: BLE001 - 价格同步失败不拦扫描
+                logger.debug("同步全局风控最新价失败（忽略）: {}", exc)
 
         # 启动后第一轮才考虑回溯。已有持仓、或最近信号 K 线已经开过，都不再补。
         from src.scheduler.catch_up import CatchUpSettings, find_catch_up_open
@@ -3066,6 +3185,9 @@ class TradingBot(
         #   - 启动后第一次 scan 必 reconcile（_last_reconcile_at is None）
         # 好处：大多数 scan 轮次（无成交的常态）不再被柜台查询阻塞，scan 速度提升。
         self._maybe_reconcile_event_driven(gateway_timeout=5.0)
+        # 账户级风险预算：每轮扫描前按权益/峰值/本地波动刷新一次，
+        # 更新各腿 sizer 的 risk_pct，并把回撤阶梯状态交给风控链闸门。
+        self._refresh_risk_budget()
         for symbol in self.scan_symbols:
             try:
                 self.scan_symbol(symbol, force=force)

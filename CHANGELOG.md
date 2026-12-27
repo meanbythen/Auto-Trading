@@ -4,6 +4,346 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 73.0.1 — 2026-12-27
+
+- [runner.py](src/scheduler/runner.py) 启动时增加一行风控配置摘要日志：输出 Layer 2 单品种净/毛手数、板块限额、Layer 3 VaR/CVaR 与样本门槛、板块映射数量、启用腿对应板块、风险预算与凯利开关，便于重启常驻后直接核对生效配置。
+- 验证：`ruff` 通过；`test_runner_checks.py`、`test_runner_lifecycle.py` 共 41 项通过；常驻程序启动日志确认 `Layer2 单品种净/毛=1/1手 板块限额=320.0% | Layer3 VaR/CVaR=8.0%/12.0% 样本门槛=20 | 板块映射=91个品种 | 启用腿板块: lh2703→agri, fu2703→chemical | 风险预算=True | 凯利=True`。
+
+## 73.0.0 — 2026-12-27
+
+### 风控系统统一审计 + 回测接入风险预算闸门 + 补齐 91 品种板块映射
+
+#### 审计结论
+- 生产发单链路统一为 `risk_chain`：`_guardian`（任何熔断拦开仓；有 GRM 时跳过逐腿节奏避免与 Layer 1 重复）→ `_portfolio`（旧 `PortfolioRisk` 热度/单品种手数）→ `_global_risk`（GRM 三层）→ `_budget`（风险预算）。成交经 `RiskGate.on_fill` 单入口：有 GRM 时只记 GRM Layer 1 并释放热度预留，`fill_reconcile` 跳过 Guardian 的 `update_pnl`，避免日盈亏/手数重复记账。
+- 仍保留的旧组件：`RiskGuardian` 负责账户级熔断/日亏上限与跨日状态；`RiskService.portfolio`（旧热度闸）负责热度/单品种手数；GRM 三层负责逐腿节奏、板块/品种敞口、组合 VaR/CVaR/对冲比；`DynamicExposure` 负责多手账户回撤减半/ATR 减仓；`risk_budget` 负责波动目标/逆波动分配/回撤腿数阶梯；`sizing` 凯利取 min；智能风控负责静态方案/压力测试/回测对比。各层阈值同源（`risk.dynamic` / `risk.budget`），不冲突。
+- 发现并修复的冲突：智能风控 `risk_patch` 原来把 `max_sector_concentration_pct`、`max_var_95_pct`、`max_cvar_95_pct` 写成 0，应用智能方案会把已启用的 Layer 2 板块限额与 Layer 3 VaR/CVaR 关掉；现改为写入画像对应的 VaR/CVaR（保守 6/9、平衡 8/12、进取 10/15）、板块限额保留已有 >0 值（否则按最大单腿名义价值 ×1.15 估算），并补充 `risk.budget` 段（target_vol 25/30/35，review_dd = 画像目标回撤）；`merge_risk_preset` 同步支持合并 `budget`。
+- 仍属兼容/冗余但不在生产发单路径：`RiskGate.allow_open` 仅测试/外部直调使用，生产发单走 `risk_chain.run_send_gates`；`risk.portfolio.mode` 只控制旧热度闸（observe/enforce/off），GRM Layer 3 的 VaR/CVaR 只要配置 >0 就生效，需在配置时知悉。
+
+#### 回测引擎接入风险预算闸门
+- 单品种回测：`BacktestLimits` 已用同一 `compute_budget` 按回测权益/峰值/合约日收益刷新 `sizer.risk_pct`，回撤到停手线/人工复核线返回 0 手（`tests/test_p2_risk.py` 已覆盖）。
+- 多腿共享资金回测：`src/backtest/portfolio.py` 的 `simulate_shared_capital` 新增 `budget_cfg`，逐日按当前共享权益/峰值/各腿日收益调用 `compute_budget`：暂停档拒开（原因「风险预算暂停：…」）、回撤减半档按 `max_concurrent_legs` 限制同时持仓腿数（同品种不重复计数）、按逐腿风险%缩放热度占用（只降不升）；`combine_results` / `run_portfolio_backtest` 透传完整配置，结果 `shared_capital["risk_budget"]` 输出暂停日、最大同时腿数、最低有效风险%、最低波动/相关倍数。共享资金重放仍不重算每笔手数（手数来自单腿回测结果），预算缩放只作用于热度占用，这一边界保留。
+
+#### 品种→板块映射数据补齐
+- `src/risk/symbol_risk.py` 的 `_SECTOR_FALLBACK` 从 47 个品种补到 **91 个全部配置品种**，`infer_sector` 改为按 `product_key` 精确匹配（修复 `br/bu/pf/pl/pr/bz` 被当成农产品、`io/ho/ao/ad/jd/jr` 等被前缀误分的问题）；新增板块 `shipping`（集运指数 ec）。
+- `config/品种与合约.xlsx` 新增「板块」列（已写入 91 行）；`src/risk/universe_table.py` 支持读写/补列/升级该列并写入 `risk.contracts[*].sector`；`GlobalRiskConfig.from_dict` 读取 `contracts[*].sector` 生成 `sector_overrides`（显式 `risk.symbol.sector_overrides` 优先），`sector_of` 支持完整合约/品种双键查找。
+- 验证：配置载入后 91/91 品种均有板块；`lh2703→agri`、`fu2703→chemical`、`ho2701→equity`、`br2601→chemical`、`ec2601→shipping` 等抽查通过。
+
+#### 测试与验证
+- 新增测试：`test_portfolio.py` 3 项（共享资金回撤暂停、减半档同时腿数限制、`combine_results` 透传预算）、`test_sector_exposure.py` 2 项（36 个易错品种映射、contracts.sector 进入 GRM 且显式覆盖优先）、`test_universe_table.py` 1 项（板块列往返/写入配置）、`test_smart_risk.py` 1 项（智能方案保留板块/启用 VaR 与 budget）。
+- 30 个相关测试文件回归 **581 项通过**；`ruff` 通过；`mypy` 对 `symbol_risk.py`、`global_manager.py`、`universe_table.py`、`smart_risk.py`、`portfolio.py` 0 错误。
+
+## 72.0.0 — 2026-12-27
+
+### 补齐 Layer 3 VaR/CVaR 历史样本（20 天），正式启用 8%/12% 限额
+
+- 样本源调整：[runner.py](src/scheduler/runner.py) 的 `_seed_var_history` 优先读取账本 `ctp_daily`（CTP 结算口径日盈亏，当前 20 天）并按日期覆盖旧样本，避免与已实现平仓口径混用；`ctp_daily` 缺失时才退回 `matched_closes` 汇总且不覆盖已有日期。
+- [global_manager.py](src/risk/global_manager.py) 的 `seed_daily_pnl_history` 增加 `overwrite` 参数（权威源可覆盖同日），写入后刷新组合状态；[portfolio_risk.py](src/risk/portfolio_risk.py) 的 `record_daily_pnl` / `record_equity` 保留 `net_value_proxy`，不再在写日盈亏时把它清零。
+- 实际补齐：`acc_huatai_live_01` 的 `risk_state` 已用 `ctp_daily` 20 个交易日（2026-11-19 至 2026-12-25）写入并保存，读回确认 `history_days=20`、`var_95_pct=4.29%`、`cvar_95_pct=4.30%`，均低于配置的 8%/12% 上限；Layer 3 的 VaR/CVaR 检查达到 `var_min_samples=20` 门槛，正式生效（当前通过，不会拦开仓）。
+- 验证：新增 2 项测试（runner 优先 `ctp_daily` 且覆盖、GRM 20 天样本启用 Layer 3 限额并验证 `overwrite` 行为）；25 个测试文件回归 **542 项通过**；`ruff` 通过；`mypy` 对 `portfolio_risk.py`、`global_manager.py` 0 错误。
+- **边界**：`ctp_daily` 只有 20 天，刚过门槛，VaR/CVaR 仍可能随新交易日样本变化；超过 `var_lookback_days=60` 会裁掉最旧样本；新配置与样本需常驻程序重启加载（当前已写入 `risk_state`，启动恢复即可读到）。
+
+## 71.0.0 — 2026-12-27
+
+### Layer 2 板块集中度统一按合约价值口径，并启用 Layer 2 板块敞口限制
+
+- 统一口径：[symbol_risk.py](src/risk/symbol_risk.py) 新增 `product_key()`（`lh2703 → lh`）与 `_proxy_value()`（完整合约优先、品种代码兜底），`refresh_positions` / `evaluate_open` / `record_position_change` / `net_exposure_pct` 全部支持 `value_proxy_per_lot`（每手价值 = 乘数 × 最新价，优先于乘数 fallback）；`SymbolRiskState` 新增 `sector_value` 板块毛敞口价值。板块集中度不再用手数 × 乘数近似，与 Layer 3 组合敞口使用同一价值口径。
+- 动态价值 proxy：[global_manager.py](src/risk/global_manager.py) 配置解析为合约/品种双键建立 `multiplier` 与 `value_proxy_per_lot` 别名；新增 `update_price(symbol, price)` / `update_prices(prices)`，按「乘数 × 最新价」更新每手价值并刷新 Layer 2/3 状态；`can_open` 的 Layer 2 检查与 `_refresh_symbol_state` 都传入 `value_proxy_per_lot`；`update_equity` 保留 `sector_value`；`snapshot()` 增加 `sector_gross` / `sector_value`。
+- 价格同步：[runner.py](src/scheduler/runner.py) 启动时调用 `_seed_global_risk_prices()` 从本地缓存 K 线最新收盘价初始化价值 proxy，每轮 `scan_symbol` 用 forming/closed 最新收盘价调用 `update_price`；[risk_orchestrator.py](src/scheduler/risk_orchestrator.py) 新增 `_seed_global_risk_prices()`，配置页保存触发 `gate.reload` 后重新灌一次价格（reload 会重建 `GlobalRiskConfig`）。
+- 启用配置：[config/config.yaml](config/config.yaml) 的 `risk.symbol.max_sector_concentration_pct` 0.0 → **320.0**（按「同板块毛敞口价值 / 权益 × 100」）；`max_net_exposure_per_symbol=1.0`、`max_gross_exposure_per_symbol=1.0` 保持启用。按真实数据：`lh2703` 1 手价值 136,560 元 / 权益 48,658.78 元 = 280.65%，单独 1 手可开；同板块（农产品）再开 1 手 `c2701`（2,500 × 10 = 25,000 元）合计 161,560 元 = 332.0% > 320% 会被 Layer 2 拦截；`fu2703` 1 手 36,240 元 = 74.48% 正常放行。
+- 风控页：[risk_page.py](src/qt_ui/pages/risk_page.py) Layer 2 状态显示各板块手数、价值与占权益比例。
+- 验证：新增 [tests/test_sector_exposure.py](tests/test_sector_exposure.py) 4 项通过（品种键/价值聚合、价值口径板块拦截、GRM 价格更新后同板块拦截/异板块放行/单品种净敞口拦截、runner 从本地 K 线初始化价格）；`tests/test_p2_risk.py` 风控页断言补板块价值展示；`ruff` 通过；`mypy` 对 `symbol_risk.py`、`global_manager.py`、`portfolio_risk.py`、`risk_budget.py` 0 错误；25 个测试文件回归 **540 项通过**。
+- **边界**：板块集中度依赖最新价：只有扫描到或启动时本地有 K 线的合约才有价值 proxy，缺失时退回乘数 fallback（会低估，可能少拦）；配置里没有 `risk.symbol.sector_overrides` 的品种走内置板块映射；新配置需重启常驻程序生效。
+
+## 70.0.1 — 2026-12-27
+
+### 修复 risk_cash.py mypy 类型告警
+
+- [risk_cash.py](src/risk/risk_cash.py) `_multi_alloc_enabled` 读取 `live.multi_symbol.allow_live` 时改用局部变量做 `isinstance` 类型收窄，消除 mypy `union-attr` 告警；运行行为不变。
+- 验证：`mypy` 对 `risk_cash.py`、`risk_budget.py`、`portfolio.py`、`limits.py`、`global_manager.py` 5 个文件 0 错误；`ruff` 通过；`tests/test_risk_cash.py` 18 项通过。
+
+## 70.0.0 — 2026-12-27
+
+### P2 风控：多腿按剩余热度缩放手数、单品种回测接入风险预算、VaR 历史补齐与实时状态展示
+
+- 多腿按账户剩余热度缩放手数：[portfolio.py](src/risk/portfolio.py) 新增纯函数 `affordable_heat_volume` 与 `PortfolioRisk.scale_open_volume`，按「热度上限 − 已持仓到止损风险 − 在途预留」和每手风险算出最多可开手数，只缩不放大；模式关闭、未设热度上限、平仓或读不到快照时原样返回（由组合闸门失败关闭）。[order_executor.py](src/scheduler/order_executor.py) 的 `_size_open` 在动态减仓之后调用它，手数被压缩时写入日志与手数说明；缩放异常保留原手数交给组合闸门硬拦。
+- 单品种回测接入同一套风险预算：[limits.py](src/backtest/limits.py) 的 `BacktestLimits` 读取 `risk.budget`，每次开仓前用回测自己的权益/峰值与该合约 K 线日收益调用 `compute_budget`，按预算更新 `sizer.risk_pct`，回撤到停手线/人工复核线时直接返回 0 手并记「账户回撤/风险预算暂停」；[engine.py](src/backtest/engine.py) 开仓算手数时把信号 K 线传入。`risk.budget.enabled=false` 时恢复基准风险%。
+- VaR/CVaR 历史样本补齐：[global_manager.py](src/risk/global_manager.py) 新增 `seed_daily_pnl_history`，用账本已实现日盈亏（`matched_closes` 的 `net_pnl`，按期货交易日归集）补齐 Layer 3 历史序列，已有日期不覆盖，超过 `var_lookback_days` 裁掉最旧样本；[runner.py](src/scheduler/runner.py) 启动对账后调用 `_seed_var_history`。GRM `snapshot()` 补上 `var_95_pct` / `cvar_95_pct` / `daily_pnl_history` 与 `max_cvar_95_pct` 限额。
+- 风控页「实时风控状态」补全：显示 Layer 3 的 VaR(95%)/CVaR(95%)，并新增「账户风险预算」段（每笔风险/基准、年化波动/目标、波动与相关性系数、逐腿风险预算、回撤/阶段/暂停/人工复核、同时最多持有腿数、暂停原因）。
+- 未新增配置键；旧配置照常加载。
+
+### 验证
+
+- `ruff` 通过（改动/新增 8 个 Python 文件）；`mypy` 对 `portfolio.py`、`limits.py`、`global_manager.py` 0 新增错误（仅剩 `src/risk/risk_cash.py:496` 一条既有告警，本次未改该文件）。
+- 新增 [tests/test_p2_risk.py](tests/test_p2_risk.py) 8 项全部通过：热度缩放纯函数（缩到 2 手/0 手、平仓与关闭不缩）、`PortfolioRisk.scale_open_volume` 含在途预留与到期释放、`_size_open` 调用热度缩放、回测风险预算暂停与高波动缩放、回测预算关闭恢复基准、GRM 历史样本补齐/去重/裁剪与快照 VaR、runner 从账本读日盈亏（夜盘归次日）、风控页状态显示预算与 VaR。
+- 回归：23 个测试文件（新增 `test_p2_risk.py` 及 P0/P1/风控三层/调度/回测/组合/Qt 冒烟等）共 **518 项通过**。
+- 真实配置只读检查：`trading.db` 当前 0 持仓，`lh2703`/`fu2703` 各 1 手请求按热度均不缩放（预算 2919.5 元，1 手风险 1594.5/477.6 元）；账本补齐 17 天历史日盈亏，VaR(95%) 4.04%、CVaR(95%) 5.56%，低于 8%/12% 限额；样本 17 天 < `var_min_samples` 20，Layer 3 限额仍未真正启用。
+- **未做/边界**：① 多腿组合回测共享资金账（`backtest/portfolio.py`）遇到热度超限仍是拒开而非缩手，未改成缩放；② 板块集中度仍为 0 未启用，现有 Layer 2 敞口分子按手数×乘数（非合约名义价值），直接开限额会严重低估 lh/fu 占比，需先统一口径；③ 账本历史只补了 17 天，还需 3 个交易日样本才到 20 天门槛；④ 未连实盘/仿真柜台盘中实测，新配置需重启常驻程序生效。
+
+## 69.0.0 — 2026-12-27
+
+### P1 风控：账户级风险预算、1 手账户回撤阶梯、凯利与 Layer 3 VaR/CVaR 限额、智能方案版本化
+
+- 新增 [risk_budget.py](src/risk/risk_budget.py)：账户级风险预算纯计算模块。按启用腿本地日收益算等权组合年化波动，超过 `target_vol_pct`（默认 30%）时按比例压低每笔风险（`vol_scale_floor` 兜底 0.25，只降不升）；按逆波动 `1/σ` 归一化分配各腿预算，高波动腿下调、低波动腿保持原预算；两腿相关性过高（有效品种数 < `corr_effective_n_min` 1.5）时整体再打 `max(0.5, effective_n/n)` 折扣；回撤阶梯：到 `dynamic.dd_half_pct` 时 1 手账户改为「同时只持 1 条腿」（多手账户仍由 dynamic 减半手数），到 `dd_pause_pct` 暂停开新仓，到 `review_dd_pct`（默认 25%）标记人工复核并暂停；读取账本权益失败按失败关闭暂停开新仓。
+- 接入实盘链路：[risk_orchestrator.py](src/scheduler/risk_orchestrator.py) 新增 `_refresh_risk_budget`，[runner.py](src/scheduler/runner.py) `scan_once` 在扫描每条腿前调用：预算结果写入 `risk.risk_budget` 状态（`_budget` 闸门读它拦开仓、平仓放行），并按 `leg_risk_pct / base_risk_pct` 比例更新各腿 `PositionSizer.risk_pct`（只降不升，下限 `min_risk_pct`）；预算关闭时恢复初始化时捕获的基准风险%。签名变化时记录 `risk_budget` 事件。
+- 逆波动分配：[smart_risk.py](src/risk/smart_risk.py) 的 `risk_weights` 由等风险贡献（ERC）改为逆波动/风险平价；ERC 在两腿负相关时会出现 9.6%/90.4% 的极端分配，逆波动更稳。说明文字同步改为「逆波动/风险平价」。
+- 实盘配置 [config/config.yaml](config/config.yaml)（[config.example.yaml](config/config.example.yaml) 同步补 `risk.budget` 默认关闭与 `var_min_samples`）：
+  - 新增 `risk.budget`：`enabled: true`、`target_vol_pct: 30.0`、`min_risk_pct: 1.0`、`vol_scale_floor: 0.25`、`review_dd_pct: 25.0`、`corr_effective_n_min: 1.5`。
+  - 启用凯利：`risk.kelly.enabled` false → true，`max_f_pct` 10 → 3.5，`auto_from_ledger: true`、`min_samples: 30`、`window: 50`、`match: product`、`fraction: 0.25`。按当前账本每品种样本 `lh` 15 / `fu` 18，均不足 30，实盘仍退回固定风险 3.5%，样本够了自动切换并取 `min(凯利, 预算)`。
+  - Layer 3 VaR/CVaR 限额：`portfolio.max_var_95_pct` 0 → 8.0、`max_cvar_95_pct` 0 → 12.0，新增 `var_min_samples: 20`。[portfolio_risk.py](src/risk/portfolio_risk.py) 的 VaR/CVaR 检查改为至少 `max(5, min(var_min_samples, var_lookback_days))` 天历史才启用，避免 5 天噪声误拦；历史日盈亏沿用 P0 的 GRM 状态落盘逐日累计，不回溯补历史。
+- 智能风控方案与对比可版本化：[smart_risk.py](src/risk/smart_risk.py) 新增 `plan_record` / `save_plan_record` / `load_plan_record`，对话框「应用并保存」成功后写 `data/smart_risk_plan.json`（含档位、`risk_patch`、逐腿估算、生存概率、交易统计来源、`applied` 与时间）；[smart_compare.py](src/backtest/smart_compare.py) 新增 `comparison_record` / `save_comparison_record`，`compare_smart` 带 `root` 时写 `data/smart_compare_last.json`（基线/智能/方案摘要）。
+
+### 验证
+
+- `ruff` 通过（改动/新增 10 个 Python 文件）；`mypy` 对 `risk_budget.py`、`portfolio_risk.py`、`smart_risk.py`、`smart_compare.py`、`risk_chain.py`、`risk_orchestrator.py` 0 错误（仅剩 `src/risk/risk_cash.py:496` 一条既有告警，本次未改该文件）。
+- 新增 [tests/test_p1_risk_budget.py](tests/test_p1_risk_budget.py) 12 项全部通过：默认关闭、波动目标与逆波动分配、高相关折扣、回撤阶梯（1 手/多手、暂停、人工复核）、账本读取失败失败关闭、`_budget` 闸门（暂停/并发腿数/同腿加仓/平仓放行）、`_refresh_risk_budget` 更新手数风险与状态并在关闭时恢复、凯利零样本回退固定、智能风控逆波动权重、方案记录往返、对比记录保存、Layer 3 VaR 最少样本门控。`test_smart_risk.py` 15 项通过（对比用例补验 `data/smart_compare_last.json` 落盘）。
+- 回归：18 个测试文件（`test_p1_risk_budget.py`、`test_p0_risk_fixes.py`、`test_smart_risk.py`、`test_kernel.py`、`test_risk_gate.py`、`test_layered_risk.py`、`test_risk.py`、`test_guardian.py`、`test_state_store.py`、`test_leg_defaults.py`、`test_limits_view.py`、`test_risk_presets.py`、`test_runner_checks.py`、`test_runner_lifecycle.py`、`test_qt_smoke.py`、`test_backtest_risk.py`、`test_batch2_p1_consistency.py`、`test_fill_accounting_audit.py`）共 363 项通过。
+- 真实配置只读检查（`config/config.yaml` + 本地 K 线 + 当前账本）：预算启用；等权组合年化波动 23.37% < 30% → `vol_scale=1.0`；`lh2703`/`fu2703` 逆波动权重 0.6914/0.3086，`lh` 保持 3.5%、`fu` 下调到 2.1604%；相关性 -0.1002、有效品种数 1.9801 ≥ 1.5 → `corr_scale=1.0`；当前回撤 1.49% → stage 0、不暂停；两腿 1 手止损风险（3.28% / 0.98%）仍低于各自预算，当前可开。
+- **未做/边界**：① 风险预算只接常驻扫描链路，历史回测引擎未接入同一预算（回测仍用页面风控或智能风控三档方案），回测对比看不到逐轮预算缩放与暂停；② 板块集中度仍为 0，项目没有品种→板块映射数据，目前只靠收益相关性折扣与有效品种数，未硬拦同板块隐性叠加；③ VaR/CVaR 阈值 8%/12% 是未做历史校准的保守初值，需积累 20+ 交易日样本后再评估；④ 未连实盘/仿真柜台盘中实测，新配置需重启常驻程序后生效。
+
+## 68.17.1 — 2026-12-27
+
+### P0 风控修复：账户日亏真正生效、三层状态落盘、节奏计数、异常关闭、权益同步与实盘配置收紧
+
+- 账户级日亏熔断在挂 `GlobalRiskManager` 时不再被跳过：[risk_chain.py](src/kernel/risk_chain.py) 的 `_guardian` 只要 Guardian 处于任何熔断状态就拦开仓（平仓/止损仍放行），不再只拦系统级；未熔断时节奏/逐腿检查仍交 GRM。此前 Guardian 用柜台/账本日盈亏设置的 `daily_loss` 在 GRM 路径下会被忽略，两条腿各亏约 1600 元（合计超 3000）可能不熔断。
+- 三层风控状态持久化：[global_manager.py](src/risk/global_manager.py) 新增 `state_dict()` / `restore_state()`；[service.py](src/risk/service.py) 的 `save_state()` 写入 `global_risk`，`restore()` 恢复逐腿 `daily_pnl`、`equity_peak`、`current_equity`、`open_orders_today`、`last_order_ts`、熔断、冷却、`consecutive_losses` 与组合权益、VaR 日盈亏样本。跨交易日恢复自动清零日亏与当日次数并解除 `daily_loss` 熔断，冷却/连亏/权益峰值保留。
+- 下单节奏计数接通：`risk_chain._global_risk` 开仓放行后调用 `mgr.record_order_submitted(leg_name)` 并保存状态；`RiskGate.allow_open` 同样补记。此前实盘有 GRM 时旧 Guardian 的节奏检查被跳过、GRM 的 `record_order_submitted` 从未被调用，`min_order_interval_sec` / `max_orders_per_day` 实际不生效。
+- 三层风控异常按开仓失败关闭：`_global_risk` 捕获 `can_open` 异常时，开仓返回 `global_risk_error` 拦截，平仓继续放行，不再静默放行。
+- 成交后保存状态并释放热度预留：`RiskGate.on_fill` 的 GRM 分支更新腿盈亏后调用 `portfolio.release(symbol, side)` 与 `risk.save_state()`，避免开仓成交后在途热度只能等 60 秒 TTL。
+- 柜台权益同步给三层风控：[ctp_sync.py](src/account/ctp_sync.py) 的 `apply_broker_runtime` 在权益有效（含沿用上次快照）时调用 `mgr.update_equity`；[runner.py](src/scheduler/runner.py) 初始化与 `_reconcile_books` 对账后也同步权益。此前 `update_equity` 只在 `set_capital` 调用，Layer 2/3 的权益分母可能为 0。
+- 实盘配置 [config/config.yaml](config/config.yaml) 收紧（均为现有键，不改结构）：
+  - `risk_per_trade_pct` 5.0 → 3.5，`max_trade_risk_pct` 6.0 → 4.0（按本地 K 线实测：`lh2703` 1 手风险 1594.5 元 ≈ 3.28%、`fu2703` 477.6 元 ≈ 0.98%，两腿 1 手仍可开，单笔硬上限约 1946 元）。
+  - `dynamic.enabled` false → true，`dd_half_pct` 20 → 8，`dd_pause_pct` 30 → 15，`atr_half_mult` 2.8 → 1.8，`reduce_held` false → true（1 手账户减半档不改变手数，回撤 15% 暂停开新仓真正生效）。
+  - `portfolio.mode` observe → enforce，`max_heat_pct` 5.0 → 6.0，新增 `max_symbol_lots: 1`；`symbol.max_net_exposure_per_symbol` / `max_gross_exposure_per_symbol` 0 → 1.0（两腿 1 手合计止损风险约 2072 元 < 热度预算 2919.5 元；读取 `trading.db` 当前 0 持仓）。
+  - 未改：凯利仍关、`vol_margin_budget` 仍关、`leg.default.max_drawdown_pct` 仍 0（GRM 腿权益按成交盈亏累计，不等于账户权益回撤，不拿它冒充账户回撤）。
+
+### 验证
+
+- `ruff` 通过（改动的 6 个源码文件 + 新增测试）；`mypy` 对 5 个源码文件 0 错误。
+- 新增 [tests/test_p0_risk_fixes.py](tests/test_p0_risk_fixes.py) 10 项全部通过：GRM 下 `daily_loss` 拦开仓/平仓放行、GRM 异常开仓失败关闭、节奏计数与 90s 间隔拦截、`allow_open` 计数、状态往返与跨日清零、同日日亏恢复后拦截、RiskService 持久化、`on_fill` 更新+释放预留+保存、`apply_broker_runtime` 权益同步、GRM 权益与历史恢复。
+- 回归通过（有重叠用例）：`test_kernel.py`、`test_risk_gate.py`、`test_layered_risk.py`、`test_risk.py`、`test_guardian.py`、`test_state_store.py`、`test_leg_defaults.py`、`test_limits_view.py`、`test_risk_presets.py` 共 166 项；`test_runner_checks.py`、`test_runner_lifecycle.py`、`test_qt_smoke.py`、`test_backtest_risk.py`、`test_ctp_fill_accounting.py`、`test_batch2_p1_consistency.py`、`test_p0_risk_fixes.py` 共 174 项；`test_ctp_channel.py`、`test_leg_modules.py`、`test_runtime_config.py`、`test_alerts.py`、`test_config_presets.py`、`test_state_store.py`、`test_risk_gate.py`、`test_kernel.py` 共 166 项。
+- 仅做静态代码路径、单测与只读配置检查，未连接实盘/仿真柜台做盘中实测；新配置需重启常驻程序后生效。
+
+## 68.17.0 — 2026-12-27
+
+### 风控管理：新增「智能风控」——按权益 + 启用腿自动算方案，可回测校准与并排对比
+
+- 新增 [smart_risk.py](src/risk/smart_risk.py)：纯计算引擎，不写盘。按账户权益（有账本/柜台权益优先，否则 `risk.capital`）+ 启用策略腿 + 交易统计，生成可直接 `merge_risk_preset` 的 `risk_patch`。借鉴成熟模型：分数凯利（全凯利 f*=p−q/b，只取 1/4 并封顶）、固定分数下注蒙特卡洛（2000 路径 × 250 笔，算最大回撤≥目标与回撤≥50% 的概率，约束内取对数增长最高）、风险平价/有效品种数（多腿本地日收益）、波动率目标（ATR14×止损倍数估每手风险，加开平费与双边滑点）、回撤动态降仓（dd_half/dd_pause）、熔断器（日亏、连亏冷却、组合热度 enforce）。
+- 三档画像：保守（回撤目标 15%，单笔软上限 0.5% / 硬上限 2%，热度 3%，日亏 1% 权益，仓位上限 40%，单笔最大 1 手）；平衡（25% / 1.0% / 3% / 6% / 2% / 60% / 2 手）；进取（35% / 1.5% / 5% / 10% / 3% / 75% / 3 手）。回撤降仓阈值按档位推导（15→5/9、25→8/15、35→12/21）。
+- 数据采集与诚实标注：`collect_legs` 读本地 `data/klines` 缓存估 1 手止损风险、1 手保证金、年化波动与日收益；缺 K 线/保证金/ATR 的腿标「算不出」、不计入合计，不编金额。交易统计按可靠性挑：显式回测/账本 > `data/backtest_last.json` 与账本里样本多的那个 > 凯利手工参数 > 假设（胜率 40%/盈亏比 1.8，标 `assumed` 并警告）。只从回测 trades 聚合胜率与盈亏比，不拿盈利因子冒充。
+- 1 手可行性与压力测试：生存约束选出的每笔风险% 若开不出 1 手，会提高到 1 手所需（向上取整到 0.01%，不超过硬上限）；1 手风险超过硬上限则明确警告该腿按风险%会得到 0 手，不假装能开。保证金上限、热度上限至少抬到容得下最大那条腿的 1 手并写明。给出全腿各 1 手同时止损金额/占权益%、1 手保证金合计/占比、热度最多同时容纳几条腿；全部启用腿同时止损超过目标回撤时警告。
+- 新增 [smart_risk_dialog.py](src/qt_ui/widgets/smart_risk_dialog.py) 与风控页工具栏「智能风控」按钮：三档下拉切换、方案理由/生存概率/注意项、逐腿表（1 手风险、占权益、保证金、波动、风险权重、说明）、回测校准与对比结果框；默认只预览，点「应用到表单」只填表单（未保存），点「应用并保存」才写 `config/config.yaml`；勾选「重算前自动跑回测校准」或点「自动回测校准」会用回测页当前条件跑一次回测取成交统计；「一键跑回测对比」并排跑当前页面风控与智能方案。风控页 `_fill_risk_patch_into_form` 补上动态减仓三个数值与单笔最大手数回填。
+- 新增 [smart_compare.py](src/backtest/smart_compare.py)：同条件跑基线与智能风控（起始资金取回测页权益），输出交易笔数、净盈亏、期末权益、最大回撤/%、胜率、盈亏比、盈利因子、卡尔玛、被拦信号与方案说明。
+- 历史回测页 [backtest_page.py](src/qt_ui/pages/backtest_page.py)「开仓和止损限制」卡新增「智能风控方案」下拉（当前页面 / 保守 / 平衡 / 进取），只写入本次回测副本（`use_ledger=False`，权益取本页账户权益，不改实盘配置），强制 `apply_limits=True` 并按方案单笔最大手数写 `trade.volume`；开跑日志追加档位、每笔风险、热度与回撤概率；页面状态保存/恢复包含该选项。方案套用失败会记日志并退回页面风控，不拦回测。
+- 不新增配置键；方案只写已有的 `risk.*`、`risk.leg.default.*`、`risk.portfolio.*`、`risk.dynamic.*` 与 `trade.ctp.max_order_volume`（含当前 CTP 档案）。不自动改 `config/config.yaml`。
+
+### 验证
+
+- `ruff` 通过（新改 7 个 Python 文件）；`mypy src/risk/smart_risk.py src/backtest/smart_compare.py` 新模块 0 错误（仅剩 `src/risk/risk_cash.py:496` 一条既有告警，本次未改该文件）。
+- `tests/test_smart_risk.py` 15 项（三档画像、零风险/可复现模拟、生存约束、负期望凯利为 0、腿风险/保证金估算、缺 K 线不编数、统计来源与回退、风险平价权重、方案补丁与 apply 不改原 cfg、1 手抬高风险、超硬上限警告、零权益报错、假设统计警告、对比指标与文本、compare_smart 两次回测调用顺序）通过；`tests/test_risk_cash.py` 18 项通过；`tests/test_qt_smoke.py` 78 项通过（新增 2 项：对话框预览/应用/保存、回测页智能方案只改副本并写日志）。
+- 离屏用真实配置（`config/config.yaml` + 本地 K 线 + `data/backtest_last.json`）打开智能风控对话框：权益 48,659 元，启用 2 条腿；lh2703 1 手止损风险 1,594.5 元 ≈ 权益 3.28%，fu2703 477.6 元 ≈ 0.98%；平衡档从生存约束的 1% 提到 3%（为让 lh2703 至少 1 手），并如实警告 lh2703 1 手 3.28% 超过硬上限 3%、提到 3% 后回撤≥25% 概率 90.5% 超过 5% 约束；热度 6%、日亏 973 元、1 手保证金合计 53.6%。以上均为模型估算，不保证收益。
+- **未做**：没有在真实工作区跑全量回测对比（避免改动 `data/backtest_last.json` 与缓存）；`compare_smart` 的调用链用单元测试打桩验证。未修改 `config/config.yaml`。
+
+## 68.16.7 — 2026-12-25
+
+### 账户分析：盈亏日历加「逐日盯市 / 平仓落账」切换，逐日盯市默认且改用每日结算价
+
+- 口径切换：日历卡顶部加「逐日盯市（默认）｜平仓落账」两个单选。逐日盯市＝每天按结算价重估持仓、隔夜浮盈浮亏记到当天、平仓日按实际平仓价结算、手续费记成交当天（对齐同花顺/期货公司结算单）；平仓落账＝68.16.6 的逻辑（只在平仓日一次性记整笔实际盈亏含手续费）。
+- 数据源改对：新增 [settlement.py](src/account/settlement.py)，按账本里用到的合约从新浪日线取**每日结算价**（`s` 字段），缓存到 `data/settlement_prices.json`（缓存覆盖最后一笔成交日/持仓补到当前交易日；同一缓存 10 分钟内不重复联网，抓不到沿用缓存，不阻塞页面）。旧的「快照动态权益−昨结」`ctp_daily` 不再用于日历。逐日盯市计算在 `signal_stats._mtm_daily`，离线纯函数，方便测试。
+- 报表新增 `SignalReport.daily_pnl_mtm` / `daily_returns_mtm`；`account_stats` 刷新时把结算价传给 `analyze_book`（`accounts_page` 传 `root`）；收益率模式、月度累计、盈亏柱状图/累计盈亏都跟当前口径一致；缺结算价时自动退回平仓落账并在月度合计后注明。
+- 交易记录、收益走势里的策略评估、品种统计、胜率/盈亏比/凯利继续用已实现（实际开平点位＋手续费），未改；日亏熔断仍走 `daily_pnl_authority`。
+
+### 实盘账本离线核对（data/signal_account_huatai_live_01.json，只读）
+
+- 12 月逐日盯市（默认）：12/1 -113.88、12/3 +651.66、12/4 +419.44、12/7 +1379.72、12/8 -616.38、12/9 +1939.44、12/10 -990.28、12/11 -1744.16、12/17 -1070.28、12/18 +348.06、12/21 +896.12、12/22 -2104.16、12/23 -1025.82、12/24 -110.28、12/25 +767.78，12 月合计 **-1373.02**（切平仓落账为 -1312.46）。
+- 与同花顺截图逐日走势一致（12/10、12/17、12/24 都有数）；单日仍有几元到十几元差异（同花顺 -1728.36 vs 本程序 -1373.02 部分差在 12/3 的 425 元），原因是账本里早期 12/3 的「对账认领/补记平仓」不是真实成交，以及平仓手续费有记 0/记 30.28 与柜台实际（约 14.2）不一致，属成交账本数据问题，不是结算价口径问题。
+
+### 验证
+
+- `ruff` 通过；`tests/test_signal_stats.py` 14 项（新增 4 项：隔夜持仓按结算价逐日盯市、无结算价不硬凑、结算价缓存抓一次后复用、无 root 不联网）、`tests/test_qt_smoke.py` 76 项（新增日历默认逐日盯市并切到平仓落账用例）、`test_account_failure_paths.py`、`test_margin_curve_buy_sell.py`、`test_sqlite_ledger.py` 全部通过。
+- 离屏实跑账户分析页：`_cal_basis` 默认「逐日盯市」，12 月合计 -1,373.02；切「平仓落账」后 -1,312.46；收益率模式与图表跟随切换。
+
+## 68.16.6 — 2026-12-25
+
+### 账户分析：盈亏日历改为按当日平仓成交的真实盈亏落账
+
+- 口径：`daily_pnl` 只累计「平仓那一笔」的真实盈亏——按实际开仓价、平仓价算毛盈亏，再扣这笔分摊到的开仓+平仓手续费（`matched_closes` 的 `net_pnl`）；按平仓成交的期货交易日归集（夜盘 21:00 归次日）。未平仓的浮动盈亏不再落账。
+- 华泰（CTP）账不再用柜台「当日盈亏」（`ctp_daily` / 当前快照）覆盖日历，也不再拿它改写区内交易盈亏、单品种盈亏；`_ctp_broker_daily` 一并移除。刷新后顶部「交易盈亏」= 平仓盈亏 − 手续费，与日历合计同一口径；权益变化里的浮动/结算差归到「其他差额」。
+- 权益曲线仍按柜台动态权益画；执行通道「今日盈亏」与日亏熔断仍走 `daily_pnl_authority`（柜台动态权益口径），未改。
+- 同步更新 `test_signal_stats.py` 旧用例（原断言日历跟 ctp_daily），新增夜盘平仓归次日用例。
+
+### 实盘账本离线核对（data/signal_account_huatai_live_01.json，只读，未改账本）
+
+新日历 2026-12 各日：12/1 -113.88、12/3 +651.66、12/4 +419.44、12/7 +1379.72、12/8 -616.38、12/9 +1939.44、12/11 -2704.16、12/18 -131.94、12/21 -303.88、12/22 -1494.44、12/23 -1025.82、12/25 +687.78，12 月合计 **-1312.46**；12/10、12/17、12/24 当天没有平仓成交，显示 `--`。
+
+**需如实说明**：同花顺期货通手机端截图在这些「当天没平仓但持仓隔夜」的日期仍有数值（12/10 -974、12/17 -1054、12/24 -94），且 12/11 只显示 -1725 而不是整天已实现；对照账本（如 12/10 09:00 开空 8885、12/11 09:00 平 9055），同花顺那份日历实际是逐日盯市（按结算价把隔夜仓位盈亏分摊到各日），不是「只在平仓日落账」。因此本次按你的要求改成平仓日已实现后，数值与同花顺截图不会一致；若要逐日盯市口径需另做。
+
+### 验证
+
+- `ruff` 通过；`tests/test_signal_stats.py` 10 项、`tests/test_sqlite_ledger.py`、`tests/test_margin_curve_buy_sell.py`、`tests/test_account_failure_paths.py` 共 76 项通过；`tests/test_qt_smoke.py` 75 项通过。
+
+## 68.16.5 — 2026-12-25
+
+### 界面：风险金额表列宽统一铺满，重算后不再右侧露出空白
+
+- 现象：首次载入/拖动分栏后「占权益%」列一直铺到表格右边，点「按当前配置重算」后这一列缩回内容宽度，右侧露出一条空白。
+- 根因：每次填完表格都调 `resizeColumnsToContents()`，它按内容重算所有列宽并把最后一列压回内容宽，之后 `setStretchLastSection(True)` 在表格宽度未变时不会重新拉伸。
+- 改为固定表头模式：前 7 列 `ResizeToContents`，最后一列 `Stretch` 吃掉剩余宽度，填充时不再手动改列宽。重算、再重算、窗口/分栏变宽变窄都保持「末列贴右边缘」；窗口窄到内容放不下时出现横向滚动条，不再出现半截空白。只改显示，数据与计算逻辑未动。
+
+### 验证
+
+- `ruff` 通过。
+- `tests/test_qt_smoke.py` 75 项、`tests/test_risk_cash.py` 18 项通过；新增 1 项断言：首次重算、再次重算后表头总宽等于表体视口宽（末列铺满）且无横向滚动条，末列宽度不缩回；把窗口拖宽后末列跟着变宽并继续铺满。
+- 离屏实测（2200×900）：重算前/后、连续两次重算、拖窄到 1900，`header.length()` 都等于 `viewport().width()`；拖窄到 1400 出现横向滚动条而不是空白。
+
+## 68.16.4 — 2026-12-25
+
+### 回测：修正「跳过开仓」摘要越拉越长的问题，并收成一行简单统计
+
+- 根因：`skip_reason_key` 没认出 68.15.0 新增的「单笔止损金额≈…超过上限…」拒单文案，每个不同金额都当成新类别，结果 `跳过开仓 117 次（…约七十多段…）` 越写越长，下方「有开仓信号但没做」里的数量也因同一原因被拆散。
+- 归类补两条：`单笔止损金额…` / `单笔风险上限…`（含无有效止损价被上限拦）→「单笔风险超上限」；`波动预算…` →「波动预算不够」。同类拦截以后只算一个计数，明细里仍保留带具体金额的原始原因。
+- 摘要只保留总数与前 4 类（按次数从多到少），其余合并为「其他 N 次」；没有跳过仍写「跳过开仓  无」。明细仍看下方「有开仓信号但没做」。
+- 本次只是回测报告与跳过类别归类，回测撮合、手数、风控逻辑均未改，历史回测结果数值不受影响。
+
+### 验证
+
+- `ruff` 通过。
+- `tests/test_backtest_risk.py` 13 项通过，新增 1 项：不同金额的单笔止损拒单归为同一类「单笔风险超上限」、无止损价同样归类、波动预算归类；上限拦单的回测 `skipped_opens` 只有一个键且明细仍含具体金额；摘要行 117 类也只列 4 类并出现「其他113次」。
+- `tests/test_backtest_rollover.py`、`tests/test_volume_slippage.py` 共 27 项通过。
+
+## 68.16.3 — 2026-12-25
+
+### 界面：风控管理页记住左右分栏宽度
+
+- 拖动分栏线后状态栏提示「分栏宽度已改动：点保存到配置文件记录」；点「保存到配置文件」（或切页自动保存）时把当前两栏宽度写进 `ui.risk_splitter`，重开页面、重新载入都按记录的宽度恢复；没存过时仍是默认 900/540（约 3:2）。
+- 只认用户拖动：窗口缩放、自动布局、载入恢复都不算改动，不会把分栏误标为脏。
+- `config/config.example.yaml` 的 `ui:` 段补上 `risk_splitter` 示例；准备配置的存放方式与策略腿页的 `ui.legs_splitter` 一致。
+
+### 验证
+
+- `ruff` 通过。
+- `tests/test_qt_smoke.py` 74 项通过：新增 1 项验证「打开不算脏 → 拖动标记脏 → 保存写入 ui.risk_splitter → 新开页面按记录恢复」；原风控页保存用例补断言 `ui.risk_splitter == 当前分栏宽度`。
+- 另用离屏脚本实测：缩放窗口到 1600×900 / 1100×700 / 1400×800 均不置脏（`_splitter_dirty` 保持 False）。
+
+## 68.16.2 — 2026-12-25
+
+### 界面：风控管理页改为左右分栏，风险金额卡常驻右侧
+
+- 整页改成 `QSplitter` 左右两栏（默认约 3:2，可拖动、不可折叠）：左边是「三层风控配置 / 高级风险分析 / 实时风控状态」三个 Tab，右边是常驻的「风险金额」卡，切换 Tab 不会跟着消失，改左边任何一层都能顺手看到金额。
+- 「风险金额」表由 10 列压到 8 列：入场、止损、止损距离合并成「入场 / 止损」一格（距离写在括号里），右侧窄栏里不再出现表头被截断；窗口缩到 1280 宽时表格仍完整显示（约 453px），不再出现横向滚动条。
+- 只动布局与列合并，计算口径、配置项、保存逻辑均未改。
+
+### 验证
+
+- `ruff` 通过；`pytest tests/test_qt_smoke.py` 73 项通过。
+- 离屏渲染实测（1600×900 / 1280×800）：分栏宽度 970/582 与 785/471，表格宽 548 / 453，8 列全部可见；风险金额卡在两档尺寸下均正常显示指标行、8 列表格与合计行。
+
+## 68.16.1 — 2026-12-25
+
+### 风控：风险金额卡的手数改为与实盘算仓同源
+
+需求：卡里的手数不能比实盘多算。把实盘下单前会做、卡里原来漏掉的三层补齐。
+
+- **柜台单笔上限**：算仓时传 `max_per_order`（和实盘 `order_volume_cap` 同源，读 `trade.ctp.max_order_volume` 与档案），超限时卡里显示「取小后 N 手（… / 单笔上限M）」，不再按风险%算出一个开不出来的数。
+- **账本凯利样本**：凯利自动模式改为先按实盘同源读账本净平仓（`load_book` + `matched_closes`）再算。此前没传样本，打开凯利后卡里会误显示「请先填写凯利胜率和凯利盈亏比」并拒单；现在零样本按固定风险回退，和实盘一致。
+- **组合保证金分配与波动预算**：多条启用腿时先按「权益 × 仓位上限%」给各腿分总手数上限（复刻 `_sync_leg_quota`：每腿保底 1 手、剩余用满、缺价格/保证金则整层退回），分配结果写进卡片提示；开了「按波动分保证金」时按缓存 K 线现算波动，任一品种算不出则整层不生效（与实盘一致）。停用的腿不参与分配，也不会因为缺缓存让整张表作废。
+- 组合分配同样遵守实盘的开关：窗口驱动通道（`trade.executor=gui`）、真实账户未放行多品种（`live.multi_symbol.allow_live`）时不做分配。
+
+### 验证
+
+- `ruff` 通过。
+- `tests/test_risk_cash.py` 18 项通过，新增 5 项：柜台单笔上限压手数、凯利自动必须带样本（不传即拒 / 传空列表回退固定风险）、多腿分配按预算压到 3+1 手、预算不够时贵的腿 0 手、波动表缺任一品种即作废。
+- `pytest tests/test_qt_smoke.py` 73 项通过。
+- 用真实配置离线核对（未启动常驻、未下单）：两条启用腿按权益 48,659 × 保证金占用 80% 分配为 `lh2703 1手 / fu2703 2手（占用约34,580元 / 预算38,927元）`，提示行已显示在卡片里；lh2703、fu2703 当下都无信号，金额仍为 0，不编造。
+
+## 68.16.0 — 2026-12-25
+
+### 风控：新增「风险金额」卡，把百分比当场换成各腿、合计的具体金额
+
+需求：填完百分比后不知道实际风险是多少钱，要看得到单腿和组合的具体金额。
+
+- 位置：风控管理 → 三层风控配置 → 「仓位计算」下面新增「风险金额」卡。
+- 顶部四个数：账户权益、每笔风险预算（`risk_per_trade_pct` × 权益）、单笔风险上限（`max_trade_risk_pct` × 权益）、组合热度上限（`risk.portfolio.max_heat_pct` × 权益）。改这几个百分比时这几个数字立刻跟着变，不用保存、跑引擎。
+- 表里一行一条策略腿：状态（持仓 / 计划开仓 / 被拦 / 无信号 / 未启用 / 无K线）、手数、入场、止损、止损距离、每手风险、这笔风险、占权益%。
+- 口径不另立一套：每手风险直接取 `PositionSizer.calc_open` 的 `risk_per_lot`（止损距离×乘数 + 开平费 + 双边滑点），手数也是同一套仓位公式（含新的单笔风险上限闸门）。
+- 持仓腿用实际入场价与止损（运行中用 `positions_snapshot` 的 trail 止损，停了读账本）；空仓腿读 `data/klines` 本地缓存跑一次真实引擎，有开仓信号才按信号给的入场/止损算钱。「无信号」「无K线」「停用」的腿显示 0，不编金额。
+- 合计行同时对比两条线：单笔上限 × 启用腿数、组合热度上限，超了标红并写出超多少；缺止损的持仓、权益不一致、读不到缓存都会在下面列出来。
+- 重算时机：进页面自动算一次，另有「按当前配置重算」按钮（读缓存，不下单、不联网）。没有新增配置键，旧配置照常能用。
+
+### 验证
+
+- `ruff` 通过。
+- 新增 `tests/test_risk_cash.py` 13 项：百分比→金额换算、0 表示不限、合计与两条上限的超限标记、本地缓存读取与缺文件提示、计划开仓/被拦/无信号/未启用/持仓缺止损/无腿持仓/引擎异常各一条。
+- `pytest tests/test_qt_smoke.py` 73 项通过，新增风控页断言：12 万权益下 0.6% → 720 元、2.5% → 3,000 元，表里没缓存时标「无K线」。
+- `pytest tests/test_backtest_risk.py` 12 项通过。
+- 用真实配置离线核对（未启动常驻、未下单）：权益 48,658.76 元 → 每笔风险 20% = 9,732 元、单笔上限 2% = 973 元/腿、2 条启用腿合计 1,946 元；lh2703、fu2703 当前无信号（理由分别是「距交叉已 24 根超过上限 9」「大方向空但均线仍多头排列」），其余 5 条腿在策略腿里已停用。
+
+## 68.15.0 — 2026-12-25
+
+### 风控：新增「单笔风险上限%」，止损金额超过权益比例就不开
+
+需求：按风险收益比给开仓加一道限制——一笔的止损金额超过账户权益的一定比例时，直接禁止开仓。
+
+- 新配置键 `risk.max_trade_risk_pct`，界面在「风控管理 → 仓位」的「单笔风险上限」，默认 0 = 不限。
+- 判定：最终手数 × 每手风险（止损距离×乘数 + 开平手续费 + 双边滑点）> 权益 × 上限% → 返回 0 手，理由写「单笔止损金额≈X元（N手×每手≈Y元），占权益Z%，超过上限P%，不开」。
+- **只拦不缩**：和「单笔风险%」分工不同。后者是算手数的预算，预算不够会把手数压小；新上限在取小之后（fixed 上限、保证金上限、单笔上限、波动预算都算完）再判，超过就整笔不开。
+- 缺止损价：打开上限后一律不开（固定手数模式也不再裸开），因为算不出这笔最多亏多少。
+- 权益口径：实盘对账后 `sizer.capital` 就是柜台动态权益；回测按当时的权益曲线。校验放在 `PositionSizer.calc_open`，所以实盘、回测、控制变量对照、策略优化同一口径。
+- 组合级唯一入口：只在风控管理页设置，策略腿的「仓位覆盖」不提供这个键（与 `capital` 一样永远取组合级）。
+
+### 验证
+
+- `ruff` 通过。
+- `pytest tests/test_backtest_risk.py` 12 项通过，新增 `test_max_trade_risk_pct_blocks_instead_of_scaling`：上限触发拒绝（含原因文案）、上限内照常开、0=不限、缺止损拒绝。
+- `pytest tests/test_risk.py tests/test_sizing_margin.py tests/test_vol_margin_budget.py tests/test_backtest_fill.py` 108 项通过。
+- `pytest tests/test_qt_smoke.py` 73 项通过，含风控页新控件保存后写入 `risk.max_trade_risk_pct=2.5`。
+- 需要真人点一次：风控管理 → 仓位填 1% 并保存，启动常驻后确认 lh2703 这类「1 手止损约 1872 元（含费与滑点）、权益约 2.37 万」的单子被拒绝，理由里带「超过上限1%」。
+
+## 68.14.4 — 2026-12-25
+
+### 界面：策略腿没单独设清仓时，格子显示真正跟随的取值
+
+上一版把清仓改成三档单选后，没添加「清仓方式」的腿只显示「＋ 清仓」，看不出它实际会跟随全局哪一档。
+
+现在直接显示跟随到的清仓方式：
+
+- 全局开着总开关：显示生效钟点，如「全局·14:55、22:55」；全局按周末档：显示「全局·周末/节前」；全局关着：显示「全局·隔夜」。
+- 点一下仍然是给这条腿单独设置；设置之后显示「14:55、22:55」「周末/节前」「隔夜」，不带前缀，表示不再跟随全局。
+- 取全局值的口径和「清仓方式」新增时的默认值一致：读 `strategy.flatten_at_close`、`strategy.flatten_on_friday`，钟点按品种表优先（`flatten_times_for_symbol`）。组合级这两个键都没写时显示「全局·隔夜」，与实盘调度 `_leg_flatten_at_close` 的保守默认一致；这类旧配置里，默认到点平的引擎（如日内实体）在单品种模式下仍会按自身默认清仓，界面没有替它猜。
+- 列的宽度照旧按文字自动撑开，长取值不会裁字。
+
+### 验证
+
+- `ruff` 通过；`pytest tests/test_qt_smoke.py` 73 项通过，含新增的 `test_leg_flatten_cell_shows_inherited_global_value`（全局开 / 关 / 周末三种取值）。
+- offscreen 渲染确认格子显示「全局·14:55、22:55」，该列宽度跟着撑开。
+- 需要真人点一次：在没添加「清仓方式」的腿上核对格子取值是否和「交易配置 → 收盘清仓」一致，再点一下添加，确认前缀消失、可以单独选档。
+
+## 68.14.3 — 2026-12-25
+
+### 界面：策略腿的清仓改成三档单选
+
+上一版把「周末清仓」做成「到点平仓」的下级开关，逻辑上没错（周末清仓本来就是「按清仓时刻平，只是窄到周末」），但读起来是反的：按敞口排，隔夜 > 仅周末/长假前 > 每段收盘，最松的一档却挂在一个听起来像「每天都平」的开关下面。
+
+现在直接给三档，写在同一个单选框里：
+
+- **每段收盘都平**（最严，原「到点平仓」）
+- **仅周末/长假前**（周一到周四照常隔夜）
+- **隔夜持有**（最松）
+
+- 存储不变：仍是 `flatten_at_close`（前两档为真）+ `flatten_on_friday`（只有周末档为真）。回测、实盘调度、复盘读的还是这两个键，判断代码一行没改。
+- 不添加「清仓方式」这一项 = 跟随「交易配置」的收盘清仓总开关。这一项的标题和右键菜单名从「清仓时刻」改为「清仓方式」，列名仍是「清仓」。
+- 选「隔夜持有」时清仓时刻置灰，**保存时也不再写清仓钟点**：以前会把灰着的时刻一起存进配置，成为永远不生效的键。
+- 旧配置里「到点平仓=关 + 周末=开」的死组合，打开时按隔夜显示；保存后 `flatten_on_friday` 被清掉。
+- 列表摘要「周五/节前」改为「周末/节前」，和选项名对齐。
+- 未添加这一项时，格子仍只显示「＋ 清仓」，不显示继承到的实际清仓方式——这个展示缺口本次没改。
+
+### 验证
+
+- `ruff` 通过。
+- `pytest tests/test_qt_smoke.py` 72 项通过，含新增的 `test_leg_flatten_three_modes_map_to_two_keys`（三档 → 两键映射、隔夜不写钟点、旧死组合归一）和改写后的 `test_leg_flatten_cell_shows_effective_times_and_overnight`（切隔夜时格子显示「隔夜」、时刻框置灰）。
+- `pytest tests/test_flatten_due.py tests/test_session.py tests/test_leg_modules.py` 51 项通过；「仅周末/长假前」在周二/三/四不清、周五按夜盘收的清仓行为由这些既有真引擎用例覆盖，本次未改判断逻辑。
+- offscreen 渲染面板确认：三个单选框竖排、说明在右、时刻框随档位置灰。
+- 需要真人点一次：在已添加「清仓方式」的腿上三档来回切换，确认「仅周末/长假前」不需要先选别的，保存后重开仍是这一档。
+
 ## 68.14.2 — 2026-12-25
 
 ### 界面：清仓里的「周末清仓」可以直接点了

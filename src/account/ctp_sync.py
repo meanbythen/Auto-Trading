@@ -45,6 +45,17 @@ def _should_log_mtm(before: float, after: float) -> bool:
     return before_n <= 0 or abs(after_n - before_n) + 1e-9 >= _MTM_LOG_YUAN
 
 
+def _sync_global_equity(risk: Any, equity: float) -> None:
+    """把柜台权益同步给三层风控（Layer 2/3 的敞口%/VaR 分母）。"""
+    mgr = getattr(risk, "global_mgr", None) if risk is not None else None
+    if mgr is None or equity <= 0:
+        return
+    try:
+        mgr.update_equity(float(equity))
+    except Exception as exc:  # noqa: BLE001 - 同步失败不拦主流程
+        logger.debug("三层风控权益同步失败（忽略）: {}", exc)
+
+
 def apply_broker_runtime(
     root: str | Path,
     *,
@@ -77,6 +88,7 @@ def apply_broker_runtime(
         if keep > 0:
             sizer.capital = keep
             cfg.setdefault("risk", {})["capital"] = keep
+            _sync_global_equity(risk, keep)
             avail = snap.get("available")
             if avail is not None:
                 try:
@@ -104,6 +116,7 @@ def apply_broker_runtime(
     if equity > 0:
         sizer.capital = equity
         cfg.setdefault("risk", {})["capital"] = equity
+        _sync_global_equity(risk, equity)
     avail = snap.get("available")
     if avail is not None:
         try:

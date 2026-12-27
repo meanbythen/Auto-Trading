@@ -14,6 +14,7 @@ from typing import Any
 from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QSpinBox,
     QSplitter,
@@ -44,6 +46,7 @@ from src.qt_ui.widgets.dialogs import confirm, wrap_slot
 from src.strategy.entry_filters import EMA_FAMILY, filters_for_leg
 from src.strategy.filter_specs import GateSpec, ParamSpec, gate_is_on, gate_specs
 from src.strategy.generic_stop import GENERIC_STOP_LABELS
+from src.strategy.types import config_flag
 from src.strategy.leg_config import (
     LEG_PARAMS_VERSION,
     derive_from_legs,
@@ -60,13 +63,13 @@ from src.strategy.leg_config import (
 _FIELD_LABELS = {
     "risk": "头寸规模",
     "stop": "风险层",
-    "flatten": "清仓时刻",
+    "flatten": "清仓方式",
     "filters": "信号过滤器",
 }
 _FIELD_TITLES = {
     "risk": "头寸规模",
     "stop": "风险层",
-    "flatten": "清仓时刻",
+    "flatten": "清仓方式",
     "filters": "信号过滤器",
 }
 _OPTIONAL_FIELDS = ("risk", "stop", "flatten")
@@ -380,72 +383,107 @@ class StopEditor(_Editor):
 
 
 class FlattenEditor(_Editor):
-    """这条腿的清仓：留空按品种表；不勾到点平仓就隔夜持有，勾周末清仓就只在周末/长假前平。"""
+    """这条腿的清仓方式：每段收盘都平 / 仅周末·长假前 / 隔夜持有。
+
+    三档写在同一个单选框里，避免出现「周末清仓」要先去勾一个读起来像「每天都平」的开关。
+    底层仍写 flatten_at_close + flatten_on_friday 两个键，引擎与回测不用改。
+    """
+
+    MODE_DAILY = "daily"
+    MODE_WEEKEND = "weekend"
+    MODE_OVERNIGHT = "overnight"
+    MODE_OPTIONS: tuple[tuple[str, str, str], ...] = (
+        (MODE_DAILY, "每段收盘都平", "每个交易日的清仓时刻都强平，敞口最小"),
+        (
+            MODE_WEEKEND,
+            "仅周末/长假前",
+            "周一到周四照常隔夜；只在周末或长假前最后一段收盘强平。"
+            "有夜盘的品种拿到夜盘收盘前，没有夜盘按日盘收盘（各按品种表的交易时段）",
+        ),
+        (MODE_OVERNIGHT, "隔夜持有", "不留过任何收盘；只靠止损和策略信号离场，敞口最大"),
+    )
 
     def __init__(self, value: dict[str, Any], defaults: dict[str, Any], parent: QWidget | None = None) -> None:
         super().__init__(parent)
         base = copy.deepcopy(defaults)
         base.update(value or {})
-        times = value.get("flatten_times")
+        raw = value or {}
+        times = raw.get("flatten_times")
         text = ", ".join(str(x) for x in times) if isinstance(times, (list, tuple)) else str(times or "")
         form = FormGrid()
+
+        self.modes: dict[str, QRadioButton] = {}
+        host = QWidget()
+        column = QVBoxLayout(host)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(4)
+        group = QButtonGroup(host)
+        for name, label, tip in self.MODE_OPTIONS:
+            radio = QRadioButton(label)
+            radio.setToolTip(tip)
+            group.addButton(radio)
+            column.addWidget(radio)
+            self.modes[name] = radio
+        form.add("清仓方式", host)
+
         self.times = QLineEdit(text)
         self.times.setPlaceholderText("如 14:55, 22:55；留空=按品种表")
         form.add("清仓时刻", self.times, "只改这条腿，不改 Excel；留空用品种表，表里也没有才用全局兜底")
-        self.at_close = QCheckBox("到点平仓")
-        self.at_close.setChecked(bool(base.get("flatten_at_close")))
-        form.add("收盘清仓", self.at_close, "不勾=隔夜持有，只靠止损和策略信号离场")
-        self.on_friday = QCheckBox("周五/长假前才平")
-        self.on_friday.setChecked(bool(base.get("flatten_on_friday")) and self.at_close.isChecked())
-        form.add(
-            "周末清仓",
-            self.on_friday,
-            "周一到周四照常隔夜；只在周末或长假前最后一段收盘强平。"
-            "点这个勾会自动带上「到点平仓」；"
-            "有夜盘的品种拿到夜盘收盘前，没有夜盘按日盘收盘（各按品种表的交易时段）",
-        )
+
+        self.modes[self._initial_mode(raw, base)].setChecked(True)
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(form)
         note = QLabel(
-            "「到点平仓」= 每段收盘按上面的时刻强平；不勾就是隔夜持有。"
-            "勾「周五/长假前才平」会自动勾上「到点平仓」，但只在周末和长假前强平，周内仍可隔夜。"
+            "「每段收盘都平」= 每段收盘按上面的时刻强平；「仅周末/长假前」= 周内照常隔夜，"
+            "只在周末或长假前最后一段收盘强平；「隔夜持有」= 只靠止损和策略信号离场。"
+            "清仓时刻只有后两档用得上；不添加「清仓方式」就是跟随「交易配置」的收盘清仓总开关。"
         )
         note.setObjectName("CardNote")
         note.setWordWrap(True)
         layout.addWidget(note)
         layout.addStretch(1)
         self.times.textEdited.connect(self.changed)
-        self.at_close.toggled.connect(self.changed)
-        self.at_close.toggled.connect(self._sync_times_enabled)
-        self.on_friday.toggled.connect(self.changed)
-        self.on_friday.toggled.connect(self._on_friday_toggled)
+        for radio in self.modes.values():
+            radio.toggled.connect(self.changed)
+            radio.toggled.connect(self._sync_times_enabled)
         self._sync_times_enabled()
 
-    @wrap_slot
-    def _on_friday_toggled(self, checked: bool) -> None:
-        """周末清仓是「到点平仓」的窄档：勾上它就把主开关一起打开。"""
-        if checked and not self.at_close.isChecked():
-            self.at_close.setChecked(True)
+    @staticmethod
+    def _initial_mode(value: dict[str, Any], base: dict[str, Any]) -> str:
+        """没存过就按全局默认选；显式存过「到点平仓=关 + 周末=开」这种死组合按隔夜显示。"""
+        at_close = config_flag(
+            value.get("flatten_at_close", base.get("flatten_at_close")), default=False
+        )
+        if not at_close:
+            return FlattenEditor.MODE_OVERNIGHT
+        weekend = config_flag(
+            value.get("flatten_on_friday", base.get("flatten_on_friday")), default=False
+        )
+        return FlattenEditor.MODE_WEEKEND if weekend else FlattenEditor.MODE_DAILY
+
+    def mode(self) -> str:
+        for name, radio in self.modes.items():
+            if radio.isChecked():
+                return name
+        return self.MODE_OVERNIGHT
 
     @wrap_slot
     def _sync_times_enabled(self, *_args: object) -> None:
         """隔夜持有时时刻用不上，灰掉避免误以为还会平仓。"""
-        on = self.at_close.isChecked()
-        self.times.setEnabled(on)
-        if not on and self.on_friday.isChecked():
-            # 主开关关掉就是「隔夜持有」，窄档跟着失效，别留一个不生效的勾。
-            blocked = self.on_friday.blockSignals(True)
-            self.on_friday.setChecked(False)
-            self.on_friday.blockSignals(blocked)
+        self.times.setEnabled(self.mode() != self.MODE_OVERNIGHT)
 
     def collect(self) -> dict[str, Any]:
         from src.qt_ui.models.config_model import text_to_clocks
 
+        mode = self.mode()
+        at_close = mode != self.MODE_OVERNIGHT
         return {
-            "flatten_times": text_to_clocks(self.times.text()),
-            "flatten_at_close": bool(self.at_close.isChecked()),
-            "flatten_on_friday": bool(self.on_friday.isChecked()),
+            # 隔夜持有不留清仓钟点，免得配置里存一份永远用不上的时刻。
+            "flatten_times": text_to_clocks(self.times.text()) if at_close else [],
+            "flatten_at_close": at_close,
+            "flatten_on_friday": mode == self.MODE_WEEKEND,
         }
 
 
@@ -915,12 +953,12 @@ class LegRow(QFrame):
         self.page.select(self, key)
 
     def _refresh_buttons(self) -> None:
-        """头寸、风险、清仓没添加时显示加号；过滤器始终显示开了几项。"""
-        empty = {"risk": "＋ 头寸", "stop": "＋ 风险", "flatten": "＋ 清仓"}
+        """头寸、风险没添加时显示加号；清仓没添加时显示跟随全局的取值；过滤器显示开了几项。"""
+        empty = {"risk": "＋ 头寸", "stop": "＋ 风险"}
         tips = {
             "risk": "点一下添加这条腿的头寸规模（手数算法）；已添加时显示当前取值",
             "stop": "点一下添加这条腿的止损和保本；已添加时显示止损周期",
-            "flatten": "点一下添加这条腿的清仓时刻；已添加时显示当前取值",
+            "flatten": "点一下添加这条腿的清仓方式（每段收盘 / 仅周末长假前 / 隔夜）；未添加时显示跟随全局的取值",
         }
         for key, button in (
             ("risk", self.risk_btn),
@@ -928,8 +966,13 @@ class LegRow(QFrame):
             ("flatten", self.flatten_btn),
         ):
             if key not in self.modules:
-                button.setText(empty[key])
-                button.setToolTip(tips[key])
+                if key == "flatten":
+                    text = self._inherited_flatten_text()
+                    button.setText(text)
+                    button.setToolTip(f"{tips[key]}\n当前：{text}（跟随组合全局，点一下只覆盖这条腿）")
+                else:
+                    button.setText(empty[key])
+                    button.setToolTip(tips[key])
                 continue
             summary = self._summary(key)
             button.setText(summary)
@@ -942,6 +985,22 @@ class LegRow(QFrame):
         sync = getattr(self.page, "_sync_column_widths", None)
         if callable(sync) and self in getattr(self.page, "rows", []):
             sync()
+
+    def _inherited_flatten_text(self) -> str:
+        """没单独设置时，这条腿真正跟随的清仓方式与钟点（组合全局 strategy.flatten_at_close）。"""
+        cfg = getattr(self.page.context, "cfg", None) or {}
+        st = cfg.get("strategy") if isinstance(cfg.get("strategy"), dict) else {}
+        if not config_flag(st.get("flatten_at_close"), default=False):
+            return "全局·隔夜"
+        if config_flag(st.get("flatten_on_friday"), default=False):
+            return "全局·周末/节前"
+        from src.utils.session_clock import flatten_times_for_symbol
+
+        try:
+            times = [str(x) for x in flatten_times_for_symbol(cfg, self.symbol_text())]
+        except Exception:  # noqa: BLE001 - 界面显示失败不影响保存
+            times = []
+        return f"全局·{'、'.join(times)}" if times else "全局·按品种表"
 
     def _summary(self, key: str) -> str:
         editor = self.modules.get(key)
@@ -963,7 +1022,7 @@ class LegRow(QFrame):
         if not data.get("flatten_at_close"):
             return "隔夜"
         if data.get("flatten_on_friday"):
-            return "周五/节前"
+            return "周末/节前"
         times = [str(x) for x in (data.get("flatten_times") or [])]
         if not times:
             # 本腿没填时刻时，直接把真正会生效的钟点显示出来（品种表优先于全局兜底）。

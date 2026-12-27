@@ -137,38 +137,26 @@ def _books(intent: TradeIntent, _risk: Any) -> GateResult | None:
     return None
 
 
-# Layer 1 已完全覆盖的旧 halt_kind — 这些检查交给 _global_risk gate 做，旧 guardian 不再重复
-_LAYER1_HALT_KINDS = frozenset({"daily_loss", "drawdown", "cool_down", "consecutive_loss"})
-# 系统级熔断（Layer 1 管不了）：intent 写失败、心跳过期、发单未知、柜台未连接等
-_SYSTEM_HALT_KINDS = frozenset(
-    {"pending_intent", "intent_write_failed", "ledger_error", "risk_sync_failed",
-     "stale_heartbeat", "order_dispatch_unknown", "holiday_calendar_missing", "manual_pause"}
-)
-
-
 def _guardian(intent: TradeIntent, risk: Any) -> GateResult | None:
     """RiskGuardian / RiskService 兼容闸（发单前）。
 
     常驻已挂 GlobalRiskManager 时（risk.global_mgr 非空）：
-      - 本闸只拦系统级熔断（_SYSTEM_HALT_KINDS：意图写失败、心跳过期等）
-      - 日亏 / 回撤 / 冷却 / 连亏等交给后面的 _global_risk
-      - 回测未挂 GRM：仍走完整 evaluate/allow
-
-    Guardian 覆盖（有 GRM 时本闸不再重复）：
-      daily_loss, drawdown, cool_down, consecutive_loss（见 _LAYER1_HALT_KINDS）
+      - Guardian 的**任何熔断**都要拦开仓：账户级日亏由 Guardian 按柜台/账本
+        日盈亏判定，GRM Layer 1 只是逐腿成交盈亏，不能替代账户级日亏；
+        系统级熔断（意图写失败、心跳过期等）也只有这里管。
+      - 未熔断时，开仓间隔/每日次数/冷却/逐腿日亏交给后面的 _global_risk。
+      - 回测未挂 GRM：仍走完整 evaluate/allow。
     """
-    has_mgr = getattr(risk, "global_mgr", None) is not None
-
-    # 1) 系统级熔断（GRM 层 1 不管）——有无 GRM 都要拦开仓
     guardian = getattr(risk, "guardian", risk)
     halted = bool(getattr(guardian, "halted", False))
-    halt_kind = str(getattr(guardian, "halt_kind", "") or "")
-    if halted and halt_kind in _SYSTEM_HALT_KINDS and _is_open(intent.side):
+
+    # 1) 任何熔断都拦开仓；平仓/止损永远放行。
+    if halted and _is_open(intent.side):
         reason = str(getattr(guardian, "halt_reason", "") or "系统熔断")
         return GateResult(False, "risk_block", reason)
 
-    # 2) 常驻已挂 GRM → 日亏/频率等交给 _global_risk，这里直接放行
-    if has_mgr:
+    # 2) 常驻已挂 GRM → 节奏/逐腿检查交给 _global_risk，这里不重复
+    if getattr(risk, "global_mgr", None) is not None:
         return None
 
     # 3) 回测 / 旧路径：完整 Guardian
@@ -228,14 +216,74 @@ def _global_risk(intent: TradeIntent, risk: Any) -> GateResult | None:
             volume=int(intent.volume or 0),
             force=intent.force,
         )
-    except Exception as exc:  # noqa: BLE001 - 新风控异常不能拦住旧风控链路
-        logger.warning("[GlobalRiskManager] can_open 抛异常（不阻断）: {}", exc)
+    except Exception as exc:  # noqa: BLE001 - 风控异常按开仓失败关闭
+        logger.warning("[GlobalRiskManager] can_open 抛异常，按开仓失败关闭: {}", exc)
+        if is_open:
+            return GateResult(
+                False,
+                "global_risk_error",
+                f"三层风控异常，按开仓失败关闭：{exc}",
+            )
         return None
     if not ok:
         return GateResult(
             False,
             "global_risk_block",
             f"三层风控拦截: {reason}",
+        )
+    # 开仓放行即记一次下单节奏（间隔/每日次数），否则 Layer 1 的这两个限制
+    # 在实盘（旧 Guardian 节奏检查被跳过）永远不会触发。
+    if is_open and not intent.force:
+        try:
+            mgr.record_order_submitted(leg_name=leg_name)
+        except Exception as exc:  # noqa: BLE001 - 计数失败不拦已放行的单
+            logger.warning("[GlobalRiskManager] record_order_submitted 失败: {}", exc)
+        saver = getattr(risk, "save_state", None)
+        if callable(saver):
+            try:
+                saver()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[GlobalRiskManager] 下单节奏状态保存失败: {}", exc)
+    return None
+
+
+def _budget(intent: TradeIntent, risk: Any) -> GateResult | None:
+    """账户级风险预算闸：回撤阶梯暂停 / 1 手账户单腿模式。平仓永远放行。"""
+    if not _is_open(intent.side):
+        return None
+    state = getattr(risk, "risk_budget", None)
+    if not isinstance(state, dict) or not state.get("enabled", True):
+        return None
+    if state.get("paused"):
+        reason = str(state.get("pause_reason") or "账户回撤阶梯暂停开新仓")
+        return GateResult(False, "risk_budget", reason)
+    cap = state.get("max_concurrent_legs")
+    if cap is None:
+        return None
+    try:
+        cap_int = int(cap)
+    except (TypeError, ValueError):
+        return None
+    positions = getattr(risk, "positions", None) or {}
+    symbol_key = str(intent.symbol or "").strip().lower()
+    held_other = 0
+    same_held = False
+    for key, value in positions.items():
+        try:
+            lots = abs(int(value or 0))
+        except (TypeError, ValueError):
+            lots = 0
+        if lots <= 0:
+            continue
+        if str(key).strip().lower() == symbol_key:
+            same_held = True
+        else:
+            held_other += 1
+    if not same_held and held_other >= cap_int:
+        return GateResult(
+            False,
+            "risk_budget",
+            f"回撤阶梯限制同时持有{cap_int}条腿（当前已持{held_other}条），暂停开新腿",
         )
     return None
 
@@ -255,6 +303,7 @@ SEND_RULES: tuple[Callable[[TradeIntent, Any], GateResult | None], ...] = (
     _guardian,
     _portfolio,
     _global_risk,
+    _budget,
 )
 
 

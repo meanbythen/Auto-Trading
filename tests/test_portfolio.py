@@ -428,3 +428,76 @@ def test_shared_capital_priority_slippage_and_stable_rank():
     assert "稳定哈希" in first["priority"]
 
 
+
+
+def _budget_cfg() -> dict:
+    return {
+        "risk": {
+            "capital": 100_000.0,
+            "dynamic": {"dd_half_pct": 8.0, "dd_pause_pct": 15.0},
+            "budget": {
+                "enabled": True,
+                "target_vol_pct": 30.0,
+                "min_risk_pct": 1.0,
+                "vol_scale_floor": 0.25,
+                "review_dd_pct": 25.0,
+                "corr_effective_n_min": 1.5,
+            },
+        },
+        "trade": {"volume": 1, "ctp": {"max_order_volume": 1}},
+    }
+
+
+def test_shared_capital_budget_pauses_after_drawdown():
+    days = ["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"]
+    loser = _leg(
+        "a", [100.0] * 4, days,
+        [_trade("a", "2024-01-01 09:00", "2024-01-02 15:00", pnl=-20_000.0)],
+    )
+    fresh = _leg(
+        "b", [100.0] * 4, days,
+        [_trade("b", "2024-01-03 09:00", "2024-01-04 15:00", pnl=100.0)],
+    )
+    out = simulate_shared_capital(
+        [loser, fresh], initial_capital=100_000.0, budget_cfg=_budget_cfg()
+    )
+    assert out["trades_accepted"] == 1
+    assert out["trades_rejected"] == 1
+    assert "风险预算暂停" in out["rejected"][0]["reason"]
+    rb = out["risk_budget"]
+    assert rb["enabled"] is True
+    assert rb["paused_day_count"] >= 1
+    assert "2024-01-03" in rb["paused_days"]
+
+
+def test_shared_capital_budget_limits_concurrent_legs_in_stage1():
+    days = ["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"]
+    loser = _leg(
+        "a", [100.0] * 4, days,
+        [_trade("a", "2024-01-01 09:00", "2024-01-02 15:00", pnl=-10_000.0)],
+    )
+    b = _leg(
+        "b", [100.0] * 4, days,
+        [_trade("b", "2024-01-03 09:00", "2024-01-04 15:00", pnl=100.0)],
+    )
+    c = _leg(
+        "c", [100.0] * 4, days,
+        [_trade("c", "2024-01-03 09:00", "2024-01-04 15:00", pnl=100.0)],
+    )
+    out = simulate_shared_capital(
+        [loser, b, c], initial_capital=100_000.0, budget_cfg=_budget_cfg()
+    )
+    # 10% 回撤处于减半档：1 手账户 max_concurrent_legs=1，当天两条腿只能开一条
+    assert out["trades_accepted"] == 2
+    assert out["trades_rejected"] == 1
+    assert "同时持仓腿数超限" in out["rejected"][0]["reason"]
+    assert out["risk_budget"]["max_concurrent_legs_limit"] == 1
+
+
+def test_combine_results_passes_budget_cfg_to_shared_capital():
+    days = ["2024-01-02", "2024-01-03"]
+    a = _leg("a", [100.0, 100.0], days, [_trade("a", "2024-01-02 09:00", "2024-01-03 15:00", pnl=100.0)])
+    out = combine_results(
+        [a], initial_capital=100_000.0, weights={"a": 1.0}, budget_cfg=_budget_cfg()
+    )
+    assert out["shared_capital"]["risk_budget"]["enabled"] is True

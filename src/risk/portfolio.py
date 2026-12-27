@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import threading
 import time
 from contextlib import closing
@@ -245,6 +246,62 @@ def check(
     )
 
 
+def affordable_heat_volume(
+    snapshot: PortfolioSnapshot,
+    limits: PortfolioLimits,
+    *,
+    symbol: str,
+    side: str,
+    volume: int,
+    entry_price: float = 0.0,
+    stop_price: float = 0.0,
+    multiplier: float = 1.0,
+    equity: float = 0.0,
+    pending_heat: float = 0.0,
+    fallback_risk: float = 0.0,
+    multiplier_of: Callable[[str], float] | None = None,
+) -> tuple[int, str]:
+    """按剩余账户热度把想开的手数往下压（只缩不拦，拦单仍交给 check）。
+
+    返回 (可开手数, 说明)。模式关闭、未设热度上限、平仓或数据不足时原样返回。
+    """
+    want = int(volume or 0)
+    if want <= 0 or limits.mode == "off" or limits.max_heat_pct <= 0:
+        return want, ""
+    if str(side) not in _OPEN_SIDES or float(equity) <= 0:
+        return want, ""
+    heat_budget = float(equity) * float(limits.max_heat_pct) / 100.0
+    heat = snapshot.heat_cash(multiplier_of, fallback_per_position=fallback_risk)
+    used = heat + max(0.0, float(pending_heat))
+    remaining = heat_budget - used
+    entry = _float(entry_price)
+    stop = _float(stop_price)
+    risk_per_lot = 0.0
+    if entry > 0 and stop > 0 and float(multiplier) > 0:
+        risk_per_lot = abs(entry - stop) * float(multiplier)
+    if risk_per_lot <= 0:
+        risk_per_lot = max(0.0, float(fallback_risk))
+    if risk_per_lot <= 0:
+        return want, ""
+    if remaining <= 1e-9:
+        return 0, (
+            f"组合热度已用 {used:.0f}/{heat_budget:.0f} 元，剩余不足，"
+            f"按热度缩放为 0 手（每手风险 {risk_per_lot:.0f} 元）"
+        )
+    allowed = int(math.floor((remaining + 1e-9) / risk_per_lot))
+    if allowed >= want:
+        return want, ""
+    if allowed <= 0:
+        return 0, (
+            f"组合热度剩余 {remaining:.0f}/{heat_budget:.0f} 元 < 每手风险 "
+            f"{risk_per_lot:.0f} 元，按热度缩放为 0 手"
+        )
+    return allowed, (
+        f"组合热度剩余 {remaining:.0f}/{heat_budget:.0f} 元，"
+        f"{want} 手按热度缩放为 {allowed} 手（每手风险 {risk_per_lot:.0f} 元）"
+    )
+
+
 class PortfolioRisk:
     """组合检查端口：从 trading.db 的持仓投影刷新快照，读失败按开仓失败关闭。"""
 
@@ -323,6 +380,51 @@ class PortfolioRisk:
         if self.root is None:
             return None
         return self._read(self.root)
+
+    def scale_open_volume(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        volume: int,
+        entry_price: float = 0.0,
+        stop_price: float = 0.0,
+        equity: float | None = None,
+    ) -> tuple[int, str]:
+        """开仓前按剩余热度缩放手数；读不到快照时原样返回，由 check 失败关闭。"""
+        want = int(volume or 0)
+        if (
+            want <= 0
+            or self.limits.mode == "off"
+            or self.limits.max_heat_pct <= 0
+            or str(side) not in _OPEN_SIDES
+        ):
+            return want, ""
+        snapshot = self.snapshot()
+        if snapshot is None:
+            return want, ""
+        eq = float(equity) if equity is not None and float(equity) > 0 else self._equity()
+        if eq <= 0:
+            return want, ""
+        fallback = eq * self._risk_pct() / 100.0
+        now = self._clock()
+        with self._lock:
+            self._prune_locked(now)
+            pending_heat = sum(item[2] for item in self._pending)
+        return affordable_heat_volume(
+            snapshot,
+            self.limits,
+            symbol=symbol,
+            side=side,
+            volume=want,
+            entry_price=entry_price,
+            stop_price=stop_price,
+            multiplier=self._multiplier(symbol),
+            equity=eq,
+            pending_heat=pending_heat,
+            fallback_risk=fallback,
+            multiplier_of=self._multiplier,
+        )
 
     def check(
         self,

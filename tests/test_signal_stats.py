@@ -134,17 +134,78 @@ def test_night_close_goes_to_next_trading_day() -> None:
     assert report.daily_pnl == {date(2026, 10, 7): 100}
 
 
-def test_ctp_calendar_follows_broker_equity_not_matched_closes() -> None:
-    """华泰账日历跟期货公司当日盈亏，配对平仓是 0 也不再显示 +0。"""
-    book = new_book(32743.76, version="48.2.1", started_at="2026-11-18 09:00:00")
+def test_ctp_calendar_records_realized_close_pnl_including_fees() -> None:
+    """华泰账日历按真实平仓落账（含开平手续费）；隔夜持仓的当日浮盈不落账。"""
+    book = new_book(10000, version="68.16.6", started_at="2026-11-18 09:00:00")
     book["funding"] = "ctp"
-    _trade(book, "开仓", "空", 3890, "2026-11-18 09:00:00", symbol="fu2701")
-    _trade(book, "平仓", "空", 3890, "2026-11-18 10:00:00", symbol="fu2701")
-    book["ctp_daily"] = {"2026-11-18": -44.0}
-    report = analyze_book(book, start=date(2026, 11, 18), end=date(2026, 11, 18))
-    assert report.daily_pnl == {date(2026, 11, 18): -44.0}
-    assert report.account.net_pnl == -44.0
-    assert report.symbols[0].stat.net_pnl == -44.0
+    append_trade(
+        book,
+        symbol="fu2701",
+        offset="开仓",
+        direction="空",
+        price=3890,
+        volume=1,
+        multiplier=10,
+        commission=2,
+        bar_id="open",
+        when="2026-11-18 09:00:00",
+    )
+    append_trade(
+        book,
+        symbol="fu2701",
+        offset="平仓",
+        direction="空",
+        price=3880,
+        volume=1,
+        multiplier=10,
+        commission=2,
+        bar_id="close",
+        when="2026-11-18 10:00:00",
+    )
+    # 11-19 开的仓到统计截止还拿着：柜台「当日盈亏」里有它的浮盈，但日历不落账。
+    append_trade(
+        book,
+        symbol="fu2701",
+        offset="开仓",
+        direction="空",
+        price=3800,
+        volume=1,
+        multiplier=10,
+        commission=2,
+        bar_id="open-held",
+        when="2026-11-19 09:00:00",
+    )
+    book["ctp_daily"] = {"2026-11-18": -44.0, "2026-11-19": 300.0}
+    report = analyze_book(book, start=date(2026, 11, 18), end=date(2026, 11, 20))
+    # 毛盈亏 (3890-3880)×10=100，扣开平手续费 2+2=4，落账 96；11-19 的浮盈 300 不落账。
+    assert report.daily_pnl == {date(2026, 11, 18): 96.0}
+    assert report.account.net_pnl == 100.0
+    assert report.symbols[0].stat.net_pnl == 100.0
+
+
+def test_ctp_calendar_night_close_lands_on_next_trading_day() -> None:
+    """华泰账夜盘平仓按期货交易日归到次日，不记在自然日。"""
+    book = new_book(10000, version="68.16.6", started_at="2026-11-18 09:00:00")
+    book["funding"] = "ctp"
+    for offset, price, when in (
+        ("开仓", 3800, "2026-11-19 21:30:00"),
+        ("平仓", 3790, "2026-11-19 22:00:00"),
+    ):
+        append_trade(
+            book,
+            symbol="fu2701",
+            offset=offset,
+            direction="空",
+            price=price,
+            volume=1,
+            multiplier=10,
+            commission=1.5,
+            bar_id=offset + when,
+            when=when,
+        )
+    report = analyze_book(book, start=date(2026, 11, 19), end=date(2026, 11, 21))
+    assert date(2026, 11, 19) not in report.daily_pnl
+    assert report.daily_pnl[date(2026, 11, 20)] == 97.0
 
 
 def test_matched_closes_allocate_open_and_close_commission_to_net_pnl() -> None:
@@ -185,3 +246,83 @@ def test_matched_closes_allocate_open_and_close_commission_to_net_pnl() -> None:
     stats = summarize_closed_rows(rows, "bu2612")
     assert stats["sample_count"] == 1
     assert stats["win_rate"] == 1.0
+
+
+def test_mtm_daily_marks_overnight_position_at_settlement() -> None:
+    """逐日盯市：隔夜持仓按每天结算价重估，浮盈记到当天；平仓日按实际平仓价结算。"""
+    book = new_book(10000, version="68.16.7", started_at="2026-11-02 09:00:00")
+    for offset, price, when in (
+        ("开仓", 3890, "2026-11-02 09:00:00"),
+        ("平仓", 3860, "2026-11-03 10:00:00"),
+    ):
+        append_trade(
+            book,
+            symbol="fu2701",
+            offset=offset,
+            direction="空",
+            price=price,
+            volume=1,
+            multiplier=10,
+            commission=2,
+            bar_id=offset + when,
+            when=when,
+        )
+    settlements = {"fu2701": {"2026-11-02": 3880.0, "2026-11-03": 3855.0}}
+    report = analyze_book(
+        book,
+        start=date(2026, 11, 2),
+        end=date(2026, 11, 3),
+        settlements=settlements,
+    )
+    # 11-02：开仓 3890 → 结算 3880，赚 10×10=100，扣开仓费 2 = 98。
+    # 11-03：上一估值 3880 → 平仓 3860，赚 20×10=200，扣平仓费 2 = 198。
+    assert report.daily_pnl_mtm == {date(2026, 11, 2): 98.0, date(2026, 11, 3): 198.0}
+    # 平仓落账：11-02 持仓不落账，11-03 才记整笔 300−4=296。
+    assert report.daily_pnl == {date(2026, 11, 3): 296.0}
+    assert report.daily_returns_mtm != {}
+
+
+def test_mtm_daily_without_settlement_prices_is_empty() -> None:
+    """没有结算价就不硬凑逐日盯市，日历退回平仓落账。"""
+    book = new_book(10000, version="68.16.7", started_at="2026-11-02 09:00:00")
+    _trade(book, "开仓", "多", 100, "2026-11-02 09:00:00")
+    _trade(book, "平仓", "多", 110, "2026-11-03 10:00:00")
+    report = analyze_book(book, start=date(2026, 11, 2), end=date(2026, 11, 3))
+    assert report.daily_pnl_mtm == {}
+    assert report.daily_pnl == {date(2026, 11, 3): 100.0}
+
+
+def test_settlements_for_book_fetches_once_then_uses_cache(tmp_path) -> None:
+    """结算价缓存：缺合约/缺最新交易日抓一次；缓存够新或断网时不再抓，直接读本地。"""
+    from src.account.settlement import cache_path, settlements_for_book
+
+    book = new_book(10000, version="68.16.7", started_at="2026-11-02 09:00:00")
+    _trade(book, "开仓", "多", 100, "2026-11-02 09:00:00", symbol="fu2701")
+    _trade(book, "平仓", "多", 110, "2026-11-03 10:00:00", symbol="fu2701")
+    calls: list[str] = []
+
+    def fake_fetch(symbol: str) -> dict[str, float]:
+        calls.append(symbol)
+        return {"2026-11-02": 105.0, "2026-11-03": 108.0}
+
+    got = settlements_for_book(book, tmp_path, fetch=fake_fetch)
+    assert calls == ["fu2701"]
+    assert got == {"fu2701": {"2026-11-02": 105.0, "2026-11-03": 108.0}}
+    assert cache_path(tmp_path).exists()
+
+    def boom(_symbol: str) -> dict[str, float]:
+        raise RuntimeError("offline")
+
+    calls.clear()
+    cached = settlements_for_book(book, tmp_path, fetch=boom)
+    assert calls == []  # 缓存已覆盖最后一笔成交日，不再联网
+    assert cached == got
+
+
+def test_settlements_for_book_returns_empty_without_root_or_trades(tmp_path) -> None:
+    from src.account.settlement import settlements_for_book
+
+    book = new_book(10000, version="68.16.7", started_at="2026-11-02 09:00:00")
+    assert settlements_for_book(book, None) == {}
+    assert settlements_for_book(book, tmp_path) == {}
+    assert not (tmp_path / "data" / "settlement_prices.json").exists()

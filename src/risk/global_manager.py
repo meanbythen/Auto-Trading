@@ -27,6 +27,7 @@ from src.risk.portfolio_risk import (
     PortfolioRiskPolicy,
     PortfolioRiskState,
     evaluate_open as portfolio_evaluate_open,
+    historical_var_cvar,
     record_daily_pnl,
     refresh_portfolio_state,
 )
@@ -35,6 +36,7 @@ from src.risk.symbol_risk import (
     SymbolRiskPolicy,
     SymbolRiskState,
     evaluate_open as symbol_evaluate_open,
+    product_key,
     refresh_positions,
 )
 
@@ -74,8 +76,31 @@ class GlobalRiskConfig:
         raw_default["min_order_interval_sec"] = view.min_order_interval_sec
         raw_default["max_orders_per_day"] = view.max_orders_per_day
         default = LegRiskPolicy.from_dict(raw_default)
-        symbol_policy = SymbolRiskPolicy.from_dict(sym_cfg if isinstance(sym_cfg, dict) else {})
         portfolio_policy = PortfolioRiskPolicy.from_dict(port_cfg if isinstance(port_cfg, dict) else {})
+        # 品种→板块映射：优先用 contracts[*].sector（来自品种与合约表），
+        # 显式配置的 risk.symbol.sector_overrides 可覆盖。
+        contracts_for_sector = ((cfg or {}).get("risk") or {}).get("contracts") or {}
+        if not contracts_for_sector:
+            contracts_for_sector = (cfg or {}).get("contracts") or {}
+        sector_overrides: dict[str, str] = {}
+        for sym, v in contracts_for_sector.items():
+            if not isinstance(v, dict):
+                continue
+            sector = str(v.get("sector") or "").strip().lower()
+            if not sector:
+                continue
+            key = str(sym).lower()
+            sector_overrides[key] = sector
+            prod = product_key(key)
+            if prod and prod not in sector_overrides:
+                sector_overrides[prod] = sector
+        raw_overrides = (sym_cfg or {}).get("sector_overrides") if isinstance(sym_cfg, dict) else {}
+        if isinstance(raw_overrides, dict):
+            for k, v in raw_overrides.items():
+                if str(k).strip() and str(v).strip():
+                    sector_overrides[str(k).strip().lower()] = str(v).strip().lower()
+        sym_cfg = {**(sym_cfg if isinstance(sym_cfg, dict) else {}), "sector_overrides": sector_overrides}
+        symbol_policy = SymbolRiskPolicy.from_dict(sym_cfg)
         # 从 config.yaml 的 contracts[*].multiplier 提取
         contracts = ((cfg or {}).get("risk") or {}).get("contracts") or {}
         if not contracts:
@@ -86,14 +111,24 @@ class GlobalRiskConfig:
             if isinstance(v, dict):
                 mult = v.get("multiplier")
                 price_proxy = v.get("price_proxy")
+                key = str(sym).lower()
                 if mult is not None:
-                    multiplier[str(sym).lower()] = float(mult)
+                    multiplier[key] = float(mult)
                 # value_proxy = multiplier × price_proxy（每手价值 proxy，用于敞口百分比计算）
                 if mult is not None and price_proxy is not None:
-                    value_proxy_per_lot[str(sym).lower()] = float(mult) * float(price_proxy)
+                    value_proxy_per_lot[key] = float(mult) * float(price_proxy)
                 elif mult is not None:
                     # 没配 price_proxy 就用 multiplier 本身做弱化 proxy（保守低估，会少拦）
-                    value_proxy_per_lot[str(sym).lower()] = float(mult)
+                    value_proxy_per_lot[key] = float(mult)
+        # 合约代码与品种代码双键：配置常按品种（lh/fu）写，持仓/评估用完整合约（lh2703）。
+        for key, value in list(multiplier.items()):
+            prod = product_key(key)
+            if prod and prod not in multiplier:
+                multiplier[prod] = value
+        for key, value in list(value_proxy_per_lot.items()):
+            prod = product_key(key)
+            if prod and prod not in value_proxy_per_lot:
+                value_proxy_per_lot[prod] = value
         # 向后兼容：把旧的 global.max_portfolio_net_exposure_pct 迁移到 portfolio_policy
         legacy_net = float(global_cfg.get("max_portfolio_net_exposure_pct") or 0)
         if legacy_net > 0 and portfolio_policy.max_net_exposure_pct == 0:
@@ -103,6 +138,7 @@ class GlobalRiskConfig:
                 max_var_95_pct=portfolio_policy.max_var_95_pct,
                 max_cvar_95_pct=portfolio_policy.max_cvar_95_pct,
                 var_lookback_days=portfolio_policy.var_lookback_days,
+                var_min_samples=portfolio_policy.var_min_samples,
                 hedge_ratio_min=portfolio_policy.hedge_ratio_min,
                 hedge_ratio_max=portfolio_policy.hedge_ratio_max,
                 hedge_ratio_min_gross_pct=portfolio_policy.hedge_ratio_min_gross_pct,
@@ -240,6 +276,7 @@ class GlobalRiskManager:
                 side=side,
                 volume=volume,
                 multiplier=self.config.multiplier,
+                value_proxy_per_lot=self.config.value_proxy_per_lot,
             )
             if not ok2:
                 return False, f"[Layer2] {reason2}"
@@ -331,12 +368,44 @@ class GlobalRiskManager:
         self._refresh_symbol_state()
         self._refresh_portfolio_state()
 
+    def update_price(self, symbol: str, price: float) -> None:
+        """更新单个合约最新价，重算每手价值 proxy（乘数 × 价格）供 Layer 2/3 统一使用。"""
+        try:
+            px = float(price or 0)
+        except (TypeError, ValueError):
+            return
+        if px <= 0 or not symbol:
+            return
+        key = str(symbol).strip().lower()
+        mult = self.config.multiplier.get(key)
+        if mult is None:
+            mult = self.config.multiplier.get(product_key(key))
+        if not mult or float(mult) <= 0:
+            return
+        value = px * float(mult)
+        self.config.value_proxy_per_lot[key] = value
+        prod = product_key(key)
+        if prod:
+            self.config.value_proxy_per_lot[prod] = value
+
+    def update_prices(self, prices: dict[str, float]) -> int:
+        """批量更新最新价并刷新 Layer 2/3 敞口状态，返回生效条数。"""
+        before = dict(self.config.value_proxy_per_lot)
+        for symbol, price in (prices or {}).items():
+            self.update_price(str(symbol), price)
+        changed = self.config.value_proxy_per_lot != before
+        if changed:
+            self._refresh_symbol_state()
+            self._refresh_portfolio_state()
+        return sum(1 for k, v in self.config.value_proxy_per_lot.items() if before.get(k) != v)
+
     def update_equity(self, equity: float) -> None:
         """更新账户总权益（Layer 2 板块集中度 + Layer 3 VaR 分母）。每次对账后调。"""
         self._symbol_state = SymbolRiskState(
             positions=self._symbol_state.positions,
             equity=float(equity),
             sector_gross=self._symbol_state.sector_gross,
+            sector_value=self._symbol_state.sector_value,
         )
         self._portfolio_state = PortfolioRiskState(
             equity=float(equity),
@@ -352,6 +421,47 @@ class GlobalRiskManager:
     def record_daily_pnl(self, date_str: str, daily_pnl: float) -> None:
         """每天收盘后调一次，把今日净盈亏加进 Layer 3 的历史序列（VaR/CVaR 用）。"""
         self._portfolio_state = record_daily_pnl(self._portfolio_state, date_str, daily_pnl)
+
+    def seed_daily_pnl_history(
+        self,
+        daily_pnls: dict[str, float],
+        *,
+        max_days: int | None = None,
+        overwrite: bool = False,
+    ) -> int:
+        """用历史日盈亏补齐 VaR 样本；overwrite=True 时同日按权威源覆盖，返回写入天数。"""
+        if not isinstance(daily_pnls, dict):
+            return 0
+        limit = int(max_days or self.config.portfolio_policy.var_lookback_days or 60)
+        existing = {str(day)[:10] for day, _ in self._portfolio_state.daily_pnl_history}
+        added = 0
+        for raw_day, raw_value in sorted(daily_pnls.items()):
+            day = str(raw_day)[:10]
+            if not day or (day in existing and not overwrite):
+                continue
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError):
+                continue
+            self._portfolio_state = record_daily_pnl(self._portfolio_state, day, value)
+            existing.add(day)
+            added += 1
+        history = sorted(self._portfolio_state.daily_pnl_history)
+        if len(history) > limit > 0:
+            port = self._portfolio_state
+            self._portfolio_state = PortfolioRiskState(
+                equity=port.equity,
+                daily_pnl_history=history[-limit:],
+                net_lots=port.net_lots,
+                gross_lots=port.gross_lots,
+                long_total_lots=port.long_total_lots,
+                short_total_lots=port.short_total_lots,
+                net_value_proxy=port.net_value_proxy,
+                gross_value_proxy=port.gross_value_proxy,
+            )
+        if added:
+            self._refresh_portfolio_state()
+        return added
 
     def _refresh_symbol_state(self) -> None:
         """把所有腿的持仓合并成 Layer 2 的 symbol_positions."""
@@ -370,6 +480,7 @@ class GlobalRiskManager:
             equity=self._symbol_state.equity,
             multiplier=self.config.multiplier,
             policy=self.config.symbol_policy,
+            value_proxy_per_lot=self.config.value_proxy_per_lot,
         )
 
     def _refresh_portfolio_state(self) -> None:
@@ -451,6 +562,14 @@ class GlobalRiskManager:
             }
         # Layer 3 组合级
         port = self._portfolio_state
+        lookback = int(self.config.portfolio_policy.var_lookback_days or 60)
+        pnls = [float(value) for _, value in port.daily_pnl_history[-lookback:]]
+        var95: float | None = None
+        cvar95: float | None = None
+        if len(pnls) >= 5 and port.equity > 0:
+            var, cvar = historical_var_cvar(pnls)
+            var95 = round(var / port.equity * 100.0, 2)
+            cvar95 = round(cvar / port.equity * 100.0, 2)
         portfolio: dict[str, Any] = {
             "equity": round(port.equity, 2),
             "net_lots": port.net_lots,
@@ -459,10 +578,14 @@ class GlobalRiskManager:
             "short_total_lots": port.short_total_lots,
             "gross_value_proxy": round(port.gross_value_proxy, 2),
             "history_days": len(port.daily_pnl_history),
+            "var_95_pct": var95,
+            "cvar_95_pct": cvar95,
+            "daily_pnl_history": [[str(day), float(value)] for day, value in port.daily_pnl_history],
             "policy": {
                 "max_net_exposure_pct": self.config.portfolio_policy.max_net_exposure_pct,
                 "max_gross_exposure_pct": self.config.portfolio_policy.max_gross_exposure_pct,
                 "max_var_95_pct": self.config.portfolio_policy.max_var_95_pct,
+                "max_cvar_95_pct": self.config.portfolio_policy.max_cvar_95_pct,
                 "hedge_ratio_min": self.config.portfolio_policy.hedge_ratio_min,
                 "hedge_ratio_max": self.config.portfolio_policy.hedge_ratio_max,
             },
@@ -470,8 +593,113 @@ class GlobalRiskManager:
         return {
             "legs": legs,
             "symbols": symbols,
+            "sector_gross": dict(self._symbol_state.sector_gross),
+            "sector_value": dict(self._symbol_state.sector_value),
             "portfolio": portfolio,
         }
+
+    # ─── 状态持久化（重启恢复） ──────────────────────────────────────────
+
+    def state_dict(self) -> dict[str, Any]:
+        """可落盘的运行态：逐腿日亏/峰值/冷却/熔断 + 组合权益与 VaR 样本。"""
+        legs: dict[str, Any] = {}
+        for name, (_policy, state) in self._legs.items():
+            legs[name] = {
+                "daily_pnl": float(state.daily_pnl),
+                "equity_peak": float(state.equity_peak),
+                "current_equity": float(state.current_equity),
+                "open_orders_today": int(state.open_orders_today),
+                "last_order_ts": float(state.last_order_ts),
+                "halted": bool(state.halted),
+                "halt_reason": str(state.halt_reason),
+                "halt_kind": str(state.halt_kind),
+                "cool_down_until_ts": float(state.cool_down_until_ts),
+                "consecutive_losses": int(state.consecutive_losses),
+            }
+        port = self._portfolio_state
+        return {
+            "version": 1,
+            "legs": legs,
+            "equity": float(port.equity),
+            "daily_pnl_history": [
+                [str(day), float(value)] for day, value in port.daily_pnl_history
+            ],
+        }
+
+    def restore_state(
+        self,
+        raw: dict[str, Any] | None,
+        *,
+        trading_day: str | None = None,
+    ) -> None:
+        """恢复落盘状态。跨交易日时清掉日亏/日次数并解除 daily_loss 熔断。
+
+        冷却、连亏计数、权益峰值保留；冷却是否到期交给评估时的 clear_cool_down。
+        """
+        if not isinstance(raw, dict):
+            return
+        saved_day = str(raw.get("trading_day") or "")
+        same_day = not trading_day or not saved_day or saved_day == str(trading_day)
+        raw_legs = raw.get("legs")
+        saved_legs: dict[str, Any] = raw_legs if isinstance(raw_legs, dict) else {}
+        restored_count = 0
+        for name, (policy, _state) in list(self._legs.items()):
+            item = saved_legs.get(name)
+            if not isinstance(item, dict):
+                continue
+            try:
+                state = LegRiskState(
+                    leg_name=name,
+                    daily_pnl=float(item.get("daily_pnl") or 0),
+                    equity_peak=float(item.get("equity_peak") or 0),
+                    current_equity=float(item.get("current_equity") or 0),
+                    open_orders_today=int(item.get("open_orders_today") or 0),
+                    last_order_ts=float(item.get("last_order_ts") or 0),
+                    halted=bool(item.get("halted", False)),
+                    halt_reason=str(item.get("halt_reason") or ""),
+                    halt_kind=str(item.get("halt_kind") or ""),
+                    cool_down_until_ts=float(item.get("cool_down_until_ts") or 0),
+                    consecutive_losses=int(item.get("consecutive_losses") or 0),
+                )
+            except (TypeError, ValueError):
+                continue
+            if not same_day:
+                state = reset_daily(state)
+            self._legs[name] = (policy, state)
+            restored_count += 1
+        history: list[tuple[str, float]] = []
+        raw_history = raw.get("daily_pnl_history")
+        if isinstance(raw_history, (list, tuple)):
+            for entry in raw_history:
+                if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                    try:
+                        history.append((str(entry[0]), float(entry[1])))
+                    except (TypeError, ValueError):
+                        continue
+        try:
+            equity = float(raw.get("equity") or 0)
+        except (TypeError, ValueError):
+            equity = 0.0
+        port = self._portfolio_state
+        self._portfolio_state = PortfolioRiskState(
+            equity=equity if equity > 0 else port.equity,
+            daily_pnl_history=sorted(history) if history else list(port.daily_pnl_history),
+            net_lots=port.net_lots,
+            gross_lots=port.gross_lots,
+            long_total_lots=port.long_total_lots,
+            short_total_lots=port.short_total_lots,
+            net_value_proxy=port.net_value_proxy,
+            gross_value_proxy=port.gross_value_proxy,
+        )
+        if equity > 0:
+            self.update_equity(equity)
+        logger.info(
+            "[GlobalRiskManager] 状态已恢复 | 腿数={} | 交易日={} | 同交易日={} | 权益={:.0f}",
+            restored_count,
+            saved_day or "?",
+            same_day,
+            equity,
+        )
 
     # ─── 内部 ─────────────────────────────────────────────────────────────
 

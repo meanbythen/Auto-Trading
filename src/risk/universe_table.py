@@ -48,6 +48,7 @@ HEADERS = (
     "到期日",
     "行权价",
     "期权方向",
+    "板块",
 )
 
 # 期权专用列。旧表没有这几列时，启动会整表重写补上（空值不填）。
@@ -95,6 +96,13 @@ def parse_margin_rate_pct(value: object) -> float:
     if num <= 100.0:
         return round(num, 4)
     return 0.0
+
+
+def default_sector(symbol: str) -> str:
+    """按品种代码取默认板块（来自 symbol_risk 的完整映射）。"""
+    from src.risk.symbol_risk import infer_sector
+
+    return infer_sector(str(symbol or ""))
 
 
 def _as_float(value: Any, default: float) -> float:
@@ -167,6 +175,7 @@ def rows_from_cfg(cfg: dict[str, Any]) -> list[dict[str, Any]]:
                 "expiry": str(box.get("expiry") or ""),
                 "strike": _as_float(box.get("strike"), 0.0),
                 "option_type": str(box.get("option_type") or ""),
+                "sector": str(box.get("sector") or default_sector(sym)),
                 "enabled": True,
             }
         ))
@@ -198,6 +207,7 @@ def rows_from_cfg(cfg: dict[str, Any]) -> list[dict[str, Any]]:
                 "expiry": str(item.get("expiry") or ""),
                 "strike": _as_float(item.get("strike"), 0.0),
                 "option_type": str(item.get("option_type") or ""),
+                "sector": str(item.get("sector") or default_sector(raw_key)),
                 "enabled": False,
             }
         ))
@@ -248,6 +258,8 @@ def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
     out["expiry"] = str(out.get("expiry") or "").strip()
     out["strike"] = _as_float(out.get("strike"), 0.0)
     out["option_type"] = str(out.get("option_type") or "").strip().upper()
+    sector = str(out.get("sector") or "").strip().lower()
+    out["sector"] = sector or default_sector(str(out.get("symbol") or ""))
     return out
 
 
@@ -300,6 +312,7 @@ def write_universe_table(path: Path | str, rows: list[dict[str, Any]]) -> Path:
                 str(item.get("expiry") or ""),
                 _excel_number(float(item.get("strike") or 0)) if float(item.get("strike") or 0) > 0 else None,
                 str(item.get("option_type") or ""),
+                str(item.get("sector") or ""),
             ]
         )
     sheet.column_dimensions["A"].width = 12
@@ -318,6 +331,7 @@ def write_universe_table(path: Path | str, rows: list[dict[str, Any]]) -> Path:
     sheet.column_dimensions["N"].width = 12
     sheet.column_dimensions["O"].width = 10
     sheet.column_dimensions["P"].width = 10
+    sheet.column_dimensions["Q"].width = 12
     book.save(file)
     return file
 
@@ -367,6 +381,7 @@ def read_universe_table(path: Path | str) -> list[dict[str, Any]]:
         )
         idx_strike = _find_col(names, ("行权价", "strike"))
         idx_kind = _find_col(names, ("期权方向", "看涨看跌", "option_type"))
+        idx_sector = _find_col(names, ("板块", "板块分类", "sector", "industry"))
         if idx_sym is None:
             raise ValueError("表格至少要有「合约代码」")
         if idx_rate is None:
@@ -431,6 +446,9 @@ def read_universe_table(path: Path | str) -> list[dict[str, Any]]:
             option_type = ""
             if idx_kind is not None and idx_kind < len(raw):
                 option_type = str(raw[idx_kind] or "").strip()
+            sector = ""
+            if idx_sector is not None and idx_sector < len(raw):
+                sector = str(raw[idx_sector] or "").strip().lower()
             rows.append(
                 _normalize_row(
                     {
@@ -449,6 +467,7 @@ def read_universe_table(path: Path | str) -> list[dict[str, Any]]:
                         "expiry": expiry,
                         "strike": strike,
                         "option_type": option_type,
+                        "sector": sector or default_sector(sym),
                         "enabled": enabled,
                     }
                 )
@@ -551,6 +570,9 @@ def parse_universe_rows(rows: list[dict[str, Any]]) -> tuple[list[str], dict[str
         flats = str(item.get("flatten_times") or "").strip()
         if flats:
             box["flatten_times"] = flats
+        sector = str(item.get("sector") or "").strip().lower()
+        if sector:
+            box["sector"] = sector
         if is_opt:
             box["instrument_type"] = str(item.get("instrument_type") or "期权")
             box["underlying"] = str(item.get("underlying") or product_key(sym))
@@ -622,7 +644,7 @@ def _put_universe_into_cfg(
             box["trading_sessions"] = str(item["trading_sessions"])
         if item.get("flatten_times"):
             box["flatten_times"] = str(item["flatten_times"])
-        for field in ("instrument_type", "underlying", "expiry", "option_type"):
+        for field in ("instrument_type", "underlying", "expiry", "option_type", "sector"):
             if item.get(field):
                 box[field] = str(item[field])
         if float(item.get("strike") or 0) > 0:
@@ -670,6 +692,7 @@ def apply_universe_table_to_cfg(
     upgrade_universe_tick_column(table_path, rows)
     upgrade_universe_session_columns(table_path, rows)
     upgrade_universe_option_columns(table_path, rows)
+    upgrade_universe_sector_column(table_path, rows)
     symbols, contracts = parse_universe_rows(rows)
     _put_universe_into_cfg(cfg, symbols, contracts)
     if table_path.exists():
@@ -802,6 +825,27 @@ def upgrade_universe_session_columns(path: Path | str, rows: list[dict[str, Any]
         )
         return False
     logger.info("品种与合约表已补上交易时段/清仓时刻: {}", file)
+    return True
+
+
+def upgrade_universe_sector_column(path: Path | str, rows: list[dict[str, Any]] | None = None) -> bool:
+    """旧表缺「板块」列时补上并按品种填默认板块，供 Layer 2 板块集中度使用。"""
+    file = Path(path)
+    if _universe_headers_have(file, ("板块", "板块分类", "sector", "industry")):
+        return False
+    data = rows if rows is not None else read_universe_table(file)
+    for row in data:
+        if not str(row.get("sector") or "").strip():
+            row["sector"] = default_sector(str(row.get("symbol") or ""))
+    try:
+        write_universe_table(file, data)
+    except PermissionError:
+        logger.warning(
+            "品种与合约表正在被 Excel 打开，没能写入「板块」列。"
+            "请先关掉表格再重新打开本程序。"
+        )
+        return False
+    logger.info("品种与合约表已补上板块列: {}", file)
     return True
 
 

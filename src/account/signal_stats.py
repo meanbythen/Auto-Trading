@@ -5,7 +5,13 @@
 原理：平仓仍按先开先平配对。盈利因子是赚到的钱除以亏掉的钱的绝对值，和历史回测用的是同一个名字。
 盈亏比是平均盈利除以平均亏损，和凯利里用的是同一个口径，不是盈利因子。
 资金使用率是这段时间里保证金占用的最高值，除以这段开始时的余额。
-日历上的每日盈亏：同花顺账只加已经平仓的交易盈亏；华泰账跟期货公司当日动态权益，不跟程序配对平仓。
+日历上的每日盈亏有两套口径（账户分析页可切换）：
+- 逐日盯市（默认，对齐同花顺/期货公司结算单）：每天按当日结算价重估持仓，隔夜仓位的
+  浮盈浮亏也记到当天；平仓日按实际平仓价结算，手续费记在成交当天。需要每日结算价
+  （见 src/account/settlement.py），没有结算价就不硬凑。
+- 平仓落账：只记当天（期货交易日）平仓成交的真实盈亏——实际开仓、平仓点位算毛盈亏，
+  再扣这笔分摊的开仓+平仓手续费；未平仓的浮动盈亏不落账。华泰「当日盈亏」旧口径
+  （快照动态权益−昨结）不再使用，日亏熔断的权威口径仍走 daily_pnl_authority。
 日历按期货交易日分：夜盘 21:00 起算下一个交易日，归到次日那格。
 """
 
@@ -89,6 +95,8 @@ class SignalReport:
     symbols: list[SymbolStat] = field(default_factory=list)
     equity: list[tuple[datetime, float]] = field(default_factory=list)
     daily_pnl: dict[date, float] = field(default_factory=dict)
+    # 逐日盯市（默认日历口径）：每天按结算价重估持仓，平仓日按实际平仓价结算；未平仓的浮盈浮亏也记到当天。
+    daily_pnl_mtm: dict[date, float] = field(default_factory=dict)
     # 权益图的另外两条线：静态权益不含浮盈，市值权益是柜台动态权益。
     static_equity: list[tuple[datetime, float]] = field(default_factory=list)
     market_equity: list[tuple[datetime, float]] = field(default_factory=list)
@@ -96,6 +104,7 @@ class SignalReport:
     max_principal_returns: list[tuple[datetime, float]] = field(default_factory=list)
     usage: list[tuple[datetime, float]] = field(default_factory=list)
     daily_returns: dict[date, float] = field(default_factory=dict)
+    daily_returns_mtm: dict[date, float] = field(default_factory=dict)
     turnover: dict[str, float] = field(default_factory=dict)
     summary: AccountSummary = field(default_factory=AccountSummary)
 
@@ -143,24 +152,19 @@ def analyze_book(
     end: date | None,
     margin_rate: float = MARGIN_RATE,
     margin_rates: dict[str, float] | None = None,
+    settlements: dict[str, dict[str, float]] | None = None,
 ) -> SignalReport:
     """
     统计一本信号账户。
 
     start 为空表示从账期第一天算起。end 为空表示不设结束日。
+    settlements 为各合约每日结算价（合约 → {交易日ISO: 结算价}）；给了才算逐日盯市
+    `daily_pnl_mtm`，没给时该字段为空，日历自动只显示平仓落账口径。
     """
     closes = matched_closes(book)
     chosen = [row for row in closes if _in_span(_as_date(row.get("exit_time")), start, end)]
-    daily: dict[date, float] = {}
-    for row in closes:
-        day = _as_date(row.get("exit_time"))
-        if day is None:
-            continue
-        daily[day] = round(daily.get(day, 0.0) + float(row.get("pnl") or 0), 2)
-    broker_daily = _ctp_broker_daily(book)
-    if broker_daily:
-        # 华泰账：日历只跟期货公司当日盈亏，不把配对平仓混进来。
-        daily = broker_daily
+    daily = _realized_daily(closes)
+    mtm = _mtm_daily(book, settlements)
 
     equity = _equity_in_span(book, start, end)
     base = _equity_before(book, start)
@@ -184,15 +188,13 @@ def analyze_book(
         stat.utilization = _ratio(by_symbol_margin.get(symbol, 0.0), base)
         symbols.append(SymbolStat(symbol=symbol, stat=stat))
     symbols.sort(key=lambda item: abs(item.stat.net_pnl), reverse=True)
-    if broker_daily:
-        span_pnl = round(
-            sum(value for day, value in broker_daily.items() if _in_span(day, start, end)),
-            2,
-        )
-        account.net_pnl = span_pnl
-        if len(symbols) == 1:
-            symbols[0].stat.net_pnl = span_pnl
-    report = SignalReport(account=account, symbols=symbols, equity=equity, daily_pnl=daily)
+    report = SignalReport(
+        account=account,
+        symbols=symbols,
+        equity=equity,
+        daily_pnl=daily,
+        daily_pnl_mtm=mtm,
+    )
     refresh_derived(
         report,
         book,
@@ -225,6 +227,9 @@ def refresh_derived(
     margin_curve = _margin_curve(book, margin_rate, margin_rates)
     report.usage = _usage_curve(equity, margin_curve, start, end)
     report.daily_returns = _daily_returns(book, report.daily_pnl)
+    report.daily_returns_mtm = (
+        _daily_returns(book, report.daily_pnl_mtm) if report.daily_pnl_mtm else {}
+    )
     report.turnover = _turnover(book, start, end, margin_rates)
     report.returns, report.max_principal_returns = _return_curves(book, equity, start, end)
     report.summary = _summary(
@@ -236,59 +241,121 @@ def refresh_derived(
         end,
         trade_records(book),
     )
-    # CTP 账：summary.pnl 以期货公司当日盈亏为准，和日历 daily_pnl 保持同一口径。
-    # close_pnl 保持配对平仓的毛盈亏（从 trade_records 真实算出），不再强行改写，
-    # 两套口径的差额自动吸收到 summary.other 里（pnl 改了后 other 要跟着重算）。
-    # return_rate 也必须跟着新 pnl 重算，否则 UI 上「交易盈亏」和「收益率」
-    # 会分别显示两套口径的数字（pnl 是期货公司口径，return_rate 还是配对口径）。
-    broker_daily = _ctp_broker_daily(book)
-    if broker_daily:
-        span_pnl = round(
-            sum(value for day, value in broker_daily.items() if _in_span(day, start, end)),
-            2,
-        )
-        report.summary.pnl = span_pnl
-        s = report.summary
-        # pnl 变了，other 必须跟着重算：other = end - start - deposit + withdraw - pnl
-        s.other = round(
-            s.end_equity - s.start_equity - s.deposit + s.withdraw - s.pnl, 2
-        )
-        # return_rate 也用新 pnl 重算，保证口径一致
-        if s.start_equity > 0:
-            s.return_rate = round(span_pnl / s.start_equity, 6)
 
 
-def _ctp_broker_daily(book: dict[str, Any]) -> dict[date, float]:
-    """华泰账每个交易日的期货公司盈亏。没有记录就空。"""
-    if str(book.get("funding") or "") != "ctp":
-        return {}
-    # 收盘后柜台常把当日字段清零；先按历史把日历盈亏纠正回来。
-    try:
-        from src.account.signal_book import repair_ctp_daily
+def _realized_daily(closes: list[dict[str, Any]]) -> dict[date, float]:
+    """
+    盈亏日历落账：只记平仓那一笔的真实盈亏，未平仓的浮动盈亏不落账。
 
-        repair_ctp_daily(book)
-    except Exception:  # noqa: BLE001
-        pass
-    stored = book.get("ctp_daily")
-    out: dict[date, float] = {}
-    if isinstance(stored, dict):
-        for key, raw in stored.items():
+    按平仓成交的期货交易日归集（夜盘归次日）。金额用真实开平点位算出的
+    毛盈亏再扣分摊到这笔的开仓+平仓手续费（net_pnl），已含手续费。
+    """
+    daily: dict[date, float] = {}
+    for row in closes:
+        day = _as_date(row.get("exit_time"))
+        if day is None:
+            continue
+        value = row.get("net_pnl")
+        if value is None:
+            value = float(row.get("pnl") or 0) - float(row.get("commission") or 0)
+        daily[day] = round(daily.get(day, 0.0) + float(value), 2)
+    return daily
+
+
+def _mtm_daily(
+    book: dict[str, Any],
+    settlements: dict[str, dict[str, float]] | None,
+) -> dict[date, float]:
+    """
+    逐日盯市：每天按结算价重估持仓，和期货公司结算单/同花顺同一口径。
+
+    每个交易日：平仓按实际平仓价对上一估值（昨结算或开仓价）结算，剩余持仓按当日结算价
+    重估，差价记到当天；手续费记在成交当天。结算价缺失时沿用该合约上一个已知结算价
+    （都没有就用开仓价，等同于这笔暂不盯市），不拿旧快照动态权益差硬凑。
+    没有传结算价（或没有成交）返回空，日历就只给平仓落账口径。
+    """
+    table: dict[str, dict[str, float]] = {}
+    for symbol, days in (settlements or {}).items():
+        if not isinstance(days, dict):
+            continue
+        clean: dict[str, float] = {}
+        for key, value in days.items():
             try:
-                day = date.fromisoformat(str(key)[:10])
-                out[day] = round(float(raw), 2)
+                clean[str(key)[:10]] = float(value)
             except (TypeError, ValueError):
                 continue
-    snap = book.get("ctp_snapshot") if isinstance(book.get("ctp_snapshot"), dict) else {}
-    if snap:
-        from src.account.broker_pnl import broker_day_pnl
-        from src.account.signal_book import broker_snapshot_day_pnl_usable
+        if clean:
+            table[str(symbol)] = clean
+    if not table:
+        return {}
+    ordered = sorted(
+        enumerate(book.get("trades") or []),
+        key=lambda item: (str(item[1].get("time") or ""), item[0]),
+    )
+    by_day: dict[date, list[dict[str, Any]]] = {}
+    for _index, row in ordered:
+        if not isinstance(row, dict):
+            continue
+        day = _as_date(row.get("time"))
+        if day is None:
+            continue
+        by_day.setdefault(day, []).append(row)
+    if not by_day:
+        return {}
 
-        # 结算后的空壳快照不要再盖日历；白天有效快照才覆盖。
-        if broker_snapshot_day_pnl_usable(snap):
-            pnl = broker_day_pnl(snap)
-            if pnl is not None:
-                when = _as_date(snap.get("time")) or futures_trading_day()
-                out[when] = round(float(pnl), 2)
+    opens: list[dict[str, Any]] = []
+    last_settle: dict[str, float] = {}
+    out: dict[date, float] = {}
+    for day in sorted(by_day):
+        rows = by_day[day]
+        pnl = 0.0
+        fees = 0.0
+        for row in rows:
+            fees += max(0.0, float(row.get("commission") or 0))
+            symbol = str(row.get("symbol") or "")
+            side = position_side_of_trade(row.get("direction"), row.get("offset"))
+            if _is_open_offset(row.get("offset")):
+                opens.append(
+                    {
+                        "symbol": symbol,
+                        "side": side,
+                        "left": int(row.get("volume") or 0),
+                        "mark": float(row.get("price") or 0),
+                        "mult": float(row.get("multiplier") or DEFAULT_MULTIPLIER),
+                    }
+                )
+            elif _is_close_offset(row.get("offset")):
+                need = int(row.get("volume") or 0)
+                price = float(row.get("price") or 0)
+                for held in opens:
+                    if need <= 0:
+                        break
+                    if held["symbol"] != symbol or held["side"] != side or held["left"] <= 0:
+                        continue
+                    take = min(int(held["left"]), need)
+                    diff = price - float(held["mark"])
+                    if side == "short":
+                        diff = -diff
+                    pnl += diff * take * float(held["mult"])
+                    held["left"] = int(held["left"]) - take
+                    need -= take
+        key = day.isoformat()
+        for held in opens:
+            if int(held["left"]) <= 0:
+                continue
+            symbol = str(held["symbol"])
+            settle = table.get(symbol, {}).get(key)
+            if settle is None:
+                settle = last_settle.get(symbol)
+            if settle is None:
+                settle = float(held["mark"])
+            diff = float(settle) - float(held["mark"])
+            if held["side"] == "short":
+                diff = -diff
+            pnl += diff * int(held["left"]) * float(held["mult"])
+            held["mark"] = float(settle)
+            last_settle[symbol] = float(settle)
+        out[day] = round(pnl - fees, 2)
     return out
 
 

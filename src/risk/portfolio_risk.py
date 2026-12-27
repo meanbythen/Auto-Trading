@@ -35,6 +35,7 @@ class PortfolioRiskPolicy:
     max_var_95_pct: float = 0.0     # 日 95% VaR 上限
     max_cvar_95_pct: float = 0.0    # 日 95% CVaR 上限
     var_lookback_days: int = 60     # VaR 滚动窗口
+    var_min_samples: int = 20       # 历史日盈亏至少这么多天才启用 VaR/CVaR 限额
 
     # 多空对冲比
     hedge_ratio_min: float = 0.0    # 多头/空头 下限（空头不能太轻）
@@ -51,6 +52,7 @@ class PortfolioRiskPolicy:
             max_var_95_pct=float(r.get("max_var_95_pct") or 0),
             max_cvar_95_pct=float(r.get("max_cvar_95_pct") or 0),
             var_lookback_days=int(r.get("var_lookback_days") or 60),
+            var_min_samples=int(r.get("var_min_samples") or 20),
             hedge_ratio_min=float(r.get("hedge_ratio_min") or 0),
             hedge_ratio_max=float(r.get("hedge_ratio_max") or 0),
             hedge_ratio_min_gross_pct=float(r.get("hedge_ratio_min_gross_pct") or 5),
@@ -177,7 +179,8 @@ def _check_var(policy: PortfolioRiskPolicy, state: PortfolioRiskState) -> str:
     limit_var = float(policy.max_var_95_pct or 0)
     if limit_var <= 0:
         return ""
-    if state.equity <= 0 or len(state.daily_pnl_history) < 5:
+    need = max(5, min(int(policy.var_min_samples or 20), int(policy.var_lookback_days or 60)))
+    if state.equity <= 0 or len(state.daily_pnl_history) < need:
         return ""
     var, _cvar = _var_from_pnl(state, policy.var_lookback_days)
     pct = var / state.equity * 100.0
@@ -190,7 +193,8 @@ def _check_cvar(policy: PortfolioRiskPolicy, state: PortfolioRiskState) -> str:
     limit_cvar = float(policy.max_cvar_95_pct or 0)
     if limit_cvar <= 0:
         return ""
-    if state.equity <= 0 or len(state.daily_pnl_history) < 5:
+    need = max(5, min(int(policy.var_min_samples or 20), int(policy.var_lookback_days or 60)))
+    if state.equity <= 0 or len(state.daily_pnl_history) < need:
         return ""
     cvar = _cvar_from_pnl(state, policy.var_lookback_days)
     pct = cvar / state.equity * 100.0
@@ -301,6 +305,7 @@ def record_equity(state: PortfolioRiskState, equity: float) -> PortfolioRiskStat
         gross_lots=state.gross_lots,
         long_total_lots=state.long_total_lots,
         short_total_lots=state.short_total_lots,
+        net_value_proxy=state.net_value_proxy,
         gross_value_proxy=state.gross_value_proxy,
     )
 
@@ -322,6 +327,7 @@ def record_daily_pnl(state: PortfolioRiskState, date_str: str, daily_pnl: float)
         gross_lots=state.gross_lots,
         long_total_lots=state.long_total_lots,
         short_total_lots=state.short_total_lots,
+        net_value_proxy=state.net_value_proxy,
         gross_value_proxy=state.gross_value_proxy,
     )
 

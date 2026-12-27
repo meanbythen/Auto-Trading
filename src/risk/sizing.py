@@ -99,6 +99,10 @@ class PositionSizer:
         # 有数时：保证金预算再和可用资金取较小值，避免按本地估的占用重复扣一遍。
         self.cash_available: float | None = None
         self.risk_pct = float(policy.risk_per_trade_pct)
+        # 单笔止损金额占权益的硬上限%（含开平费与滑点）。0=不限。
+        # 和 risk_pct 的区别：risk_pct 是算手数的预算，会缩手数；
+        # 这一项只拦不缩，超过就把整笔拒掉。
+        self.max_trade_risk_pct = float(getattr(policy, "max_trade_risk_pct", 0.0) or 0.0)
         self.min_volume = int(policy.min_volume)
         # 保证金上限是否跳过。只有交叉测试/研究显式打开；实盘默认必须按表算。
         self.ignore_margin_cap = bool(policy.ignore_margin_cap)
@@ -359,6 +363,39 @@ class PositionSizer:
                 intent_lots=intent,
                 margin_lots=margin_lots,
             )
+
+        # 单笔止损金额占权益的硬上限：只拦不缩，含开平费与滑点。
+        # 放在取小之后，按最终真正会下的手数算，fixed / 保证金 / 单笔上限都算完。
+        if self.max_trade_risk_pct > 0:
+            cap_cash = self.capital * (self.max_trade_risk_pct / 100.0)
+            if stop_dist <= 0 or risk_per_lot <= 0:
+                return SizeResult(
+                    0,
+                    "没有有效止损价，算不出这笔最多亏多少；"
+                    "已设「单笔风险上限」时不开无止损仓。",
+                    risk_cash=risk_cash,
+                    risk_per_lot=risk_per_lot,
+                    stop_distance=stop_dist,
+                    intent_lots=intent,
+                    margin_lots=margin_lots,
+                )
+            total_risk = risk_per_lot * vol
+            if total_risk > cap_cash + 1e-6:
+                used_pct = (total_risk / self.capital * 100) if self.capital > 0 else 0.0
+                return SizeResult(
+                    0,
+                    (
+                        f"单笔止损金额≈{total_risk:.0f}元"
+                        f"（{vol}手×每手≈{risk_per_lot:.0f}元），"
+                        f"占权益{self.capital:.0f}的{used_pct:.2f}%，"
+                        f"超过上限{self.max_trade_risk_pct:g}%（{cap_cash:.0f}元），不开。"
+                    ),
+                    risk_cash=risk_cash,
+                    risk_per_lot=risk_per_lot,
+                    stop_distance=stop_dist,
+                    intent_lots=intent,
+                    margin_lots=margin_lots,
+                )
 
         reason = f"{intent_note} → 取小后 {vol}手（意图{intent}"
         if margin_lots is not None:

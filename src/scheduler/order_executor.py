@@ -1095,6 +1095,27 @@ class OrderExecutorMixin(OrderPricingMixin, OrderIntentMixin, FillReconcileMixin
         if dyn_note:
             self._dynamic_note = dyn_note
             note = f"{note}；{dyn_note}" if note else dyn_note
+        # 多腿同时有信号时，按全账户剩余热度缩放手数，避免两条腿各自满仓叠加。
+        portfolio = getattr(getattr(self, "risk", None), "portfolio", None)
+        scaler = getattr(portfolio, "scale_open_volume", None)
+        if adj > 0 and action in (StrategyAction.BUY_OPEN, StrategyAction.SELL_OPEN) and callable(scaler):
+            try:
+                scaled, heat_note = scaler(
+                    symbol=decision.symbol,
+                    side="buy_open" if action == StrategyAction.BUY_OPEN else "sell_open",
+                    volume=int(adj),
+                    entry_price=float(decision.entry_price or 0),
+                    stop_price=float(decision.stop_price or 0),
+                    equity=float(equity or 0),
+                )
+            except Exception as exc:  # noqa: BLE001 - 缩放失败交给组合闸门硬拦
+                logger.warning("组合热度缩放手数失败，保留原手数交给闸门: {}", exc)
+            else:
+                if heat_note:
+                    note = f"{note}；{heat_note}" if note else heat_note
+                    if int(scaled) != int(adj):
+                        logger.info("{} 开仓手数按组合热度缩放: {} → {}", decision.symbol, adj, scaled)
+                    adj = int(scaled)
         return adj, note
 
     def set_orders_paused(self, paused: bool) -> None:

@@ -312,6 +312,8 @@ class BacktestPanel(QWidget):
         self._running = False
         self._table_busy = False
         self._loaded = False
+        # 本次回测套用的智能风控方案（没选用时为 None），用于日志摘要。
+        self._last_smart_plan: Any = None
         # 策略编辑器借本页条件跑「规则回测」时，结果走回调，不写本页结果框。
         self._done_hook: Callable[[str], None] | None = None
         self._build_ui()
@@ -476,6 +478,24 @@ class BacktestPanel(QWidget):
         form = _form()
         self.limits_on = QCheckBox("启用开仓限制")
         form.add("启用限制", self.limits_on, "关掉后固定 1 手，不算每笔风险%")
+        self.smart_scheme = QComboBox()
+        self.smart_scheme.addItem("当前页面（不用智能方案）", "")
+        from src.risk.smart_risk import list_profiles
+
+        for prof in list_profiles():
+            self.smart_scheme.addItem(
+                f"智能风控·{prof.label}（回撤目标{prof.target_dd_pct:g}%）", prof.key
+            )
+        self.smart_scheme.setToolTip(
+            "选一档后，本次回测会用该档智能风控方案覆盖本页的每笔风险%、热度、日亏、"
+            "回撤降仓和单笔手数上限（只影响本次回测副本，不改实盘配置）。"
+            "权益取本页「账户权益」；方案在开跑时按启用策略腿与本地K线现算。"
+        )
+        form.add(
+            "智能风控方案",
+            self.smart_scheme,
+            "只影响这一次回测；想先看方案或跑对比，到「风控管理 → 智能风控」",
+        )
         self.sizing = QComboBox()
         self.sizing.addItem("按风险比例", "risk_pct")
         self.sizing.addItem("固定手数", "fixed")
@@ -793,6 +813,7 @@ class BacktestPanel(QWidget):
         strategy["symbols"] = [symbol]
         self._apply_switches(cfg)
         self._apply_limits(cfg, symbol)
+        self._apply_smart_scheme(cfg)
         self._apply_evaluation(cfg)
         start, end = self._resolve_range()
         if self.include_night.isChecked():
@@ -874,6 +895,41 @@ class BacktestPanel(QWidget):
             symbol or "?",
         )
 
+    def _apply_smart_scheme(self, cfg: dict[str, Any]) -> None:
+        """本次回测副本套用智能风控方案；失败退回页面风控，不拦回测。"""
+        self._last_smart_plan = None
+        key = str(self.smart_scheme.currentData() or "").strip()
+        if not key:
+            return
+        from src.risk.smart_risk import apply_plan, build_plan
+
+        try:
+            plan = build_plan(
+                cfg,
+                self.context.root_dir,
+                profile_key=key,
+                use_ledger=False,
+            )
+            updated = apply_plan(cfg, plan)
+            risk = updated.setdefault("risk", {})
+            risk["apply_limits"] = True
+            trade = updated.setdefault("trade", {})
+            trade["volume"] = max(1, int(plan.max_order_volume))
+            cfg.clear()
+            cfg.update(updated)
+            self._last_smart_plan = plan
+            logger.info(
+                "本次回测套用智能风控·{} | 每笔风险={}% 热度={}% 日亏={} 元 单笔最大手数={}",
+                plan.profile_label,
+                plan.survival.risk_pct,
+                plan.stress.get("heat_pct", 0),
+                plan.risk_patch["leg"]["default"]["max_daily_loss"],
+                plan.max_order_volume,
+            )
+        except Exception as exc:  # noqa: BLE001 - 方案算不出来仍可跑基线
+            logger.warning("智能风控方案套用失败，本次回测仍用页面风控: {}", exc)
+            self.context.emit_log(f"智能风控方案套用失败，本次回测仍用页面风控：{exc}")
+
     def _limits_run_summary(
         self,
         cfg: dict[str, Any],
@@ -905,9 +961,17 @@ class BacktestPanel(QWidget):
                 f"日亏={risk.get('max_daily_loss')} "
                 f"间隔={risk.get('min_order_interval_sec')}s"
             )
+        smart = ""
+        plan = getattr(self, "_last_smart_plan", None)
+        if plan is not None:
+            smart = (
+                f"｜智能风控={plan.profile_label}档 每笔风险={plan.survival.risk_pct:g}% "
+                f"热度={plan.stress.get('heat_pct', 0):g}% "
+                f"回撤≥{plan.survival.target_dd_pct:g}%概率={plan.survival.max_dd_prob:.1%}"
+            )
         return (
             f"开始历史回测 {symbol} engine={engine} 行情={self.source.currentText()} "
-            f"区间={start}~{end} 换月={'是' if use_rollover else '否'}｜{limits}{tip}"
+            f"区间={start}~{end} 换月={'是' if use_rollover else '否'}｜{limits}{smart}{tip}"
         )
 
     def _apply_evaluation(self, cfg: dict[str, Any]) -> None:
@@ -2851,6 +2915,7 @@ class BacktestPanel(QWidget):
             "vol_margin_budget": self.vol_margin_budget.isChecked(),
             "slippage": float(self.slippage.value()),
             "limits_on": self.limits_on.isChecked(),
+            "smart_scheme": self.smart_scheme.currentData(),
             "sizing": self.sizing.currentData(),
             "capital": float(self.capital.value()),
             "risk_pct": float(self.risk_pct.value()),
@@ -2914,6 +2979,10 @@ class BacktestPanel(QWidget):
                 self.slippage.setValue(float(s["slippage"]))
             if "limits_on" in s:
                 self.limits_on.setChecked(bool(s["limits_on"]))
+            if "smart_scheme" in s:
+                smart_idx = self.smart_scheme.findData(str(s.get("smart_scheme") or ""))
+                if smart_idx >= 0:
+                    self.smart_scheme.setCurrentIndex(smart_idx)
             if "sizing" in s:
                 idx = self.sizing.findData(s["sizing"])
                 if idx >= 0:

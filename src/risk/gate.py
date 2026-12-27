@@ -74,16 +74,24 @@ class RiskGate:
         if mgr is not None and hasattr(mgr, "can_open"):
             name = str(leg_name or symbol or "").strip() or "_legacy_default"
             try:
-                return mgr.can_open(
-                    leg_name=name,
-                    symbol=symbol,
-                    side=side,
-                    force=force,
-                )
-            except TypeError:
-                return mgr.can_open(leg_name=name, symbol=symbol, side=side)
+                try:
+                    ok, reason = mgr.can_open(
+                        leg_name=name,
+                        symbol=symbol,
+                        side=side,
+                        force=force,
+                    )
+                except TypeError:
+                    ok, reason = mgr.can_open(leg_name=name, symbol=symbol, side=side)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[RiskGate] GRM can_open 异常，回退 Guardian: {}", exc)
+            else:
+                if ok and str(side) in {"buy_open", "sell_open"} and not force:
+                    try:
+                        mgr.record_order_submitted(leg_name=name)
+                    except Exception as exc:  # noqa: BLE001 - 计数失败不拦已放行的单
+                        logger.warning("[RiskGate] GRM 下单节奏记录失败: {}", exc)
+                return ok, reason
         risk = self.risk
         if risk is None:
             return True, "无风控实例"
@@ -113,6 +121,20 @@ class RiskGate:
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.debug("[RiskGate] GRM on_fill 失败（忽略）: {}", exc)
+            risk = self.risk
+            # 开仓已成交，释放同品种的在途热度预留（否则只能等 TTL 到期）。
+            portfolio = getattr(risk, "portfolio", None) if risk is not None else None
+            if portfolio is not None and str(side) in {"buy_open", "sell_open"}:
+                try:
+                    portfolio.release(str(symbol or ""), str(side))
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("[RiskGate] 释放热度预留失败（忽略）: {}", exc)
+            saver = getattr(risk, "save_state", None) if risk is not None else None
+            if callable(saver):
+                try:
+                    saver()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[RiskGate] GRM 成交后状态保存失败: {}", exc)
             return
         risk = self.risk
         if risk is None:

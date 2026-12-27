@@ -7,21 +7,25 @@ from __future__ import annotations
 
 import copy
 import time
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QDoubleValidator
+from PySide6.QtGui import QColor, QDoubleValidator
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QSplitter,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -33,6 +37,7 @@ from src.qt_ui.widgets.dialogs import confirm, error, warn, wrap_slot
 from src.qt_ui.context import AppContext
 from src.qt_ui.widgets.card import Card, FormGrid
 from src.risk import dynamic as dynamic_mod
+from src.risk import risk_cash
 from src.risk.kelly import (
     FRACTION_LABELS,
     SOURCE_AUTO,
@@ -59,18 +64,47 @@ from src.risk.starter_presets import (
 class RiskPage(QWidget):
     """全局风控设置页。"""
 
+    # 「风险金额」表：一行一条策略腿。手数=当前持仓或计划手数，风险=打到止损亏多少。
+    # 入场/止损/距离合成一列，右侧窄栏里才放得下。
+    _RC_HEADERS = (
+        "合约",
+        "策略 · 周期",
+        "状态",
+        "手数",
+        "入场 / 止损",
+        "每手风险(元)",
+        "这笔风险(元)",
+        "占权益%",
+    )
+    _RC_STATUS_COLORS = {
+        "持仓": "#30D158",
+        "持仓·无腿": "#FF9F0A",
+        "计划开仓": "#FF9F0A",
+        "被拦": "#FF453A",
+        "无信号": "#8A94A6",
+        "无K线": "#8A94A6",
+        "未启用": "#6B7280",
+        "引擎失败": "#FF453A",
+    }
+
     def __init__(self, context: AppContext, window: QWidget | None = None) -> None:
         super().__init__()
         self.context = context
         self.window = window
         self._dirty = False
         self._loading = False
+        self._splitter_dirty = False
+        self._applying_sizes = False
         self._kelly_live_cache: tuple[float, str] | None = None
         self._preset_ids: dict[str, str] = {}
         self._preset_renaming = False
         self._renaming_id = ""
         self._view_mode = "simple"  # simple | full；只影响看见什么，不改开仓公式
         self._advanced_form_widgets: list[QWidget] = []
+        # 「风险金额」卡：算过的逐腿结果、上限金额、提示。没算过时保持 None。
+        self._rc_rows: list[risk_cash.LegRisk] | None = None
+        self._rc_limits: risk_cash.RiskLimits | None = None
+        self._rc_notes: list[str] = []
         self._build_ui()
         self.reload()
 
@@ -149,6 +183,14 @@ class RiskPage(QWidget):
         starter_btn.setToolTip(preset_help_text())
         starter_btn.clicked.connect(self._apply_dual_leg_preset)
         bar.addWidget(starter_btn)
+        smart_btn = QPushButton("智能风控")
+        smart_btn.setObjectName("Ghost")
+        smart_btn.setToolTip(
+            "按当前权益、启用策略腿和交易统计自动算一套风控方案（保守/平衡/进取三档），"
+            "可预览、应用到表单、接入回测校准与对比；不会自动写配置"
+        )
+        smart_btn.clicked.connect(self.open_smart_risk)
+        bar.addWidget(smart_btn)
         reload_btn = QPushButton("重新载入")
         reload_btn.setObjectName("Ghost")
         reload_btn.setToolTip(
@@ -191,7 +233,7 @@ class RiskPage(QWidget):
         # Layer 3：组合级
         self._card_l3 = self._build_layer3_card()
         tab0_body_layout.addWidget(self._card_l3)
-        # 仓位计算 + 持仓管理
+        # 仓位计算 + 持仓管理（风险金额卡在右侧常驻栏）
         self._card_sizing = self._build_position_sizing_card()
         tab0_body_layout.addWidget(self._card_sizing)
         self._card_mgmt = self._build_position_management_card()
@@ -227,7 +269,56 @@ class RiskPage(QWidget):
         tabs.addTab(tab2, "实时风控状态")
 
         self.tabs = tabs
-        root.addWidget(tabs, 1)
+        # 右侧常驻「风险金额」：改左边任何一层都能顺手看到钱；切 Tab 不跟着消失。
+        self._card_risk_cash = self._build_risk_cash_card()
+        panel = QScrollArea()
+        panel.setWidgetResizable(True)
+        panel.setFrameShape(QFrame.NoFrame)
+        panel_body = QWidget()
+        panel_layout = QVBoxLayout(panel_body)
+        panel_layout.setContentsMargins(0, 0, 4, 0)
+        panel_layout.setSpacing(10)
+        panel_layout.addWidget(self._card_risk_cash)
+        panel_layout.addStretch(1)
+        panel.setWidget(panel_body)
+        panel.setMinimumWidth(400)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.addWidget(tabs)
+        splitter.addWidget(panel)
+        splitter.setChildrenCollapsible(False)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        splitter.splitterMoved.connect(self._on_splitter_moved)
+        self._splitter = splitter
+        self._apply_splitter_sizes()
+        root.addWidget(splitter, 1)
+
+    def _apply_splitter_sizes(self) -> None:
+        """按 ui.risk_splitter 恢复左右分栏宽度；没存过就用默认 3:2。"""
+        ui = self.context.cfg.get("ui") if isinstance(self.context.cfg, dict) else {}
+        raw = ui.get("risk_splitter") if isinstance(ui, dict) else None
+        sizes: list[int] | None = None
+        if isinstance(raw, (list, tuple)) and len(raw) == 2:
+            try:
+                sizes = [max(1, int(raw[0])), max(1, int(raw[1]))]
+            except (TypeError, ValueError):
+                sizes = None
+        self._applying_sizes = True
+        try:
+            self._splitter.setSizes(sizes or [900, 540])
+        finally:
+            self._applying_sizes = False
+
+    @wrap_slot
+    def _on_splitter_moved(self, *_args: object) -> None:
+        """拖过分栏线：提示要点「保存到配置文件」才写盘（切页也会自动保存）。"""
+        if self._applying_sizes:
+            return
+        self._splitter_dirty = True
+        if not self._dirty:
+            self.status.setText("分栏宽度已改动：点「保存到配置文件」记录；切页也会自动保存")
+            self.status.setStyleSheet("color: #FF9F0A;")
 
     # ───────── Layer 1：腿级风控（默认值，策略腿可覆盖）─────────
     def _build_layer1_card(self) -> Card:
@@ -464,6 +555,17 @@ class RiskPage(QWidget):
         self.risk_pct.setSuffix(" %")
         self.risk_pct.valueChanged.connect(self._on_kelly_changed)
         form.add("单笔风险", self.risk_pct, "每笔最多亏资金配额的百分比；止损越远开得越少")
+        self.max_trade_risk_pct = QDoubleSpinBox()
+        self.max_trade_risk_pct.setRange(0, 100)
+        self.max_trade_risk_pct.setDecimals(2)
+        self.max_trade_risk_pct.setSingleStep(0.1)
+        self.max_trade_risk_pct.setSuffix(" %")
+        self.max_trade_risk_pct.valueChanged.connect(self.mark_dirty)
+        form.add(
+            "单笔风险上限",
+            self.max_trade_risk_pct,
+            "止损金额（含开平费与滑点）占权益的上限；超过就整笔不开，不缩手数。0=不限",
+        )
         self.margin_pct = QDoubleSpinBox()
         self.margin_pct.setRange(0, 100)
         self.margin_pct.setDecimals(2)
@@ -535,6 +637,279 @@ class RiskPage(QWidget):
         self.kelly_status.setWordWrap(True)
         card.body().addWidget(self.kelly_status)
         return card
+
+    # ---------- 风险金额（百分比 → 具体金额） ----------
+    def _build_risk_cash_card(self) -> Card:
+        """把百分比限制换算成钱，并逐腿列出「打到止损最多亏多少」。"""
+        card = Card(
+            "风险金额",
+            "百分比只是比例，这里换成钱：权益 × 百分比 = 上限；表里逐腿列出这笔打到止损最多亏多少。"
+            "持仓腿用实际入场价与止损；空仓腿用本地缓存 K 线跑一次真实引擎取止损，不联网、不下单。"
+            "手数与实盘同一套取小：柜台单笔上限、（多腿时）组合保证金分配与波动预算、凯利账本样本都算在内。",
+        )
+        metrics = QHBoxLayout()
+        metrics.setSpacing(18)
+        self.rc_equity = self._metric_box(metrics, "账户权益（元）")
+        self.rc_budget = self._metric_box(metrics, "每笔风险预算（元）")
+        self.rc_max_trade = self._metric_box(metrics, "单笔风险上限（元）")
+        self.rc_heat = self._metric_box(metrics, "组合热度上限（元）")
+        metrics.addStretch(1)
+        card.body().addLayout(metrics)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.rc_time = QLabel("还没算过：点右侧「按当前配置重算」，用页面上的数字直接算，不用先保存。")
+        self.rc_time.setObjectName("CardNote")
+        self.rc_time.setWordWrap(True)
+        bar.addWidget(self.rc_time, 1)
+        self.rc_refresh = QPushButton("按当前配置重算")
+        self.rc_refresh.setObjectName("Ghost")
+        self.rc_refresh.setToolTip(
+            "按页面当前填的数字算（不必先保存）。\n"
+            "空仓腿会读 data/klines 的本地缓存跑一次引擎，通常一两秒；不下单、不联网。"
+        )
+        self.rc_refresh.clicked.connect(self.refresh_risk_cash)
+        bar.addWidget(self.rc_refresh)
+        card.body().addLayout(bar)
+
+        self.rc_table = QTableWidget(0, len(self._RC_HEADERS))
+        self.rc_table.setHorizontalHeaderLabels(list(self._RC_HEADERS))
+        self.rc_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.rc_table.setAlternatingRowColors(True)
+        self.rc_table.setMinimumHeight(150)
+        self.rc_table.setMinimumWidth(420)
+        # 列宽策略固定下来：前几列按内容自适应，最后一列「占权益%」吃掉剩余宽度。
+        # 不要每次刷新再调 resizeColumnsToContents()+stretchLastSection：那样会把
+        # 最后一列压回内容宽，右侧露出空白，看起来像列宽坏了。
+        header = self.rc_table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(
+            len(self._RC_HEADERS) - 1, QHeaderView.ResizeMode.Stretch
+        )
+        card.body().addWidget(self.rc_table)
+
+        self.rc_summary = QLabel("")
+        self.rc_summary.setObjectName("CardNote")
+        self.rc_summary.setWordWrap(True)
+        card.body().addWidget(self.rc_summary)
+
+        # 改数字就先把上限金额刷新出来（纯算术，不跑引擎）。
+        for box in (self.capital, self.risk_pct, self.max_trade_risk_pct):
+            box.valueChanged.connect(self._refresh_risk_limits)
+        self.l3_max_heat.valueChanged.connect(self._refresh_risk_limits)
+        return card
+
+    @staticmethod
+    def _metric_box(row: QHBoxLayout, label: str) -> QLabel:
+        """一行指标：上面数值，下面小字标题（和账户页同一个样式）。"""
+        box = QVBoxLayout()
+        box.setSpacing(1)
+        value = QLabel("—")
+        value.setObjectName("MetricValue")
+        value.setStyleSheet("font-size: 13pt;")
+        title = QLabel(label)
+        title.setObjectName("MetricLabel")
+        box.addWidget(value)
+        box.addWidget(title)
+        row.addLayout(box)
+        return value
+
+    def _refresh_risk_limits(self, *_args: object) -> None:
+        """百分比 → 金额上限。改数字就刷新，只做算术，不跑引擎。"""
+        if not hasattr(self, "rc_equity"):
+            return
+        try:
+            cfg = self._collect()
+        except Exception:  # noqa: BLE001 - 表单还没建完时不刷新
+            return
+        legs = risk_cash.enabled_legs(cfg)
+        limits = risk_cash.limits_from_cfg(cfg, legs_enabled=len(legs))
+        self._rc_limits = limits
+        self.rc_equity.setText(f"{limits.equity:,.0f}")
+        self.rc_budget.setText(
+            f"{limits.per_trade_cash:,.0f}" if limits.per_trade_pct > 0 else "不限"
+        )
+        self.rc_max_trade.setText(
+            f"{limits.max_trade_cash:,.0f}" if limits.max_trade_pct > 0 else "不限"
+        )
+        self.rc_heat.setText(f"{limits.heat_cash:,.0f}" if limits.heat_pct > 0 else "不限")
+        self._render_risk_rows()
+
+    @wrap_slot
+    def refresh_risk_cash(self, *_args: object) -> None:
+        """重算：读一次持仓 + 本地缓存 K 线，逐腿算风险金额。"""
+        self._refresh_risk_limits()
+        limits = self._rc_limits
+        if limits is None:
+            return
+        cfg = self._collect()
+        root = getattr(self.context, "root_dir", None) or Path.cwd()
+        snapshot = None
+        if getattr(self.context, "running", False):
+            try:
+                snapshot = self.context.worker.positions_snapshot()
+            except Exception:  # noqa: BLE001 - 快照取不出来就只用账本
+                snapshot = None
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            positions = risk_cash.program_positions(root, cfg, snapshot=snapshot)
+            rows, notes, newest = risk_cash.build_rows(
+                cfg,
+                positions=positions,
+                bars_for=lambda symbol, tf: risk_cash.load_cached_bars(root, symbol, tf),
+                # 和实盘算仓同源：柜台单笔上限、账本凯利样本、（多腿时）组合分配与波动预算。
+                max_per_order=self._effective_max_volume(cfg),
+                kelly_rows=risk_cash.kelly_rows_for(cfg, root),
+            )
+        except Exception as exc:  # noqa: BLE001 - 算不出来要说清楚，不能装成 0
+            self.rc_time.setText(f"算不出来：{exc}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        book_equity = risk_cash.ledger_equity(root, cfg)
+        if (
+            book_equity > 0
+            and limits.equity > 0
+            and abs(book_equity - limits.equity) > max(1.0, limits.equity * 0.005)
+        ):
+            notes.append(
+                f"账本/柜台权益 {book_equity:,.0f} 元与配置权益 {limits.equity:,.0f} 元不一致，"
+                "金额按配置权益算；常驻对账后会自动同步"
+            )
+        self._rc_rows = rows
+        self._rc_notes = notes
+        stamp = time.strftime("%H:%M:%S")
+        if newest is not None:
+            self.rc_time.setText(
+                f"上次计算 {stamp}；用到的最新K线 {newest:%Y-%m-%d %H:%M}（data/klines 本地缓存）。"
+            )
+        else:
+            self.rc_time.setText(
+                f"上次计算 {stamp}；没有读到本地K线，空仓腿只能显示「无K线」，不估算金额。"
+            )
+        self._render_risk_rows()
+
+    def _render_risk_rows(self) -> None:
+        """把缓存的逐腿结果画到表和合计行上。"""
+        limits = self._rc_limits
+        if limits is None:
+            return
+        if self._rc_rows is None:
+            self.rc_summary.setText("还没算过逐腿金额：点「按当前配置重算」。")
+            return
+        summary = risk_cash.summarize(self._rc_rows, limits)
+        self._fill_risk_cash_table(self._rc_rows, limits)
+        self.rc_summary.setText(self._risk_cash_summary_html(limits, summary))
+
+    def _fill_risk_cash_table(self, rows: list[risk_cash.LegRisk], limits: risk_cash.RiskLimits) -> None:
+        table = self.rc_table
+        table.setRowCount(len(rows))
+        equity = limits.equity
+        for index, row in enumerate(rows):
+            pct = (row.risk_cash / equity * 100.0) if equity > 0 else 0.0
+            values = [
+                row.symbol,
+                " · ".join(text for text in (row.strategy, self._risk_cash_period(row.timeframe)) if text),
+                row.status,
+                str(row.volume),
+                self._risk_cash_prices(row),
+                f"{row.risk_per_lot:,.0f}" if row.risk_per_lot > 0 else "—",
+                f"{row.risk_cash:,.0f}" if row.risk_cash > 0 else "—",
+                f"{pct:.2f}" if row.risk_cash > 0 else "—",
+            ]
+            for column, text in enumerate(values):
+                item = QTableWidgetItem(text)
+                align = (
+                    Qt.AlignmentFlag.AlignLeft
+                    if column < 3
+                    else Qt.AlignmentFlag.AlignRight
+                )
+                item.setTextAlignment(align)
+                if column == 2:
+                    item.setForeground(
+                        QColor(self._RC_STATUS_COLORS.get(row.status, "#C7CEDA"))
+                    )
+                item.setToolTip(row.note)
+                table.setItem(index, column, item)
+        # 列宽由表头模式统一控制（前面自适应、末列铺满），这里不再手动改列宽。
+
+    @staticmethod
+    def _risk_cash_prices(row: risk_cash.LegRisk) -> str:
+        """入场 / 止损（止损距离）挤在一格：右侧窄栏才放得下。"""
+        if row.entry <= 0:
+            return "—"
+        text = f"{row.entry:,.2f} / " + (f"{row.stop:,.2f}" if row.stop > 0 else "—")
+        if row.stop_distance > 0:
+            text += f"（{row.stop_distance:.2f}）"
+        return text
+
+    @staticmethod
+    def _risk_cash_period(timeframe: str) -> str:
+        if not timeframe:
+            return ""
+        try:
+            from src.data.periods import period_label
+
+            return period_label(timeframe)
+        except Exception:  # noqa: BLE001
+            return str(timeframe)
+
+    def _risk_cash_summary_html(
+        self,
+        limits: risk_cash.RiskLimits,
+        summary: risk_cash.RiskSummary,
+    ) -> str:
+        red, green, grey = "#FF453A", "#30D158", "#8A94A6"
+        total_color = red if summary.over_cap else "#E6EAF2"
+        lines = [
+            f"合计 <b style=\"color:{total_color}\">{summary.total_cash:,.0f}</b> 元"
+            f"（{summary.counted} 条腿算得出止损，占权益 {summary.total_pct:.2f}%）"
+        ]
+        if summary.legs_cap_cash > 0:
+            if summary.over_legs_cap:
+                mark = (
+                    f"<span style=\"color:{red}\">超 "
+                    f"{summary.total_cash - summary.legs_cap_cash:,.0f} 元</span>"
+                )
+            else:
+                mark = (
+                    f"<span style=\"color:{green}\">还剩 "
+                    f"{summary.legs_cap_cash - summary.total_cash:,.0f} 元</span>"
+                )
+            lines.append(
+                f"单笔上限 × {limits.legs_enabled} 条启用腿：每条 {limits.max_trade_cash:,.0f} 元，"
+                f"合计上限 {summary.legs_cap_cash:,.0f} 元（{mark}）"
+            )
+        else:
+            lines.append(
+                f"<span style=\"color:{grey}\">单笔风险上限没设（0%），这一层不拦；"
+                "想卡住就把上面「单笔风险上限」填个百分比</span>"
+            )
+        if summary.heat_cash > 0:
+            if summary.over_heat:
+                mark = (
+                    f"<span style=\"color:{red}\">超 "
+                    f"{summary.total_cash - summary.heat_cash:,.0f} 元</span>"
+                )
+            else:
+                mark = (
+                    f"<span style=\"color:{green}\">还剩 "
+                    f"{summary.heat_cash - summary.total_cash:,.0f} 元</span>"
+                )
+            lines.append(
+                f"组合热度上限 {limits.heat_pct:g}% = {summary.heat_cash:,.0f} 元（{mark}）"
+            )
+        else:
+            lines.append(
+                f"<span style=\"color:{grey}\">组合热度上限没设（0%），这一层不拦</span>"
+            )
+        if summary.tightest_cash > 0:
+            lines.append(f"实际先卡住的是 {summary.tightest_cash:,.0f} 元那条线")
+        for note in self._rc_notes[:4]:
+            lines.append(f"<span style=\"color:{grey}\">· {note}</span>")
+        return "<br>".join(lines)
 
     def _build_position_management_card(self) -> Card:
         """持仓管理：动态减仓（已持仓位的回撤/波动应对）。"""
@@ -774,6 +1149,7 @@ class RiskPage(QWidget):
         try:
             self.capital.setValue(float(risk.get("capital") or 0))
             self.risk_pct.setValue(float(risk.get("risk_per_trade_pct", 0.5)))
+            self.max_trade_risk_pct.setValue(float(risk.get("max_trade_risk_pct") or 0))
             self.margin_pct.setValue(
                 float(risk.get("margin_usage_pct", DEFAULT_MARGIN_USAGE_PCT))
             )
@@ -808,13 +1184,20 @@ class RiskPage(QWidget):
         self._sync_kelly_enabled()
         self._refresh_kelly_status()
         self._dirty = False
+        self._splitter_dirty = False
         keep = self._preset_ids.get(self.preset_combo.currentText()) if hasattr(self, "preset_combo") else None
         self._refresh_presets(keep)
         self._load_view_mode_from_cfg()
+        # 每次载入都按配置里的 ui.risk_splitter 恢复左右分栏宽度。
+        self._apply_splitter_sizes()
         self.status.setText(
             "已载入。改完点右侧「保存到配置文件」；想留备份再点「存为新档」。「重新载入」= 放弃未保存改动"
         )
         self.status.setStyleSheet("color: #8A94A6;")
+        # 配置换了一份，上次算的逐腿金额随之作废，只留上限数字。
+        self._rc_rows = None
+        self._rc_notes = []
+        self._refresh_risk_limits()
 
     def _load_layers(self, risk: dict) -> None:
         """从 config.yaml 读取三层风控配置。"""
@@ -900,6 +1283,7 @@ class RiskPage(QWidget):
         risk = cfg.setdefault("risk", {})
         risk["capital"] = float(self.capital.value())
         risk["risk_per_trade_pct"] = float(self.risk_pct.value())
+        risk["max_trade_risk_pct"] = float(self.max_trade_risk_pct.value())
         risk["margin_usage_pct"] = float(self.margin_pct.value())
         # 实盘算手数读这个键。不勾就写成关，避免页面上关着、文件里还留着开。
         risk["vol_margin_budget"] = bool(self.vol_margin_budget.isChecked())
@@ -1092,6 +1476,7 @@ class RiskPage(QWidget):
         self._loading = True
         try:
             self.risk_pct.setValue(float(merged.get("risk_per_trade_pct") or 0))
+            self.max_trade_risk_pct.setValue(float(merged.get("max_trade_risk_pct") or 0))
             self.margin_pct.setValue(float(merged.get("margin_usage_pct") or 0))
             from src.strategy.types import config_flag
 
@@ -1110,10 +1495,52 @@ class RiskPage(QWidget):
             dyn = merged.get("dynamic") if isinstance(merged.get("dynamic"), dict) else {}
             if "enabled" in dyn:
                 self.dyn_enabled.setChecked(bool(dyn.get("enabled")))
+            if "dd_half_pct" in dyn:
+                self.dyn_dd_half.setValue(float(dyn.get("dd_half_pct") or 0))
+            if "dd_pause_pct" in dyn:
+                self.dyn_dd_pause.setValue(float(dyn.get("dd_pause_pct") or 0))
+            if "atr_half_mult" in dyn:
+                self.dyn_atr_half.setValue(float(dyn.get("atr_half_mult") or 1.8))
         finally:
             self._loading = False
         self._sync_kelly_enabled()
         self._refresh_kelly_status()
+
+    # ---------- 智能风控 ----------
+    @wrap_slot
+    def open_smart_risk(self) -> None:
+        """打开智能风控对话框（预览后由用户确认才填表/保存）。"""
+        from src.qt_ui.widgets.smart_risk_dialog import SmartRiskDialog
+
+        backtest_page = None
+        pages = getattr(self.window, "_pages", None) if self.window is not None else None
+        if isinstance(pages, dict):
+            backtest_page = pages.get("research_backtest")
+        dialog = SmartRiskDialog(
+            self.context, self, backtest_page=backtest_page, parent=self
+        )
+        dialog.exec()
+
+    def apply_smart_plan(self, plan: Any) -> dict[str, Any]:
+        """把智能风控方案填进表单（不写盘）。返回合并后的 risk 字典。"""
+        risk: dict[str, Any] = {}
+        if isinstance(self.context.cfg.get("risk"), dict):
+            risk = copy.deepcopy(self.context.cfg["risk"])
+        try:
+            form_cfg = self._collect()
+            if isinstance(form_cfg.get("risk"), dict):
+                risk = copy.deepcopy(form_cfg["risk"])
+        except Exception:  # noqa: BLE001 - 表单异常时退回已保存配置
+            pass
+        merged = merge_risk_preset(risk, plan.risk_patch)
+        self._fill_risk_patch_into_form(merged)
+        self.max_volume.setValue(int(plan.max_order_volume))
+        self.mark_dirty()
+        self.status.setText(
+            f"已填入智能风控（{plan.profile_label}档）：点「保存到配置文件」才生效"
+        )
+        self.status.setStyleSheet("color: #FF9F0A;")
+        return merged
 
     @wrap_slot
     def _one_click_simple_archive(self) -> None:
@@ -1396,12 +1823,20 @@ class RiskPage(QWidget):
     def save(self, *, auto: bool = False) -> None:
         try:
             cfg = self._collect()
+            sizes = [int(x) for x in self._splitter.sizes()]
+            if len(sizes) == 2 and all(x > 0 for x in sizes):
+                ui = cfg.setdefault("ui", {})
+                if not isinstance(ui, dict):
+                    ui = {}
+                    cfg["ui"] = ui
+                ui["risk_splitter"] = sizes
             self.context.save(cfg)
         except Exception as exc:  # noqa: BLE001
             self.status.setText(f"保存失败：{exc}")
             self.status.setStyleSheet("color: #FF453A;")
             return
         self._dirty = False
+        self._splitter_dirty = False
         running = self.context.running
         if running:
             try:
@@ -1419,7 +1854,7 @@ class RiskPage(QWidget):
         self.status.setStyleSheet("color: #30D158;")
 
     def save_if_dirty(self) -> None:
-        if self._dirty:
+        if self._dirty or self._splitter_dirty:
             self.save(auto=True)
 
     def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
@@ -1429,6 +1864,10 @@ class RiskPage(QWidget):
     def on_show(self) -> None:
         if not self._dirty:
             self.reload()
+        elif not self._splitter_dirty:
+            self._apply_splitter_sizes()
+        # 「风险金额」要的是现状：进页面就算一次，省得每次都点按钮。
+        self.refresh_risk_cash()
 
     # ---------- 凯利状态 ----------
     def _on_kelly_changed(self, *_args: object) -> None:
@@ -1558,9 +1997,20 @@ class RiskPage(QWidget):
                     long_ = pos.get("long_lots", 0)
                     short_ = pos.get("short_lots", 0)
                     lines.append(f"  {sym}: 多 {long_} 手  |  空 {short_} 手  |  净 {long_ - short_:+}")
-                sector_gross = syms.get("_sector_gross") or snap.get("_sector_gross") or {}
+                sector_gross = snap.get("sector_gross") or syms.get("_sector_gross") or snap.get("_sector_gross") or {}
+                sector_value = snap.get("sector_value") or {}
                 if sector_gross:
-                    lines.append(f"  板块毛敞口: {sector_gross}")
+                    eq_now = float((snap.get("portfolio") or {}).get("equity") or 0)
+                    parts = []
+                    for sec, lots in sector_gross.items():
+                        text = f"{sec} {lots}手"
+                        val = sector_value.get(sec)
+                        if val is not None:
+                            text += f"/{float(val):,.0f}元"
+                            if eq_now > 0:
+                                text += f"({float(val) / eq_now * 100:.1f}%)"
+                        parts.append(text)
+                    lines.append("  板块毛敞口: " + "  ".join(parts))
             lines.append("\n=== Layer 3 · 组合级状态 ===")
             portfolio = snap.get("portfolio") or {}
             eq = portfolio.get("equity", 0)
@@ -1581,6 +2031,41 @@ class RiskPage(QWidget):
             hist = portfolio.get("daily_pnl_history")
             if hist:
                 lines.append(f"  历史日盈亏样本: {len(hist)} 天")
+            budget = getattr(getattr(runner, "risk", None), "risk_budget", None)
+            if isinstance(budget, dict) and budget:
+                lines.append("\n=== 账户风险预算 ===")
+                if not budget.get("enabled"):
+                    lines.append("  未启用（risk.budget.enabled=false）")
+                else:
+                    lines.append(
+                        f"  每笔风险 {float(budget.get('effective_risk_pct', 0) or 0):.2f}%"
+                        f"（基准 {float(budget.get('base_risk_pct', 0) or 0):.2f}%）"
+                        f" | 年化波动 {float(budget.get('annual_vol_pct', 0) or 0):.1f}%"
+                        f" / 目标 {float(budget.get('target_vol_pct', 0) or 0):.1f}%"
+                        f" | 波动系数 {float(budget.get('vol_scale', 1) or 1):.2f}"
+                        f" | 相关性系数 {float(budget.get('corr_scale', 1) or 1):.2f}"
+                    )
+                    legs_budget = budget.get("leg_risk_pct") or {}
+                    if isinstance(legs_budget, dict) and legs_budget:
+                        legs_text = "  ".join(
+                            f"{name} {float(pct):.2f}%" for name, pct in legs_budget.items()
+                        )
+                        lines.append(f"  逐腿风险预算: {legs_text}")
+                    stage = int(budget.get("stage", 0) or 0)
+                    paused = bool(budget.get("paused"))
+                    review = bool(budget.get("manual_review"))
+                    lines.append(
+                        f"  回撤 {float(budget.get('drawdown_pct', 0) or 0):.2f}%"
+                        f" | 阶段 {stage}"
+                        f" | {'🔴 暂停开新仓' if paused else '🟢 正常'}"
+                        f"{' | 需人工复核' if review else ''}"
+                    )
+                    max_legs = budget.get("max_concurrent_legs")
+                    if max_legs is not None:
+                        lines.append(f"  同时最多持有腿数: {int(max_legs)}")
+                    pause_reason = str(budget.get("pause_reason") or "")
+                    if pause_reason:
+                        lines.append(f"  暂停原因: {pause_reason}")
             self._layer_status.setText("\n".join(lines))
         except Exception as e:  # noqa: BLE001
             self._layer_status.setText(f"⚠️ 读取失败: {e}")

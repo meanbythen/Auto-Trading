@@ -241,3 +241,31 @@ def test_old_table_without_rate_is_rejected(tmp_path: Path) -> None:
     book.save(path)
     with pytest.raises(ValueError, match="保证金比例"):
         read_universe_table(path)
+
+
+def test_sector_column_roundtrip_and_apply(tmp_path: Path) -> None:
+    path = tmp_path / "sector.xlsx"
+    write_universe_table(
+        path,
+        [
+            {"symbol": "br2601", "name": "丁二烯橡胶", "margin_rate_pct": 12, "multiplier": 5, "enabled": True},
+            {
+                "symbol": "lh2703",
+                "name": "生猪",
+                "margin_rate_pct": 15,
+                "multiplier": 16,
+                "sector": "custom_agri",
+                "enabled": True,
+            },
+        ],
+    )
+    rows = read_universe_table(path)
+    assert {r["symbol"]: r["sector"] for r in rows} == {
+        "br2601": "chemical",
+        "lh2703": "custom_agri",
+    }
+    cfg: dict = {"_project_root": str(tmp_path), "risk": {}, "strategy": {"symbols": []}}
+    _symbols, contracts = apply_universe_table_to_cfg(cfg, path=path, create_if_missing=False)
+    assert contracts["br"]["sector"] == "chemical"
+    assert contracts["lh"]["sector"] == "custom_agri"
+    assert cfg["risk"]["contracts"]["br"]["sector"] == "chemical"

@@ -110,6 +110,14 @@ class RiskService:
         if trading_day is not None:
             self.trading_day = str(trading_day)
         snapshot = {**self.snapshot(), "updated_at": datetime.now().astimezone().isoformat(timespec="milliseconds")}
+        mgr = getattr(self, "global_mgr", None)
+        if mgr is not None and hasattr(mgr, "state_dict"):
+            try:
+                grm_state = dict(mgr.state_dict())
+                grm_state["trading_day"] = self.trading_day
+                snapshot["global_risk"] = grm_state
+            except Exception as exc:  # noqa: BLE001 - 持久化失败不影响交易
+                logger.warning("三层风控状态序列化失败: {}", exc)
         self.store.save(self.account_id, snapshot)
 
     def restore(self, fallback: dict[str, Any] | None = None) -> str:
@@ -136,6 +144,17 @@ class RiskService:
                 self.guardian.positions = {
                     str(symbol): int(volume or 0) for symbol, volume in raw_positions.items()
                 }
+            mgr = getattr(self, "global_mgr", None)
+            raw_grm = saved.get("global_risk")
+            if (
+                mgr is not None
+                and hasattr(mgr, "restore_state")
+                and isinstance(raw_grm, dict)
+            ):
+                try:
+                    mgr.restore_state(raw_grm, trading_day=self.trading_day)
+                except Exception as exc:  # noqa: BLE001 - 恢复失败按空状态启动
+                    logger.warning("三层风控状态恢复失败（按空状态启动）: {}", exc)
         return self.trading_day
 
     def evaluate(self, intent: Any, *, now: float | None = None) -> tuple[bool, str]:

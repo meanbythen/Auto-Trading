@@ -1603,7 +1603,7 @@ def _open_position(run: _BacktestRun, ctx: _BarContext) -> bool | None:
         return None
     stop = decision.stop_price
     # 先按权益/风险算出允许手数；策略指定的单元手数只能往下压，不能绕过。
-    allowed_vol, allowed_reason = run.limits.size_open(symbol, entry, stop)
+    allowed_vol, allowed_reason = run.limits.size_open(symbol, entry, stop, bars=signal_df)
     open_vol, cap_note = _cap_open_volume(
         allowed_vol, meta.get("volume"), limits_apply=bool(run.limits.apply)
     )

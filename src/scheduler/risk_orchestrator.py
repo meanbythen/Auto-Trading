@@ -480,6 +480,8 @@ class RiskOrchestratorMixin:
                 gate.reload(self.cfg)
             except Exception:  # noqa: BLE001
                 pass
+            # reload 会重建 GlobalRiskConfig，重新用本地 K 线收盘价灌一次价值 proxy
+            self._seed_global_risk_prices()
             # 单笔最大手数改了要立刻生效；公共配置与当前券商档案取小，和启动时一致。
             ctp = (cfg.get("trade") or {}).get("ctp") or {}
             from src.trader.ctp_limits import effective_max_order_volume
@@ -542,6 +544,131 @@ class RiskOrchestratorMixin:
             note,
             meta={"close_volume": cut},
         )
+
+    def _seed_global_risk_prices(self) -> int:
+        """用本地缓存 K 线最新收盘价刷新每手价值 proxy（乘数 × 价格），返回更新条数。"""
+        mgr = getattr(self, "global_risk", None)
+        updater = getattr(mgr, "update_prices", None)
+        if not callable(updater):
+            return 0
+        try:
+            from src.risk.risk_cash import load_cached_bars
+            from src.strategy.leg_config import parse_legs
+
+            prices: dict[str, float] = {}
+            for leg in parse_legs(self.cfg):
+                sym = str(leg.get("symbol") or "").strip()
+                if not sym or sym in prices:
+                    continue
+                tf = str(leg.get("timeframe") or "15")
+                frame, _why = load_cached_bars(self.root, sym, tf)
+                if frame is None or len(frame) == 0:
+                    continue
+                try:
+                    px = float(frame["close"].iloc[-1])
+                except Exception:  # noqa: BLE001
+                    continue
+                if px > 0:
+                    prices[sym] = px
+            if not prices:
+                return 0
+            updated = updater(prices)
+            logger.info(
+                "全局风控已从本地 K 线同步 {} 个合约最新价（Layer2/3 按合约价值口径）",
+                len(prices),
+            )
+            return int(updated or 0)
+        except Exception as exc:  # noqa: BLE001 - 同步失败不阻断扫描
+            logger.debug("同步全局风控最新价失败（忽略）: {}", exc)
+            return 0
+
+    def _refresh_risk_budget(self) -> None:
+        """每轮扫描前刷新账户风险预算：波动目标 + 逆波动分配 + 回撤阶梯。
+
+        结果写到每条腿 sizer 的 risk_pct，并把暂停/最大同时腿数交给
+        risk_chain._budget 闸门；不改配置文件，重启按配置重新算。
+        """
+        from src.risk.risk_budget import compute_budget
+
+        try:
+            budget = compute_budget(self.cfg, self.root)
+        except Exception as exc:  # noqa: BLE001 - 算不出来保持原风险%
+            logger.warning("风险预算计算失败，保持原风险%: {}", exc)
+            return
+        self._risk_budget = budget
+        try:
+            self.risk.risk_budget = budget.state_dict()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("写入风险预算状态失败（忽略）: {}", exc)
+        bases = getattr(self, "_sizer_base_risk_pct", None)
+        if not isinstance(bases, dict):
+            bases = {}
+            self._sizer_base_risk_pct = bases
+        sizers = getattr(self, "_sizers", None) or {}
+        leg_targets = {str(k).lower(): float(v) for k, v in budget.leg_risk_pct.items()}
+        for name, sizer in sizers.items():
+            key = id(sizer)
+            if key not in bases:
+                bases[key] = float(getattr(sizer, "risk_pct", 0.0) or 0.0)
+            base = bases[key]
+            if base <= 0:
+                continue
+            target = leg_targets.get(str(name).lower())
+            if target is None or budget.base_risk_pct <= 0:
+                sizer.risk_pct = base
+                continue
+            scale = target / budget.base_risk_pct
+            floor = min(budget.min_risk_pct, base)
+            sizer.risk_pct = float(max(floor, min(base, base * scale)))
+        main_sizer = getattr(self, "sizer", None)
+        if main_sizer is not None and main_sizer not in set(sizers.values()):
+            key = id(main_sizer)
+            if key not in bases:
+                bases[key] = float(getattr(main_sizer, "risk_pct", 0.0) or 0.0)
+            base = bases[key]
+            if base > 0:
+                scale = (
+                    budget.effective_risk_pct / budget.base_risk_pct
+                    if budget.base_risk_pct > 0
+                    else 1.0
+                )
+                floor = min(budget.min_risk_pct, base)
+                main_sizer.risk_pct = float(max(floor, min(base, base * scale)))
+        signature = (
+            budget.enabled,
+            budget.stage,
+            round(budget.effective_risk_pct, 3),
+            round(budget.vol_scale, 3),
+            budget.max_concurrent_legs,
+            budget.paused,
+        )
+        if getattr(self, "_risk_budget_sig", None) != signature:
+            self._risk_budget_sig = signature
+            detail = "；".join(budget.notes) if budget.notes else "无调整"
+            logger.info(
+                "风险预算刷新 | 基准风险%={} 有效风险%={} 波动倍数={} 相关倍数={} "
+                "回撤={}% 档位={} 暂停={} 最大同时腿数={} | {}",
+                budget.base_risk_pct,
+                budget.effective_risk_pct,
+                budget.vol_scale,
+                budget.corr_scale,
+                budget.drawdown_pct,
+                budget.stage,
+                budget.paused,
+                budget.max_concurrent_legs,
+                detail,
+            )
+            recorder = getattr(self, "_record_event", None)
+            if callable(recorder):
+                try:
+                    recorder(
+                        "risk_budget",
+                        risk_pct=budget.effective_risk_pct,
+                        stage=budget.stage,
+                        notes=list(budget.notes),
+                    )
+                except Exception:  # noqa: BLE001 - 事件记录失败不拦主流程
+                    pass
 
     def _maybe_check_health(self) -> None:
         """
