@@ -58,14 +58,23 @@ class BacktestLimits:
     ) -> None:
         from src.risk.guardian import RiskGuardian
         from src.risk.sizing import PositionSizer
+        from src.strategy.types import config_flag
 
+        # 回测凯利默认关，由 backtest.use_kelly 显式打开；打开/关闭只影响本次回测副本。
+        backtest_box = cfg.get("backtest") if isinstance(cfg.get("backtest"), dict) else {}
+        self.use_kelly = config_flag(backtest_box.get("use_kelly"), default=False)
+        raw_risk = cfg.get("risk")
+        risk_box: dict[str, Any] = raw_risk if isinstance(raw_risk, dict) else {}
+        cfg["risk"] = risk_box
+        raw_kelly = risk_box.get("kelly")
+        kelly_box: dict[str, Any] = raw_kelly if isinstance(raw_kelly, dict) else {}
+        kelly_box["enabled"] = bool(self.use_kelly)
+        risk_box["kelly"] = kelly_box
         self.sizer = PositionSizer(cfg)
         self.guard = RiskGuardian.from_config(cfg)
         # 回测里日亏熔断只拦这一次回测的开仓，不要写进运行台的「最近告警」。
         self.guard.write_alerts = False
         # 关掉时固定 1 手，不再因为止损远、日亏损或开仓次数把信号丢掉。
-        from src.strategy.types import config_flag
-
         self.apply = config_flag((cfg.get("risk") or {}).get("apply_limits", True), default=True)
         # 和实盘同一个单笔上限：trade.ctp.max_order_volume。只往下压手数，不放大。
         # 回测没有登录账号，不读取券商档案里的更小上限。

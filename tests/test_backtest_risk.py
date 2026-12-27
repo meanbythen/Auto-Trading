@@ -256,13 +256,13 @@ def test_daily_loss_halt_clears_on_next_day() -> None:
 
 def test_backtest_kelly_consumes_net_closed_samples_and_falls_back_on_negative_edge() -> None:
     """回测先用固定风险度过样本不足；净样本足够但负期望时回退固定风险，继续开。"""
-    limits = BacktestLimits(
-        _cfg(
-            capital=100_000,
-            risk_per_trade_pct=1,
-            kelly={"enabled": True, "auto_from_ledger": True, "min_samples": 2, "window": 10},
-        )
+    cfg = _cfg(
+        capital=100_000,
+        risk_per_trade_pct=1,
+        kelly={"enabled": True, "auto_from_ledger": True, "min_samples": 2, "window": 10},
     )
+    cfg["backtest"] = {"use_kelly": True}
+    limits = BacktestLimits(cfg)
     first, reason = limits.size_open("bu", 100, 99)
     assert first > 0
     assert "暂用固定风险1%" in reason
@@ -272,6 +272,22 @@ def test_backtest_kelly_consumes_net_closed_samples_and_falls_back_on_negative_e
     fallback, reason = limits.size_open("bu", 100, 99)
     assert fallback > 0
     assert "回退固定风险1%" in reason
+
+
+def test_backtest_kelly_switch_defaults_off_and_can_be_enabled() -> None:
+    kelly = {"enabled": True, "auto_from_ledger": True, "min_samples": 2, "window": 10}
+    off_cfg = _cfg(capital=100_000, risk_per_trade_pct=1, kelly=dict(kelly))
+    off_limits = BacktestLimits(off_cfg)
+    assert off_limits.use_kelly is False
+    assert off_cfg["risk"]["kelly"]["enabled"] is False
+    assert "暂用固定风险" not in off_limits.size_open("bu", 100, 99)[1]
+
+    on_cfg = _cfg(capital=100_000, risk_per_trade_pct=1, kelly=dict(kelly))
+    on_cfg["backtest"] = {"use_kelly": True}
+    on_limits = BacktestLimits(on_cfg)
+    assert on_limits.use_kelly is True
+    assert on_cfg["risk"]["kelly"]["enabled"] is True
+    assert "暂用固定风险" in on_limits.size_open("bu", 100, 99)[1]
 
 
 def test_night_session_does_not_reset_counters_at_midnight() -> None:

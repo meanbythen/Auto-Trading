@@ -111,7 +111,7 @@ def format_limit_lines(snap: dict[str, Any]) -> str:
         f"  日亏停{float(snap.get('max_daily_loss') or 0):.0f}元"
         f"  间隔{snap.get('min_order_interval_sec')}秒"
         f"  每天最多开{snap.get('max_orders_per_day')}次\n"
-        f"凯利      {'按手填胜率/盈亏比算手数' if snap.get('kelly_in_backtest') else '关（按仓位模式和每笔风险%）'}\n"
+        f"凯利      {'按回测已平仓样本动态算风险%（受下限/单笔上限约束）' if snap.get('kelly_in_backtest') else '关（按仓位模式和每笔风险%）'}\n"
         f"{skipped}"
     )
 

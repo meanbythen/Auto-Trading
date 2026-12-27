@@ -173,6 +173,7 @@ def apply_run_switches(
     mirror_live_gates: bool = False,
     slippage_ticks: float = 1.0,
     use_exchange_limits: bool | None = None,
+    use_kelly: bool | None = None,
 ) -> None:
     """收盘清仓、真实账户口径与成交模拟只写进本次回测/优化副本，不改交易配置。
 
@@ -191,6 +192,8 @@ def apply_run_switches(
     backtest["fill_on_next_open"] = fill_on_next_open
     backtest["mirror_live_gates"] = mirror_live_gates
     backtest["slippage_ticks"] = float(slippage_ticks)
+    if use_kelly is not None:
+        backtest["use_kelly"] = bool(use_kelly)
     # 不传就不动原来的流动性设置，避免把「一字板、成交量上限」清掉。
     if use_exchange_limits is not None:
         liquidity = backtest.get("liquidity")
@@ -523,6 +526,13 @@ class BacktestPanel(QWidget):
         )
         self.margin_usage = _spin(form, "仓位上限%", 0.0, 100.0, 1, "跟配置页一致；权益×此比例内交保证金")
         # 实盘开关在风控管理页。这里只决定这一次回测算不算这两层，不写配置文件。
+        self.use_kelly = QCheckBox("回测启用凯利动态仓位")
+        form.add(
+            "凯利公式",
+            self.use_kelly,
+            "只影响本次回测。不勾：按本页仓位模式和每笔风险%算；"
+            "勾上：按回测已平仓样本动态算凯利风险%（仍受凯利风险下限和单笔风险上限约束）。",
+        )
         self.vol_margin_budget = QCheckBox("两个以上品种时，波动大的少占保证金")
         form.add(
             "按波动分保证金",
@@ -692,6 +702,7 @@ class BacktestPanel(QWidget):
         self.include_night.setChecked(bool(backtest.get("include_end_night", False)))
         self.flatten.setChecked(bool(strategy.get("flatten_at_close", True)))
         self.chain.setChecked(bool(backtest.get("chain_capital", False)))
+        self.use_kelly.setChecked(bool(backtest.get("use_kelly", False)))
         self.fill_next_open.setChecked(bool(backtest.get("fill_on_next_open", True)))
         # 研究页默认打开镜像闸门（配置没写时勾上）；挂机配置显式写 false 仍会关掉。
         self.mirror.setChecked(bool(backtest.get("mirror_live_gates", True)))
@@ -857,6 +868,7 @@ class BacktestPanel(QWidget):
             mirror_live_gates=self.mirror.isChecked(),
             slippage_ticks=float(self.slippage.value()),
             use_exchange_limits=self.exchange_limits.isChecked(),
+            use_kelly=self.use_kelly.isChecked(),
         )
 
     def _apply_limits(self, cfg: dict[str, Any], symbol: str) -> None:
@@ -2912,6 +2924,7 @@ class BacktestPanel(QWidget):
             "fill_next_open": self.fill_next_open.isChecked(),
             "mirror": self.mirror.isChecked(),
             "exchange_limits": self.exchange_limits.isChecked(),
+            "use_kelly": self.use_kelly.isChecked(),
             "vol_margin_budget": self.vol_margin_budget.isChecked(),
             "slippage": float(self.slippage.value()),
             "limits_on": self.limits_on.isChecked(),
@@ -2972,6 +2985,8 @@ class BacktestPanel(QWidget):
                 self.mirror.setChecked(bool(s["mirror"]))
             if "exchange_limits" in s:
                 self.exchange_limits.setChecked(bool(s["exchange_limits"]))
+            if "use_kelly" in s:
+                self.use_kelly.setChecked(bool(s["use_kelly"]))
             # 旧的页面记忆没有这一项时保持不勾，不从别的页把实盘开关抄过来。
             if "vol_margin_budget" in s:
                 self.vol_margin_budget.setChecked(bool(s["vol_margin_budget"]))

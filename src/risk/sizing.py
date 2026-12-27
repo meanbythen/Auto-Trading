@@ -331,6 +331,32 @@ class PositionSizer:
                 margin_lots=0,
             )
 
+        min_lot_note = ""
+        if (
+            vol < self.min_volume
+            and intent < self.min_volume
+            and "凯利：" in intent_note
+            and stop_dist > 0
+            and risk_per_lot > 0
+            and self.max_trade_risk_pct > 0
+            and self.capital > 0
+            and risk_per_lot * self.min_volume
+            <= self.capital * (self.max_trade_risk_pct / 100.0) + 1e-6
+            and (margin_lots is None or margin_lots >= self.min_volume)
+            and (order_cap is None or order_cap >= self.min_volume)
+            and (vol_lots is None or vol_lots >= self.min_volume)
+        ):
+            # 凯利把目标风险压到 1 手都开不起时，只要最小手数风险没超过
+            # 「单笔风险上限」且保证金/单笔上限允许，就按最小 1 手开，避免小账户被锁死。
+            total_risk = risk_per_lot * self.min_volume
+            used_pct = total_risk / self.capital * 100.0
+            min_lot_note = (
+                f"凯利目标只够约{intent}手，但{self.min_volume}手风险≈{total_risk:.0f}元"
+                f"（占权益{used_pct:.2f}%）未超单笔上限{self.max_trade_risk_pct:g}%，"
+                f"按最小{self.min_volume}手开仓；"
+            )
+            vol = self.min_volume
+
         if vol < self.min_volume:
             if (
                 vol_lots is not None
@@ -397,7 +423,7 @@ class PositionSizer:
                     margin_lots=margin_lots,
                 )
 
-        reason = f"{intent_note} → 取小后 {vol}手（意图{intent}"
+        reason = f"{min_lot_note}{intent_note} → 取小后 {vol}手（意图{intent}"
         if margin_lots is not None:
             reason += f" / 仓位上限{margin_lots}"
         if order_cap is not None:

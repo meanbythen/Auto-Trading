@@ -959,6 +959,7 @@ def build_plan(
             "auto_from_ledger": True,
             "fraction": float(prof.kelly_fraction),
             "max_f_pct": round(r_final, 2),
+            "min_risk_pct": 2.0,
             "min_samples": 30,
             "window": 50,
             "match": "product",

@@ -19,6 +19,7 @@ from typing import Any
 MAX_PAYOFF = 5.0
 DEFAULT_FRACTION = 0.25
 DEFAULT_MAX_F_PCT = 1.0
+DEFAULT_MIN_RISK_PCT = 2.0
 DEFAULT_MIN_SAMPLES = 30
 DEFAULT_WINDOW = 50
 
@@ -178,6 +179,7 @@ def plan_from_stats(
     payoff: float,
     fraction: float = DEFAULT_FRACTION,
     max_f_pct: float = DEFAULT_MAX_F_PCT,
+    min_f_pct: float = 0.0,
     basis: str = "填的",
 ) -> KellyPlan:
     """
@@ -201,16 +203,22 @@ def plan_from_stats(
         )
     frac = min(1.0, max(0.0, float(fraction or DEFAULT_FRACTION)))
     cap = max(0.05, float(max_f_pct if max_f_pct is not None else DEFAULT_MAX_F_PCT))
+    floor = max(0.0, min(float(min_f_pct or 0.0), cap))
     f_used = f_full * frac
     risk_pct = min(cap, f_used * 100.0)
     if risk_pct <= 1e-12:
         return KellyPlan(False, "凯利算出的每笔风险过小，不开新仓。", win_rate=p, payoff=shown_b)
+    floor_note = ""
+    if risk_pct < floor:
+        floor_note = f"；低于凯利风险下限{floor:g}%，按{floor:g}%"
+        risk_pct = floor
+        f_used = floor / 100.0
     return KellyPlan(
         True,
         (
             f"凯利：胜率{p:.0%} 盈亏比{shown_b:.2f} "
             f"全凯利{f_full * 100:.2f}% ×{frac:g} → 每笔风险{risk_pct:.2f}%"
-            f"（封顶{cap:g}%）"
+            f"（封顶{cap:g}%{floor_note}）"
         ),
         win_rate=p,
         payoff=shown_b,
@@ -335,6 +343,10 @@ def plan_from_config(
         max_f_pct = float(box.get("max_f_pct", DEFAULT_MAX_F_PCT))
     except (TypeError, ValueError):
         max_f_pct = DEFAULT_MAX_F_PCT
+    try:
+        min_f_pct = float(box.get("min_risk_pct", DEFAULT_MIN_RISK_PCT))
+    except (TypeError, ValueError):
+        min_f_pct = DEFAULT_MIN_RISK_PCT
     auto = bool(box.get("auto_from_ledger", True))
     if auto and closed_rows is not None:
         try:
@@ -373,6 +385,7 @@ def plan_from_config(
             payoff=float(stats["payoff"]),
             fraction=fraction,
             max_f_pct=max_f_pct,
+            min_f_pct=min_f_pct,
             basis="",
         )
         plan.sample_count = count
@@ -398,7 +411,13 @@ def plan_from_config(
     rate, payoff = read_manual_factors(box)
     if rate is None or payoff is None:
         return KellyPlan(False, "请先填写凯利胜率和凯利盈亏比（从历史回测结果抄）。")
-    plan = plan_from_stats(win_rate=rate, payoff=payoff, fraction=fraction, max_f_pct=max_f_pct)
+    plan = plan_from_stats(
+        win_rate=rate,
+        payoff=payoff,
+        fraction=fraction,
+        max_f_pct=max_f_pct,
+        min_f_pct=min_f_pct,
+    )
     plan.source = "manual"
     if not plan.ok:
         # 手填参数没有正期望时同样回退固定风险，不再永久停开。

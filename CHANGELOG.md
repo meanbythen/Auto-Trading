@@ -4,6 +4,30 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 74.0.0 — 2026-12-27
+
+### 凯利风险比例增加下限与最小 1 手兜底，回测凯利改为独立开关（默认关）
+
+#### 问题根因（以 `data/backtest_last.json` 为据）
+- 历史回测 2026-01-31 之后主力换月段 0 成交，不是权益不足（每段固定 40,937.86 元，1 手保证金约 2.4 万元）：回测默认沿用实盘 `risk.kelly.enabled=true`，换月回测用 `kelly_seed` 跨段累计样本；`lh2603` 后累计 70 笔，最近 50 笔胜率 18%、盈亏比封顶 5.0 → 全凯利 1.6%、四分之一凯利 0.4%，即 `40937.86 × 0.4% = 164 元`，低于 1 手最小风险 615 元，之后无新成交、样本不再变化，永久锁死 0 手（`skipped_opens` 中「止损过宽，手数不够」820 次；「账户回撤/风险预算暂停」139 次为次因）。
+
+#### 凯利风险比例优化
+- [kelly.py](src/risk/kelly.py) 新增 `DEFAULT_MIN_RISK_PCT = 2.0`：`plan_from_config` 读取 `risk.kelly.min_risk_pct`，正期望凯利计算结果低于该下限时抬到下限（仍受 `max_f_pct` 与固定风险封顶约束），原因追加「低于凯利风险下限2%，按2%」；样本不足或负期望仍回退固定风险，不抬下限。
+- [sizing.py](src/risk/sizing.py) 新增「凯利最小 1 手兜底」：仅当正期望凯利目标手数 `intent < min_volume`、1 手风险（含手续费与双边滑点）不超过 `capital × max_trade_risk_pct / 100`、且保证金/柜台单笔上限/波动预算都允许时，按 `min_volume` 开仓并在原因写明；1 手风险超过单笔风险硬上限仍拒绝（0 手），不突破风控上限。
+- [smart_risk.py](src/risk/smart_risk.py) 智能风控方案的 `kelly` 段补写 `min_risk_pct: 2.0`。
+
+#### 回测凯利改为可选开关
+- 新增配置 `backtest.use_kelly`（默认 `false`）：[limits.py](src/backtest/limits.py) 的 `BacktestLimits.__init__` 读取该开关并在创建 `PositionSizer` 前写回本次回测副本 `cfg["risk"]["kelly"]["enabled"]`；不改实盘配置。回测快照 `params_snapshot["kelly_in_backtest"]` 随实际启用状态变化，[report_text.py](src/backtest/report_text.py) 报告写「凯利 关（按仓位模式和每笔风险%）」或「按回测已平仓样本动态算风险%（受下限/单笔上限约束）」。
+- [backtest_page.py](src/qt_ui/pages/backtest_page.py) 回测页「开仓和止损限制」卡新增复选框「回测启用凯利动态仓位」，随页面状态保存/恢复，`apply_run_switches` 支持 `use_kelly`。
+- 配置：[config/config.yaml](config/config.yaml) 增加 `backtest.use_kelly: false`、`risk.kelly.min_risk_pct: 2.0`；[config/config.example.yaml](config/config.example.yaml) 同步增加并注释。
+
+#### 测试与验证
+- 新增测试：`test_p1_risk_budget.py` 2 项（低边际 50 笔样本凯利风险抬到 2% 下限；1 手风险 1600 元在 4% 上限 1946 元内按最小 1 手开仓、止损 200 点风险 3200 元仍拒绝）、`test_backtest_risk.py` 1 项（回测凯利默认关、`use_kelly=true` 才启用）；原回测凯利测试改为显式开启 `backtest.use_kelly`。
+- 回归：`pytest tests/test_backtest_risk.py tests/test_p1_risk_budget.py tests/test_risk_cash.py tests/test_ctp_channel.py tests/test_smart_risk.py tests/test_qt_smoke.py tests/test_liquidity.py` → **243 passed**；`ruff` 对改动文件通过；`mypy src/risk/kelly.py src/risk/sizing.py src/backtest/limits.py src/backtest/report_text.py` 0 错误。
+- 单品种实测 `lh2605`（用户页面口径：权益 40937.86、固定手数 1、每笔风险 20%、低边际凯利样本）：`use_kelly=false` 成交 2 笔净盈亏 30752；`use_kelly=true` 成交 2 笔净盈亏 24992，不再被 0.4%（164 元）锁死。
+- 当前配置 + 用户页面口径 `use_kelly=false` 重跑主力换月回测：`lh2505` 2 笔 +1224.36、`lh2509` 1 笔 +3859.44、`lh2603` 2 笔 +1404.58、`lh2605` 2 笔 +30752.26；更后面各段仍为 0 笔，原因不在凯利锁死，未宣称全部恢复。
+- **边界**：回测默认关闭凯利后，回测手数按仓位模式与每笔风险%计算，与勾选凯利的历史结果不可直接对比；实盘仍默认 `risk.kelly.enabled=true`，新增 2% 下限与最小 1 手兜底后开仓规则已变化，需重启常驻程序加载新代码与配置；回测页复选框只影响本次回测副本。
+
 ## 73.0.1 — 2026-12-27
 
 - [runner.py](src/scheduler/runner.py) 启动时增加一行风控配置摘要日志：输出 Layer 2 单品种净/毛手数、板块限额、Layer 3 VaR/CVaR 与样本门槛、板块映射数量、启用腿对应板块、风险预算与凯利开关，便于重启常驻后直接核对生效配置。

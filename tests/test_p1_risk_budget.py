@@ -292,6 +292,73 @@ def test_kelly_enabled_without_samples_falls_back_to_fixed() -> None:
     assert plan.risk_pct == pytest.approx(3.5)
 
 
+def _low_edge_kelly_rows() -> list[dict]:
+    # 50 笔：9 胜(+500)/41 负(-100)，胜率18%、盈亏比5.0
+    # 全凯利1.6%，四分之一0.4%（原来会压到开不起1手）
+    return [{"symbol": "lh2505", "net_pnl": 500.0} for _ in range(9)] + [
+        {"symbol": "lh2505", "net_pnl": -100.0} for _ in range(41)
+    ]
+
+
+def test_kelly_risk_floor_prevents_tiny_budget() -> None:
+    cfg = {
+        "risk": {
+            "risk_per_trade_pct": 3.5,
+            "kelly": {
+                "enabled": True,
+                "auto_from_ledger": True,
+                "fraction": 0.25,
+                "max_f_pct": 3.5,
+                "min_risk_pct": 2.0,
+                "min_samples": 30,
+                "window": 50,
+                "match": "product",
+            },
+        }
+    }
+    plan = plan_from_config(cfg, symbol="lh2703", closed_rows=_low_edge_kelly_rows())
+    assert plan.ok is True
+    assert plan.risk_pct == pytest.approx(2.0)
+    assert "下限2%" in plan.reason
+
+
+def test_kelly_min_lot_allows_one_lot_within_max_trade_risk() -> None:
+    from src.risk.sizing import PositionSizer
+
+    cfg = {
+        "trade": {"volume": 1},
+        "backtest": {"slippage_ticks": 0},
+        "risk": {
+            "capital": 48_658.0,
+            "risk_per_trade_pct": 3.5,
+            "max_trade_risk_pct": 4.0,
+            "min_volume": 1,
+            "sizing_mode": "risk_pct",
+            "ignore_margin_cap": True,
+            "contracts": {"lh": {"multiplier": 16}},
+            "kelly": {
+                "enabled": True,
+                "auto_from_ledger": True,
+                "fraction": 0.25,
+                "max_f_pct": 3.5,
+                "min_risk_pct": 2.0,
+                "min_samples": 30,
+                "window": 50,
+                "match": "product",
+            },
+        },
+    }
+    sizer = PositionSizer(cfg)
+    rows = _low_edge_kelly_rows()
+    # 止损距100点×16=1600元：2%预算只有973元，不够1手；但1600 < 4%上限1946，按最小1手开
+    res = sizer.calc_open("lh2703", 8535.0, 8435.0, kelly_rows=rows)
+    assert res.volume == 1
+    assert "按最小1手开仓" in res.reason
+    # 止损距200点×16=3200元 > 4%上限1946，仍不开
+    res2 = sizer.calc_open("lh2703", 8535.0, 8335.0, kelly_rows=rows)
+    assert res2.volume == 0
+
+
 def test_smart_risk_weights_prefer_low_vol_leg() -> None:
     from src.risk import smart_risk as sr
 
