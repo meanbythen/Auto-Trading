@@ -13,69 +13,83 @@ from typing import Any, Callable
 
 
 from src.backtest.rollover import dispatch_backtest
+from src.strategy.filter_specs import filter_switch_keys, resolve_engine_overrides
+from src.utils.cancel import PipelineCancelled, check_cancel
 
 
-FILTER_COMBOS: list[dict[str, Any]] = [
-    {
-        "name": "baseline",
-        "label": "出厂 baseline",
-        "overrides": {},
-    },
+# 组合用“裸参数键”登记，真正跑哪个引擎就套到哪个引擎的 section 上，
+# 目标引擎没有的键自动剔除（不再写死 ema_swing）。
+FILTER_COMBO_PRESETS: list[dict[str, Any]] = [
+    {"name": "baseline", "label": "出厂 baseline", "params": {}},
     {
         "name": "+slope",
         "label": "只用 slope_filter",
-        "overrides": {"ema_swing": {"use_slope_filter": True}},
+        "params": {"use_slope_filter": True},
     },
-    {
-        "name": "+adx",
-        "label": "只用 adx_filter",
-        "overrides": {"ema_swing": {"use_adx_filter": True}},
-    },
+    {"name": "+adx", "label": "只用 adx_filter", "params": {"use_adx_filter": True}},
     {
         "name": "+spread",
         "label": "只用 ema_spread_filter",
-        "overrides": {"ema_swing": {"use_ema_spread_filter": True}},
+        "params": {"use_ema_spread_filter": True},
     },
     {
         "name": "+slope+adx",
         "label": "slope + adx（Part 3 最优）",
-        "overrides": {"ema_swing": {"use_slope_filter": True, "use_adx_filter": True}},
+        "params": {"use_slope_filter": True, "use_adx_filter": True},
     },
     {
         "name": "+slope+spread",
         "label": "slope + spread",
-        "overrides": {
-            "ema_swing": {"use_slope_filter": True, "use_ema_spread_filter": True}
-        },
+        "params": {"use_slope_filter": True, "use_ema_spread_filter": True},
     },
     {
         "name": "all_on",
         "label": "全开 slope+adx+spread",
-        "overrides": {
-            "ema_swing": {
-                "use_slope_filter": True,
-                "use_adx_filter": True,
-                "use_ema_spread_filter": True,
-            }
+        "params": {
+            "use_slope_filter": True,
+            "use_adx_filter": True,
+            "use_ema_spread_filter": True,
         },
     },
     {
         "name": "-sar",
         "label": "关 SAR（部分品种净盈亏翻倍）",
-        "overrides": {"ema_swing": {"use_sar": False}},
+        "params": {"use_sar": False},
     },
     {
         "name": "+slope+adx-sar",
         "label": "slope+adx + 关 SAR（fu0 实测最优）",
-        "overrides": {
-            "ema_swing": {
-                "use_slope_filter": True,
-                "use_adx_filter": True,
-                "use_sar": False,
-            }
+        "params": {
+            "use_slope_filter": True,
+            "use_adx_filter": True,
+            "use_sar": False,
         },
     },
 ]
+
+
+def combos_for_engine(engine: str) -> list[dict[str, Any]]:
+    """按目标引擎实际支持的开关筛出可跑的组合；至少保留 baseline。"""
+    available = set(filter_switch_keys(engine))
+    combos: list[dict[str, Any]] = []
+    for preset in FILTER_COMBO_PRESETS:
+        params = dict(preset.get("params") or {})
+        if any(key not in available for key in params):
+            continue
+        combos.append(
+            {
+                "name": str(preset["name"]),
+                "label": str(preset["label"]),
+                "overrides": ({engine: params} if params else {}),
+            }
+        )
+    if not combos:
+        combos.append({"name": "baseline", "label": "出厂 baseline", "overrides": {}})
+    return combos
+
+
+# 兼容旧调用：ema_swing 的组合清单
+FILTER_COMBOS: list[dict[str, Any]] = combos_for_engine("ema_swing")
 
 
 @dataclass
@@ -119,13 +133,15 @@ def _merge_strategy_overrides(
     overrides: dict[str, Any],
     symbol: str,
 ) -> dict[str, Any]:
-    """深拷贝 cfg，把 overrides 叠到 strategy 上。"""
+    """深拷贝 cfg，把 overrides 映射到当前引擎并叠到 strategy 上。"""
     new_cfg = copy.deepcopy(cfg)
     st = new_cfg.setdefault("strategy", {})
-    for section, params in (overrides or {}).items():
-        target = st.setdefault(section, {})
-        for k, v in (params or {}).items():
-            target[k] = v
+    engine = str(st.get("engine") or "ema_swing")
+    params = resolve_engine_overrides(overrides, engine)
+    if params:
+        target = st.setdefault(engine, {})
+        for key, value in params.items():
+            target[key] = value
     # 清除 per_symbol（过滤器实验就是要排除品种特异性）
     if "per_symbol" in st:
         st.pop("per_symbol", None)
@@ -166,15 +182,24 @@ def run_filter_combos(
     *,
     symbols: list[str],
     combos: list[dict[str, Any]] | None = None,
+    engine: str | None = None,
     rollover: bool | None = None,
     progress: Callable[[int, int, str], None] | None = None,
     max_trials_per_symbol: int = 50,  # 安全限制
+    cancel: Callable[[], bool] | None = None,
 ) -> list[FilterComboResult]:
     """为每个 symbol 跑所有过滤器组合，返回结果列表。
 
     不修改原始 cfg（内部深拷贝 + 清除 per_symbol）。
+    combos 不传时按目标引擎支持的开关自动生成（至少 baseline）。
     """
-    combos = combos or FILTER_COMBOS
+    if not combos:
+        engine_name = str(
+            engine
+            or (cfg.get("strategy") or {}).get("engine")
+            or "ema_swing"
+        )
+        combos = combos_for_engine(engine_name)
     results: list[FilterComboResult] = []
     total = len(symbols) * len(combos)
     done = 0
@@ -184,6 +209,7 @@ def run_filter_combos(
 
     for sym in symbols:
         for combo in combos:
+            check_cancel(cancel)
             done += 1
             label = f"过滤器 {sym} / {combo['label']}"
             if progress is not None:
@@ -217,6 +243,8 @@ def run_filter_combos(
                     baseline_pf[sym] = perf["pnl_factor"]
 
                 results.append(r)
+            except PipelineCancelled:
+                raise
             except Exception as exc:  # noqa: BLE001
                 results.append(
                     FilterComboResult(

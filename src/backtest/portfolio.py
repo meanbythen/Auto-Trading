@@ -931,6 +931,8 @@ def combine_results(
         "skipped": [],
         "notes": [],
         "max_margin_usage": max_margin_usage,
+        "max_heat_pct": max_heat_pct,
+        "daily_loss_limit": daily_loss_limit,
         "margin_ok": None,
         "margin_stress_peak": 0.0,
         "margin_stress_pct": 0.0,
@@ -1272,6 +1274,118 @@ def combine_results(
             result["equity_gap_pct"] = (actual_end - ideal_end) / ideal_end
 
     return result
+
+
+def portfolio_exposure_diagnosis(
+    portfolio: dict[str, Any] | None,
+    *,
+    scope: str = "组合",
+) -> list[dict[str, Any]]:
+    """把组合回测的保证金 / 压力 / 热度 / 共享池拒开统一成诊断条目。
+
+    返回格式与 evaluation_diagnosis / overfit_diagnosis 一致，便于直接并入
+    全流程报告和界面诊断列表。
+    """
+    if not isinstance(portfolio, dict) or not portfolio:
+        return []
+    prefix = f"{scope} " if scope else ""
+    out: list[dict[str, Any]] = []
+    capital = _number(portfolio.get("initial_capital"))
+    margin_peak = _number(portfolio.get("margin_peak"))
+    margin_pct = _number(portfolio.get("margin_peak_pct"))
+    margin_limit = portfolio.get("max_margin_usage")
+    limit_val = _number(margin_limit) if margin_limit is not None else 0.0
+    if limit_val > 0:
+        ok = margin_pct * 100.0 <= limit_val + 1e-9
+        out.append(
+            {
+                "item": f"{prefix}保证金占用",
+                "current": f"{margin_pct:.1%}（峰值 {margin_peak:,.0f} / 资金 {capital:,.0f}）",
+                "threshold": f"≤ {limit_val:g}%",
+                "severity": "info" if ok else "block",
+                "suggestion": (
+                    "组合保证金占用在上限内"
+                    if ok
+                    else "降低品种数量或单腿权重，或上调 risk.margin_usage_pct / 增加资金；超限开仓在共享资金池会被拒开"
+                ),
+            }
+        )
+        stress_pct = _number(portfolio.get("margin_stress_pct"))
+        if stress_pct > 0 and stress_pct * 100.0 > limit_val + 1e-9:
+            out.append(
+                {
+                    "item": f"{prefix}压力保证金",
+                    "current": f"保证金比例上调 50% 后占用 {stress_pct:.1%}",
+                    "threshold": f"≤ {limit_val:g}%",
+                    "severity": "warn",
+                    "suggestion": "交易所上调保证金时会超限，建议把正常占用压到上限的 2/3 以内，预留缓冲",
+                }
+            )
+    shared = portfolio.get("shared_capital") or {}
+    heat_limit = portfolio.get("max_heat_pct")
+    heat_val = _number(heat_limit) if heat_limit is not None else 0.0
+    heat_budget = _number(shared.get("heat_budget"))
+    if heat_val > 0 and heat_budget > 0:
+        heat_pct = _number(shared.get("heat_peak_pct"))
+        heat_peak = _number(shared.get("heat_peak"))
+        heat_ok = heat_pct * 100.0 <= heat_val + 1e-9
+        out.append(
+            {
+                "item": f"{prefix}风险热度",
+                "current": f"{heat_pct:.1%}（峰值 {heat_peak:,.0f} / 预算 {heat_budget:,.0f}）",
+                "threshold": f"≤ {heat_val:g}%",
+                "severity": "info" if heat_ok else "warn",
+                "suggestion": (
+                    "组合风险热度在上限内"
+                    if heat_ok
+                    else "降低单笔风险 risk_per_trade_pct 或减少同时持仓腿数，或上调 risk.portfolio.max_heat_pct"
+                ),
+            }
+        )
+    if shared:
+        total = int(_number(shared.get("trades_total")))
+        rejected = int(_number(shared.get("trades_rejected")))
+        if rejected > 0:
+            reason_counts: dict[str, int] = {}
+            for row in shared.get("rejected") or []:
+                reason = str((row or {}).get("reason") or "未知原因")
+                reason_counts[reason] = reason_counts.get(reason, 0) + 1
+            top_reason = max(reason_counts, key=reason_counts.get) if reason_counts else ""
+            out.append(
+                {
+                    "item": f"{prefix}共享资金池拒开",
+                    "current": (
+                        f"接受 {total - rejected} / 拒开 {rejected} / 共 {total} 笔"
+                        + (f"（主因：{top_reason}）" if top_reason else "")
+                    ),
+                    "threshold": "拒开 0 笔",
+                    "severity": "warn",
+                    "suggestion": "共享保证金池不够或热度/日亏限额触发，调低单腿风险或增加资金后复跑组合验证",
+                }
+            )
+        blocked_days = list(shared.get("blocked_days") or [])
+        daily_limit = _number(portfolio.get("daily_loss_limit"))
+        if daily_limit > 0 and blocked_days:
+            out.append(
+                {
+                    "item": f"{prefix}日亏熔断",
+                    "current": f"{len(blocked_days)} 个交易日触发（{'、'.join(blocked_days[:5])}）",
+                    "threshold": f"日亏 ≤ {daily_limit:,.0f}",
+                    "severity": "warn",
+                    "suggestion": "当日亏损达到上限后后续开仓会被拒绝；降低同时持仓/单笔风险，或结合资金调整 risk.max_daily_loss",
+                }
+            )
+    if not out:
+        out.append(
+            {
+                "item": f"{prefix}敞口限额",
+                "current": f"保证金峰值 {margin_pct:.1%}",
+                "threshold": "未设置组合敞口限额",
+                "severity": "info",
+                "suggestion": "可在全流程页或 config 的 risk.margin_usage_pct / risk.portfolio.max_heat_pct 设置组合限额",
+            }
+        )
+    return out
 
 
 # 向后兼容别名（手册里叫 combine_backtest_results）

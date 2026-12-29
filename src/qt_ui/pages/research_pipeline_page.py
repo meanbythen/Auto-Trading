@@ -33,8 +33,10 @@ from src.qt_ui.models.catalog import engine_choices, universe_products
 from src.research.pipeline import (
     OptimizationPipeline,
     PipelineConfig,
-    STEP_NAMES,
+    PipelineStepSpec,
+    get_pipeline_steps,
 )
+from src.strategy.filter_specs import FilterSwitchSpec, filter_switch_specs
 
 
 STEP_STYLE_DONE = (
@@ -53,10 +55,30 @@ STEP_STYLE_SKIPPED = (
     "border: 2px dashed #6b7280; border-radius: 10px; "
     "background: #1f2937; color: #9ca3af;"
 )
+STEP_STYLE_CANCELLED = (
+    "border: 2px solid #94a3b8; border-radius: 10px; "
+    "background: #1e293b; color: #cbd5e1;"
+)
 STEP_STYLE_PENDING = (
     "border: 2px solid #374151; border-radius: 10px; "
     "background: #111827; color: #6b7280;"
 )
+STEP_STYLE_STATUS = {
+    "pending": STEP_STYLE_PENDING,
+    "running": STEP_STYLE_RUNNING,
+    "done": STEP_STYLE_DONE,
+    "blocked": STEP_STYLE_BLOCKED,
+    "skipped": STEP_STYLE_SKIPPED,
+    "cancelled": STEP_STYLE_CANCELLED,
+}
+STEP_LABEL_STATUS = {
+    "pending": "⏳ 待运行",
+    "running": "🔄 运行中...",
+    "done": "✅ 完成",
+    "blocked": "❌ 拦截",
+    "skipped": "⏭️ 跳过",
+    "cancelled": "⏹ 已停止",
+}
 
 
 def _make_close_icon(bg_color: str = "#374151", fg_color: str = "#9ca3af",
@@ -85,70 +107,56 @@ def _make_close_icon(bg_color: str = "#374151", fg_color: str = "#9ca3af",
 class PerSymbolFilterRow(QWidget):
     """单品种过滤器覆盖行。
 
-    每行: 品种 [7 个过滤器▼] [删除]
-    每个下拉三态: 默认(跟随全局) / ✓强制开启 / ✗强制关闭
+    列由当前策略引擎的过滤器注册表动态生成（不再写死 7 个过滤器）；
+    每个下拉三态: 默认(跟随全局) / 强制开启 / 强制关闭。
     """
-
-    # 过滤器元数据: (显示名, config key, 默认值说明)
-    FILTERS: list[tuple[str, str]] = [
-        ("SAR", "use_sar"),
-        ("乖离率", "use_bias_filter"),
-        ("方向排列", "use_dir_filter"),
-        ("信号排列", "use_sig_filter"),
-        ("斜率", "use_slope_filter"),
-        ("ADX", "use_adx_filter"),
-        ("EMA价差", "use_ema_spread_filter"),
-    ]
 
     # 下拉条目: (显示名, data值)
     _TRI_STATE = [
         ("默认", None),
-        ("强制 ✓", True),
-        ("强制 ✗", False),
+        ("强开", True),
+        ("强关", False),
     ]
 
     def __init__(
         self,
         symbol: str,
         *,
-        use_sar: bool | None = None,
-        use_bias_filter: bool | None = None,
-        use_dir_filter: bool | None = None,
-        use_sig_filter: bool | None = None,
-        use_slope_filter: bool | None = None,
-        use_adx_filter: bool | None = None,
-        use_ema_spread_filter: bool | None = None,
+        engine: str = "ema_swing",
+        switches: list[FilterSwitchSpec] | None = None,
+        values: dict[str, Any] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.symbol = symbol
-
-        # 收集初始值
-        initial_values = {
-            "use_sar": use_sar,
-            "use_bias_filter": use_bias_filter,
-            "use_dir_filter": use_dir_filter,
-            "use_sig_filter": use_sig_filter,
-            "use_slope_filter": use_slope_filter,
-            "use_adx_filter": use_adx_filter,
-            "use_ema_spread_filter": use_ema_spread_filter,
-        }
+        self.engine = engine
+        self.switches: list[FilterSwitchSpec] = (
+            list(switches) if switches is not None else filter_switch_specs(engine)
+        )
+        initial_values = values if isinstance(values, dict) else {}
 
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(3)
 
-        sym_label = QLabel(f"📌 {symbol}")
-        sym_label.setFixedWidth(80)
+        sym_label = QLabel(symbol)
+        sym_label.setFixedWidth(72)
         sym_label.setStyleSheet("font-weight: 600; color: #93c5fd;")
         row.addWidget(sym_label)
 
         self._combos: dict[str, QComboBox] = {}
-        for label, key in self.FILTERS:
-            cm = self._make_tri_combo(initial_values.get(key))
-            self._combos[key] = cm
-            row.addWidget(QLabel(label))
+        for spec in self.switches:
+            value = initial_values.get(spec.key)
+            cm = self._make_tri_combo(value if isinstance(value, bool) else None)
+            cm.setToolTip(
+                f"{spec.label}（{spec.key}，出厂默认 {'开' if spec.default else '关'}）"
+            )
+            self._combos[spec.key] = cm
             row.addWidget(cm)
+        if not self.switches:
+            hint = QLabel("该策略没有可覆盖的过滤器开关")
+            hint.setStyleSheet("color: #6b7280; font-size: 10px;")
+            row.addWidget(hint)
 
         row.addStretch(1)
 
@@ -177,13 +185,13 @@ class PerSymbolFilterRow(QWidget):
             if data is value:
                 cm.setCurrentIndex(i)
                 break
-        cm.setMinimumWidth(68)
+        cm.setFixedWidth(52)
         cm.setStyleSheet(
             "QComboBox { background: #1f2937; color: #e5e7eb; "
-            "border: 1px solid #374151; border-radius: 3px; padding: 2px 4px; "
+            "border: 1px solid #374151; border-radius: 3px; padding: 2px 3px; "
             "font-size: 10px; }"
             "QComboBox:hover { border-color: #6b7280; }"
-            "QComboBox::drop-down { border: none; width: 12px; }"
+            "QComboBox::drop-down { border: none; width: 10px; }"
             "QComboBox QAbstractItemView { background: #1f2937; color: #e5e7eb; "
             "selection-background-color: #2563eb; selection-color: white; }"
         )
@@ -216,7 +224,9 @@ class PipelinePage(QWidget):
         self.window = window
         self._running = False
         self._step_cards: list[dict[str, Any]] = []
+        self._step_specs: list[PipelineStepSpec] = []
         self._filter_rows: list[PerSymbolFilterRow] = []
+        self._pipeline: OptimizationPipeline | None = None
 
         self.sig_step.connect(self._on_step_update)
         self.sig_done.connect(self._on_pipeline_done)
@@ -244,6 +254,9 @@ class PipelinePage(QWidget):
             "trials": self.trials_spin.value(),
             "pbo_soft": self.pbo_soft_cb.isChecked(),
             "skip_factor": self.skip_factor_cb.isChecked(),
+            "portfolio_margin_limit": self.margin_limit_edit.text().strip(),
+            "portfolio_heat_limit": self.heat_limit_edit.text().strip(),
+            "portfolio_daily_loss": self.daily_loss_edit.text().strip(),
             "filter_rows": rows_state,
         }
 
@@ -270,23 +283,21 @@ class PipelinePage(QWidget):
                     cb.setChecked(bool(s[key]))
             if "trials" in s:
                 self.trials_spin.setValue(int(s["trials"]))
+            if "portfolio_margin_limit" in s:
+                self.margin_limit_edit.setText(str(s.get("portfolio_margin_limit") or ""))
+            if "portfolio_heat_limit" in s:
+                self.heat_limit_edit.setText(str(s.get("portfolio_heat_limit") or ""))
+            if "portfolio_daily_loss" in s:
+                self.daily_loss_edit.setText(str(s.get("portfolio_daily_loss") or ""))
 
-            # 重建 per_symbol 过滤器行
+            # 重建 per_symbol 过滤器行（列跟随当前引擎注册表）
+            self._rebuild_filter_header()
             self._clear_filter_rows()
             for r in s.get("filter_rows", []):
                 sym = r.get("symbol")
                 if not sym:
                     continue
-                self._add_filter_row(
-                    sym,
-                    use_sar=r.get("use_sar"),
-                    use_bias_filter=r.get("use_bias_filter"),
-                    use_dir_filter=r.get("use_dir_filter"),
-                    use_sig_filter=r.get("use_sig_filter"),
-                    use_slope_filter=r.get("use_slope_filter"),
-                    use_adx_filter=r.get("use_adx_filter"),
-                    use_ema_spread_filter=r.get("use_ema_spread_filter"),
-                )
+                self._add_filter_row(sym, values=r)
         except Exception:  # noqa: BLE001
             logger.exception("加载 PipelinePage 配置失败")
 
@@ -332,35 +343,70 @@ class PipelinePage(QWidget):
                 if w:
                     w.setParent(None)
                     w.deleteLater()
+            self._filter_container.addStretch(1)
+
+    def _current_engine(self) -> str:
+        data = self.engine_combo.currentData() if hasattr(self, "engine_combo") else None
+        return str(data or "ema_swing")
 
     def _add_filter_row(
         self,
         symbol: str,
         *,
-        use_sar: bool | None = None,
-        use_bias_filter: bool | None = None,
-        use_dir_filter: bool | None = None,
-        use_sig_filter: bool | None = None,
-        use_slope_filter: bool | None = None,
-        use_adx_filter: bool | None = None,
-        use_ema_spread_filter: bool | None = None,
+        values: dict[str, Any] | None = None,
     ) -> None:
         if not hasattr(self, "_filter_container"):
             return
         row = PerSymbolFilterRow(
             symbol,
-            use_sar=use_sar,
-            use_bias_filter=use_bias_filter,
-            use_dir_filter=use_dir_filter,
-            use_sig_filter=use_sig_filter,
-            use_slope_filter=use_slope_filter,
-            use_adx_filter=use_adx_filter,
-            use_ema_spread_filter=use_ema_spread_filter,
+            engine=self._current_engine(),
+            values=values,
             parent=self._filter_container.widget(),
         )
         row.remove_btn.clicked.connect(lambda _=False, r=row: self._remove_filter_row(r))
         self._filter_rows.append(row)
-        self._filter_container.addWidget(row)
+        # 末尾始终保留一个 stretch，把新行插在它前面
+        if self._filter_container.count() > 0:
+            self._filter_container.insertWidget(self._filter_container.count() - 1, row)
+        else:
+            self._filter_container.addWidget(row)
+
+    def _rebuild_filter_header(self) -> None:
+        """表头列跟随当前策略引擎的过滤器注册表动态生成。"""
+        layout = getattr(self, "_filter_header_layout", None)
+        if layout is None:
+            return
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        sym_label = QLabel("品种")
+        sym_label.setFixedWidth(72)
+        layout.addWidget(sym_label)
+        for spec in filter_switch_specs(self._current_engine()):
+            label = QLabel(spec.label)
+            label.setFixedWidth(52)
+            label.setAlignment(Qt.AlignCenter)
+            label.setStyleSheet("color: #9ca3af; font-size: 10px;")
+            label.setToolTip(
+                f"{spec.key}（出厂默认 {'开' if spec.default else '关'}）"
+            )
+            layout.addWidget(label)
+        layout.addStretch(1)
+        tail = QLabel("")
+        tail.setFixedWidth(26)
+        layout.addWidget(tail)
+
+    def _on_engine_changed(self, *_args: Any) -> None:
+        """切换策略时重建过滤器表头；已有品种行换成新引擎的开关列。"""
+        if not hasattr(self, "_filter_header_layout"):
+            return
+        symbols = [row.symbol for row in self._filter_rows]
+        self._rebuild_filter_header()
+        self._clear_filter_rows()
+        for sym in symbols:
+            self._add_filter_row(sym)
 
     def _remove_filter_row(self, row: PerSymbolFilterRow) -> None:
         if row in self._filter_rows:
@@ -408,12 +454,13 @@ class PipelinePage(QWidget):
         self._add_filter_row(sym)
 
     def _filter_overrides_from_ui(self) -> dict[str, dict[str, Any]]:
-        """收集 per_symbol 过滤器覆盖（给 pipeline step_7 用）。"""
+        """收集 per_symbol 过滤器覆盖，按当前选中的策略引擎写入。"""
+        engine = self._current_engine()
         result: dict[str, dict[str, Any]] = {}
         for row in self._filter_rows:
             ov = row.get_overrides()
             if ov:
-                result[row.symbol] = {"ema_swing": ov}
+                result[row.symbol] = {engine: ov}
         return result
 
     # ─── UI 构建 ──────────────────────────────────
@@ -430,8 +477,9 @@ class PipelinePage(QWidget):
         title.setStyleSheet("font-size: 15px; font-weight: 700;")
         header.addWidget(title)
 
-        subtitle = QLabel("8 步自动编排 · 每步拦截给出应对方案")
+        subtitle = QLabel("自动编排 · 每步拦截给出应对方案")
         subtitle.setStyleSheet("color: #6b7280; font-size: 11px;")
+        self._subtitle_label = subtitle
         header.addWidget(subtitle, 1)
 
         self.save_btn = QPushButton("💾 保存当前页配置")
@@ -482,6 +530,7 @@ class PipelinePage(QWidget):
         idx = self.engine_combo.findData("ema_swing")
         if idx >= 0:
             self.engine_combo.setCurrentIndex(idx)
+        self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
         row1.addWidget(self.engine_combo, 1)
 
         row1.addWidget(QLabel("品种:"))
@@ -549,6 +598,40 @@ class PipelinePage(QWidget):
         row2.addStretch(1)
         settings_layout.addLayout(row2)
 
+        # 组合敞口限额：留空=跟随 config.yaml，0=不限，>0=本次覆盖
+        limits_row = QHBoxLayout()
+        limits_row.setSpacing(6)
+        limits_row.addWidget(QLabel("组合敞口:"))
+        limits_row.addWidget(QLabel("保证金≤%"))
+        self.margin_limit_edit = QLineEdit()
+        self.margin_limit_edit.setPlaceholderText("跟随配置")
+        self.margin_limit_edit.setFixedWidth(72)
+        self.margin_limit_edit.setToolTip(
+            "组合保证金占用上限（risk.margin_usage_pct）；留空跟随配置，0=不限"
+        )
+        limits_row.addWidget(self.margin_limit_edit)
+        limits_row.addWidget(QLabel("热度≤%"))
+        self.heat_limit_edit = QLineEdit()
+        self.heat_limit_edit.setPlaceholderText("跟随配置")
+        self.heat_limit_edit.setFixedWidth(72)
+        self.heat_limit_edit.setToolTip(
+            "组合风险热度上限（risk.portfolio.max_heat_pct）；留空跟随配置，0=不限"
+        )
+        limits_row.addWidget(self.heat_limit_edit)
+        limits_row.addWidget(QLabel("日亏≤"))
+        self.daily_loss_edit = QLineEdit()
+        self.daily_loss_edit.setPlaceholderText("跟随配置")
+        self.daily_loss_edit.setFixedWidth(82)
+        self.daily_loss_edit.setToolTip(
+            "组合日亏熔断上限（risk.max_daily_loss）；留空跟随配置，0=不限"
+        )
+        limits_row.addWidget(self.daily_loss_edit)
+        hint = QLabel("留空=跟随配置，0=不限")
+        hint.setStyleSheet("color: #6b7280; font-size: 10px;")
+        limits_row.addWidget(hint)
+        limits_row.addStretch(1)
+        settings_layout.addLayout(limits_row)
+
         # 第三行：按钮 + 进度条
         row3 = QHBoxLayout()
         row3.setSpacing(6)
@@ -577,7 +660,7 @@ class PipelinePage(QWidget):
         row3.addWidget(self.stop_btn)
 
         self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, len(STEP_NAMES) - 1)
+        self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(True)
         self.progress_bar.setFixedWidth(220)
@@ -599,18 +682,11 @@ class PipelinePage(QWidget):
         filter_layout.setContentsMargins(8, 12, 8, 8)
         filter_layout.setSpacing(4)
 
-        # 表头（7 个过滤器）
-        header_row = QHBoxLayout()
-        header_row.addWidget(QLabel("品种"))
-        header_row.addWidget(QLabel("SAR"))
-        header_row.addWidget(QLabel("乖离率"))
-        header_row.addWidget(QLabel("方向"))
-        header_row.addWidget(QLabel("信号"))
-        header_row.addWidget(QLabel("斜率"))
-        header_row.addWidget(QLabel("ADX"))
-        header_row.addWidget(QLabel("价差"))
-        header_row.addStretch(1)
-        filter_layout.addLayout(header_row)
+        # 表头（列由当前策略引擎的过滤器注册表动态生成）
+        self._filter_header_layout = QHBoxLayout()
+        self._filter_header_layout.setSpacing(3)
+        filter_layout.addLayout(self._filter_header_layout)
+        self._rebuild_filter_header()
 
         # 可滚动的过滤器行区域
         filter_scroll = QScrollArea()
@@ -669,17 +745,9 @@ class PipelinePage(QWidget):
         flow_layout = QVBoxLayout(flow_widget)
         flow_layout.setContentsMargins(4, 4, 4, 4)
         flow_layout.setSpacing(3)
+        self._flow_layout = flow_layout
+        self._rebuild_step_cards()
 
-        for i, step_name in enumerate(STEP_NAMES):
-            card = self._build_step_card(i, step_name)
-            flow_layout.addWidget(card)
-            if i < len(STEP_NAMES) - 1:
-                arrow = QLabel(" ↓")
-                arrow.setAlignment(Qt.AlignCenter)
-                arrow.setStyleSheet("color: #4b5563; font-size: 11px;")
-                flow_layout.addWidget(arrow)
-
-        flow_layout.addStretch(1)
         scroll.setWidget(flow_widget)
         steps_inner.addWidget(scroll)
 
@@ -742,10 +810,14 @@ class PipelinePage(QWidget):
 
         root.addWidget(splitter, 1)
 
-    def _build_step_card(self, idx: int, name: str) -> QFrame:
+    def _build_step_card(
+        self, idx: int, name: str, description: str = ""
+    ) -> QFrame:
         card = QFrame()
         card.setObjectName(f"step_card_{idx}")
         card.setStyleSheet(STEP_STYLE_PENDING)
+        if description:
+            card.setToolTip(description)
 
         layout = QHBoxLayout(card)
         layout.setContentsMargins(10, 8, 10, 8)
@@ -766,6 +838,8 @@ class PipelinePage(QWidget):
         text_col.setSpacing(0)
         title = QLabel(name)
         title.setStyleSheet("font-weight: 600; font-size: 13px;")
+        if description:
+            title.setToolTip(description)
         text_col.addWidget(title)
 
         status_label = QLabel("⏳ 待运行")
@@ -776,9 +850,70 @@ class PipelinePage(QWidget):
         layout.addLayout(text_col, 1)
 
         self._step_cards.append(
-            {"frame": card, "title": title, "status": status_label}
+            {
+                "frame": card,
+                "title": title,
+                "status": status_label,
+                "key": getattr(self, "_building_step_key", ""),
+            }
         )
         return card
+
+    def _rebuild_step_cards(self, specs: list[PipelineStepSpec] | None = None) -> None:
+        """按步骤注册表重建卡片；插件式新增/删除步骤后界面自动跟随。"""
+        layout = getattr(self, "_flow_layout", None)
+        if layout is None:
+            return
+        current = list(specs) if specs is not None else get_pipeline_steps()
+        self._step_specs = current
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        self._step_cards = []
+        for i, spec in enumerate(current):
+            self._building_step_key = spec.key
+            card = self._build_step_card(i, spec.name, spec.description)
+            layout.addWidget(card)
+            if i < len(current) - 1:
+                arrow = QLabel(" ↓")
+                arrow.setAlignment(Qt.AlignCenter)
+                arrow.setStyleSheet("color: #4b5563; font-size: 11px;")
+                layout.addWidget(arrow)
+        layout.addStretch(1)
+        self._building_step_key = ""
+        if hasattr(self, "progress_bar"):
+            self.progress_bar.setRange(0, max(1, len(current) - 1))
+            self.progress_bar.setValue(0)
+        if hasattr(self, "_subtitle_label"):
+            self._subtitle_label.setText(
+                f"{len(current)} 步自动编排 · 每步拦截给出应对方案"
+            )
+
+    def _sync_step_specs(self) -> bool:
+        """注册表与界面不一致时重建卡片；返回是否重建。"""
+        specs = get_pipeline_steps()
+        current = [spec for spec in self._step_specs]
+        if specs == current:
+            return False
+        self._rebuild_step_cards(specs)
+        return True
+
+    def _parse_limit(
+        self, text: str, label: str
+    ) -> float | None:
+        raw = str(text or "").strip()
+        if not raw:
+            return None
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise ValueError(f"{label} 不是数字：{raw}") from exc
+        if value < 0:
+            raise ValueError(f"{label} 不能为负数：{raw}")
+        return value
 
     # ─── 按钮回调 ──────────────────────────────────
 
@@ -801,6 +936,19 @@ class PipelinePage(QWidget):
             return
 
         symbols = [s.strip() for s in symbols_str.split(",") if s.strip()]
+        try:
+            margin_limit = self._parse_limit(
+                self.margin_limit_edit.text(), "组合保证金上限"
+            )
+            heat_limit = self._parse_limit(
+                self.heat_limit_edit.text(), "组合热度上限"
+            )
+            daily_limit = self._parse_limit(
+                self.daily_loss_edit.text(), "组合日亏上限"
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self, "参数错误", str(exc))
+            return
 
         cfg = PipelineConfig(
             engine=self.engine_combo.currentData(),
@@ -812,8 +960,13 @@ class PipelinePage(QWidget):
             pbo_soft_passes_dsr=self.pbo_soft_cb.isChecked(),
             skip_factor_mining=self.skip_factor_cb.isChecked(),
             per_symbol_overrides=self._filter_overrides_from_ui(),
+            portfolio_margin_limit_pct=margin_limit,
+            portfolio_heat_limit_pct=heat_limit,
+            portfolio_daily_loss_limit=daily_limit,
         )
 
+        # 插件式步骤可能在页面创建后才注册：运行前同步卡片
+        self._sync_step_specs()
         self._reset_step_cards()
         self.diagnosis_text.clear()
         self.report_label.setText("")
@@ -822,89 +975,96 @@ class PipelinePage(QWidget):
         self._running = True
         self.run_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
+        self.stop_btn.setText("⏹ 停止")
+
+        pipe = OptimizationPipeline(cfg)
+        self._pipeline = pipe
 
         def _work() -> None:
             try:
-                pipe = OptimizationPipeline(cfg)
-
                 def on_progress(idx: int, status: str, msg: str) -> None:
-                    self.sig_step.emit(idx, status, STEP_NAMES[idx])
+                    name = (
+                        pipe.step_specs[idx].name
+                        if 0 <= idx < len(pipe.step_specs)
+                        else msg
+                    )
+                    self.sig_step.emit(idx, status, name)
 
                 report = pipe.run(progress=on_progress)
                 self.sig_done.emit(report)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Pipeline 运行失败")
                 self.sig_step.emit(0, "blocked", f"异常: {exc}")
+                self.sig_done.emit(
+                    {
+                        "steps": [],
+                        "cancelled": False,
+                        "diagnosis": [
+                            {
+                                "item": "Pipeline 运行异常",
+                                "current": str(exc),
+                                "threshold": "—",
+                                "severity": "block",
+                                "suggestion": "查看日志定位异常；已完成的步骤文件保留",
+                            }
+                        ],
+                        "final": {},
+                    }
+                )
 
         threading.Thread(target=_work, name="QtPipeline", daemon=True).start()
 
     def _on_stop(self) -> None:
-        QMessageBox.information(
-            self,
-            "说明",
-            "Pipeline 当前版本不支持中途停止——8 步串行，每步独立跑完。"
-            "\n请等待当前步骤完成后再操作。",
-        )
+        pipe = self._pipeline
+        if not self._running or pipe is None:
+            self.context.emit_log("当前没有正在运行的全流程")
+            return
+        pipe.request_cancel()
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.setText("⏹ 正在停止...")
+        self.context.emit_log("已请求停止全流程，等待当前计算安全退出...")
 
     # ─── 信号槽 ─────────────────────────────────────
 
     def _on_step_update(self, idx: int, status: str, name: str) -> None:
-        if idx >= len(self._step_cards):
+        if idx < 0 or idx >= len(self._step_cards):
             return
         card = self._step_cards[idx]
         frame = card["frame"]
         status_label = card["status"]
 
-        style_map = {
-            "pending": STEP_STYLE_PENDING,
-            "running": STEP_STYLE_RUNNING,
-            "done": STEP_STYLE_DONE,
-            "blocked": STEP_STYLE_BLOCKED,
-            "skipped": STEP_STYLE_SKIPPED,
-        }
-        frame.setStyleSheet(style_map.get(status, STEP_STYLE_PENDING))
-
-        label_map = {
-            "pending": "⏳ 待运行",
-            "running": "🔄 运行中...",
-            "done": "✅ 完成",
-            "blocked": "❌ 拦截",
-            "skipped": "⏭️ 跳过",
-        }
-        status_label.setText(label_map.get(status, status))
+        frame.setStyleSheet(STEP_STYLE_STATUS.get(status, STEP_STYLE_PENDING))
+        status_label.setText(STEP_LABEL_STATUS.get(status, status))
         self.progress_bar.setValue(idx)
 
     def _on_pipeline_done(self, report: dict) -> None:
         self._running = False
+        self._pipeline = None
         self.run_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        self.progress_bar.setValue(len(STEP_NAMES) - 1)
+        self.stop_btn.setText("⏹ 停止")
 
-        for s in report.get("steps", []):
-            idx = s["idx"]
+        steps = report.get("steps") or []
+        last_completed = 0
+        for s in steps:
+            idx = int(s.get("idx", 0))
             if idx >= len(self._step_cards):
                 continue
             card = self._step_cards[idx]
             frame = card["frame"]
             status_label = card["status"]
+            status = str(s.get("status", "pending"))
 
-            style_map = {
-                "pending": STEP_STYLE_PENDING,
-                "running": STEP_STYLE_RUNNING,
-                "done": STEP_STYLE_DONE,
-                "blocked": STEP_STYLE_BLOCKED,
-                "skipped": STEP_STYLE_SKIPPED,
-            }
-            frame.setStyleSheet(style_map.get(s["status"], STEP_STYLE_PENDING))
-
-            label_map = {
-                "pending": "⏳ 待运行",
-                "running": "🔄 运行中",
-                "done": "✅ 完成",
-                "blocked": f"❌ {s.get('error', '')[:50]}",
-                "skipped": "⏭️ 跳过",
-            }
-            status_label.setText(label_map.get(s["status"], s["status"]))
+            frame.setStyleSheet(STEP_STYLE_STATUS.get(status, STEP_STYLE_PENDING))
+            if status == "blocked":
+                status_label.setText(f"❌ {str(s.get('error', ''))[:50]}")
+            elif status == "running":
+                status_label.setText("🔄 运行中")
+            else:
+                status_label.setText(STEP_LABEL_STATUS.get(status, status))
+            if status in ("done", "blocked", "skipped"):
+                last_completed = max(last_completed, idx)
+        self.progress_bar.setValue(last_completed)
 
         diagnosis = report.get("diagnosis") or []
         self._fill_diagnosis(diagnosis)
@@ -955,6 +1115,6 @@ class PipelinePage(QWidget):
             QMessageBox.warning(self, "报告不存在", "报告文件未找到。")
 
     def _reset_step_cards(self) -> None:
-        for i, card in enumerate(self._step_cards):
+        for card in self._step_cards:
             card["frame"].setStyleSheet(STEP_STYLE_PENDING)
             card["status"].setText("⏳ 待运行")

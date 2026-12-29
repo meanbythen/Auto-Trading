@@ -4,6 +4,24 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 74.4.0 — 2026-12-29
+
+### 全流程编排层深化：步骤注册表 / 协作式停止 / 组合敞口限额
+
+- **步骤列表可插拔**：[src/research/pipeline.py](src/research/pipeline.py) 新增 `PipelineStepSpec` 与步骤注册表 `get_pipeline_steps / register_pipeline_step / unregister_pipeline_step`，默认 8 步改为注册表条目（key + 名称 + 说明 + handler，handler 支持方法名字符串或接收 pipeline 的可调用对象）；`OptimizationPipeline` 初始化时快照注册表，`run(to_step=None)` 默认执行到最后一步，`PipelineStepState` 增加 `key`。全流程页按 `get_pipeline_steps()` 动态重建步骤卡片（含说明悬停）、步骤数标题与进度条范围，运行前自动同步注册表变化；保留 `STEP_NAMES` 兼容外部引用。
+- **停止按钮真正生效**：新增 [src/utils/cancel.py](src/utils/cancel.py)（`PipelineCancelled` / `check_cancel`），取消信号贯穿优化器（一次切断、滚动前进、GA 代际、多品种验收、PBO/DSR/MC 前后、扰动/联合扰动）、过滤器组合、因子挖掘扫描和组合回测；各模块捕获 `PipelineCancelled` 并继续向上抛出，不被通用异常吞掉。`OptimizationPipeline` 提供 `request_cancel / reset_cancel / is_cancelled`，`run()` 收到取消后把当前步骤和未执行步骤标为 `cancelled`、返回 `cancelled=True` 并在诊断附「全流程停止」；全流程页停止按钮改为调用 `request_cancel()` 并显示「正在停止…」，完成/取消后恢复运行态，异常分支也会发出 done 信号解除卡住状态。
+- **组合敞口限额接入组合验证**：[src/backtest/portfolio.py](src/backtest/portfolio.py) 的 `combine_results` 回写 `max_heat_pct / daily_loss_limit` 门槛；新增 `portfolio_exposure_diagnosis()` 统一输出保证金占用（超限 block）、压力保证金、风险热度、共享资金池拒开与日亏熔断诊断（含原因与建议）。`PipelineConfig` 新增 `portfolio_margin_limit_pct / portfolio_heat_limit_pct / portfolio_daily_loss_limit`（None=跟随 config.yaml、0=不限、>0=本次覆盖），`step_6` 覆盖 `run_cfg.risk` 后传给 `run_portfolio_backtest` 并把敞口诊断并入稳健性/最终诊断与报告；修复 `step_6` 组合绩效提取（此前读顶层不存在的 `pnl_factor`，改为读 `performance`），全流程页新增三项敞口限额输入并随页面状态保存/恢复。
+- 验证：`tests/test_research_pipeline.py`（步骤插件注册/替换/卸载、取消标记与进度、优化器/过滤器/扫描取消、step_6 限额覆盖与敞口诊断、取消不被 step_6 吞掉、不限限额诊断）、`tests/test_portfolio_run.py`、`tests/test_filter_specs.py`、`tests/test_optimizer_ga.py`、`tests/test_optimizer_holdout.py`、`tests/test_evaluation.py`、`tests/test_stress.py`、`tests/test_qt_smoke.py -k "pipeline_step_cards_follow_registry_and_stop_button or pipeline_filter_rows_follow_engine_registry"` 全部通过；`ruff check src tests/test_research_pipeline.py tests/test_qt_smoke.py` 通过。
+
+## 74.3.0 — 2026-12-29
+
+### 全流程优化解耦加固（筛选器元数据统一 / 引擎无关 / 策略评估诊断复用）
+
+- 过滤器元数据统一到 [src/strategy/filter_specs.py](src/strategy/filter_specs.py)：新增 `FilterSwitchSpec` 与 `filter_switch_specs / filter_switch_keys / filter_switch_defaults / resolve_engine_overrides`；per_symbol 开关列和默认值统一取自 `params.section_defaults` 与闸门注册表，`use_ema_divergence_filter`、`use_dir_gap_filter` 等新开关自动出现，其他引擎只列它真实支持的开关。
+- 去掉 `ema_swing` 硬编码：全流程优化页的过滤器覆盖行按当前引擎动态生成表头和下拉列，覆盖写到当前引擎名下；`filter_combo` 组合按引擎自动筛选与映射（非均线引擎无对应开关时只跑 baseline）；`step_0` 恢复出厂改用 `section_defaults(engine)`；`step_6/7` 的 per_symbol 写入与报告描述使用当前引擎。
+- 评估/诊断复用：`src/backtest/evaluation.py` 新增 `evaluation_diagnosis`（评估报告 → 统一诊断条目，含建议表）；`src/backtest/optimizer.py` 新增 `overfit_diagnosis`（PBO/DSR 阈值只读模块常量，DSR 跳过不再误判红线）；`pipeline._analyze_diagnosis` 直接消费二者，不再手写阈值、正则解析 `accept_reason` 或硬编码检查项。`step_1/2` 保存 `evaluation`，报告通过 `format_evaluation_lines` 输出基线与优化后的全部策略评估项，新增检查项自动进入诊断和报告。
+- 验证：新增 `tests/test_research_pipeline.py` 8 项与全流程优化页动态过滤器行冒烟测试；`test_filter_specs.py`、`test_evaluation.py`、`test_optimizer_ga.py`、`test_optimizer_holdout.py`、`test_qt_smoke.py -k "pipeline or filter_editor"` 及 `ruff check` 通过。
+
 ## 74.2.0 — 2026-12-29
 
 ### 风控页「风险金额」升级为开仓预览 + 盘面风险看板

@@ -716,6 +716,133 @@ def test_risk_budget_metric_uses_effective_kelly_pct(qapp, tmp_path) -> None:
     assert "暂用固定风险3.5%" in page.rc_budget.toolTip()
 
 
+def test_pipeline_filter_rows_follow_engine_registry(qapp, tmp_path) -> None:
+    """全流程优化的过滤器覆盖列跟随引擎注册表，并写到当前引擎名下。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.research_pipeline_page import PipelinePage
+    from src.strategy.filter_specs import filter_switch_keys
+
+    context = AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG))
+    page = PipelinePage(context)
+    try:
+        assert page._filter_rows
+        row = page._filter_rows[0]
+        assert tuple(row._combos.keys()) == filter_switch_keys("ema_swing")
+        assert "use_ema_divergence_filter" in row._combos
+        assert "use_dir_gap_filter" in row._combos
+
+        # 强制关闭 SAR 后，覆盖应写在当前引擎名下
+        row._combos["use_sar"].setCurrentIndex(2)
+        overrides = page._filter_overrides_from_ui()
+        assert overrides[row.symbol] == {"ema_swing": {"use_sar": False}}
+
+        # 切到没有过滤器开关的引擎：列清空并提示，不残留旧引擎的覆盖
+        no_switch_engine = next(
+            (
+                str(page.engine_combo.itemData(i))
+                for i in range(page.engine_combo.count())
+                if not filter_switch_keys(str(page.engine_combo.itemData(i)))
+            ),
+            "",
+        )
+        if no_switch_engine:
+            page.engine_combo.setCurrentIndex(
+                page.engine_combo.findData(no_switch_engine)
+            )
+            assert page._filter_rows
+            assert page._filter_rows[0]._combos == {}
+
+        # 切到顺大逆小：列变成它自己支持的开关，覆盖写到 pullback_trend
+        idx = page.engine_combo.findData("pullback_trend")
+        if idx >= 0:
+            page.engine_combo.setCurrentIndex(idx)
+            assert page._filter_rows
+            row2 = page._filter_rows[0]
+            assert tuple(row2._combos.keys()) == filter_switch_keys("pullback_trend")
+            row2._combos["use_sar"].setCurrentIndex(2)
+            ov2 = page._filter_overrides_from_ui()
+            assert ov2[row2.symbol] == {"pullback_trend": {"use_sar": False}}
+    finally:
+        page.deleteLater()
+
+
+def test_pipeline_step_cards_follow_registry_and_stop_button(qapp, tmp_path) -> None:
+    """步骤卡片随注册表动态重建；停止按钮请求取消并显示 cancelled 状态。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.research_pipeline_page import PipelinePage
+    from src.research.pipeline import (
+        PipelineStepSpec,
+        get_pipeline_steps,
+        register_pipeline_step,
+        unregister_pipeline_step,
+    )
+
+    page = None
+    try:
+        context = AppContext(root=tmp_path, cfg=copy.deepcopy(MIN_CFG))
+        page = PipelinePage(context)
+        register_pipeline_step(
+            PipelineStepSpec(
+                key="plugin_card_probe",
+                name="插件卡片",
+                description="测试插件步骤",
+                handler=lambda _pipe: None,
+            ),
+            index=0,
+        )
+        assert page._sync_step_specs() is True
+        assert len(page._step_cards) == len(get_pipeline_steps())
+        assert page._step_cards[0]["title"].text() == "插件卡片"
+        assert page._step_cards[0]["frame"].toolTip() == "测试插件步骤"
+        assert page.progress_bar.maximum() == len(get_pipeline_steps()) - 1
+
+        assert page._parse_limit("", "x") is None
+        assert page._parse_limit("0", "x") == 0.0
+        assert page._parse_limit(" 12.5 ", "x") == 12.5
+        with pytest.raises(ValueError):
+            page._parse_limit("-1", "x")
+        with pytest.raises(ValueError):
+            page._parse_limit("abc", "x")
+
+        class _FakePipe:
+            def __init__(self) -> None:
+                self.cancel_requested = False
+
+            def request_cancel(self) -> None:
+                self.cancel_requested = True
+
+        fake = _FakePipe()
+        page._running = True
+        page._pipeline = fake
+        page.stop_btn.setEnabled(True)
+        page._on_stop()
+        assert fake.cancel_requested is True
+        assert page.stop_btn.isEnabled() is False
+        assert "正在停止" in page.stop_btn.text()
+
+        page._on_pipeline_done(
+            {
+                "steps": [
+                    {"idx": 0, "status": "done"},
+                    {"idx": 1, "status": "cancelled"},
+                    {"idx": 2, "status": "cancelled"},
+                ],
+                "cancelled": True,
+                "diagnosis": [],
+                "final": {},
+            }
+        )
+        assert page._pipeline is None
+        assert page.run_btn.isEnabled() is True
+        assert page.stop_btn.text() == "⏹ 停止"
+        assert "已停止" in page._step_cards[1]["status"].text()
+        assert page.progress_bar.value() == 0
+    finally:
+        unregister_pipeline_step("plugin_card_probe")
+        if page is not None:
+            page.deleteLater()
+
+
 def test_risk_cash_preview_actions_and_auto_skip(qapp, tmp_path, monkeypatch) -> None:
     """启动预览列出开仓/被拦动作；自动刷新在没有新K线/持仓变化时不重跑引擎。"""
     from datetime import datetime

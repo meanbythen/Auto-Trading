@@ -27,6 +27,7 @@ from src.research.stats import (
     permutation_ic_p,
     rank_ic_series,
 )
+from src.utils.cancel import check_cancel
 
 # 往后看几根。3/6/12 覆盖很短、短、稍长三档，避免只盯一根的噪声。
 HORIZONS: tuple[int, ...] = (3, 6, 12)
@@ -288,6 +289,7 @@ def scan_one_symbol(
     df: pd.DataFrame,
     symbol: str,
     extra_factors: dict[str, tuple[Callable[[pd.DataFrame], pd.Series], Any]] | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> dict[str, SymbolHit]:
     """
     扫一个品种上目录里的单因子、双因子，以及（可选）用户提供的表达式因子。
@@ -322,8 +324,10 @@ def scan_one_symbol(
         }
 
     for spec in FACTORS:
+        check_cancel(cancel)
         series = frame[spec.id]
         for horizon in HORIZONS:
+            check_cancel(cancel)
             got = _eval_series(series, close, horizon)
             if got is None:
                 continue
@@ -343,10 +347,12 @@ def scan_one_symbol(
             )
 
     for pair in PAIRS:
+        check_cancel(cancel)
         if pair.left not in frame.columns or pair.right not in frame.columns:
             continue
         combo = _interaction(frame[pair.left], frame[pair.right])
         for horizon in HORIZONS:
+            check_cancel(cancel)
             got = _eval_series(combo, close, horizon)
             if got is None:
                 continue
@@ -368,11 +374,13 @@ def scan_one_symbol(
     # ── 用户表达式因子（追加，门控完全一样） ────────────────────────────────
     if extra_factors:
         for expr_id, (compute_fn, _spec) in extra_factors.items():
+            check_cancel(cancel)
             try:
                 series = compute_fn(work)
             except Exception:  # noqa: BLE001 - 单条失败不拖垮整次扫描
                 continue
             for horizon in HORIZONS:
+                check_cancel(cancel)
                 got = _eval_series(series, close, horizon)
                 if got is None:
                     continue
@@ -453,6 +461,7 @@ def scan_regularities(
     alpha: float = 0.05,
     diagnostics: dict[str, Any] | None = None,
     extra_factors: dict[str, tuple[Callable[[pd.DataFrame], pd.Series], Any]] | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> list[Regularity]:
     """
     扫多个品种，把过关的规律收成列表。
@@ -471,9 +480,12 @@ def scan_regularities(
     selected_ids = {str(item.get("id")) for item in (previous or []) if item.get("selected")}
     per_key: dict[str, list[SymbolHit]] = {}
     for symbol, df in bars_by_symbol.items():
+        check_cancel(cancel)
         if df is None or len(df) == 0:
             continue
-        for key, hit in scan_one_symbol(df, symbol, extra_factors=extra_factors).items():
+        for key, hit in scan_one_symbol(
+            df, symbol, extra_factors=extra_factors, cancel=cancel
+        ).items():
             per_key.setdefault(key, []).append(hit)
 
     scanned = [name for name, df in bars_by_symbol.items() if df is not None and len(df) > 0]
@@ -481,6 +493,7 @@ def scan_regularities(
     out: list[Regularity] = []
 
     for key, hits in sorted(per_key.items()):
+        check_cancel(cancel)
         if need_cross and len(hits) < 2:
             continue
         base, _, horizon_tag = key.partition("|h")
@@ -552,6 +565,7 @@ def scan_regularities(
     adjusted = bh_fdr([item.details.get("perm_p", 1.0) for item in out], alpha=alpha)
     kept: list[Regularity] = []
     for item, adj in zip(out, adjusted):
+        check_cancel(cancel)
         item.details["adj_p"] = float(adj) if pd.notna(adj) else 1.0
         if fdr_pass(item.details["adj_p"], alpha):
             kept.append(item)

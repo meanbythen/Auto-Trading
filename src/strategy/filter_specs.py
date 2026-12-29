@@ -914,3 +914,122 @@ def gate_owned(gate: GateSpec | str, engine: str) -> bool:
     """这个引擎的 evaluate 自己已经判过这条闸门，共享层不要再判一次。"""
     spec = gates_by_key().get(gate) if isinstance(gate, str) else gate
     return bool(spec and str(engine or "") in spec.owned_by)
+
+
+@dataclass(frozen=True)
+class FilterSwitchSpec:
+    """per_symbol 过滤器覆盖表里的一列：引擎参数键、表头短名、出厂默认。"""
+
+    key: str
+    label: str
+    default: bool
+
+
+# 表头顺序与短名。新增开关优先在这里补一行；没补也会走下面的自动兜底。
+FILTER_SWITCH_ORDER: tuple[str, ...] = (
+    "use_sar",
+    "use_bias_filter",
+    "use_dir_filter",
+    "use_sig_filter",
+    "use_slope_filter",
+    "use_adx_filter",
+    "use_ema_spread_filter",
+    "use_ema_divergence_filter",
+    "use_dir_gap_filter",
+)
+FILTER_SWITCH_LABELS: dict[str, str] = {
+    "use_sar": "SAR",
+    "use_bias_filter": "乖离",
+    "use_dir_filter": "方向",
+    "use_sig_filter": "信号",
+    "use_slope_filter": "斜率",
+    "use_adx_filter": "ADX",
+    "use_ema_spread_filter": "价差",
+    "use_ema_divergence_filter": "三线发散",
+    "use_dir_gap_filter": "方向缠绕",
+    "use_market_filter": "行情过滤",
+    "filter_enabled": "过滤开关",
+}
+
+
+def _gate_switch_labels() -> dict[str, str]:
+    """从闸门注册表提取引擎开关键的中文标题，供没单独起短名的开关兜底。"""
+    out: dict[str, str] = {}
+    for gate in _GATES:
+        for item in gate.engine_fields:
+            if item.kind in ("flag", "enum_flag") and item.key.startswith("use_"):
+                out.setdefault(item.key, gate.title)
+            if item.mirror.startswith("use_"):
+                out.setdefault(item.mirror, gate.title)
+    return out
+
+
+def filter_switch_specs(engine: str) -> list[FilterSwitchSpec]:
+    """某引擎在 per_symbol 覆盖表里可调的过滤器开关。
+
+    默认值从 params.section_defaults(engine) 读（唯一真源）；以后新增
+    use_* 开关或带 flag 的闸门会自动出现，不用再改页面和 pipeline。
+    """
+    from src.strategy.params import section_defaults
+
+    defaults = section_defaults(engine)
+    if not defaults:
+        return []
+    gate_labels = _gate_switch_labels()
+    keys: list[str] = []
+    for key in FILTER_SWITCH_ORDER:
+        if isinstance(defaults.get(key), bool):
+            keys.append(key)
+    # 引擎独有的 use_* 开关，以及以后新登记但没写进顺序表的开关
+    for key, value in defaults.items():
+        if key in keys or not isinstance(value, bool):
+            continue
+        if key.startswith("use_") or key == "filter_enabled":
+            keys.append(key)
+    specs: list[FilterSwitchSpec] = []
+    for key in keys:
+        label = FILTER_SWITCH_LABELS.get(key) or gate_labels.get(key) or key
+        specs.append(
+            FilterSwitchSpec(key=key, label=label, default=bool(defaults[key]))
+        )
+    return specs
+
+
+def filter_switch_keys(engine: str) -> tuple[str, ...]:
+    """某引擎可覆盖的过滤器开关键（按页面列顺序）。"""
+    return tuple(spec.key for spec in filter_switch_specs(engine))
+
+
+def filter_switch_defaults(engine: str) -> dict[str, bool]:
+    """某引擎过滤器开关的出厂默认值，键与 filter_switch_keys 一致。"""
+    return {spec.key: spec.default for spec in filter_switch_specs(engine)}
+
+
+def resolve_engine_overrides(
+    overrides: dict[str, Any] | None,
+    engine: str,
+) -> dict[str, Any]:
+    """把 {section: {key: value}} 覆盖解析成指定引擎真正可用的参数字典。
+
+    兼容旧数据里只写了 ema_swing 的过滤器组合：参数键在目标引擎存在就自动映射，
+    不存在就丢弃，避免把别的引擎的参数写进 config。
+    """
+    from src.strategy.params import section_defaults
+
+    box = overrides if isinstance(overrides, dict) else {}
+    if not box:
+        return {}
+    direct = box.get(engine)
+    if isinstance(direct, dict):
+        return dict(direct)
+    defaults = section_defaults(engine)
+    if not defaults:
+        return {}
+    merged: dict[str, Any] = {}
+    for params in box.values():
+        if not isinstance(params, dict):
+            continue
+        for key, value in params.items():
+            if key in defaults:
+                merged[key] = value
+    return merged

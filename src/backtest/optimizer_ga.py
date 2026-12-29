@@ -201,6 +201,7 @@ def run_ga_optimization(
     indpb: float = 1.0,
     output: Callable[[str], None] | None = None,
     seed: int | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> list[tuple[dict[str, Any], float, dict[str, Any]]]:
     """
     执行遗传算法参数优化。
@@ -286,7 +287,16 @@ def run_ga_optimization(
             values,
         )
         toolbox.register("evaluate", evaluate_partial)
-        toolbox.register("map", pool.map)
+
+        def _cancelable_map(func: Callable[..., Any], iterable: Any) -> Any:
+            # DEAP 每代通过 toolbox.map 下发个体；在两代之间响应停止请求。
+            if cancel is not None and cancel():
+                from src.utils.cancel import PipelineCancelled
+
+                raise PipelineCancelled()
+            return pool.map(func, iterable)
+
+        toolbox.register("map", _cancelable_map)
 
         # ── 运行 eaMuPlusLambda ─────────────────────────────
         mu = max(1, int(pop_size * 0.8))

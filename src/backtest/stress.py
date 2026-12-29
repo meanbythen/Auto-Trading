@@ -470,6 +470,7 @@ def evaluate_with_stress(
     thresholds: EvaluationThresholds | None = None,
     runner: Runner | None = None,
     on_start: Callable[[], None] | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> tuple[EvaluationReport | None, dict[str, Any], dict[str, Any], str]:
     """
     对一次回测结果做完整评估：基础检查 + 滑点压力 + 单参数扰动 + 联合扰动。
@@ -520,6 +521,7 @@ def evaluate_with_stress(
         engine=engine,
         chain_capital=chain_capital,
         runner=fn,
+        cancel=cancel,
     )
     report = apply_stress(report, perturbation=pert, thresholds=th)
     joint = run_joint_perturbation(
@@ -533,6 +535,7 @@ def evaluate_with_stress(
         engine=engine,
         chain_capital=chain_capital,
         runner=fn,
+        cancel=cancel,
     )
     report = apply_stress(report, joint=joint, thresholds=th)
     try:

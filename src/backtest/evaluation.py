@@ -1132,3 +1132,91 @@ def _report_from_dict(data: dict[str, Any]) -> EvaluationReport:
         conclusion=str(data.get("conclusion") or "watch"),
         skipped=str(data.get("skipped") or ""),
     )
+
+
+# 策略评估各检查项对应的应对建议；新增检查项没写建议时用通用提示兜底。
+_EVALUATION_ADVICE: dict[str, str] = {
+    "sample": "样本不足只压观察：拉长回测区间，或增加品种/周期后再评估",
+    "profit_factor": "盈利因子不足：先看滑点与成本占比，再考虑加过滤或调参数",
+    "r_expectancy": "期望偏薄：减少低质量入场，加过滤器或收紧信号",
+    "calmar": "卡尔玛偏低：增加资金、缩仓，或降低回撤",
+    "drawdown": (
+        "回撤超红线：增加资金或缩仓控制；可 per_symbol 关 SAR、"
+        "加过滤器，或把 stop_atr_mult 收窄"
+    ),
+    "profit_cover": "净赚盖不住最大回撤：降杠杆，或先处理回撤段的反复止损",
+    "loss_streak": "连亏偏长：检查震荡段反复止损，考虑加 ADX/斜率过滤",
+    "range_group": "震荡组占比偏高：注意 ADX 滞后，用 MFE/持有期复核，必要时加过滤",
+    "slippage": "滑点压力下不达标：降低对成本敏感的频繁小止损",
+    "perturbation": "参数扰动出现断崖：减少拟合参数，扩大邻域稳定性",
+    "joint_perturbation": "联合扰动出现断崖：减少拟合参数，检查两参数耦合",
+}
+
+
+def evaluation_diagnosis(
+    report: EvaluationReport | dict[str, Any] | None,
+    *,
+    scope: str = "",
+    include_pass: bool = False,
+) -> list[dict[str, Any]]:
+    """把策略评估报告转成统一诊断条目，供全流程优化等编排层直接复用。
+
+    门槛、检查项、文案全部来自 evaluation.py；新增检查项会自动出现在诊断里，
+    调用方不需要再手写一套阈值或字段提取。
+    """
+    if report is None:
+        return []
+    if isinstance(report, dict):
+        if not report:
+            return []
+        report = _report_from_dict(report)
+    if report.skipped:
+        return []
+    suffix = f"（{scope}）" if scope else ""
+    severity_map = {FAIL: "block", WATCH: "warn", PASS: "info", SKIP: "skip"}
+    conclusion = CONCLUSION_TEXT.get(report.conclusion, report.conclusion)
+    fails = report.failed_labels()
+    watches = report.watch_labels()
+    if report.conclusion == "reject":
+        severity = "block"
+    elif report.conclusion == "watch":
+        severity = "warn"
+    else:
+        severity = "info"
+    summary = conclusion
+    if fails:
+        summary += f"（红线：{'、'.join(fails)}）"
+    elif watches:
+        summary += f"（观察：{'、'.join(watches)}）"
+    entries: list[dict[str, Any]] = [
+        {
+            "item": f"策略评估{suffix}",
+            "current": summary,
+            "threshold": "按 config.evaluation 门槛与评估标准",
+            "severity": severity,
+            "suggestion": (
+                "存在红线项，先按下面各条处理后再写入"
+                if report.conclusion == "reject"
+                else "有观察项，可继续但需留意对应风险"
+                if report.conclusion == "watch"
+                else "全部达标"
+            ),
+        }
+    ]
+    for check in report.checks:
+        if check.status == SKIP:
+            continue
+        if check.status == PASS and not include_pass:
+            continue
+        item = f"{check.label}{suffix}" if scope else check.label
+        entries.append(
+            {
+                "item": item,
+                "current": check.value,
+                "threshold": check.threshold,
+                "severity": severity_map.get(check.status, "info"),
+                "suggestion": check.note
+                or _EVALUATION_ADVICE.get(check.key, "按评估结论调整参数或过滤条件"),
+            }
+        )
+    return entries

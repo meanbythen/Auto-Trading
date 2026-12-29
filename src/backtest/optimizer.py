@@ -35,6 +35,7 @@ from src.backtest.evaluation import (
     verdict_text,
 )
 from src.backtest.experiment import archive_report, new_experiment, snapshot_bars
+from src.utils.cancel import PipelineCancelled, check_cancel
 from src.backtest.frozen_oos import (
     MIN_FROZEN_BARS,
     attempt_key,
@@ -1242,6 +1243,111 @@ def judge_robustness(
     return passed, reason, box
 
 
+def overfit_diagnosis(
+    overfit: dict[str, Any] | None,
+    *,
+    scope: str = "",
+    pbo_gate_high: float = PBO_GATE_HIGH,
+    pbo_gate_border: float = PBO_GATE_BORDER,
+    dsr_gate_low: float = DSR_GATE_LOW,
+    dsr_gate_border: float = DSR_GATE_BORDER,
+) -> list[dict[str, Any]]:
+    """把 PBO/DSR 过拟合结果转成统一诊断条目；阈值只用本模块常量。"""
+    box = overfit if isinstance(overfit, dict) else {}
+    if not box:
+        return []
+    suffix = f"（{scope}）" if scope else ""
+    entries: list[dict[str, Any]] = []
+    pbo = box.get("pbo") if isinstance(box.get("pbo"), dict) else {}
+    if pbo and not pbo.get("skipped"):
+        value = float(pbo.get("pbo") or 0)
+        if value >= pbo_gate_high:
+            entries.append(
+                {
+                    "item": f"PBO{suffix}",
+                    "current": f"{value:.3f}",
+                    "threshold": f"≤ {pbo_gate_border}（≥ {pbo_gate_high} 硬拦）",
+                    "severity": "block",
+                    "suggestion": "过拟合概率极高 → 把深度从「标准」降为「轻量」，缩窄参数搜索网格",
+                }
+            )
+        elif value >= pbo_gate_border:
+            entries.append(
+                {
+                    "item": f"PBO{suffix}",
+                    "current": f"{value:.3f}",
+                    "threshold": f"≤ {pbo_gate_border}",
+                    "severity": "warn",
+                    "suggestion": "过拟合风险偏高 → 考虑减少 trials 或缩小搜索空间",
+                }
+            )
+        else:
+            entries.append(
+                {
+                    "item": f"PBO{suffix}",
+                    "current": f"{value:.3f}",
+                    "threshold": f"≤ {pbo_gate_border}",
+                    "severity": "info",
+                    "suggestion": "过拟合概率可接受",
+                }
+            )
+    dsr = box.get("dsr") if isinstance(box.get("dsr"), dict) else {}
+    if dsr:
+        if dsr.get("skipped"):
+            entries.append(
+                {
+                    "item": f"DSR{suffix}",
+                    "current": "未计算（数据不足）",
+                    "threshold": f"≥ {dsr_gate_low}",
+                    "severity": "info",
+                    "suggestion": "样本不足未判 DSR；增加历史或成交样本后再看",
+                }
+            )
+        else:
+            value = float(dsr.get("dsr") or 0)
+            if dsr.get("softened"):
+                entries.append(
+                    {
+                        "item": f"DSR{suffix}",
+                        "current": f"{value:.3f}（已软过）",
+                        "threshold": f"≥ {dsr_gate_low}",
+                        "severity": "info",
+                        "suggestion": "PBO 已通过，DSR 降级为警告（中低频策略检验段 T 天然少）",
+                    }
+                )
+            elif value <= dsr_gate_low:
+                entries.append(
+                    {
+                        "item": f"DSR{suffix}",
+                        "current": f"{value:.3f}",
+                        "threshold": f"≥ {dsr_gate_low}",
+                        "severity": "block",
+                        "suggestion": "DSR 不显著 → 建议启用 PBO soft-pass DSR；或调高 dsr_gate_low 门槛前先补样本",
+                    }
+                )
+            elif value <= dsr_gate_border:
+                entries.append(
+                    {
+                        "item": f"DSR{suffix}",
+                        "current": f"{value:.3f}",
+                        "threshold": f"≥ {dsr_gate_low}",
+                        "severity": "warn",
+                        "suggestion": "DSR 可能含侥幸成分 → 缩小搜索空间或延长检验段",
+                    }
+                )
+            else:
+                entries.append(
+                    {
+                        "item": f"DSR{suffix}",
+                        "current": f"{value:.3f}",
+                        "threshold": f"≥ {dsr_gate_low}",
+                        "severity": "info",
+                        "suggestion": "DSR 校正后显著",
+                    }
+                )
+    return entries
+
+
 def _build_pbo_from_trials(trials: list[dict[str, Any]]) -> dict[str, Any]:
     """
     把 _score_grid_on_slice 产出的 trials（每 trial 带 period_pnls 列表）
@@ -1851,6 +1957,7 @@ def _evaluate_champion_full_range(
     end_date: str | None,
     thresholds: EvaluationThresholds,
     runner: Callable[..., BacktestResult] | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> tuple[EvaluationReport, dict[str, Any], dict[str, Any]]:
     """用冠军参数独立复跑完整请求区间，评估和两项压力共用这一套口径。"""
     eval_cfg = _apply_params(cfg, best_params, engine_name)
@@ -1878,6 +1985,7 @@ def _evaluate_champion_full_range(
             param_keys=list(param_keys),
             thresholds=thresholds,
             runner=fn,
+            cancel=cancel,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("冠军参数全区间评估没跑成 {}: {}", symbol, exc)
@@ -1908,6 +2016,7 @@ def _score_grid_on_slice(
     on_step: Callable[[int, int], None] | None = None,
     runner: Callable[..., BacktestResult] | None = None,
     collect_period_pnls: bool = False,
+    cancel: Callable[[], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """只在给定训练段上给每一组参数打分。检验段绝不走进这里。"""
     from src.backtest.metrics import calc_performance
@@ -1915,6 +2024,7 @@ def _score_grid_on_slice(
     trials: list[dict[str, Any]] = []
     prefix = f"{fold_tag} " if fold_tag else ""
     for i, combo in enumerate(combos, 1):
+        check_cancel(cancel)
         params = dict(zip(keys, combo))
         try:
             result = _run_train_slice(
@@ -2059,6 +2169,7 @@ def validate_params_on_symbols(
     start_date: str | None = None,
     end_date: str | None = None,
     on_step: Callable[[int, int], None] | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """
     把已经挑好的参数，原样拿到其它合约上跑一遍。
@@ -2092,6 +2203,7 @@ def validate_params_on_symbols(
         seen.add(key)
         codes.append(code)
     for idx, code in enumerate(codes, 1):
+        check_cancel(cancel)
         try:
             bars_signal = provider.fetch(
                 code, period=tf, max_bars=max_bars, keep_history=True, start=start_date, end=end_date
@@ -2427,6 +2539,7 @@ def _walk_forward_search(
     cross_n: int,
     report: Callable[[int, int, str], None],
     runner: Callable[..., BacktestResult] | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> _SearchOutcome:
     """滚动前进：把检验段拆成多段；最后写入「每段训练窗口都不差」的那一组参数。"""
     from src.backtest.metrics import calc_performance
@@ -2466,6 +2579,7 @@ def _walk_forward_search(
     holdout_start = ""
     train_end_ts: Any = None
     for fold_i, (train_end_i, oos_end_i) in enumerate(folds, 1):
+        check_cancel(cancel)
         train_end_ts = bars_signal.index[train_end_i - 1]
         oos_start_ts = bars_signal.index[train_end_i]
         if runner is not None:
@@ -2493,7 +2607,9 @@ def _walk_forward_search(
             fold_tag=f"第{fold_i}段",
             on_step=_on_step,
             runner=runner,
+            cancel=cancel,
         )
+        check_cancel(cancel)
         fold_trial_sets.append(fold_trials)
         last_train_signal, last_train_trail = train_signal, train_trail
         winner = pick_train_winner(fold_trials, engine_name)
@@ -2711,6 +2827,7 @@ def _once_cut_search(
     total_steps: int,
     report: Callable[[int, int, str], None],
     runner: Callable[..., BacktestResult] | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> _SearchOutcome:
     """一次切断：前一段打分，后一段只验收。"""
     walk_metrics: dict[str, Any] = {
@@ -2774,7 +2891,9 @@ def _once_cut_search(
         on_step=_on_step,
         runner=runner,
         collect_period_pnls=True,
+        cancel=cancel,
     )
+    check_cancel(cancel)
     report(len(combos), total_steps, "检验冠军参数")
     winner = pick_train_winner(trials, engine_name)
     if winner is not None:
@@ -2863,6 +2982,7 @@ def optimize_strategy(
     pbo_gate_high: float = PBO_GATE_HIGH,
     pbo_gate_border: float = PBO_GATE_BORDER,
     pbo_soft_passes_dsr: bool = True,
+    cancel: Callable[[], bool] | None = None,
 ) -> OptimizationResult:
     """
     网格搜索最优参数。
@@ -2873,7 +2993,9 @@ def optimize_strategy(
     多品种：参数在优化合约上过关后，再拿到其它关注品种上原样验收。
 
     progress(done, total, phase)：给界面报进度用的回调，只报数，不影响挑选逻辑。
+    cancel()：返回 True 时在下一组参数/下一折/下一品种前抛出 PipelineCancelled。
     """
+    check_cancel(cancel)
     cfg = copy.deepcopy(cfg)
     st = cfg.setdefault("strategy", {})
     if engine:
@@ -2981,6 +3103,7 @@ def optimize_strategy(
             skip_rules=list(skip_rules or []),
         )
 
+        check_cancel(cancel)
         try:
             ga_results = run_ga_optimization(
                 grid,
@@ -2990,7 +3113,10 @@ def optimize_strategy(
                 pop_size=ga_pop_size,
                 ngen=ga_ngen,
                 output=lambda msg: logger.info("[GA] {}", msg),
+                cancel=cancel,
             )
+        except PipelineCancelled:
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.warning("GA 运行失败，回退穷举: {}", exc)
             ga_results = []
@@ -3034,6 +3160,7 @@ def optimize_strategy(
             cross_n=cross_n,
             report=_report,
             runner=runner,
+            cancel=cancel,
         )
     else:
         outcome = _once_cut_search(
@@ -3051,7 +3178,9 @@ def optimize_strategy(
             total_steps=total_steps,
             report=_report,
             runner=runner,
+            cancel=cancel,
         )
+    check_cancel(cancel)
 
     trials = outcome.trials
     walk_folds = outcome.walk_folds
@@ -3089,7 +3218,9 @@ def optimize_strategy(
             on_step=lambda i, n: _report(
                 total_steps - cross_n + i, total_steps, f"多品种验收 {i}/{n}"
             ),
+            cancel=cancel,
         )
+        check_cancel(cancel)
         cross_ok, cross_reason = judge_cross_symbols(
             float(train_perf.get("net_pnl") or 0),
             cross_rows,
@@ -3107,6 +3238,7 @@ def optimize_strategy(
     eval_reason = ""
     if best_result is not None and eval_th.enabled:
         _report(total_steps, total_steps, "全区间冠军评估与压力测试")
+        check_cancel(cancel)
         ev_report, slip_box, pert_box = _evaluate_champion_full_range(
             cfg,
             best_params=best_params,
@@ -3117,7 +3249,9 @@ def optimize_strategy(
             end_date=search_end_date,
             thresholds=eval_th,
             runner=runner,
+            cancel=cancel,
         )
+        check_cancel(cancel)
         if ev_report.skipped:
             eval_reason = f"评估未完成：{ev_report.skipped}"
         elif ev_report.conclusion == "reject":
@@ -3136,12 +3270,14 @@ def optimize_strategy(
         "dsr": {"skipped": True, "skip_reason": "未启用"},
     }
     if best_params:
+        check_cancel(cancel)
         # ── PBO (CSCV) ──
         try:
             pbo_outcome = _build_pbo_from_trials(trials)
             robustness_box["pbo"] = pbo_outcome
         except Exception as _exc:  # noqa: BLE001
             logger.debug("PBO 计算跳过: {}", _exc)
+        check_cancel(cancel)
         # ── DSR (Deflated Sharpe Ratio) ──
         try:
             dsr_outcome = _build_dsr_from_oos(
@@ -3177,6 +3313,7 @@ def optimize_strategy(
             pbo_gate_border=pbo_gate_border,
             pbo_soft_passes_dsr=pbo_soft_passes_dsr,
         )
+        check_cancel(cancel)
 
     experiment_details = {
         "symbol": symbol,
