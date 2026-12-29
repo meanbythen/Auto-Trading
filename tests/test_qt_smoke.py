@@ -692,6 +692,104 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     qapp.processEvents()
 
 
+def test_risk_budget_metric_uses_effective_kelly_pct(qapp, tmp_path) -> None:
+    """顶部每笔风险预算按凯利回退/封顶后的实际百分比换算，而不是只显示配置值。"""
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.risk_page import RiskPage
+
+    cfg = copy.deepcopy(MIN_CFG)
+    cfg["risk"]["risk_per_trade_pct"] = 4.0
+    cfg["risk"]["kelly"] = {
+        "enabled": True,
+        "fraction": 0.25,
+        "max_f_pct": 3.5,
+        "min_risk_pct": 0.0,
+        "auto_from_ledger": True,
+        "min_samples": 30,
+        "window": 50,
+        "match": "product",
+    }
+    context = AppContext(root=tmp_path, cfg=cfg)
+    page = RiskPage(context)
+    assert page.rc_budget.text() == "3,500"  # 100,000 × 3.5%（凯利样本不足回退并被上限封顶）
+    assert "3.5%" in page.rc_budget_title.text()
+    assert "暂用固定风险3.5%" in page.rc_budget.toolTip()
+
+
+def test_risk_cash_preview_actions_and_auto_skip(qapp, tmp_path, monkeypatch) -> None:
+    """启动预览列出开仓/被拦动作；自动刷新在没有新K线/持仓变化时不重跑引擎。"""
+    from datetime import datetime
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.risk_page import RiskPage
+    from src.risk import risk_cash
+
+    cfg = copy.deepcopy(MIN_CFG)
+    context = AppContext(root=tmp_path, cfg=cfg)
+    page = RiskPage(context)
+    rows = [
+        risk_cash.LegRisk(
+            symbol="lh2703",
+            strategy="ema_swing",
+            timeframe="15",
+            status="计划开仓",
+            side="short",
+            volume=1,
+            entry=8425.0,
+            stop=8560.0,
+            stop_distance=135.0,
+            risk_per_lot=2200.0,
+            risk_cash=2200.0,
+            note="",
+        ),
+        risk_cash.LegRisk(
+            symbol="fu2703",
+            strategy="ema_swing",
+            timeframe="15",
+            status="被拦",
+            side="long",
+            volume=0,
+            entry=3683.0,
+            stop=3615.0,
+            stop_distance=68.0,
+            risk_per_lot=800.0,
+            risk_cash=0.0,
+            note="按风险4%只允许约0手",
+        ),
+    ]
+    calls = {"build": 0}
+    stamp = {"v": "2026-12-29 14:00:00"}
+
+    def fake_build(*_args, **_kwargs):
+        calls["build"] += 1
+        return rows, [], datetime(2026, 12, 29, 14, 0)
+
+    monkeypatch.setattr(risk_cash, "program_positions", lambda *a, **k: {})
+    monkeypatch.setattr(risk_cash, "ledger_equity", lambda *a, **k: 0.0)
+    monkeypatch.setattr(risk_cash, "kelly_rows_for", lambda *a, **k: None)
+    monkeypatch.setattr(risk_cash, "latest_bar_stamp", lambda *a, **k: stamp["v"])
+    monkeypatch.setattr(risk_cash, "build_rows", fake_build)
+
+    page.refresh_risk_cash()
+    assert calls["build"] == 1
+    assert "启动预览" in page.rc_actions.text()
+    assert "lh2703 开空 1 手" in page.rc_actions.text()
+    assert "fu2703 开多被拦" in page.rc_actions.text()
+    assert page.rc_table.item(0, 3).text() == "空"
+    assert page.rc_table.item(1, 3).text() == "多"
+
+    page.refresh_risk_cash(auto=True)
+    assert calls["build"] == 1  # 同一根K线、同样持仓/配置，不重跑引擎
+    stamp["v"] = "2026-12-29 14:15:00"
+    page.refresh_risk_cash(auto=True)
+    assert calls["build"] == 2  # 出现新K线才重跑
+
+    context.worker._alive = True
+    page.refresh_risk_cash(auto=True)
+    assert "常驻运行中" in page.rc_live.text()
+    context.worker._alive = False
+
+
 def test_sim_counter_page_renders_snapshot(qapp, tmp_path) -> None:
     """测试工具页只读渲染柜台快照；刷新不能改配置或触发报单。"""
     from src.qt_ui.context import AppContext

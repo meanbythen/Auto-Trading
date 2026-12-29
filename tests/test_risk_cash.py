@@ -111,6 +111,28 @@ def test_limits_zero_means_unlimited_not_zero_cash() -> None:
     assert limits.heat_cash == 0
 
 
+def test_effective_per_trade_pct_follows_kelly_fallback_cap() -> None:
+    cfg = copy.deepcopy(CFG)
+    cfg["risk"]["risk_per_trade_pct"] = 4.0
+    cfg["risk"]["kelly"] = {
+        "enabled": True,
+        "fraction": 0.25,
+        "max_f_pct": 3.5,
+        "min_risk_pct": 0.0,
+        "auto_from_ledger": True,
+        "min_samples": 30,
+        "window": 50,
+        "match": "product",
+    }
+    pct, why = risk_cash.effective_per_trade_pct(cfg, "bu2701", kelly_rows=[])
+    assert pct == pytest.approx(3.5)
+    assert "暂用固定风险3.5%" in why
+    cfg["risk"]["kelly"]["enabled"] = False
+    pct, why = risk_cash.effective_per_trade_pct(cfg, "bu2701", kelly_rows=[])
+    assert pct == pytest.approx(4.0)
+    assert "固定风险 4%" in why
+
+
 def test_summarize_flags_both_caps() -> None:
     limits = risk_cash.RiskLimits(
         equity=100_000, max_trade_pct=1.0, heat_pct=1.5, legs_enabled=2
@@ -158,6 +180,35 @@ def test_cached_bars_missing_returns_reason(tmp_path) -> None:
     bars, note = risk_cash.load_cached_bars(tmp_path, "bu2701", "15")
     assert bars is None
     assert "没有本地的" in note
+
+
+def test_cached_bars_prefers_newer_market_sqlite(tmp_path) -> None:
+    import sqlite3
+
+    folder = tmp_path / "data" / "klines"
+    folder.mkdir(parents=True)
+    frame = _bars(3)
+    frame.to_csv(folder / "lh2703@tq_15m.csv", encoding="utf-8-sig")
+    con = sqlite3.connect(folder / "market.sqlite")
+    con.execute(
+        "CREATE TABLE bars (symbol TEXT, period TEXT, ts TEXT, open REAL, high REAL, "
+        "low REAL, close REAL, volume REAL, oi REAL, PRIMARY KEY (symbol, period, ts))"
+    )
+    con.executemany(
+        "INSERT INTO bars VALUES (?,?,?,?,?,?,?,?,?)",
+        [
+            ("lh2703@tq", "15", "2026-12-29 13:45:00", 8480, 8480, 8425, 8445, 100, 1),
+            ("lh2703@tq", "15", "2026-12-29 14:00:00", 8445, 8445, 8405, 8425, 100, 1),
+        ],
+    )
+    con.commit()
+    con.close()
+    bars, note = risk_cash.load_cached_bars(tmp_path, "lh2703", "15")
+    assert note == ""
+    assert bars is not None
+    assert bars.index[-1] == pd.Timestamp("2026-12-29 14:00")
+    assert float(bars["close"].iloc[-1]) == 8425.0
+    assert risk_cash.latest_bar_stamp(tmp_path, "lh2703", "15") == "2026-12-29 14:00:00"
 
 
 # ---------- 逐腿风险 ----------
@@ -241,6 +292,24 @@ def test_held_leg_without_stop_is_not_counted() -> None:
     assert row.risk_cash == 0
     assert "止损价" in row.note
     assert any("缺止损价" in note for note in notes)
+
+
+def test_held_leg_invalid_stop_is_flagged_not_counted() -> None:
+    positions = {
+        "bu2701": {
+            "symbol": "bu2701",
+            "side": "short",
+            "volume": 1,
+            "entry_price": 100.0,
+            "stop_price": 90.0,  # 空头止损在入场价下方，方向不对
+        }
+    }
+    rows, notes, _ = _build(CFG, decision=_open_decision(), positions=positions)
+    row = rows[0]
+    assert row.status == "持仓"
+    assert row.risk_cash == 0
+    assert "错误一侧" in row.note
+    assert any("止损方向异常" in note for note in notes)
 
 
 def test_position_without_leg_is_still_listed() -> None:

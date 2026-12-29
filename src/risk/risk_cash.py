@@ -134,6 +134,32 @@ def limits_from_cfg(
     )
 
 
+def effective_per_trade_pct(
+    cfg: dict[str, Any] | None,
+    symbol: str,
+    *,
+    kelly_rows: list[dict[str, Any]] | None = None,
+) -> tuple[float, str]:
+    """这一腿这一笔实际会用的每笔风险%（凯利开启时含回退和封顶），返回 (百分比, 说明)。"""
+    risk = (cfg or {}).get("risk") or {}
+    risk = risk if isinstance(risk, dict) else {}
+    try:
+        fixed = float(risk.get("risk_per_trade_pct", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        fixed = 0.0
+    try:
+        from src.risk.kelly import kelly_enabled, plan_from_config
+    except Exception:  # noqa: BLE001
+        return fixed, f"固定风险 {fixed:g}%"
+    if not kelly_enabled(cfg):
+        return fixed, f"固定风险 {fixed:g}%"
+    plan = plan_from_config(cfg, symbol=symbol, closed_rows=kelly_rows)
+    if not plan.ok:
+        return 0.0, str(plan.reason or "凯利当前不给开仓")
+    pct = min(float(plan.risk_pct), fixed)
+    return pct, str(plan.reason or f"凯利 {pct:g}%")
+
+
 def summarize(rows: list[LegRisk], limits: RiskLimits) -> RiskSummary:
     """加总各腿风险，和「单笔上限×腿数」「组合热度上限」比对。"""
     total = 0.0
@@ -184,18 +210,132 @@ def cached_bars_path(root: str | Path, symbol: str, timeframe: str) -> Path | No
     return None
 
 
-def load_cached_bars(
+def _sqlite_symbol_period_pairs(symbol: str, timeframe: str) -> list[tuple[str, str]]:
+    """market.sqlite 里可能用到的 (库存名, 周期) 组合。"""
+    from src.data.periods import cache_tag, canonical_period
+    from src.data.quote_check import storage_symbol
+
+    try:
+        periods = [canonical_period(timeframe)]
+    except Exception:  # noqa: BLE001
+        periods = [str(timeframe).strip()]
+    try:
+        tag = cache_tag(timeframe)
+    except Exception:  # noqa: BLE001
+        tag = ""
+    if tag and tag not in periods:
+        periods.append(tag)
+    names: list[str] = []
+    for source in ("tq", "ths", "tick"):
+        try:
+            name = storage_symbol(str(symbol), source)
+        except Exception:  # noqa: BLE001
+            continue
+        if name and name not in names:
+            names.append(name)
+    if str(symbol) not in names:
+        names.append(str(symbol))
+    return [(name, period) for name in names for period in periods]
+
+
+def latest_bar_stamp(root: str | Path, symbol: str, timeframe: str) -> str:
+    """轻量取本地缓存最新一根 K 线的时间（sqlite 优先，没有就退回 CSV 文件修改时间）。"""
+    import sqlite3
+
+    db = Path(root) / "data" / "klines" / "market.sqlite"
+    if db.exists():
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                best = ""
+                for name, period in _sqlite_symbol_period_pairs(symbol, timeframe):
+                    row = con.execute(
+                        "SELECT MAX(ts) FROM bars WHERE symbol = ? AND period = ?",
+                        (name, period),
+                    ).fetchone()
+                    if row and row[0] and str(row[0]) > best:
+                        best = str(row[0])
+                if best:
+                    return best
+            finally:
+                con.close()
+        except Exception:  # noqa: BLE001
+            pass
+    path = cached_bars_path(root, symbol, timeframe)
+    if path is not None and path.exists():
+        try:
+            return f"csv:{path.stat().st_mtime_ns}"
+        except OSError:
+            return ""
+    return ""
+
+
+def _load_market_sqlite_bars(
+    root: str | Path,
+    symbol: str,
+    timeframe: str,
+    *,
+    max_bars: int = MAX_BARS,
+) -> Any | None:
+    """读 KlineProvider 的 market.sqlite（实盘扫描会写入当天盘中 K 线）。只读，不联网。"""
+    import sqlite3
+
+    import pandas as pd
+
+    db = Path(root) / "data" / "klines" / "market.sqlite"
+    if not db.exists():
+        return None
+    try:
+        pairs = _sqlite_symbol_period_pairs(symbol, timeframe)
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            best: tuple[str, str, str] | None = None
+            for name, period in pairs:
+                row = con.execute(
+                    "SELECT MAX(ts) FROM bars WHERE symbol = ? AND period = ?",
+                    (name, period),
+                ).fetchone()
+                if row and row[0] and (best is None or str(row[0]) > best[0]):
+                    best = (str(row[0]), name, period)
+            if best is None:
+                return None
+            _, name, period = best
+            frame = pd.read_sql_query(
+                "SELECT ts, open, high, low, close, volume, oi FROM bars "
+                "WHERE symbol = ? AND period = ? ORDER BY ts DESC LIMIT ?",
+                con,
+                params=(name, period, int(max_bars or MAX_BARS)),
+            )
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001 - sqlite 被占用/表结构不符就退回 CSV
+        return None
+    if frame is None or frame.empty:
+        return None
+    frame["ts"] = pd.to_datetime(frame["ts"], errors="coerce")
+    frame = frame.dropna(subset=["ts"]).set_index("ts").sort_index()
+    frame.index.name = "datetime"
+    for col in ("open", "high", "low", "close", "volume", "oi"):
+        if col in frame.columns:
+            frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    if "close" not in frame.columns:
+        return None
+    frame = frame.dropna(subset=["close"])
+    if len(frame) == 0:
+        return None
+    if max_bars and len(frame) > max_bars:
+        frame = frame.tail(max_bars)
+    return frame
+
+
+def _load_csv_cached_bars(
     root: str | Path,
     symbol: str,
     timeframe: str,
     *,
     max_bars: int = MAX_BARS,
 ) -> tuple[Any | None, str]:
-    """读本地缓存 K 线，返回 (DataFrame|None, 说明)。
-
-    只读本地，不联网：这是在风控页点「重算」时用的，不能因为拉行情卡住界面。
-    最后一根是未收盘价也没关系——引擎按已收盘 K 线判断，和实盘读同一份缓存。
-    """
+    """读 data/klines 下的 CSV 缓存（手动/定时导出的那份）。"""
     import pandas as pd
 
     path = cached_bars_path(root, symbol, timeframe)
@@ -223,6 +363,32 @@ def load_cached_bars(
         frame = frame.tail(max_bars)
     frame.index.name = "datetime"
     return frame, ""
+
+
+def load_cached_bars(
+    root: str | Path,
+    symbol: str,
+    timeframe: str,
+    *,
+    max_bars: int = MAX_BARS,
+) -> tuple[Any | None, str]:
+    """读本地 K 线，返回 (DataFrame|None, 说明)。
+
+    只读本地，不联网：这是在风控页点「重算」时用的，不能因为拉行情卡住界面。
+    优先取 market.sqlite（实盘扫描写进去的盘中 K 线），没有更新时退回 CSV 缓存。
+    最后一根是未收盘价也没关系——引擎按已收盘 K 线判断，和实盘读同一份缓存。
+    """
+    sqlite_frame = _load_market_sqlite_bars(root, symbol, timeframe, max_bars=max_bars)
+    csv_frame, csv_note = _load_csv_cached_bars(root, symbol, timeframe, max_bars=max_bars)
+    if sqlite_frame is not None and (
+        csv_frame is None or sqlite_frame.index[-1] > csv_frame.index[-1]
+    ):
+        return sqlite_frame, ""
+    if csv_frame is not None:
+        return csv_frame, csv_note
+    if sqlite_frame is not None:
+        return sqlite_frame, ""
+    return None, csv_note
 
 
 # ---------- 持仓 ----------
@@ -669,6 +835,35 @@ def _held_row(
     entry = float(current.get("entry_price") or 0.0)
     stop = float(current.get("stop_price") or 0.0)
     side = str(current.get("side") or "")
+    side_key = side.strip().lower()
+    invalid_stop = (
+        entry > 0
+        and stop > 0
+        and (
+            (side_key in ("long", "buy", "多", "做多") and stop >= entry)
+            or (side_key in ("short", "sell", "空", "做空") and stop <= entry)
+        )
+    )
+    if invalid_stop:
+        note = (
+            "止损价在错误一侧（多头止损应低于入场价 / 空头止损应高于入场价），"
+            "可能是账本没同步到最新止损或其他合约误写；按这个止损算出的风险不成立，请先核对或补止损"
+        )
+        notes.append(f"{symbol} 持仓止损方向异常（入场 {entry:g}，止损 {stop:g}），风险金额没有计入合计")
+        return LegRisk(
+            symbol=symbol,
+            strategy=engine,
+            timeframe=timeframe,
+            status=status,
+            side=side,
+            volume=volume,
+            entry=entry,
+            stop=stop,
+            stop_distance=abs(entry - stop) if entry > 0 and stop > 0 else 0.0,
+            risk_per_lot=0.0,
+            risk_cash=0.0,
+            note=note,
+        )
     multiplier = sizer.multiplier_for(symbol)
     result = sizer.calc_open(
         symbol,

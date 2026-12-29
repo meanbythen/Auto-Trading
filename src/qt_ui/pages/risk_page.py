@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QDoubleValidator
 from PySide6.QtWidgets import (
     QApplication,
@@ -70,6 +70,7 @@ class RiskPage(QWidget):
         "合约",
         "策略 · 周期",
         "状态",
+        "方向",
         "手数",
         "入场 / 止损",
         "每手风险(元)",
@@ -105,6 +106,10 @@ class RiskPage(QWidget):
         self._rc_rows: list[risk_cash.LegRisk] | None = None
         self._rc_limits: risk_cash.RiskLimits | None = None
         self._rc_notes: list[str] = []
+        self._rc_kelly_rows: list[dict[str, Any]] | None = None
+        self._rc_status: dict[str, Any] | None = None
+        self._rc_sig: str = ""
+        self._rc_refreshing = False
         self._build_ui()
         self.reload()
 
@@ -642,17 +647,20 @@ class RiskPage(QWidget):
     def _build_risk_cash_card(self) -> Card:
         """把百分比限制换算成钱，并逐腿列出「打到止损最多亏多少」。"""
         card = Card(
-            "风险金额",
-            "百分比只是比例，这里换成钱：权益 × 百分比 = 上限；表里逐腿列出这笔打到止损最多亏多少。"
-            "持仓腿用实际入场价与止损；空仓腿用本地缓存 K 线跑一次真实引擎取止损，不联网、不下单。"
+            "风险金额 · 开仓预览与盘面监控",
+            "这里既是百分比换算成钱，也是开仓预览/实时风险看板："
+            "启动常驻前可看如果现在启动，各策略腿会开仓、被拦还是只持仓；"
+            "启动常驻后按实盘状态和最新已收盘 K 线实时刷新，展示持仓、待开信号和盘面风险。"
+            "凯利开启时「每笔风险预算」按实际生效的风险%（含凯利回退/封顶）换算。"
+            "持仓腿用实际入场价与止损；空仓腿用本地缓存 K 线（优先实盘写入的 market.sqlite）跑一次真实引擎取止损，不联网、不下单。"
             "手数与实盘同一套取小：柜台单笔上限、（多腿时）组合保证金分配与波动预算、凯利账本样本都算在内。",
         )
         metrics = QHBoxLayout()
         metrics.setSpacing(18)
-        self.rc_equity = self._metric_box(metrics, "账户权益（元）")
-        self.rc_budget = self._metric_box(metrics, "每笔风险预算（元）")
-        self.rc_max_trade = self._metric_box(metrics, "单笔风险上限（元）")
-        self.rc_heat = self._metric_box(metrics, "组合热度上限（元）")
+        self.rc_equity, _ = self._metric_box(metrics, "账户权益（元）")
+        self.rc_budget, self.rc_budget_title = self._metric_box(metrics, "每笔风险预算（元）")
+        self.rc_max_trade, _ = self._metric_box(metrics, "单笔风险上限（元）")
+        self.rc_heat, _ = self._metric_box(metrics, "组合热度上限（元）")
         metrics.addStretch(1)
         card.body().addLayout(metrics)
 
@@ -662,15 +670,38 @@ class RiskPage(QWidget):
         self.rc_time.setObjectName("CardNote")
         self.rc_time.setWordWrap(True)
         bar.addWidget(self.rc_time, 1)
+        self.rc_auto = QCheckBox("实时刷新（5秒）")
+        self.rc_auto.setChecked(True)
+        self.rc_auto.setToolTip(
+            "页面显示期间每 5 秒刷新一次。\n"
+            "只有出现新 K 线、持仓变化、权益/配置改动或新平仓样本时才重跑引擎；\n"
+            "其余时间只刷新实盘账户与状态，不重复评估、不刷日志。"
+        )
+        self.rc_auto.toggled.connect(self._on_rc_auto_toggled)
+        bar.addWidget(self.rc_auto)
         self.rc_refresh = QPushButton("按当前配置重算")
         self.rc_refresh.setObjectName("Ghost")
         self.rc_refresh.setToolTip(
             "按页面当前填的数字算（不必先保存）。\n"
-            "空仓腿会读 data/klines 的本地缓存跑一次引擎，通常一两秒；不下单、不联网。"
+            "空仓腿会读 data/klines 的本地缓存（优先 market.sqlite）跑一次引擎，通常一两秒；不下单、不联网。"
         )
         self.rc_refresh.clicked.connect(self.refresh_risk_cash)
         bar.addWidget(self.rc_refresh)
         card.body().addLayout(bar)
+
+        self._rc_timer = QTimer(self)
+        self._rc_timer.setInterval(5000)
+        self._rc_timer.timeout.connect(self._on_rc_auto_tick)
+
+        self.rc_live = QLabel("")
+        self.rc_live.setObjectName("CardNote")
+        self.rc_live.setWordWrap(True)
+        card.body().addWidget(self.rc_live)
+
+        self.rc_actions = QLabel("")
+        self.rc_actions.setObjectName("CardNote")
+        self.rc_actions.setWordWrap(True)
+        card.body().addWidget(self.rc_actions)
 
         self.rc_table = QTableWidget(0, len(self._RC_HEADERS))
         self.rc_table.setHorizontalHeaderLabels(list(self._RC_HEADERS))
@@ -701,7 +732,7 @@ class RiskPage(QWidget):
         return card
 
     @staticmethod
-    def _metric_box(row: QHBoxLayout, label: str) -> QLabel:
+    def _metric_box(row: QHBoxLayout, label: str) -> tuple[QLabel, QLabel]:
         """一行指标：上面数值，下面小字标题（和账户页同一个样式）。"""
         box = QVBoxLayout()
         box.setSpacing(1)
@@ -713,7 +744,7 @@ class RiskPage(QWidget):
         box.addWidget(value)
         box.addWidget(title)
         row.addLayout(box)
-        return value
+        return value, title
 
     def _refresh_risk_limits(self, *_args: object) -> None:
         """百分比 → 金额上限。改数字就刷新，只做算术，不跑引擎。"""
@@ -727,40 +758,141 @@ class RiskPage(QWidget):
         limits = risk_cash.limits_from_cfg(cfg, legs_enabled=len(legs))
         self._rc_limits = limits
         self.rc_equity.setText(f"{limits.equity:,.0f}")
-        self.rc_budget.setText(
-            f"{limits.per_trade_cash:,.0f}" if limits.per_trade_pct > 0 else "不限"
-        )
+        self._render_budget_metric(cfg, limits, legs)
         self.rc_max_trade.setText(
             f"{limits.max_trade_cash:,.0f}" if limits.max_trade_pct > 0 else "不限"
         )
         self.rc_heat.setText(f"{limits.heat_cash:,.0f}" if limits.heat_pct > 0 else "不限")
         self._render_risk_rows()
 
+    def _render_budget_metric(
+        self,
+        cfg: dict[str, Any],
+        limits: risk_cash.RiskLimits,
+        legs: list[dict[str, Any]],
+    ) -> None:
+        """顶部每笔风险预算按实际生效的风险%显示（凯利开启时含回退与封顶）。"""
+        fixed = limits.per_trade_pct
+        if fixed <= 0:
+            self.rc_budget.setText("不限")
+            self.rc_budget_title.setText("每笔风险预算（元）")
+            self.rc_budget.setToolTip("")
+            return
+        kelly_rows = self._rc_kelly_rows
+        if kelly_rows is None:
+            root = getattr(self.context, "root_dir", None) or Path.cwd()
+            kelly_rows = risk_cash.kelly_rows_for(cfg, root)
+            self._rc_kelly_rows = kelly_rows
+        quotes: list[tuple[str, float, str]] = []
+        for leg in legs:
+            symbol = str(leg.get("symbol") or "").strip()
+            if not symbol:
+                continue
+            pct, why = risk_cash.effective_per_trade_pct(cfg, symbol, kelly_rows=kelly_rows)
+            quotes.append((symbol, pct, why))
+        if not quotes:
+            quotes = [("", fixed, f"固定风险 {fixed:g}%")]
+        pcts = [pct for _, pct, _ in quotes]
+        effective = min(pcts)
+        cash = limits.equity * max(0.0, effective) / 100.0
+        self.rc_budget.setText(f"{cash:,.0f}")
+        unique = sorted({round(pct, 4) for pct in pcts})
+        if len(unique) == 1 and abs(unique[0] - fixed) <= 1e-9:
+            self.rc_budget_title.setText("每笔风险预算（元）")
+        elif len(unique) == 1:
+            self.rc_budget_title.setText(f"每笔风险预算（生效 {unique[0]:g}%，元）")
+        else:
+            self.rc_budget_title.setText(
+                f"每笔风险预算（生效 {unique[0]:g}~{unique[-1]:g}%，元）"
+            )
+        lines = [
+            f"配置单笔风险 {fixed:g}% = {limits.equity * fixed / 100.0:,.0f} 元",
+            f"按生效口径（最低 {effective:g}%）= {cash:,.0f} 元",
+        ]
+        for symbol, pct, why in quotes:
+            lines.append(f"{symbol or '本腿'}：{pct:g}%｜{why}")
+        self.rc_budget.setToolTip("\n".join(lines))
+
+    def _on_rc_auto_tick(self) -> None:
+        if not hasattr(self, "rc_auto") or not self.rc_auto.isChecked():
+            return
+        if not self.isVisible():
+            return
+        self.refresh_risk_cash(auto=True)
+
+    def _on_rc_auto_toggled(self, checked: bool) -> None:
+        if not hasattr(self, "_rc_timer"):
+            return
+        if checked and self.isVisible():
+            self._rc_timer.start()
+        elif not checked:
+            self._rc_timer.stop()
+
+    def _rc_start_auto(self) -> None:
+        if not hasattr(self, "_rc_timer") or getattr(self, "rc_auto", None) is None:
+            return
+        if self.rc_auto.isChecked() and not self._rc_timer.isActive():
+            self._rc_timer.start()
+
+    def _rc_stop_auto(self) -> None:
+        if hasattr(self, "_rc_timer"):
+            self._rc_timer.stop()
+
     @wrap_slot
-    def refresh_risk_cash(self, *_args: object) -> None:
-        """重算：读一次持仓 + 本地缓存 K 线，逐腿算风险金额。"""
+    def refresh_risk_cash(self, *_args: object, auto: bool = False) -> None:
+        """重算：读一次持仓/实盘状态 + 本地缓存 K 线，逐腿算风险金额并刷新预览。"""
+        if self._rc_refreshing:
+            return
+        self._rc_refreshing = True
+        try:
+            self._refresh_risk_cash_impl(auto=auto)
+        finally:
+            self._rc_refreshing = False
+
+    def _refresh_risk_cash_impl(self, *, auto: bool) -> None:
+        try:
+            cfg = self._collect()
+        except Exception:  # noqa: BLE001 - 表单还没建完时不刷新
+            return
+        root = getattr(self.context, "root_dir", None) or Path.cwd()
+        kelly_rows = risk_cash.kelly_rows_for(cfg, root)
+        self._rc_kelly_rows = kelly_rows
         self._refresh_risk_limits()
         limits = self._rc_limits
         if limits is None:
             return
-        cfg = self._collect()
-        root = getattr(self.context, "root_dir", None) or Path.cwd()
+        running = bool(getattr(self.context, "running", False))
         snapshot = None
-        if getattr(self.context, "running", False):
+        status: dict[str, Any] | None = None
+        if running:
             try:
                 snapshot = self.context.worker.positions_snapshot()
             except Exception:  # noqa: BLE001 - 快照取不出来就只用账本
                 snapshot = None
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                status = dict(self.context.worker.status_snapshot() or {})
+            except Exception:  # noqa: BLE001 - 状态取不到仍可算预览
+                status = None
+        self._rc_status = status
         try:
             positions = risk_cash.program_positions(root, cfg, snapshot=snapshot)
+        except Exception as exc:  # noqa: BLE001 - 持仓读不出来要说清楚
+            self.rc_time.setText(f"算不出来：{exc}")
+            return
+        sig = self._rc_signature(cfg, limits, positions)
+        if auto and self._rc_rows is not None and sig == self._rc_sig:
+            # K 线、持仓、配置都没变：不重跑引擎，只刷新实盘状态与画面。
+            self._render_risk_rows()
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
             rows, notes, newest = risk_cash.build_rows(
                 cfg,
                 positions=positions,
                 bars_for=lambda symbol, tf: risk_cash.load_cached_bars(root, symbol, tf),
                 # 和实盘算仓同源：柜台单笔上限、账本凯利样本、（多腿时）组合分配与波动预算。
                 max_per_order=self._effective_max_volume(cfg),
-                kelly_rows=risk_cash.kelly_rows_for(cfg, root),
+                kelly_rows=kelly_rows,
             )
         except Exception as exc:  # noqa: BLE001 - 算不出来要说清楚，不能装成 0
             self.rc_time.setText(f"算不出来：{exc}")
@@ -780,28 +912,227 @@ class RiskPage(QWidget):
             )
         self._rc_rows = rows
         self._rc_notes = notes
+        self._rc_sig = sig
         stamp = time.strftime("%H:%M:%S")
         if newest is not None:
             self.rc_time.setText(
-                f"上次计算 {stamp}；用到的最新K线 {newest:%Y-%m-%d %H:%M}（data/klines 本地缓存）。"
+                f"上次引擎计算 {stamp}；用到的最新K线 {newest:%Y-%m-%d %H:%M}"
+                "（data/klines 本地缓存，优先实盘写入的 market.sqlite）。"
             )
         else:
             self.rc_time.setText(
-                f"上次计算 {stamp}；没有读到本地K线，空仓腿只能显示「无K线」，不估算金额。"
+                f"上次引擎计算 {stamp}；没有读到本地K线，空仓腿只能显示「无K线」，不估算金额。"
             )
         self._render_risk_rows()
 
+    def _rc_signature(
+        self,
+        cfg: dict[str, Any],
+        limits: risk_cash.RiskLimits,
+        positions: dict[str, dict[str, Any]],
+    ) -> str:
+        """自动刷新签名：只有 K 线、持仓、权益、关键配置或凯利样本变化才重跑引擎。"""
+        import hashlib
+        import json
+
+        from src.strategy.leg_config import parse_legs
+
+        root = getattr(self.context, "root_dir", None) or Path.cwd()
+        strategy = cfg.get("strategy") if isinstance(cfg.get("strategy"), dict) else {}
+        stamps: list[tuple[str, str, str]] = []
+        for leg in parse_legs(cfg):
+            if not leg.get("enabled", True):
+                continue
+            symbol = str(leg.get("symbol") or "").strip()
+            if not symbol:
+                continue
+            tf = str(leg.get("timeframe") or strategy.get("timeframe") or "")
+            stamps.append((symbol, tf, risk_cash.latest_bar_stamp(root, symbol, tf)))
+            trail = str(leg.get("trail_timeframe") or "")
+            if trail and trail != tf:
+                stamps.append((symbol, trail, risk_cash.latest_bar_stamp(root, symbol, trail)))
+        payload = {
+            "risk": cfg.get("risk") or {},
+            "strategy": cfg.get("strategy") or {},
+            "max_per_order": self._effective_max_volume(cfg),
+            "equity": round(float(limits.equity or 0.0), 2),
+            "positions": positions,
+            "bars": stamps,
+            "kelly_n": len(self._rc_kelly_rows) if isinstance(self._rc_kelly_rows, list) else None,
+        }
+        raw = json.dumps(payload, sort_keys=True, default=str)
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
     def _render_risk_rows(self) -> None:
-        """把缓存的逐腿结果画到表和合计行上。"""
+        """把缓存的逐腿结果画到实盘状态、动作预览、表格和合计行上。"""
         limits = self._rc_limits
         if limits is None:
             return
+        self._render_live_status()
         if self._rc_rows is None:
+            self.rc_actions.setText("")
             self.rc_summary.setText("还没算过逐腿金额：点「按当前配置重算」。")
             return
         summary = risk_cash.summarize(self._rc_rows, limits)
         self._fill_risk_cash_table(self._rc_rows, limits)
-        self.rc_summary.setText(self._risk_cash_summary_html(limits, summary))
+        self._render_actions(limits)
+        self.rc_summary.setText(self._risk_cash_summary_html(limits, summary, self._rc_rows))
+
+    @staticmethod
+    def _side_text(side: str) -> str:
+        text = str(side or "").strip().lower()
+        if text in ("long", "buy", "多", "做多"):
+            return "多"
+        if text in ("short", "sell", "空", "做空"):
+            return "空"
+        return ""
+
+    def _render_live_status(self) -> None:
+        """常驻未启动显示启动预览；运行中显示实盘账户、安全闸门与行情健康。"""
+        if not hasattr(self, "rc_live"):
+            return
+        red, green, orange, grey = "#FF453A", "#30D158", "#FF9F0A", "#8A94A6"
+        running = bool(getattr(self.context, "running", False))
+        if not running:
+            self.rc_live.setText(
+                f"<span style=\"color:{orange}\">常驻未启动</span>"
+                f" <span style=\"color:{grey}\">· 当前是启动前预览：按当前配置和本地最新已收盘 K 线评估，"
+                "不下单、不联网；启动常驻后这里自动切换为实盘状态与盘面风险监控。</span>"
+            )
+            return
+        status = self._rc_status or {}
+        parts = [f"<span style=\"color:{green}\">常驻运行中</span>"]
+        if status.get("orders_paused"):
+            parts.append(f"<span style=\"color:{red}\">下单已暂停</span>")
+        if status.get("halted"):
+            reason = str(status.get("halt_reason") or status.get("halt_kind") or "").strip()
+            parts.append(
+                f"<span style=\"color:{red}\">风控熔断{'：' + reason if reason else ''}</span>"
+            )
+        if status.get("dry_run"):
+            parts.append(f"<span style=\"color:{grey}\">模拟</span>")
+        last_scan = str(status.get("last_scan_at") or "").strip()
+        if last_scan:
+            parts.append(
+                f"<span style=\"color:{grey}\">最近扫描 {last_scan[-8:] if len(last_scan) >= 8 else last_scan}</span>"
+            )
+        parts.append(f"<span style=\"color:{grey}\">刷新 {time.strftime('%H:%M:%S')}</span>")
+        lines = ["｜".join(parts)]
+        money: list[str] = []
+        try:
+            cap = float(status.get("capital") or 0.0)
+        except (TypeError, ValueError):
+            cap = 0.0
+        if cap > 0:
+            money.append(f"动态权益 {cap:,.0f}")
+        cash = status.get("cash_available")
+        if cash is not None:
+            try:
+                money.append(f"可用资金 {float(cash):,.0f}")
+            except (TypeError, ValueError):
+                pass
+        pnl = status.get("daily_pnl")
+        if pnl is not None:
+            try:
+                value = float(pnl)
+                color = red if value < 0 else green if value > 0 else grey
+                money.append(f"<span style=\"color:{color}\">日盈亏 {value:+,.0f}</span>")
+            except (TypeError, ValueError):
+                pass
+        positions = status.get("positions")
+        if isinstance(positions, dict):
+            money.append(f"程序持仓 {len(positions)} 笔")
+        if money:
+            lines.append("｜".join(money))
+        frozen = status.get("frozen_symbols")
+        if isinstance(frozen, (list, tuple, set)) and frozen:
+            names = "、".join(str(item) for item in list(frozen)[:6])
+            lines.append(f"<span style=\"color:{orange}\">冻结合约：{names}</span>")
+        last_error = str(status.get("last_error") or "").strip()
+        if last_error:
+            lines.append(f"<span style=\"color:{red}\">最近错误：{last_error[:160]}</span>")
+        health = status.get("market_health")
+        if isinstance(health, dict) and health:
+            counts = {"ok": 0, "cache": 0, "fallback": 0, "stale": 0, "error": 0}
+            bad: list[str] = []
+            for key, item in health.items():
+                if not isinstance(item, dict):
+                    continue
+                state = str(item.get("status") or "").lower()
+                if state in counts:
+                    counts[state] += 1
+                if state in ("stale", "error") or item.get("stale") or item.get("error"):
+                    detail = str(item.get("error") or state or "过期").strip()
+                    bad.append(f"{key}：{detail}")
+            health_text = (
+                f"<span style=\"color:{grey}\">盘面行情：正常 {counts['ok']} / 缓存 {counts['cache']}"
+                f" / 回退 {counts['fallback']} / 过期 {counts['stale']} / 异常 {counts['error']}"
+            )
+            if bad:
+                health_text += "（" + "；".join(bad[:3]) + "）"
+            health_text += "</span>"
+            lines.append(health_text)
+        self.rc_live.setText("<br>".join(lines))
+
+    def _render_actions(self, limits: risk_cash.RiskLimits) -> None:
+        """按逐腿结果列出：如果启动常驻/下一轮扫描会开仓、被拦或只持仓的腿。"""
+        rows = self._rc_rows
+        if not rows:
+            self.rc_actions.setText("")
+            return
+        red, green, orange, grey = "#FF453A", "#30D158", "#FF9F0A", "#8A94A6"
+        running = bool(getattr(self.context, "running", False))
+        planned = [r for r in rows if r.status == "计划开仓" and r.volume > 0]
+        blocked = [r for r in rows if r.status == "被拦"]
+        held = [r for r in rows if r.status in ("持仓", "持仓·无腿")]
+        silent = [r for r in rows if r.status == "无信号"]
+        disabled = [r for r in rows if r.status == "未启用"]
+        errors = [r for r in rows if r.status in ("无K线", "引擎失败")]
+        title = "实时动作" if running else "启动预览"
+        if not planned and not blocked and not held:
+            head = f"<b>{title}</b>：当前没有需要开仓、被拦或持仓监控的动作。"
+        elif running:
+            head = f"<b>{title}</b>：按最新已收盘 K 线，接下来的扫描会处理以下信号："
+        else:
+            head = f"<b>{title}</b>：如果现在启动常驻，按当前配置预计会做这些："
+        lines = [head]
+        for row in planned:
+            pct = (row.risk_cash / limits.equity * 100.0) if limits.equity > 0 else 0.0
+            lines.append(
+                f"<span style=\"color:{orange}\">· {row.symbol} 开{self._side_text(row.side)} {row.volume} 手</span>"
+                f" @ {row.entry:,.2f}，止损 {row.stop:,.2f}，到止损风险 {row.risk_cash:,.0f} 元（{pct:.2f}%）"
+            )
+        for row in blocked:
+            lines.append(
+                f"<span style=\"color:{red}\">· {row.symbol} 开{self._side_text(row.side)}被拦</span>："
+                f"{row.note or '风控未通过'}"
+            )
+        for row in held:
+            pct = (row.risk_cash / limits.equity * 100.0) if limits.equity > 0 else 0.0
+            stop_text = f"{row.stop:,.2f}" if row.stop > 0 else "—"
+            risk_text = (
+                f"风险 {row.risk_cash:,.0f} 元（{pct:.2f}%）"
+                if row.risk_cash > 0
+                else f"风险未知（{row.note or '算不出风险'}）"
+            )
+            lines.append(
+                f"<span style=\"color:{green}\">· {row.symbol} 持{self._side_text(row.side)} {row.volume} 手</span>"
+                f"，止损 {stop_text}，{risk_text}"
+            )
+        if silent:
+            names = "、".join(row.symbol for row in silent)
+            lines.append(f"<span style=\"color:{grey}\">· 无开仓信号 {len(silent)} 条：{names}</span>")
+        if disabled:
+            lines.append(f"<span style=\"color:{grey}\">· 未启用 {len(disabled)} 条，不会动作</span>")
+        for row in errors:
+            lines.append(f"<span style=\"color:{red}\">· {row.symbol} {row.status}</span>：{row.note}")
+        caveat = (
+            "实盘下单还受扫描线程的去重、已处理 K 线、下单暂停、日亏停和柜台校验约束；这里只做策略与算仓预览。"
+            if running
+            else "预览只跑策略引擎与当前风控算仓，不检查实盘去重、下单暂停、日亏停和柜台资金；真正启动后以实盘扫描日志为准。不下单、不联网。"
+        )
+        lines.append(f"<span style=\"color:{grey}\">· {caveat}</span>")
+        self.rc_actions.setText("<br>".join(lines))
 
     def _fill_risk_cash_table(self, rows: list[risk_cash.LegRisk], limits: risk_cash.RiskLimits) -> None:
         table = self.rc_table
@@ -813,6 +1144,7 @@ class RiskPage(QWidget):
                 row.symbol,
                 " · ".join(text for text in (row.strategy, self._risk_cash_period(row.timeframe)) if text),
                 row.status,
+                self._side_text(row.side) or "—",
                 str(row.volume),
                 self._risk_cash_prices(row),
                 f"{row.risk_per_lot:,.0f}" if row.risk_per_lot > 0 else "—",
@@ -823,7 +1155,7 @@ class RiskPage(QWidget):
                 item = QTableWidgetItem(text)
                 align = (
                     Qt.AlignmentFlag.AlignLeft
-                    if column < 3
+                    if column < 4
                     else Qt.AlignmentFlag.AlignRight
                 )
                 item.setTextAlignment(align)
@@ -831,6 +1163,8 @@ class RiskPage(QWidget):
                     item.setForeground(
                         QColor(self._RC_STATUS_COLORS.get(row.status, "#C7CEDA"))
                     )
+                elif column == 3 and text in ("多", "空"):
+                    item.setForeground(QColor("#FF6B6B" if text == "多" else "#30D158"))
                 item.setToolTip(row.note)
                 table.setItem(index, column, item)
         # 列宽由表头模式统一控制（前面自适应、末列铺满），这里不再手动改列宽。
@@ -860,6 +1194,7 @@ class RiskPage(QWidget):
         self,
         limits: risk_cash.RiskLimits,
         summary: risk_cash.RiskSummary,
+        rows: list[risk_cash.LegRisk] | None = None,
     ) -> str:
         red, green, grey = "#FF453A", "#30D158", "#8A94A6"
         total_color = red if summary.over_cap else "#E6EAF2"
@@ -867,6 +1202,16 @@ class RiskPage(QWidget):
             f"合计 <b style=\"color:{total_color}\">{summary.total_cash:,.0f}</b> 元"
             f"（{summary.counted} 条腿算得出止损，占权益 {summary.total_pct:.2f}%）"
         ]
+        if rows:
+            held_cash = sum(
+                row.risk_cash for row in rows if row.status in ("持仓", "持仓·无腿")
+            )
+            preview_cash = sum(row.risk_cash for row in rows if row.status == "计划开仓")
+            if held_cash > 0 or preview_cash > 0:
+                lines.append(
+                    f"<span style=\"color:{grey}\">其中当前持仓 {held_cash:,.0f} 元，"
+                    f"预览开仓 {preview_cash:,.0f} 元</span>"
+                )
         if summary.legs_cap_cash > 0:
             if summary.over_legs_cap:
                 mark = (
@@ -1197,6 +1542,7 @@ class RiskPage(QWidget):
         # 配置换了一份，上次算的逐腿金额随之作废，只留上限数字。
         self._rc_rows = None
         self._rc_notes = []
+        self._rc_kelly_rows = None
         self._refresh_risk_limits()
 
     def _load_layers(self, risk: dict) -> None:
@@ -1858,6 +2204,7 @@ class RiskPage(QWidget):
             self.save(auto=True)
 
     def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
+        self._rc_stop_auto()
         self.save_if_dirty()
         super().hideEvent(event)
 
@@ -1868,6 +2215,7 @@ class RiskPage(QWidget):
             self._apply_splitter_sizes()
         # 「风险金额」要的是现状：进页面就算一次，省得每次都点按钮。
         self.refresh_risk_cash()
+        self._rc_start_auto()
 
     # ---------- 凯利状态 ----------
     def _on_kelly_changed(self, *_args: object) -> None:
@@ -1876,6 +2224,8 @@ class RiskPage(QWidget):
         self._kelly_live_cache = None
         self._sync_kelly_enabled()
         self._refresh_kelly_status()
+        if hasattr(self, "rc_budget"):
+            self._refresh_risk_limits()
         self.mark_dirty()
 
     def _sync_kelly_enabled(self) -> None:
