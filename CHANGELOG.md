@@ -4,6 +4,102 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 74.10.1 — 2026-12-30
+
+### 文档检查修复
+
+- 同步 [docs/project-review-2026/整体设计方案.html](docs/project-review-2026/整体设计方案.html) 顶部的规模统计：Python 文件数 425、代码行数 179,168，测试文件数同步为 302；正文历史审查结论保持不动。
+- `python tools/check_doc_versions.py` 全部检查项通过（此前仅剩该冻结文档的文件数/行数 2 项不一致）。
+
+## 74.10.0 — 2026-12-30
+
+### K线图页替换交易台全部功能并移除旧交易台
+
+- 移除旧交易台页面 `src/qt_ui/pages/desk_page.py` 和侧栏「交易台」导航项；原交易台功能全部并入 [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)。
+  - 操作账选择（仿真/真实/程序自测）与「连接登录」迁入交易操作面板；常驻运行时自动接管同一条 `CtpTrader`，不重复登录；本页自己登录时登记 `context.desk_session` 和 `context.desk_session_closer`，运行页启动常驻前的防双登录检查继续生效；换操作账、启动常驻和页面关闭时按原规则断开本页连接（后台等回报时返回原因，不强关）。
+  - 新增 [src/qt_ui/widgets/watch_quote_panel.py](src/qt_ui/widgets/watch_quote_panel.py)：迁移原 5 行关注盘口（合约/最新/买一/买一量/卖一/卖一量/涨停/跌停/行情时间），支持手改合约、按策略腿配置同步换名（郑商所三位补四位）、点击价格切换图表并回填下单价格、「订阅行情」「订阅诊断」、本地时钟。
+  - 图表页行情订阅源名改为 `chart`，关注合约使用 `chart_watch` 所有者与图表当前合约合并订阅；自测模式继续用本机仿真柜台快照补涨跌停，不连接 CTP 行情前置。
+  - 保留原交易台控件入口别名（`connect_btn`、`kind_combo`、`quote_table`、`hint`、`price_edit`、`price_mode`、`volume_spin`、`stop_price_edit`、`order_combo`、`log_box`、`_action_buttons` 等），方便旧自检脚本和页面迁移。
+- [src/qt_ui/widgets/trade_order_panel.py](src/qt_ui/widgets/trade_order_panel.py) 补齐原交易台动作与状态：
+  - 新增操作账下拉和连接按钮，显示登录模式/资金账号/AppID/前置、本机单笔上限/警告阈值/最小价位、今日报单与撤单笔数及阈值提醒。
+  - 补齐刷新持仓/刷新委托/刷新成交、暂停报单/恢复报单、错误合约/错误价位/超过手数自检；下单时按当前磁盘配置重新读取本机手数上限并沿用阈值提醒。
+  - 接入常驻时同步通知运行页暂停/恢复报单；未连接时提示在本页「连接登录」或启动常驻，不再引用已移除的交易台。
+- [src/trader/manual_orders.py](src/trader/manual_orders.py) 增加 `fresh_order_limit()` 供手工下单读取最新配置上限。
+- 更新 [src/qt_ui/app.py](src/qt_ui/app.py) 移除 `desk` 页面与导航；[src/qt_ui/pages/run_page.py](src/qt_ui/pages/run_page.py) 双登录提示改为 K 线图；同步 [docs/协作文档.md](docs/协作文档.md) 页面清单。
+- 测试：更新 [tests/test_qt_smoke.py](tests/test_qt_smoke.py) 的导航/页面清单和交易台迁移用例；[tests/test_qt_chart_page.py](tests/test_qt_chart_page.py) 增加关注盘口显示和点击切合约回填价格测试。
+- 验证：`pytest tests/test_manual_orders.py tests/test_qt_chart_page.py tests/test_qt_smoke.py tests/test_live_bar.py tests/test_chart_series.py tests/test_quote_feed.py tests/test_ctp_md_unit.py tests/test_ctp_md.py tests/test_ctp_display_unit.py tests/test_bar_generator.py tests/test_bar_store.py tests/test_ctp_channel.py` 共 330 项通过；`ruff check`、`mypy` 对新增/修改模块通过。
+
+## 74.9.0 — 2026-12-30
+
+### K线图：盘口交互与手工交易操作
+
+- 新增 [src/trader/manual_orders.py](src/trader/manual_orders.py)：把手工下单价格口径独立成纯逻辑，支持对手价（买开/平空吃卖一，卖开/平多吃买一）、最新价、手动价格；校验过期行情（默认 10 秒）、缺失盘口档位、非正价格，供 K 线图交易面板使用，旧交易台逻辑保持不变。
+- 新增 [src/qt_ui/widgets/trade_order_panel.py](src/qt_ui/widgets/trade_order_panel.py)：K 线图页的交易操作面板。
+  - 只复用常驻或交易台已经登录的柜台连接（`context.worker.bot.trader` 或 `context.desk_session`），不在这里新开连接、不重复配置账号；未连接时禁用按钮并提示先启动常驻或到交易台登录。
+  - 按当前图表合约手工操作：买开、卖开、买平、卖平、平仓、反手、刷新持仓/委托、撤选中委托、全撤未成交；支持价格方式（对手价/最新价/手动）、手数、选填止损价（只对开仓生效）。
+  - 显示连接来源、账号资金摘要、当前合约多空今昨持仓、可撤委托列表和操作回显；下单/刷新/撤单在后台线程执行，经 `context.post_to_main` 回到界面，不阻塞图表刷新。
+  - 下单前按盘口快照解析价格，行情过期时自动价格会被拒绝并提示改手动；沿用 `CtpTrader.place_order(max_volume=...)` 的本机单笔手数上限。
+- [src/qt_ui/widgets/market_quote_panel.py](src/qt_ui/widgets/market_quote_panel.py)：最新价和五档价格可点击，发出 `price_clicked` 信号并提示可填入下单价格；保留原有五档、快照统计和过期显示。
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：右侧改为可滚动栏，盘口卡片下方接入交易操作卡片；图表合约切换时同步交易面板合约，每次行情刷新把共享行情和过期秒数传给交易面板并检测柜台连接；点击盘口价格填入交易面板手动价格；页面关闭时停用交易面板。图表页仍不自行登录柜台。
+- 新增 [tests/test_manual_orders.py](tests/test_manual_orders.py) 3 项测试；[tests/test_qt_chart_page.py](tests/test_qt_chart_page.py) 增加 1 项测试，覆盖未连接禁用、接入交易台柜台、持仓/委托显示、盘口价格回填、对手价买开/卖平、撤单与刷新。
+- 验证：`pytest tests/test_manual_orders.py tests/test_qt_chart_page.py tests/test_live_bar.py tests/test_chart_series.py tests/test_quote_feed.py tests/test_ctp_md_unit.py tests/test_ctp_md.py tests/test_ctp_display_unit.py tests/test_bar_generator.py tests/test_bar_store.py tests/test_qt_smoke.py` 共 237 项通过；`ruff check`、`mypy` 对新增/修改模块通过。
+
+## 74.8.0 — 2026-12-30
+
+### K线图阶段4：实时 tick / 行情快照形成中的 K 线
+
+- 新增 [src/data/live_bar.py](src/data/live_bar.py)：`LiveBarBuilder` / `LiveBarState` 消费共享行情快照形成当前周期的未收盘 K 线。
+  - 按 `expected_chart_slots()` 的右标签时间槽映射行情时间，30/60 分钟按交易时段累计收线，不用墙钟分桶；分钟周期检查交易时段（含商品上午休息、午休、夜盘跨零点、节假日和配置自定义时段），日/周线按期货交易日归属。
+  - 过滤过期行情（默认超过 30 秒）、无效价格和非交易时段快照；忽略迟到旧槽快照、同一快照重复更新；成交量按累计量差值累加并处理跨交易日重置；分钟周期超过槽位收线时间 + 8 秒后由 `finalize_if_overdue()` 收线，日/周线等下一交易日/周新 tick 自然换槽。
+- [src/data/chart_timeline.py](src/data/chart_timeline.py)：`ChartSeries` 增加 `forming_slot` 标记；新增 `apply_forming_bar()` 把形成中 K 线叠入序列，若槽位晚于当前末端则按完整时间槽向后延长且保持原有缺口；`finalize_forming_bar()` 去掉形成中标记；`merge_chart_series()` 合并补全数据时保留该标记。
+- [src/qt_ui/widgets/kline_chart.py](src/qt_ui/widgets/kline_chart.py)：形成中 K 线使用半透明实体 + 虚线边框、半透明成交量柱；图例和十字光标显示「形成中」；`view_info()` / 悬停事件增加形成状态；视图停在右端时新增槽位自动跟随最新一根，用户平移后不抢视图。
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：K 线页读取共享行情源 `QuoteFeed` 的实时快照，经 `LiveBarBuilder` 更新形成中 K 线并叠加到图表，不新开 CTP 连接、不下单；状态栏显示「形成中 1 根（实时）」，悬停明细标注形成中；历史初载/网络补全结果回来时只补回历史缺少的实时已收线柱并重新标记当前形成槽位，避免实时柱丢失。
+- 新增 [tests/test_live_bar.py](tests/test_live_bar.py) 7 项测试；[tests/test_qt_chart_page.py](tests/test_qt_chart_page.py) 增加 1 项测试覆盖页面形成中 K 线更新、右端跟随、悬停标注、超时收线和历史合并保留实时柱。
+- 验证：`pytest tests/test_live_bar.py tests/test_chart_series.py tests/test_qt_chart_page.py tests/test_quote_feed.py tests/test_ctp_md_unit.py tests/test_ctp_md.py tests/test_ctp_display_unit.py tests/test_bar_generator.py tests/test_bar_store.py tests/test_qt_smoke.py` 全部通过；`ruff check`、`mypy` 对新增/修改模块通过。
+
+## 74.7.0 — 2026-12-30
+
+### K线图阶段3：CTP 五档盘口、共享行情源与右侧盘口面板
+
+- 扩展 [src/trader/ctp_logic.py](src/trader/ctp_logic.py) `ctp_depth_row()`：从 CTP `DepthMarketData` 解析五档买卖价量、开高低、昨收/昨结/均价/结算、成交量/成交额、持仓量/昨仓/增仓、交易所/交易日，并保留原有最新/买一卖一/涨跌停/时间字段。
+- 扩展 [src/trader/ctp_md.py](src/trader/ctp_md.py)：
+  - `describe_quote()` 补充开盘/最高/最低/昨收/昨结/均价/成交量/成交额/持仓量/增仓文字及涨跌、涨跌幅计算；
+  - `merge_quote()` 合并新字段和五档盘口，柜台快照未带五档时不清掉实时五档；
+  - `CtpMdClient.ensure_subscribed()` 追加订阅缺失合约，不动已有订阅集合；未登录时记入 `wanted_symbols`，登录后随 `_resubscribe_wanted()` 一起订阅。
+- 新增 [src/trader/quote_feed.py](src/trader/quote_feed.py) `QuoteFeed`：多页面共享 CTP 行情连接，按合约选择行情时间最新鲜的来源；记录各消费者想看的合约并生成联合集合；图表页临时切换合约只追加订阅，不覆盖策略腿或交易台订阅；可从运行上下文自动发现常驻程序的行情 client，不另外登录。
+- [src/qt_ui/context.py](src/qt_ui/context.py) 增加 `quote_feed`；[src/qt_ui/pages/desk_page.py](src/qt_ui/pages/desk_page.py) 把交易台自己的行情 client 注册到共享源，重订时合并图表页等消费者的合约，断开/关页时注销。
+- 新增 [src/qt_ui/widgets/market_quote_panel.py](src/qt_ui/widgets/market_quote_panel.py)：最新价、涨跌/涨跌幅、12 项快照统计、卖五到买五盘口表格、来源/数据年龄/过期提示、相邻快照现手和增仓推算；明确标注标准 CTP 不提供逐笔成交和开平方向。
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py) K 线页右侧接入盘口面板，500ms 刷新共享行情；页面显示/隐藏时启停定时器，不持有也不新建 CTP 行情连接。
+- 新增 [tests/test_quote_feed.py](tests/test_quote_feed.py) 6 项测试；[tests/test_qt_chart_page.py](tests/test_qt_chart_page.py) 增加盘口面板五档/增量/过期显示与 K 线页读取共享行情源 2 项测试。
+- 验证：`pytest tests/test_quote_feed.py tests/test_qt_chart_page.py tests/test_ctp_md_unit.py tests/test_ctp_md.py tests/test_ctp_display_unit.py` 及主窗口冒烟通过；`ruff check`、`mypy` 通过。
+
+## 74.6.0 — 2026-12-30
+
+### K线图阶段2：K线图页面与自绘图表接入主界面
+
+- 新增 [src/qt_ui/widgets/kline_chart.py](src/qt_ui/widgets/kline_chart.py)：纯 QPainter 自绘 K 线控件，按 `ChartSeries` 时间槽序号排列 x 轴，缺失槽位留空不压缩；显示蜡烛、成交量、价格/时间刻度、顶部可见根数/已有/缺失统计、十字光标明细；支持滚轮缩放（以光标为锚点）和左键拖拽平移，不新增图表库依赖。
+- 新增 [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：侧栏「交易 → K线图」页面，包含合约下拉/输入、周期下拉（含自定义周期）、区间下拉（5/10/20/60/120/250 天）、本地重新加载、网络补全按钮、状态栏和悬停明细栏。
+  - 首次切到该页才读取本地缓存（本地K线库 + 本地tick合成库），打开页面不会自动访问网络；
+  - 状态显示应有/已有/缺失根数、缺口段数、槽外根数和本次补入来源；
+  - 「网络补全」按钮对未完成区间显式触发后台补全，补全结果回到主线程后保留当前缩放/平移视图；
+  - 页面 `shutdown()` 纳入主窗口关闭收尾，停止后台补全线程。
+- [src/qt_ui/app.py](src/qt_ui/app.py) 注册「chart / K线图」导航页和页面说明。
+- 新增 [tests/test_qt_chart_page.py](tests/test_qt_chart_page.py) 3 项测试：缺口留白与绘制/缩放平移、读取本地 BarStore 后在页面完整展示、网络补全按钮调用后台服务并更新缺口状态；同步更新主窗口冒烟用例的页面集合与侧栏顺序。
+- 验证：`pytest tests/test_qt_chart_page.py tests/test_chart_series.py`、`pytest tests/test_qt_smoke.py -k "test_main_window_shell_and_config_page"` 通过；`ruff check`、`mypy` 通过。
+
+## 74.5.0 — 2026-12-30
+
+### K线图阶段1：完整时间槽、历史合并、缺口识别与后台补全服务
+
+- 新增 [src/data/chart_timeline.py](src/data/chart_timeline.py)：
+  - `expected_chart_slots()` 按品种交易时段、商品上午休息、午休、节假日、夜盘跨零点（夜盘归前一日、节前无夜盘）生成完整右标签时间槽，支持自定义 `risk.contracts.<品种>.trading_sessions`，支持 1/5/15/30/60 分钟、日线、周线；30/60 分钟按连续交易分钟累计收线。
+  - `ChartSeries` 保留全部时间槽，`bars` 按槽位对齐，缺失槽位为 NaN，不压缩时间轴；`GapRange` 记录连续缺口的时间范围、根数和槽位索引；`off_grid_n` 记录时间戳不在时间槽上的根数。
+  - `build_chart_series()` / `merge_chart_series()` 支持历史合并：默认只补缺失槽位、不覆盖已有 K 线，`overwrite=True` 时同一时间戳以新数据为准。
+- 新增 [src/data/chart_backfill.py](src/data/chart_backfill.py)：`ChartBackfillService` 后台线程按「本地K线库 → 本地 tick 合成库 → 网络历史源」顺序补全缺口，单个源失败继续下一个并记录原因；支持提交返回 job_id、完成回调、错误回调、协作式取消和等待结果；同步 `build()` 可用于测试或不能开线程的场景。本地源读取 `market.sqlite` / `tick_bars.sqlite`，网络源仅使用天勤/新浪，不触发 demo、同花顺图或 tick 源等不适合后台补全的来源。
+- [src/data/periods.py](src/data/periods.py) `session_close_times()` 增加可选 `segments` 参数，允许传入配置覆盖后的时段；不传时保持原行为不变。
+- 新增 [tests/test_chart_series.py](tests/test_chart_series.py) 共 11 项测试，覆盖日盘休息、午休、夜盘跨零点、节前无夜盘、日线/周线/中金所 60 分钟、配置自定义时段、缺口留白不压缩、合并只补缺失/可覆盖、来源顺序与失败继续、后台回调与取消、本地库存读取。
+- 验证：`pytest tests/test_chart_series.py tests/test_kline_coverage.py tests/test_session.py tests/test_bar_store.py` 全部通过；`ruff check` 和 `mypy` 对新增/修改模块通过。
+
 ## 74.4.1 — 2026-12-30
 
 ### 风控页板块集中度上限放宽到 1000%
