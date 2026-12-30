@@ -528,6 +528,7 @@ def session_close_times(
     *,
     symbol: Any = "",
     include_night: bool = True,
+    segments: list[tuple[str, str]] | None = None,
 ) -> list[datetime]:
     """
     这一天按交易时段应该出现的 K 线结束时刻。
@@ -535,15 +536,24 @@ def session_close_times(
     5～29 分钟：段内墙上时钟，段尾截断；30 分钟及以上：连续交易分钟累计，
     休息不计入、余量结转，夜盘/日盘分组各自重置。
     夜盘跨零点时，02:30 落在次日凌晨。
+
+    segments 不传时按品种出厂时段；传了则用调用方给定的时段（可用于配置覆盖）。
     """
     if isinstance(day, datetime):
         day = day.date()
     step = max(int(step), 1)
-    segments = list(trading_segments_for_symbol(symbol))
+    if segments is None:
+        parsed_segments = list(trading_segments_for_symbol(symbol))
+    else:
+        from src.utils.session_clock import parse_hhmm
+
+        parsed_segments = [(parse_hhmm(a), parse_hhmm(b)) for a, b in segments]
     if step >= 30:
-        night = [(start, end) for start, end in segments if start > end or start.hour >= 18]
+        night = [(start, end) for start, end in parsed_segments if start > end or start.hour >= 18]
         daytime = [
-            (start, end) for start, end in segments if not (start > end or start.hour >= 18)
+            (start, end)
+            for start, end in parsed_segments
+            if not (start > end or start.hour >= 18)
         ]
         closes: list[datetime] = []
         if include_night and night:
@@ -551,10 +561,11 @@ def session_close_times(
         if daytime:
             closes.extend(_continuous_group_labels(day, daytime, step))
         return sorted(closes)
+    active = list(parsed_segments)
     if not include_night:
-        segments = [(start, end) for start, end in segments if start <= end and start.hour < 16]
+        active = [(start, end) for start, end in active if start <= end and start.hour < 16]
     closes = []
-    for start, end in segments:
+    for start, end in active:
         if start <= end:
             begin = datetime.combine(day, start)
             finish = datetime.combine(day, end)

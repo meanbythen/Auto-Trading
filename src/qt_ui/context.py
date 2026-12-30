@@ -13,6 +13,7 @@ from PySide6.QtCore import QObject, Signal
 
 from src.kernel.events import Event, EventBus
 from src.qt_ui.widgets.bot_worker import BotWorker
+from src.trader.quote_feed import QuoteFeed
 from src.utils.config_assemble import load_runtime_config, save_runtime_config
 from src.utils.log_center import CHANNEL_ACTION, CHANNEL_RUN, CHANNEL_SYSTEM, channel_of
 from src.utils.paths import project_root
@@ -61,6 +62,8 @@ class AppContext:
 
         self.worker = BotWorker()
         self.events = EventBus()
+        # 多页面共享行情：交易台/常驻注册 CTP 行情源，图表页只读并追加订阅。
+        self.quote_feed = QuoteFeed()
         # 交易台自己登录的柜台连接（接管常驻连接时为空）：启动常驻前要先确认，
         # 否则同一账号会有两条登录，柜台会踢掉其中一条。
         self.desk_session: Any = None

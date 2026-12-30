@@ -57,7 +57,7 @@ from src.version import __version__
 NAV_GROUPS: NavGroups = [
     ("监控", [("run", "运行"), ("account_analysis", "账户分析")]),
     ("交易", [
-        ("desk", "交易台"),
+        ("chart", "K线图"),
         ("accounts", "交易账号"),
         ("config", "交易配置"),
         ("strategy_legs", "策略腿"),
@@ -91,7 +91,7 @@ NAV_GROUPS: NavGroups = [
 PAGE_META: dict[str, tuple[str, str]] = {
     "run": ("运行", "启动、停止、暂停与运行日志"),
     "account_analysis": ("账户分析", "权益、程序/柜台持仓、委托、成交、资金与合约"),
-    "desk": ("交易台", "状态、连接登录、行情订阅、5 行盘口与手工开平撤；明细在账户分析"),
+    "chart": ("K线图", "K线、盘口、关注行情、连接登录与手工开平撤；明细在账户分析"),
     "accounts": ("交易账号", "仿真/真实账户与 CTP 登录"),
     "config": ("交易配置", "各策略共用的开仓、时段、仓位、开仓设置与止损设置"),
     "strategy_legs": ("策略腿", "每条腿的合约、策略、周期，以及独立风控与策略外止损"),
@@ -282,10 +282,10 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(page)
 
         from src.qt_ui.pages.accounts_page import AccountsPage
+        from src.qt_ui.pages.chart_page import ChartPage
         from src.qt_ui.pages.config_page import ConfigPage
         from src.qt_ui.pages.credentials_page import CredentialsPage
         from src.qt_ui.pages.data_page import DataPage
-        from src.qt_ui.pages.desk_page import DeskPage
         from src.qt_ui.pages.full_self_test_page import FullSelfTestPage
         from src.qt_ui.pages.go_live_page import GoLivePage
         from src.qt_ui.pages.order_simulator_page import OrderSimulatorPage
@@ -306,7 +306,7 @@ class MainWindow(QMainWindow):
 
         _add("run", lambda: RunPage(self.context), "运行")
         _add("account_analysis", lambda: AccountsPage(self.context), "账户分析")
-        _add("desk", lambda: DeskPage(self.context), "交易台")
+        _add("chart", lambda: ChartPage(self.context), "K线图")
         _add("accounts", lambda: CredentialsPage(self.context), "交易账号")
         _add("config", lambda: ConfigPage(self.context, self), "交易配置")
         _add("strategy_legs", lambda: StrategyLegsPage(self.context, self), "策略腿")

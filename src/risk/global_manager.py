@@ -748,7 +748,7 @@ class GlobalRiskManager:
 class LegacyRiskAdapter:
     """把 GlobalRiskManager 包一层，暴露 RiskGuardian 的旧接口。
 
-    调用方：RiskService / runner / desk_page 还在用 RiskGuardian.allow() / update_after_fill()。
+    调用方：RiskService / runner / K线图交易面板还在用 RiskGuardian.allow() / update_after_fill()。
     新代码走 GlobalRiskManager.can_open(leg_name=...)；旧代码走 adapter.allow(symbol, ...)。
     Phase 1 阶段 adapter 只是代理，Legacy 接口里 leg_name 由 symbol 推断为 "_legacy_<symbol>"。
     """

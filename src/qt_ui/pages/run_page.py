@@ -1189,7 +1189,7 @@ class RunPage(QWidget):
                 "没有启用的策略腿。请到「策略腿」页勾选至少一条「启用」后再启动常驻。",
             )
             return
-        # 旧版同样限制：交易台自己登着柜台时启动常驻，会是同一账号两条连接。
+        # K线图页自己登着柜台时启动常驻，会是同一账号两条连接。
         block = self.context.desk_login_block_reason()
         if block:
             if auto:
@@ -1197,8 +1197,8 @@ class RunPage(QWidget):
                 return
             if not confirm(
                 self,
-                "交易台还连着柜台",
-                block + "\n\n要断开交易台那条连接再启动常驻吗？",
+                "K线图还连着柜台",
+                block + "\n\n要断开K线图那条连接再启动常驻吗？",
                 ok_text="断开并启动",
                 cancel_text="不启动",
             ):
@@ -1207,7 +1207,7 @@ class RunPage(QWidget):
             if reason:
                 self._append_log("没有启动：" + reason)
                 return
-            self._append_log("已断开交易台的登录，继续启动常驻。")
+            self._append_log("已断开K线图的登录，继续启动常驻。")
         if not self._preflight(cfg, auto=auto):
             return
         try:
@@ -1285,7 +1285,7 @@ class RunPage(QWidget):
             if notice:
                 extra = "\n\n" + notice
         message = (
-            "策略将用和交易台同一套接口，向真实资金账户报单。\n"
+            "策略将用和K线图手工下单同一套接口，向真实资金账户报单。\n"
             "确认前置、资金账号都填对了吗？" + extra
         )
         if auto:

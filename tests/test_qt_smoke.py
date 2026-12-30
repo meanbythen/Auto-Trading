@@ -77,7 +77,7 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     assert set(window._pages) == {
         "run",
         "account_analysis",
-        "desk",
+        "chart",
         "accounts",
         "config",
         "strategy_legs",
@@ -102,7 +102,7 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     assert window.sidebar.keys() == [
         "run",
         "account_analysis",
-        "desk",
+        "chart",
         "accounts",
         "config",
         "strategy_legs",
@@ -616,7 +616,7 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     assert "连接断开" in run_page.channel_data_label.toolTip()
 
     # 其余页面都应已迁移成真实页面（占位页只在初始化失败时兜底）。
-    from src.qt_ui.pages.desk_page import DeskPage
+    from src.qt_ui.pages.chart_page import ChartPage
     from src.qt_ui.pages.placeholder import PlaceholderPage
 
     for key in window._pages:
@@ -660,16 +660,17 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     assert credentials.new_account_btn.text() == "新增账号"
     assert credentials.edit_connection_btn.text() == "编辑连接"
 
-    window.navigate("desk")
+    assert "desk" not in window._pages
+    window.navigate("chart")
     qapp.processEvents()
-    assert isinstance(window.current_page(), DeskPage)
-    desk = window._pages["desk"]
-    assert "常驻未启动" in desk.hint.text()
-    # 旧版交易台上半区：5 行盘口、操作账含自测选项、连接与全部操作按钮。
-    assert desk.quote_table.rowCount() == 5
-    assert desk.quote_table.columnCount() == 9
-    assert desk.connect_btn.text() == "连接登录"
-    options = [desk.kind_combo.itemText(i) for i in range(desk.kind_combo.count())]
+    assert isinstance(window.current_page(), ChartPage)
+    chart_page = window._pages["chart"]
+    assert "未连接柜台" in chart_page.hint.text()
+    # 原交易台功能已并入 K 线页：5 行盘口、操作账含自测选项、连接与全部操作按钮。
+    assert chart_page.quote_table.rowCount() == 5
+    assert chart_page.quote_table.columnCount() == 9
+    assert chart_page.connect_btn.text() == "连接登录"
+    options = [chart_page.kind_combo.itemText(i) for i in range(chart_page.kind_combo.count())]
     assert "程序自测仿真柜台" in options
     for name in (
         "连接登录",
@@ -690,7 +691,7 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
         "错误价位",
         "超过手数",
     ):
-        assert name in desk._action_buttons
+        assert name in chart_page._action_buttons
 
     window.close()
     qapp.processEvents()
@@ -3240,68 +3241,69 @@ def test_release_desk_session_falls_back_to_shutdown(qapp, tmp_path) -> None:
     assert context.desk_session is None
 
 
-def test_desk_page_busy_keeps_session_for_resident(qapp, tmp_path) -> None:
-    """后台还在等柜台回报时不能强关连接（同旧版），此时运行页应放弃启动。"""
+def test_chart_page_busy_keeps_session_for_resident(qapp, tmp_path) -> None:
+    """后台还在等柜台回报时不能强关连接，此时运行页应放弃启动。"""
     from types import SimpleNamespace
 
     from src.qt_ui.context import AppContext
-    from src.qt_ui.pages.desk_page import DeskPage
+    from src.qt_ui.pages.chart_page import ChartPage
 
     context = AppContext(root=tmp_path, cfg=MIN_CFG)
-    desk = DeskPage(context)
+    page = ChartPage(context)
     closed: list[int] = []
     trader = SimpleNamespace(shutdown=lambda: closed.append(1))
-    desk.trader = trader
+    page.trader = trader
 
-    desk._busy = True
+    page._session_busy = True
     reason = context.desk_login_block_reason()
     assert reason == ""  # 没真登进柜台，只是页面忙
-    assert "等" in desk._drop_session()
-    assert desk.trader is trader
+    assert "等" in page._drop_session()
+    assert page.trader is trader
 
-    desk._busy = False
-    assert desk._drop_session() == ""
+    page._session_busy = False
+    assert page._drop_session() == ""
     assert closed == [1]
-    assert desk.trader is None
+    assert page.trader is None
 
 
-def test_desk_quote_follows_renamed_strategy_leg(qapp, tmp_path) -> None:
-    """策略腿改了合约后，再打开交易台，盘口换成新代码。郑商所三位显示成四位。"""
+def test_chart_quote_follows_renamed_strategy_leg(qapp, tmp_path) -> None:
+    """策略腿改了合约后，K线页盘口换成新代码。郑商所三位显示成四位。"""
     import copy
 
     from src.qt_ui.context import AppContext
-    from src.qt_ui.pages.desk_page import DeskPage
+    from src.qt_ui.pages.chart_page import ChartPage
 
     cfg = copy.deepcopy(MIN_CFG)
     cfg["trade"]["symbol"] = "fu2703"
     cfg["strategy"]["symbols"] = ["fu2703", "SH2703"]
     context = AppContext(root=tmp_path, cfg=cfg)
-    desk = DeskPage(context)
-    assert desk.quote_table.item(0, 0).text() == "fu2703"
-    assert desk.quote_table.item(1, 0).text() == "SH2703"
+    page = ChartPage(context)
+    try:
+        assert page.quote_table.item(0, 0).text() == "fu2703"
+        assert page.quote_table.item(1, 0).text() == "SH2703"
 
-    cfg["strategy"]["symbols"] = ["fu2703", "SH703"]
-    context.cfg = cfg
-    desk.on_show()
-    desk._timer.stop()
-    assert desk.quote_table.item(1, 0).text() == "SH2703"
+        cfg["strategy"]["symbols"] = ["fu2703", "SH703"]
+        context.cfg = cfg
+        page._sync_watch_from_cfg()
+        assert page.quote_table.item(1, 0).text() == "SH2703"
 
-    cfg["strategy"]["symbols"] = ["fu2703", "MA2701"]
-    context.cfg = cfg
-    desk.on_show()
-    desk._timer.stop()
-    assert desk.quote_table.item(1, 0).text() == "MA2701"
-    assert desk.quote_table.item(0, 0).text() == "fu2703"
+        cfg["strategy"]["symbols"] = ["fu2703", "MA2701"]
+        context.cfg = cfg
+        page._sync_watch_from_cfg()
+        assert page.quote_table.item(1, 0).text() == "MA2701"
+        assert page.quote_table.item(0, 0).text() == "fu2703"
+    finally:
+        page.shutdown()
 
 
-def test_desk_page_registers_desk_session_closer(qapp, tmp_path) -> None:
-    """运行页通过 AppContext 让交易台断开，而不是直接碰页面控件。"""
+def test_chart_page_registers_desk_session_closer(qapp, tmp_path) -> None:
+    """运行页通过 AppContext 让 K 线页断开，而不是直接碰页面控件。"""
     from src.qt_ui.context import AppContext
-    from src.qt_ui.pages.desk_page import DeskPage
+    from src.qt_ui.pages.chart_page import ChartPage
 
     context = AppContext(root=tmp_path, cfg=MIN_CFG)
-    desk = DeskPage(context)
-    assert context.desk_session_closer == desk._drop_session
+    page = ChartPage(context)
+    assert context.desk_session_closer == page._drop_session
 
 
 def test_run_page_blocks_double_login_when_desk_logged_in(qapp, tmp_path, monkeypatch) -> None:

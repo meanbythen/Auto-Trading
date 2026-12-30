@@ -154,7 +154,7 @@ def ctp_quote_clock(data: Any) -> str:
 
 
 def ctp_depth_row(data: Any) -> dict[str, Any] | None:
-    """把柜台盘口结构收成窗口用的一行。没有数据就返回空。"""
+    """把柜台盘口结构收成窗口/图表盘口面板用的一行。没有数据就返回空。"""
     if data is None:
         return None
 
@@ -170,6 +170,19 @@ def ctp_depth_row(data: Any) -> dict[str, Any] | None:
         except (TypeError, ValueError):
             return 0
 
+    def _levels(prefix_price: str, prefix_volume: str) -> list[dict[str, Any]]:
+        levels: list[dict[str, Any]] = []
+        for level in range(1, 6):
+            levels.append(
+                {
+                    "price": _num(f"{prefix_price}{level}"),
+                    "volume": _lots(f"{prefix_volume}{level}"),
+                }
+            )
+        return levels
+
+    open_interest = _lots("OpenInterest")
+    pre_open_interest = _lots("PreOpenInterest")
     return {
         "symbol": ctp_field_symbol(data),
         "last": _num("LastPrice"),
@@ -180,6 +193,26 @@ def ctp_depth_row(data: Any) -> dict[str, Any] | None:
         "upper": _num("UpperLimitPrice"),
         "lower": _num("LowerLimitPrice"),
         "time": ctp_quote_clock(data),
+        "open": _num("OpenPrice"),
+        "high": _num("HighestPrice"),
+        "low": _num("LowestPrice"),
+        "pre_close": _num("PreClosePrice"),
+        "pre_settlement": _num("PreSettlementPrice"),
+        "average": _num("AveragePrice"),
+        "settlement": _num("SettlementPrice"),
+        "volume": _lots("Volume"),
+        "turnover": _num("Turnover"),
+        "open_interest": open_interest,
+        "pre_open_interest": pre_open_interest,
+        "oi_change": (
+            open_interest - pre_open_interest
+            if open_interest > 0 and pre_open_interest > 0
+            else 0
+        ),
+        "bids": _levels("BidPrice", "BidVolume"),
+        "asks": _levels("AskPrice", "AskVolume"),
+        "exchange_id": str(getattr(data, "ExchangeID", "") or "").strip(),
+        "trading_day": str(getattr(data, "TradingDay", "") or "").strip(),
     }
 
 

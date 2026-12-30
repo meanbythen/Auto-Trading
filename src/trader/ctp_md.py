@@ -46,8 +46,35 @@ def quote_text(value: Any) -> str:
     return f"{number:.2f}"
 
 
+def _quote_int_text(value: Any) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    if number != number or abs(number) >= 1_000_000_000:
+        return "—"
+    return f"{int(round(number)):,.0f}"
+
+
+def _levels_valid(levels: Any) -> bool:
+    """五档盘口里至少有一档有合法价格或挂单量。"""
+    if not isinstance(levels, list):
+        return False
+    for item in levels:
+        if not isinstance(item, dict):
+            continue
+        if quote_text(item.get("price")) != "—":
+            return True
+        try:
+            if int(item.get("volume") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
 def describe_quote(row: dict[str, Any]) -> dict[str, Any]:
-    """给一条行情补上窗口直接能显示的文字。"""
+    """给一条行情补上窗口/盘口面板直接能显示的文字。"""
     view = dict(row)
     view["last_text"] = quote_text(row.get("last"))
     view["bid_text"] = quote_text(row.get("bid"))
@@ -57,6 +84,52 @@ def describe_quote(row: dict[str, Any]) -> dict[str, Any]:
     view["time_text"] = str(row.get("time") or "").strip() or "—"
     view["bid_vol_text"] = str(int(row.get("bid_volume") or 0))
     view["ask_vol_text"] = str(int(row.get("ask_volume") or 0))
+    view["open_text"] = quote_text(row.get("open"))
+    view["high_text"] = quote_text(row.get("high"))
+    view["low_text"] = quote_text(row.get("low"))
+    view["pre_close_text"] = quote_text(row.get("pre_close"))
+    view["pre_settlement_text"] = quote_text(row.get("pre_settlement"))
+    view["average_text"] = quote_text(row.get("average"))
+    view["settlement_text"] = quote_text(row.get("settlement"))
+    view["volume_text"] = _quote_int_text(row.get("volume"))
+    turnover = row.get("turnover")
+    try:
+        turnover_value = float(turnover or 0)
+    except (TypeError, ValueError):
+        turnover_value = 0.0
+    view["turnover_text"] = (
+        f"{turnover_value:,.2f}"
+        if turnover_value > 0 and turnover_value < 1_000_000_000
+        else "—"
+    )
+    view["open_interest_text"] = _quote_int_text(row.get("open_interest"))
+    oi_change = row.get("oi_change")
+    try:
+        oi_change_int = int(oi_change or 0)
+    except (TypeError, ValueError):
+        oi_change_int = 0
+    view["oi_change_text"] = (
+        f"{oi_change_int:+,d}" if oi_change_int else "0"
+    )
+    last = row.get("last")
+    base = row.get("pre_settlement") or row.get("pre_close")
+    try:
+        last_f = float(last)
+        base_f = float(base)
+    except (TypeError, ValueError):
+        last_f = base_f = 0.0
+    if last_f > 0 and base_f > 0 and quote_text(last) != "—" and quote_text(base) != "—":
+        change = last_f - base_f
+        change_pct = change / base_f * 100.0
+        view["change"] = change
+        view["change_pct"] = change_pct
+        view["change_text"] = f"{change:+.2f}"
+        view["change_pct_text"] = f"{change_pct:+.2f}%"
+    else:
+        view["change"] = None
+        view["change_pct"] = None
+        view["change_text"] = "—"
+        view["change_pct_text"] = "—"
     return view
 
 
@@ -78,24 +151,40 @@ def merge_quote(old: dict[str, Any] | None, incoming: dict[str, Any], *, replace
         "upper",
         "lower",
         "time",
+        "open",
+        "high",
+        "low",
+        "pre_close",
+        "pre_settlement",
+        "average",
+        "settlement",
+        "volume",
+        "turnover",
+        "open_interest",
+        "pre_open_interest",
+        "oi_change",
+        "exchange_id",
+        "trading_day",
     ):
         if key not in incoming:
             continue
         val = incoming[key]
-        if key == "symbol":
+        if key in {"symbol", "time", "exchange_id", "trading_day"}:
             if str(val or "").strip():
                 base[key] = val
             continue
-        if key == "time":
-            if str(val or "").strip():
-                base[key] = val
-            continue
-        if key.endswith("volume"):
+        if key.endswith(("volume", "_interest", "_change")) or key == "turnover":
             if replace_empty or val not in (None, ""):
                 base[key] = val
             continue
         if replace_empty or quote_text(val) != "—":
             base[key] = val
+    for key in ("bids", "asks"):
+        if key not in incoming:
+            continue
+        incoming_levels = incoming[key]
+        if replace_empty or _levels_valid(incoming_levels) or not base.get(key):
+            base[key] = incoming_levels
     return describe_quote(base)
 
 
@@ -274,6 +363,55 @@ class CtpMdClient:
             return True, f"已订阅{self._md_name()} {shown}。报价看交易台上面的数字，不再写入运行日志。"
         logger.info("已订阅{} {} 个合约：{}", self._md_name(), len(wires), shown)
         return True, f"已订阅{self._md_name()} {len(wires)} 个合约：{shown}"
+
+    def ensure_subscribed(self, symbols: Iterable[str]) -> tuple[bool, str]:
+        """追加订阅缺失的合约，不动已有订阅集合。
+
+        图表页临时看一个合约时用它，避免把策略腿或交易台正在看的合约顶掉。
+        未登录时先把合约记进 wanted_symbols，登录成功后 _resubscribe_wanted 会一起订。
+        """
+        programs: list[str] = []
+        wires: list[str] = []
+        seen: set[str] = set()
+        for symbol in symbols:
+            program = program_symbol(symbol)
+            wire = ctp_instrument_id(symbol)
+            key = symbol_key(program)
+            if wire and key and key not in seen:
+                seen.add(key)
+                programs.append(program)
+                wires.append(wire)
+        if not wires:
+            return False, "请先填写合约"
+        if not self.ready or self._api is None:
+            self.wanted_symbols.update(programs)
+            if not self.wanted:
+                self.wanted = programs[0]
+            return False, f"{self._md_name()}还没登录（已记下待订阅合约）"
+        wanted_keys = {symbol_key(item) for item in self.wanted_symbols}
+        new_programs: list[str] = []
+        new_wires: list[str] = []
+        for program, wire in zip(programs, wires):
+            if symbol_key(program) in wanted_keys:
+                continue
+            new_programs.append(program)
+            new_wires.append(wire)
+        if not new_wires:
+            return True, "合约已在订阅列表"
+        self.wanted_symbols.update(new_programs)
+        if not self.wanted:
+            self.wanted = new_programs[0]
+        try:
+            result = self._subscribe(new_wires)
+        except Exception as exc:  # noqa: BLE001
+            text = f"补订{self._md_name()}失败：{exc}"
+            logger.warning(text)
+            return False, text
+        shown = _subscribe_names(new_programs, new_wires)
+        if int(result or 0) != 0:
+            return False, f"补订 {shown} 没有成功，返回码 {result}"
+        logger.info("已补订{} {} 个合约：{}", self._md_name(), len(new_wires), shown)
+        return True, f"已补订{self._md_name()} {shown}"
 
     def _subscribe(self, codes: str | Iterable[str]) -> int:
         """6.7 封装要合约列表和个数。单合约也走这里，只是列表长度为 1。"""
