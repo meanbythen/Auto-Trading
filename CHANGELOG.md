@@ -4,6 +4,13 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 74.4.1 — 2026-12-30
+
+### 风控页板块集中度上限放宽到 1000%
+
+- 修复 [src/qt_ui/pages/risk_page.py](src/qt_ui/pages/risk_page.py) Layer 2「板块集中度」输入框最大值为 100% 导致无法配置更高名义敞口上限的问题；`max_sector_concentration_pct` 现可在 0～1000% 范围内设置（0 仍表示不限），保存后正常写入 `risk.symbol.max_sector_concentration_pct`。
+- 验证：`tests/test_qt_smoke.py` 中风险页保存测试新增断言（控件最大值 1000、可输入并保存 320%，写入配置值正确）；`python -m ruff check src/qt_ui/pages/risk_page.py tests/test_qt_smoke.py` 通过。
+
 ## 74.4.0 — 2026-12-29
 
 ### 全流程编排层深化：步骤注册表 / 协作式停止 / 组合敞口限额

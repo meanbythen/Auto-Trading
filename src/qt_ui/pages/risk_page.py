@@ -407,7 +407,7 @@ class RiskPage(QWidget):
         form.add("单品种毛敞口上限", self.l2_max_gross, "多头+空头合计手数；0=不限")
 
         self.l2_max_sector = QDoubleSpinBox()
-        self.l2_max_sector.setRange(0, 100)
+        self.l2_max_sector.setRange(0, 1000)
         self.l2_max_sector.setDecimals(1)
         self.l2_max_sector.setSingleStep(1.0)
         self.l2_max_sector.setSuffix(" %")

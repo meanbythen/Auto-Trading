@@ -273,11 +273,15 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     risk_page.kelly_payoff.setText("1.2")
     risk_page.dyn_dd_half.setValue(4.5)
     risk_page.max_volume.setValue(10)
+    assert risk_page.l2_max_sector.maximum() == 1000.0
+    risk_page.l2_max_sector.setValue(320.0)
+    assert risk_page.l2_max_sector.value() == pytest.approx(320.0)
     assert risk_page._dirty
     risk_page.save()
     qapp.processEvents()
     assert not risk_page._dirty
     risk = window.context.cfg["risk"]
+    assert risk["symbol"]["max_sector_concentration_pct"] == pytest.approx(320.0)
     assert risk["capital"] == 120_000
     assert risk["max_daily_loss"] == 6_000
     assert risk["risk_per_trade_pct"] == 0.6
