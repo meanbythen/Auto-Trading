@@ -2571,7 +2571,7 @@ def test_ema_swing_panel_hides_legacy_param_keys(qapp) -> None:
     labels = [item.text() for item in form.findChildren(QLabel)]
     for key in legacy:
         assert key.replace("_", " ") not in labels
-    assert "方向选择器（2根）" in labels
+    assert "方向选择器（单线/双线）" in labels
     assert "信号发生器（3根）" in labels
 
     values = form.values()
@@ -2626,6 +2626,41 @@ def test_ema_swing_ema_editors_are_free_numbers(qapp) -> None:
     assert values["use_dir_filter"] is False
     assert values["exit_on_sig"] is False
     assert values["logical_exit_boundary"] is True
+
+
+def test_ema_swing_direction_single_line_editor(qapp) -> None:
+    """方向选择器勾「单线」只填一根 EMA，保存写一个数；取消勾选仍是 a/b 双线。"""
+    from src.qt_ui.models.param_form import ParamForm
+
+    form = ParamForm()
+    form.load("ema_swing", {"ema_swing": {"dir_ema_pair": "120"}})
+    editor = form._ema_editors["dir_ema_pair"]
+    assert editor.single_check is not None
+    assert editor.is_single() is True
+    assert editor._spins[0].value() == 120
+    assert editor._spins[1].isHidden() is True
+    values = form.values()
+    assert values["dir_ema_pair"] == "120"
+    assert (values["dir_ema_fast"], values["dir_ema_slow"]) == (120, 120)
+    assert (values["ema_fast"], values["ema_slow"]) == (120, 120)
+
+    # 取消单线回到双线：两根都显示，标签写回 a/b。
+    editor.single_check.setChecked(False)
+    assert editor._spins[1].isHidden() is False
+    editor._spins[0].setValue(30)
+    editor._spins[1].setValue(90)
+    values = form.values()
+    assert values["dir_ema_pair"] == "30/90"
+    assert (values["dir_ema_fast"], values["dir_ema_slow"]) == (30, 90)
+    assert (values["ema_fast"], values["ema_slow"]) == (30, 90)
+
+    # 再勾回单线：只取第一根，旧键统一写同一根。
+    editor.single_check.setChecked(True)
+    editor._spins[0].setValue(123)
+    values = form.values()
+    assert values["dir_ema_pair"] == "123"
+    assert (values["dir_ema_fast"], values["dir_ema_slow"]) == (123, 123)
+    assert (values["ema_fast"], values["ema_slow"]) == (123, 123)
 
 
 def test_combo_entry_slip_limits_keep_zero_and_round_trip() -> None:

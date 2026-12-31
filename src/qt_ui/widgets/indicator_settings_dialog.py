@@ -1,8 +1,8 @@
 """仿照同花顺的指标设置窗口。
 
-左侧列出指标项（MA / EMA / BOLL），右侧编辑选中指标的每条线：启用、周期/参数、
-颜色。线宽不单独设置，沿用 K 线图当前绘制样式。窗口是独立原生非模态窗口，
-确定/应用后实时回写 K 线页的指标配置。
+左侧列出指标项（MA / EMA / BOLL / SAR / 通道 / 超级趋势），右侧编辑选中指标的
+每条线：启用、周期/参数、颜色。线宽不单独设置，沿用 K 线图当前绘制样式。
+窗口是独立原生非模态窗口，确定/应用后实时回写 K 线页的指标配置。
 """
 
 from __future__ import annotations
@@ -42,8 +42,47 @@ from src.data.chart_indicators import (
 )
 from src.qt_ui.theme import tokens
 
-_GROUPS = ("MA", "EMA", "BOLL")
-_BOLL_LINE_NAMES = {"mid": "中轨", "up": "上轨", "low": "下轨"}
+_GROUPS = ("MA", "EMA", "BOLL", "SAR", "KC", "DC", "ST", "ICH")
+_ROLE_LINE_NAMES: dict[str, dict[str, str]] = {
+    "BOLL": {"mid": "中轨", "up": "上轨", "low": "下轨"},
+    "SAR": {"up": "多头点", "down": "空头点"},
+    "KC": {"mid": "中轨", "up": "上轨", "low": "下轨"},
+    "DC": {"mid": "中轨", "up": "上轨", "low": "下轨"},
+    "ST": {"up": "多头线", "down": "空头线"},
+    "ICH": {
+        "tenkan": "转换线",
+        "kijun": "基准线",
+        "senkou_a": "先行A",
+        "senkou_b": "先行B",
+        "chikou": "迟行线",
+    },
+}
+# (字段, 标签, 类型, 下限, 上限, 小数位, 步长, 宽度)
+_PARAM_SPECS: dict[str, tuple[tuple[str, str, str, float, float, int, float, int], ...]] = {
+    "BOLL": (
+        ("period", "周期", "int", 2, 500, 0, 1, 90),
+        ("std", "标准差倍数", "float", 0.1, 20.0, 2, 0.1, 100),
+    ),
+    "SAR": (
+        ("step", "加速步长", "float", 0.001, 0.2, 3, 0.01, 100),
+        ("max", "加速上限", "float", 0.02, 1.0, 3, 0.05, 100),
+    ),
+    "KC": (
+        ("ema", "EMA周期", "int", 2, 500, 0, 1, 90),
+        ("atr", "ATR周期", "int", 2, 500, 0, 1, 90),
+        ("mult", "倍数", "float", 0.1, 10.0, 2, 0.1, 90),
+    ),
+    "DC": (("period", "周期", "int", 2, 500, 0, 1, 90),),
+    "ST": (
+        ("period", "ATR周期", "int", 2, 500, 0, 1, 90),
+        ("mult", "倍数", "float", 0.1, 10.0, 2, 0.1, 90),
+    ),
+    "ICH": (
+        ("tenkan", "转换周期", "int", 2, 500, 0, 1, 90),
+        ("kijun", "基准周期", "int", 2, 500, 0, 1, 90),
+        ("senkou_b", "先行B周期", "int", 2, 500, 0, 1, 90),
+    ),
+}
 
 
 class _ContrastCheckDelegate(QStyledItemDelegate):
@@ -203,24 +242,36 @@ class IndicatorSettingsDialog(QDialog):
         self.desc_label.setWordWrap(True)
         right.addWidget(self.desc_label)
 
-        self.boll_params = QWidget()
-        boll_layout = QHBoxLayout(self.boll_params)
-        boll_layout.setContentsMargins(0, 2, 0, 2)
-        boll_layout.setSpacing(8)
-        boll_layout.addWidget(QLabel("周期"))
-        self.boll_period_spin = QSpinBox()
-        self.boll_period_spin.setRange(2, 500)
-        self.boll_period_spin.setFixedWidth(90)
-        boll_layout.addWidget(self.boll_period_spin)
-        boll_layout.addWidget(QLabel("标准差倍数"))
-        self.boll_std_spin = QDoubleSpinBox()
-        self.boll_std_spin.setRange(0.1, 20.0)
-        self.boll_std_spin.setDecimals(2)
-        self.boll_std_spin.setSingleStep(0.1)
-        self.boll_std_spin.setFixedWidth(100)
-        boll_layout.addWidget(self.boll_std_spin)
-        boll_layout.addStretch(1)
-        right.addWidget(self.boll_params)
+        self._param_pages: dict[str, QWidget] = {}
+        self._param_spins: dict[str, dict[str, QWidget]] = {}
+        for group, specs in _PARAM_SPECS.items():
+            page = QWidget()
+            page_layout = QHBoxLayout(page)
+            page_layout.setContentsMargins(0, 2, 0, 2)
+            page_layout.setSpacing(8)
+            spins: dict[str, QWidget] = {}
+            for field, label, kind, low, high, decimals, step, width in specs:
+                page_layout.addWidget(QLabel(label))
+                if kind == "int":
+                    spin: QWidget = QSpinBox()
+                    spin.setRange(int(low), int(high))
+                else:
+                    double_spin = QDoubleSpinBox()
+                    double_spin.setRange(low, high)
+                    double_spin.setDecimals(decimals)
+                    double_spin.setSingleStep(step)
+                    spin = double_spin
+                spin.setFixedWidth(width)
+                page_layout.addWidget(spin)
+                spins[field] = spin
+            page_layout.addStretch(1)
+            page.setVisible(False)
+            right.addWidget(page)
+            self._param_pages[group] = page
+            self._param_spins[group] = spins
+        self.boll_params = self._param_pages["BOLL"]
+        self.boll_period_spin = self._param_spins["BOLL"]["period"]
+        self.boll_std_spin = self._param_spins["BOLL"]["std"]
 
         self.lines_table = QTableWidget(0, 4)
         self.lines_table.setHorizontalHeaderLabels(["启用", "指标线", "参数", "颜色"])
@@ -306,16 +357,16 @@ class IndicatorSettingsDialog(QDialog):
         self.lines_table.setRowCount(0)
         self.title_label.setText(INDICATOR_GROUP_LABELS[group])
         self.desc_label.setText(INDICATOR_GROUP_DESCRIPTIONS[group])
-        is_boll = group == "BOLL"
-        self.boll_params.setVisible(is_boll)
-        self.line_tools.setVisible(not is_boll)
-        if is_boll:
-            boll = self._working["BOLL"]
-            self.boll_period_spin.setValue(int(boll.get("period", 20)))
-            self.boll_std_spin.setValue(float(boll.get("std", 2.0)))
-        else:
-            self.boll_period_spin.setValue(20)
-            self.boll_std_spin.setValue(2.0)
+        for name, page in self._param_pages.items():
+            page.setVisible(name == group)
+        self.line_tools.setVisible(group in {"MA", "EMA"})
+        if group in self._param_spins:
+            section = self._working[group]
+            for field, spin in self._param_spins[group].items():
+                if isinstance(spin, QSpinBox):
+                    spin.setValue(int(section.get(field, 0)))
+                else:
+                    spin.setValue(float(section.get(field, 0.0)))
         lines = self._working[group]["lines"]
         for index, line in enumerate(lines):
             self._append_row(group, index, line)
@@ -338,9 +389,10 @@ class IndicatorSettingsDialog(QDialog):
         enabled_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lines_table.setItem(row, 0, enabled_item)
 
-        if group == "BOLL":
+        role_names = _ROLE_LINE_NAMES.get(group)
+        if role_names is not None:
             role = str(line.get("role") or "")
-            name = _BOLL_LINE_NAMES.get(role, role or f"线{index + 1}")
+            name = role_names.get(role, str(line.get("label") or role or f"线{index + 1}"))
             name_item = QTableWidgetItem(name)
             param_label = QLabel("—")
             param_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -357,14 +409,14 @@ class IndicatorSettingsDialog(QDialog):
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
         self.lines_table.setItem(row, 1, name_item)
-        if group == "BOLL":
+        if role_names is not None:
             self.lines_table.setCellWidget(row, 2, param_label)
 
         color_hex = str(line.get("color") or "")
         if not color_hex:
-            if group == "BOLL":
+            if role_names is not None:
                 color_hex = default_indicator_color(
-                    f"BOLL_{str(line.get('role') or 'MID').upper()}"
+                    f"{group}_{str(line.get('role') or 'MID').upper()}"
                 )
             else:
                 color_hex = default_indicator_color(
@@ -454,12 +506,14 @@ class IndicatorSettingsDialog(QDialog):
         group = self._current_group
         if group not in _GROUPS:
             return
-        if group == "BOLL":
-            self._working["BOLL"]["period"] = int(self.boll_period_spin.value())
-            self._working["BOLL"]["std"] = round(
-                float(self.boll_std_spin.value()), 3
-            )
-            rows = self._working["BOLL"]["lines"]
+        role_names = _ROLE_LINE_NAMES.get(group)
+        if role_names is not None:
+            for field, spin in self._param_spins.get(group, {}).items():
+                if isinstance(spin, QSpinBox):
+                    self._working[group][field] = int(spin.value())
+                else:
+                    self._working[group][field] = round(float(spin.value()), 3)
+            rows = self._working[group]["lines"]
             for index, controls in enumerate(self._row_controls):
                 if index >= len(rows):
                     break
@@ -473,7 +527,7 @@ class IndicatorSettingsDialog(QDialog):
                 ).upper()
                 role = controls["role"] or str(row.get("role") or "")
                 row["role"] = role
-                row["label"] = _BOLL_LINE_NAMES.get(role, role)
+                row["label"] = role_names.get(role, str(row.get("label") or role))
             return
         lines: list[dict[str, Any]] = []
         for controls in self._row_controls:
@@ -504,6 +558,9 @@ class IndicatorSettingsDialog(QDialog):
                 return f"{group} 均线存在重复周期，请改成不同周期后再应用。"
             if any(period < 1 or period > 500 for period in periods):
                 return f"{group} 均线周期必须在 1~500 之间。"
+        sar = self._working.get("SAR") or {}
+        if float(sar.get("step", 0.02)) > float(sar.get("max", 0.2)) + 1e-9:
+            return "SAR 加速步长不能大于加速上限。"
         return ""
 
     def current_config(self) -> dict[str, Any]:

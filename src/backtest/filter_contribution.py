@@ -174,6 +174,7 @@ def analyze_filter_contributions(
             sig_a_ema=sig_a_ema, sig_b_ema=sig_b_ema, sig_c_ema=sig_c_ema,
             side_ema=side_ema,
             sar_bull_series=sar_bull_series,
+            single=bool(ema_cfg.get("single")),
         )
         if outcome is not None:
             analysis.outcomes.append(outcome)
@@ -183,8 +184,9 @@ def analyze_filter_contributions(
     return analysis
 
 
-def _guess_ema_params(raw: dict[str, Any], cfg: dict[str, Any]) -> dict[str, float]:
+def _guess_ema_params(raw: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     """从回测 params_snapshot 或 config 里拿 EMA 参数；拿不到就用出厂值。"""
+    from ..strategy.ema_swing import parse_dir_selection
     snap = raw.get("params_snapshot") or {}
     box = dict(snap)
     ema_cfg = (cfg.get("strategy") or {}).get("ema_swing") or {}
@@ -197,14 +199,18 @@ def _guess_ema_params(raw: dict[str, Any], cfg: dict[str, Any]) -> dict[str, flo
                 except (TypeError, ValueError):
                     continue
         return default
-    dir_pair = str(_grab("dir_ema_pair", default="60/120"))
-    fast, slow = dir_pair.split("/")[0], dir_pair.split("/")[1]
+    dir_label = snap.get("dir_ema_pair") or ema_cfg.get("dir_ema_pair") or "60/120"
+    fast_len, slow_len, single = parse_dir_selection(
+        dir_label,
+        _grab("dir_ema_fast", "ema_fast", default=60),
+        _grab("dir_ema_slow", "ema_slow", default=120),
+    )
     sig_triple = str(_grab("sig_ema_triple", default="5/10/30"))
     sig_a, sig_b, sig_c = sig_triple.split("/")[0], sig_triple.split("/")[1], sig_triple.split("/")[2]
     side_ema_len = _grab("side_ema", default=120)
     stop_ema_len = _grab("stop_ema", default=120)
     return {
-        "fast": float(fast), "slow": float(slow),
+        "fast": float(fast_len), "slow": float(slow_len), "single": bool(single),
         "sig_a": float(sig_a), "sig_b": float(sig_b), "sig_c": float(sig_c),
         "side_ema": float(side_ema_len), "stop_ema": float(stop_ema_len),
         "sar_af_start": _grab("sar_af_start", default=0.02),
@@ -223,6 +229,7 @@ def _simulate_open(
     sig_a_ema: pd.Series, sig_b_ema: pd.Series, sig_c_ema: pd.Series,
     side_ema: pd.Series,
     sar_bull_series: pd.Series,
+    single: bool = False,
 ) -> BlockOutcome | None:
     """假设在 idx 这根 K 线开仓，往后扫直到找到平仓条件。
 
@@ -276,21 +283,31 @@ def _simulate_open(
             reason = "止损触及"
             break
 
-        # 2) EMA 反向交叉（金叉/死叉反转）
+        # 2) EMA 反向：双线金叉/死叉反转；单线收盘穿到线另一侧。
         fast_now = float(fast_ema.iloc[j])
         slow_now = float(slow_ema.iloc[j])
-        fast_prev = float(fast_ema.iloc[j - 1])
-        slow_prev = float(slow_ema.iloc[j - 1])
-        if side == "long":
-            if fast_prev >= slow_prev and fast_now < slow_now:
+        if single:
+            if side == "long" and px < slow_now:
+                exit_price = px
+                reason = "EMA反向"
+                break
+            if side == "short" and px > slow_now:
                 exit_price = px
                 reason = "EMA反向"
                 break
         else:
-            if fast_prev <= slow_prev and fast_now > slow_now:
-                exit_price = px
-                reason = "EMA反向"
-                break
+            fast_prev = float(fast_ema.iloc[j - 1])
+            slow_prev = float(slow_ema.iloc[j - 1])
+            if side == "long":
+                if fast_prev >= slow_prev and fast_now < slow_now:
+                    exit_price = px
+                    reason = "EMA反向"
+                    break
+            else:
+                if fast_prev <= slow_prev and fast_now > slow_now:
+                    exit_price = px
+                    reason = "EMA反向"
+                    break
 
         # 3) 三线排列反向
         a, b, c = float(sig_a_ema.iloc[j]), float(sig_b_ema.iloc[j]), float(sig_c_ema.iloc[j])

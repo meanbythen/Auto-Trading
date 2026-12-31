@@ -1,4 +1,4 @@
-"""K 线图指标叠加层：均线与布林带。
+"""K 线图指标叠加层：均线与常用主图通道/转向指标。
 
 指标只在有数据的 K 线上计算（缺失槽位不参与 rolling/EMA 窗口），算完再按
 ChartSeries 的完整时间槽重对齐：缺失槽位保持 NaN，绘制时线条自然断开，
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import colorsys
 import copy
+import math
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -17,7 +18,13 @@ import numpy as np
 import pandas as pd
 
 from src.data.chart_timeline import ChartSeries
-from src.indicators.channel import bollinger_bands
+from src.indicators.channel import (
+    bollinger_bands,
+    donchian_channel,
+    ichimoku,
+    keltner_channel,
+)
+from src.strategy.indicators import parabolic_sar_series, supertrend
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,12 +38,16 @@ class IndicatorOption:
 
 @dataclass(frozen=True, slots=True)
 class IndicatorLine:
-    """一条叠加线：values 已按时间槽对齐，缺失/未预热为 NaN。"""
+    """一条叠加线：values 已按时间槽对齐，缺失/未预热为 NaN。
+
+    style=line 画折线；style=dots 画散点（SAR 红绿点）。
+    """
 
     key: str
     label: str
     values: pd.Series
     color: str = ""
+    style: str = "line"
 
 
 INDICATOR_OPTIONS: tuple[IndicatorOption, ...] = (
@@ -53,6 +64,11 @@ INDICATOR_OPTIONS: tuple[IndicatorOption, ...] = (
     IndicatorOption("EMA60", "EMA60", "EMA"),
     IndicatorOption("EMA120", "EMA120", "EMA"),
     IndicatorOption("BOLL", "BOLL(20,2)", "BOLL"),
+    IndicatorOption("SAR", "SAR(0.02,0.2)", "SAR"),
+    IndicatorOption("KC", "KC(20,10,2)", "KC"),
+    IndicatorOption("DC", "DC(20)", "DC"),
+    IndicatorOption("ST", "ST(10,3)", "ST"),
+    IndicatorOption("ICH", "一目均衡(9,26,52)", "ICH"),
 )
 
 INDICATOR_KEYS: tuple[str, ...] = tuple(option.key for option in INDICATOR_OPTIONS)
@@ -60,8 +76,20 @@ DEFAULT_INDICATORS: tuple[str, ...] = ("MA5", "MA10", "MA20", "MA60")
 
 _BOLL_PERIOD = 20
 _BOLL_DEV = 2.0
+_SAR_STEP = 0.02
+_SAR_MAX = 0.2
+_KC_EMA = 20
+_KC_ATR = 10
+_KC_MULT = 2.0
+_DC_PERIOD = 20
+_ST_PERIOD = 10
+_ST_MULT = 3.0
+_ICH_TENKAN = 9
+_ICH_KIJUN = 26
+_ICH_SENKOU_B = 52
 _DYNAMIC_KEY_RE = re.compile(r"^(MA|EMA)(\d{1,3})$")
-_GROUP_ORDER = {"MA": 0, "EMA": 1, "BOLL": 2}
+_GROUP_ORDER = {"MA": 0, "EMA": 1, "BOLL": 2, "SAR": 3, "KC": 4, "DC": 5, "ST": 6, "ICH": 7}
+_EXTRA_GROUPS = ("SAR", "KC", "DC", "ST", "ICH")
 
 # 策略引擎配置里会写出的 EMA 根数字段；按字段名收，避免把 ATR/ADX 等周期混进来。
 _EMA_NUMERIC_KEYS = {
@@ -217,6 +245,21 @@ _FIXED_LINE_COLORS = {
     "BOLL_MID": "#8A94A6",
     "BOLL_UP": "#64748B",
     "BOLL_LOW": "#64748B",
+    "SAR_UP": "#E5484D",
+    "SAR_DOWN": "#2ECC8A",
+    "KC_MID": "#EAB308",
+    "KC_UP": "#FB923C",
+    "KC_LOW": "#60A5FA",
+    "DC_MID": "#A78BFA",
+    "DC_UP": "#F472B6",
+    "DC_LOW": "#22D3EE",
+    "ST_UP": "#F87171",
+    "ST_DOWN": "#34D399",
+    "ICH_TENKAN": "#FBBF24",
+    "ICH_KIJUN": "#A855F7",
+    "ICH_SENKOU_A": "#22C55E",
+    "ICH_SENKOU_B": "#EF4444",
+    "ICH_CHIKOU": "#94A3B8",
 }
 _MA_DEFAULT_PERIODS = (5, 10, 20, 60, 120, 250)
 _MA_DEFAULT_ENABLED = {5, 10, 20, 60}
@@ -226,15 +269,73 @@ _BOLL_ROLES = (
     ("up", "上轨", "BOLL_UP", "BOLL上"),
     ("low", "下轨", "BOLL_LOW", "BOLL下"),
 )
+_SAR_ROLES = (
+    ("up", "多头点", "SAR_UP", "SAR多"),
+    ("down", "空头点", "SAR_DOWN", "SAR空"),
+)
+_KC_ROLES = (
+    ("mid", "中轨", "KC_MID", "KC中"),
+    ("up", "上轨", "KC_UP", "KC上"),
+    ("low", "下轨", "KC_LOW", "KC下"),
+)
+_DC_ROLES = (
+    ("mid", "中轨", "DC_MID", "DC中"),
+    ("up", "上轨", "DC_UP", "DC上"),
+    ("low", "下轨", "DC_LOW", "DC下"),
+)
+_ST_ROLES = (
+    ("up", "多头线", "ST_UP", "ST多"),
+    ("down", "空头线", "ST_DOWN", "ST空"),
+)
+_ICH_ROLES = (
+    ("tenkan", "转换线", "ICH_TENKAN", "ICH转"),
+    ("kijun", "基准线", "ICH_KIJUN", "ICH基"),
+    ("senkou_a", "先行A", "ICH_SENKOU_A", "ICH云A"),
+    ("senkou_b", "先行B", "ICH_SENKOU_B", "ICH云B"),
+    ("chikou", "迟行线", "ICH_CHIKOU", "ICH迟"),
+)
+_ROLE_GROUPS: dict[str, tuple[tuple[str, str, str, str], ...]] = {
+    "BOLL": _BOLL_ROLES,
+    "SAR": _SAR_ROLES,
+    "KC": _KC_ROLES,
+    "DC": _DC_ROLES,
+    "ST": _ST_ROLES,
+    "ICH": _ICH_ROLES,
+}
+_EXTRA_PARAM_RULES: dict[str, tuple[tuple[str, type, float, float, float], ...]] = {
+    "SAR": (("step", float, 0.001, 0.2, _SAR_STEP), ("max", float, 0.02, 1.0, _SAR_MAX)),
+    "KC": (
+        ("ema", int, 2, 500, _KC_EMA),
+        ("atr", int, 2, 500, _KC_ATR),
+        ("mult", float, 0.1, 10.0, _KC_MULT),
+    ),
+    "DC": (("period", int, 2, 500, _DC_PERIOD),),
+    "ST": (("period", int, 2, 500, _ST_PERIOD), ("mult", float, 0.1, 10.0, _ST_MULT)),
+    "ICH": (
+        ("tenkan", int, 2, 500, _ICH_TENKAN),
+        ("kijun", int, 2, 500, _ICH_KIJUN),
+        ("senkou_b", int, 2, 500, _ICH_SENKOU_B),
+    ),
+}
 INDICATOR_GROUP_LABELS = {
     "MA": "MA 均线",
     "EMA": "EMA 均线",
     "BOLL": "BOLL 布林带",
+    "SAR": "SAR 抛物线转向",
+    "KC": "KC 肯特纳通道",
+    "DC": "DC 唐奇安通道",
+    "ST": "ST 超级趋势",
+    "ICH": "ICH 一目均衡表",
 }
 INDICATOR_GROUP_DESCRIPTIONS = {
     "MA": "简单移动平均线：每条线可设周期与颜色，可添加多条。",
     "EMA": "指数移动平均线：每条线可设周期与颜色，可添加多条。",
     "BOLL": "布林带：设置周期与标准差倍数，三条轨道分别启用和配色。",
+    "SAR": "抛物线转向指标：多头在价格下方画红点、空头在价格上方画绿点，可分别配色。",
+    "KC": "肯特纳通道：EMA(典型价) ± 倍数×ATR，三条轨道分别启用和配色。",
+    "DC": "唐奇安通道：近 N 根最高/最低价构成上下轨，中轨为两者均值。",
+    "ST": "超级趋势：ATR 通道趋势线，多头段与空头段分别启用和配色。",
+    "ICH": "一目均衡表：转换线、基准线、先行带 A/B 和迟行线，五条线分别启用和配色。",
 }
 
 
@@ -263,8 +364,20 @@ def _normalize_line_color(value: object, key: str) -> str:
     return default_indicator_color(key)
 
 
+def _default_role_lines(roles: tuple[tuple[str, str, str, str], ...]) -> list[dict[str, Any]]:
+    return [
+        {
+            "role": role,
+            "label": name,
+            "enabled": False,
+            "color": default_indicator_color(color_key),
+        }
+        for role, name, color_key, _label in roles
+    ]
+
+
 def default_indicator_config(cfg: object = None) -> dict[str, Any]:
-    """默认指标设置：MA 默认开 4 条，EMA/BOLL 默认关闭但列出常用周期。"""
+    """默认指标设置：MA 默认开 4 条，EMA/BOLL 与新增主图指标默认关闭。"""
     ema_periods: set[int] = set(_EMA_STATIC_PERIODS)
     for option in indicator_options_for_cfg(cfg):
         if option.group == "EMA" and option.key[3:].isdigit():
@@ -302,6 +415,32 @@ def default_indicator_config(cfg: object = None) -> dict[str, Any]:
                 }
                 for role, name, color_key, _label in _BOLL_ROLES
             ],
+        },
+        "SAR": {
+            "step": _SAR_STEP,
+            "max": _SAR_MAX,
+            "lines": _default_role_lines(_SAR_ROLES),
+        },
+        "KC": {
+            "ema": _KC_EMA,
+            "atr": _KC_ATR,
+            "mult": _KC_MULT,
+            "lines": _default_role_lines(_KC_ROLES),
+        },
+        "DC": {
+            "period": _DC_PERIOD,
+            "lines": _default_role_lines(_DC_ROLES),
+        },
+        "ST": {
+            "period": _ST_PERIOD,
+            "mult": _ST_MULT,
+            "lines": _default_role_lines(_ST_ROLES),
+        },
+        "ICH": {
+            "tenkan": _ICH_TENKAN,
+            "kijun": _ICH_KIJUN,
+            "senkou_b": _ICH_SENKOU_B,
+            "lines": _default_role_lines(_ICH_ROLES),
         },
     }
 
@@ -387,7 +526,48 @@ def normalize_indicator_config(
                     "enabled": bool(item.get("enabled", False)),
                     "color": _normalize_line_color(item.get("color"), color_key),
                 }
+
+    for group in _EXTRA_GROUPS:
+        _normalize_extra_group(result, raw, group)
     return result
+
+
+def _normalize_extra_group(
+    result: dict[str, Any],
+    raw: dict[str, Any],
+    group: str,
+) -> None:
+    section_raw = raw.get(group)
+    if not isinstance(section_raw, dict):
+        return
+    section = result[group]
+    for field, kind, low, high, fallback in _EXTRA_PARAM_RULES[group]:
+        try:
+            value = float(section_raw.get(field, fallback))
+        except (TypeError, ValueError):
+            value = float(fallback)
+        if not math.isfinite(value):
+            value = float(fallback)
+        value = max(low, min(high, value))
+        section[field] = int(round(value)) if kind is int else round(value, 3)
+    lines_raw = section_raw.get("lines")
+    if not isinstance(lines_raw, list):
+        return
+    by_role = {
+        str(item.get("role") or ""): item
+        for item in lines_raw
+        if isinstance(item, dict)
+    }
+    for index, (role, name, color_key, _legend) in enumerate(_ROLE_GROUPS[group]):
+        item = by_role.get(role)
+        if item is None:
+            continue
+        section["lines"][index] = {
+            "role": role,
+            "label": name,
+            "enabled": bool(item.get("enabled", False)),
+            "color": _normalize_line_color(item.get("color"), color_key),
+        }
 
 
 def apply_indicator_keys(
@@ -418,9 +598,10 @@ def apply_indicator_keys(
         for row in lines:
             row["enabled"] = int(row["period"]) in wanted_periods
         lines.sort(key=lambda row: int(row["period"]))
-    boll_on = "BOLL" in wanted
-    for row in result["BOLL"]["lines"]:
-        row["enabled"] = boll_on
+    for group in ("BOLL", *_EXTRA_GROUPS):
+        on = group in wanted
+        for row in result[group]["lines"]:
+            row["enabled"] = on
     return result
 
 
@@ -444,12 +625,13 @@ def selected_indicator_keys(config: object) -> tuple[str, ...]:
             period = _as_period(row.get("period"))
             if period is not None:
                 keys.append(f"{group}{period}")
-    boll = config.get("BOLL")
-    boll_lines = boll.get("lines") if isinstance(boll, dict) else None
-    if isinstance(boll_lines, list) and any(
-        isinstance(row, dict) and row.get("enabled") for row in boll_lines
-    ):
-        keys.append("BOLL")
+    for group in ("BOLL", *_EXTRA_GROUPS):
+        section = config.get(group)
+        lines = section.get("lines") if isinstance(section, dict) else None
+        if isinstance(lines, list) and any(
+            isinstance(row, dict) and row.get("enabled") for row in lines
+        ):
+            keys.append(group)
     return normalize_indicator_keys(keys)
 
 
@@ -467,16 +649,106 @@ def selected_indicator_labels(config: object) -> tuple[str, ...]:
                     period = _as_period(row.get("period"))
                     if period is not None:
                         labels.append(f"{group}{period}")
-    boll = config.get("BOLL")
-    boll_lines = boll.get("lines") if isinstance(boll, dict) else None
-    if isinstance(boll_lines, list):
-        name_by_role = {role: "%s" % label for role, _, _, label in _BOLL_ROLES}
-        for row in boll_lines:
+    for group, roles in _ROLE_GROUPS.items():
+        section = config.get(group)
+        lines = section.get("lines") if isinstance(section, dict) else None
+        if not isinstance(lines, list):
+            continue
+        name_by_role = {role: legend for role, _name, _key, legend in roles}
+        for row in lines:
             if isinstance(row, dict) and row.get("enabled"):
                 role = str(row.get("role") or "")
                 if role in name_by_role:
                     labels.append(name_by_role[role])
     return tuple(labels)
+
+
+def _extra_group_lines(
+    group: str,
+    section: dict[str, Any],
+    ohlc: pd.DataFrame,
+    slots: pd.Index,
+) -> list[IndicatorLine]:
+    """计算 SAR / KC / DC / ST 中已启用角色的线，并按时间槽对齐。"""
+    if len(ohlc) == 0:
+        return []
+    high = ohlc["high"]
+    low = ohlc["low"]
+    close = ohlc["close"]
+    style = "line"
+    if group == "SAR":
+        sar, bull = parabolic_sar_series(
+            high,
+            low,
+            close,
+            af_step=float(section.get("step", _SAR_STEP)),
+            af_max=float(section.get("max", _SAR_MAX)),
+        )
+        bull_mask = bull.fillna(False).astype(bool)
+        values_by_role = {"up": sar.where(bull_mask), "down": sar.where(~bull_mask)}
+        style = "dots"
+    elif group == "KC":
+        middle, upper, lower = keltner_channel(
+            high,
+            low,
+            close,
+            ema_period=int(section.get("ema", _KC_EMA)),
+            atr_period=int(section.get("atr", _KC_ATR)),
+            mult=float(section.get("mult", _KC_MULT)),
+        )
+        values_by_role = {"mid": middle, "up": upper, "low": lower}
+    elif group == "DC":
+        upper, lower = donchian_channel(
+            high,
+            low,
+            period=int(section.get("period", _DC_PERIOD)),
+        )
+        values_by_role = {"mid": (upper + lower) / 2.0, "up": upper, "low": lower}
+    elif group == "ST":
+        line, direction = supertrend(
+            high,
+            low,
+            close,
+            period=int(section.get("period", _ST_PERIOD)),
+            multiplier=float(section.get("mult", _ST_MULT)),
+        )
+        values_by_role = {"up": line.where(direction > 0), "down": line.where(direction < 0)}
+    else:  # ICH
+        result = ichimoku(
+            high,
+            low,
+            close,
+            tenkan_period=int(section.get("tenkan", _ICH_TENKAN)),
+            kijun_period=int(section.get("kijun", _ICH_KIJUN)),
+            senkou_b_period=int(section.get("senkou_b", _ICH_SENKOU_B)),
+        )
+        values_by_role = {
+            "tenkan": result.tenkan,
+            "kijun": result.kijun,
+            "senkou_a": result.senkou_a,
+            "senkou_b": result.senkou_b,
+            "chikou": result.chikou,
+        }
+    configured = {
+        str(row.get("role") or ""): row
+        for row in (section.get("lines") or [])
+        if isinstance(row, dict)
+    }
+    out: list[IndicatorLine] = []
+    for role, _name, color_key, legend in _ROLE_GROUPS[group]:
+        row = configured.get(role)
+        if not row or not row.get("enabled"):
+            continue
+        out.append(
+            IndicatorLine(
+                color_key,
+                legend,
+                _aligned(values_by_role[role], slots),
+                str(row.get("color") or default_indicator_color(color_key)),
+                style,
+            )
+        )
+    return out
 
 
 def compute_indicator_lines_for_config(
@@ -530,6 +802,15 @@ def compute_indicator_lines_for_config(
                     str(row.get("color") or default_indicator_color(color_key)),
                 )
             )
+    enabled_extra = [
+        group
+        for group in _EXTRA_GROUPS
+        if any(row.get("enabled") for row in normalized[group]["lines"])
+    ]
+    if enabled_extra:
+        ohlc = bars[["high", "low", "close"]].apply(pd.to_numeric, errors="coerce").dropna()
+        for group in enabled_extra:
+            lines.extend(_extra_group_lines(group, normalized[group], ohlc, slots))
     return lines
 
 
@@ -570,4 +851,10 @@ def compute_indicator_lines(
                     IndicatorLine("BOLL_LOW", "BOLL下", _aligned(lower, slots)),
                 ]
             )
+        elif key in _EXTRA_GROUPS:
+            section = default_indicator_config()[key]
+            for row in section["lines"]:
+                row["enabled"] = True
+            ohlc = bars[["high", "low", "close"]].apply(pd.to_numeric, errors="coerce").dropna()
+            lines.extend(_extra_group_lines(key, section, ohlc, slots))
     return lines

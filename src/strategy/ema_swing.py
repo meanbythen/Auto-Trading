@@ -124,8 +124,8 @@ class EmaSwingStrategy(StrategyBase):
 
         self.price_tick = price_tick_for(cfg, self.symbols[0] if self.symbols else "")
 
-        # 方向选择器：两根均线根数自己填，出厂 60 和 120。兼容旧键 ema_fast / ema_slow。
-        self.fast_ma, self.slow_ma = parse_dir_pair(
+        # 方向选择器：双线（60/120）或单线（如 120）。兼容旧键 ema_fast / ema_slow。
+        self.fast_ma, self.slow_ma, self.dir_single = parse_dir_selection(
             box.get("dir_ema_pair"),
             box.get("dir_ema_fast", box.get("ema_fast", 60)),
             box.get("dir_ema_slow", box.get("ema_slow", 120)),
@@ -347,6 +347,12 @@ class EmaSwingStrategy(StrategyBase):
         """发散拦截生效时，收盘信号之外还要一根开仓时刻的即时K线。"""
         return self.divergence_gate_on
 
+    def _dir_label(self) -> str:
+        """方向选择器的说明名：单线写 EMA120，双线写 EMA60/120。"""
+        if self.dir_single:
+            return f"EMA{self.fast_ma}"
+        return f"EMA{self.fast_ma}/{self.slow_ma}"
+
     @property
     def required_bars(self) -> int:
         """均线最长根数 + 几根缓冲，少了算不热；斜率门/ADX 门开着时还要留出回看。
@@ -391,7 +397,7 @@ class EmaSwingStrategy(StrategyBase):
         ema_b = ema_series(close, self.sig_b)
         ema_c = ema_series(close, self.sig_c)
         ema_fast = ema_series(close, self.fast_ma)
-        ema_slow = ema_series(close, self.slow_ma)
+        ema_slow = ema_fast if self.dir_single else ema_series(close, self.slow_ma)
         ema_stop = ema_series(close, self.stop_ema)
         ema_side = (
             ema_stop if self.side_ema == self.stop_ema else ema_series(close, self.side_ema)
@@ -409,17 +415,28 @@ class EmaSwingStrategy(StrategyBase):
         # 交叉方向：从第一根扫到最后，O(n)，不是每根再扫一遍。
         fast_v = ema_fast.to_numpy(dtype=float, copy=False)
         slow_v = ema_slow.to_numpy(dtype=float, copy=False)
+        close_v = close.to_numpy(dtype=float, copy=False)
         sides: list[str] = [""] * n
-        side = ""
-        for i in range(1, n):
-            f0, f1 = fast_v[i - 1], fast_v[i]
-            s0, s1 = slow_v[i - 1], slow_v[i]
-            if not (math.isnan(f0) or math.isnan(f1) or math.isnan(s0) or math.isnan(s1)):
-                if f0 <= s0 and f1 > s1:
-                    side = "long"
-                elif f0 >= s0 and f1 < s1:
-                    side = "short"
-            sides[i] = side
+        if self.dir_single:
+            for i in range(n):
+                c_i, l_i = close_v[i], fast_v[i]
+                if math.isnan(c_i) or math.isnan(l_i):
+                    sides[i] = ""
+                elif c_i > l_i:
+                    sides[i] = "long"
+                elif c_i < l_i:
+                    sides[i] = "short"
+        else:
+            side = ""
+            for i in range(1, n):
+                f0, f1 = fast_v[i - 1], fast_v[i]
+                s0, s1 = slow_v[i - 1], slow_v[i]
+                if not (math.isnan(f0) or math.isnan(f1) or math.isnan(s0) or math.isnan(s1)):
+                    if f0 <= s0 and f1 > s1:
+                        side = "long"
+                    elif f0 >= s0 and f1 < s1:
+                        side = "short"
+                sides[i] = side
 
         # 乖离率：ATR 与 |收盘-止损均线| 的比值；止损接口也用这份 ATR。
         atr_s = average_true_range(high, low, close, self.bias_atr_period)
@@ -485,7 +502,6 @@ class EmaSwingStrategy(StrategyBase):
                     dtype=float, copy=False
                 )
 
-        close_v = close.to_numpy(dtype=float, copy=False)
         a_v = ema_a.to_numpy(dtype=float, copy=False)
         b_v = ema_b.to_numpy(dtype=float, copy=False)
         c_v = ema_c.to_numpy(dtype=float, copy=False)
@@ -530,8 +546,16 @@ class EmaSwingStrategy(StrategyBase):
                 "vb": float(b_v[i]),
                 "vc": float(c_v[i]),
                 "last_cross": sides[i],
-                "cross_up": bool(f_v[i - 1] <= l_v[i - 1] and f_v[i] > l_v[i]),
-                "cross_down": bool(f_v[i - 1] >= l_v[i - 1] and f_v[i] < l_v[i]),
+                "cross_up": (
+                    bool(close_v[i] > f_v[i])
+                    if self.dir_single
+                    else bool(f_v[i - 1] <= l_v[i - 1] and f_v[i] > l_v[i])
+                ),
+                "cross_down": (
+                    bool(close_v[i] < f_v[i])
+                    if self.dir_single
+                    else bool(f_v[i - 1] >= l_v[i - 1] and f_v[i] < l_v[i])
+                ),
                 "sar_now": None if sar_v is None else float(sar_v[i]),
                 "sar_bull": None if bull_v is None else bool(bull_v[i]),
                 "atr": float(atr_v.iloc[i]),
@@ -768,7 +792,7 @@ class EmaSwingStrategy(StrategyBase):
             ema_b = ema_series(close_s, self.sig_b)
             ema_c = ema_series(close_s, self.sig_c)
             ema_fast = ema_series(close_s, self.fast_ma)
-            ema_slow = ema_series(close_s, self.slow_ma)
+            ema_slow = ema_fast if self.dir_single else ema_series(close_s, self.slow_ma)
             ema_stop = ema_series(close_s, self.stop_ema)
             ema_side = (
                 ema_stop
@@ -785,9 +809,14 @@ class EmaSwingStrategy(StrategyBase):
             e_stop = float(ema_stop.iloc[-1])
             e_side = float(ema_side.iloc[-1])
             va, vb, vc = float(ema_a.iloc[-1]), float(ema_b.iloc[-1]), float(ema_c.iloc[-1])
-            last_cross = _last_cross_side(ema_fast, ema_slow)
-            cross_up = e_fast_p <= e_slow_p and e_fast > e_slow
-            cross_down = e_fast_p >= e_slow_p and e_fast < e_slow
+            if self.dir_single:
+                last_cross = _single_line_side(close, e_fast)
+                cross_up = close > e_fast
+                cross_down = close < e_fast
+            else:
+                last_cross = _last_cross_side(ema_fast, ema_slow)
+                cross_up = e_fast_p <= e_slow_p and e_fast > e_slow
+                cross_down = e_fast_p >= e_slow_p and e_fast < e_slow
             sar_now, sar_bull = None, None
             if self.use_sar:
                 if "high" not in bars.columns or "low" not in bars.columns:
@@ -977,10 +1006,11 @@ class EmaSwingStrategy(StrategyBase):
             )
 
         if pos.side != "flat":
-            # 方向反了要看确认：快慢线的差要越过 cross_buffer_atr×ATR 才算死叉/金叉，
-            # 只差零点几点（贴线来回穿）不平仓。缓冲填 0 时退回当根交叉事件。
+            # 方向反了要看确认：双线时快慢线的差要越过 cross_buffer_atr×ATR 才算死叉/金叉；
+            # 单线按「线上多、线下空」，收盘穿到线另一侧就平，不加 ATR 缓冲。
             dir_buffer = 0.0
-            if self.cross_buffer_atr > 0:
+            dir_gap = None if self.dir_single else e_fast - e_slow
+            if not self.dir_single and self.cross_buffer_atr > 0:
                 atr_buf = self._ensure_atr(bars, atr_now)
                 if atr_buf:
                     dir_buffer = float(atr_buf) * self.cross_buffer_atr
@@ -996,7 +1026,7 @@ class EmaSwingStrategy(StrategyBase):
                 side_ma=e_side,
                 cross_up=cross_up,
                 cross_down=cross_down,
-                dir_gap=e_fast - e_slow,
+                dir_gap=dir_gap,
                 dir_buffer=dir_buffer,
                 stacked=_fast_stacked(pos.side, va, vb, vc),
                 sar_now=sar_now,
@@ -1057,14 +1087,18 @@ class EmaSwingStrategy(StrategyBase):
             return StrategyDecision(StrategyAction.HOLD, symbol, "这一根已经处理过")
 
         side, side_msg = self._entry_side(
-            last_cross, va, vb, vc, sar_bull, e_fast=e_fast, e_slow=e_slow
+            last_cross, va, vb, vc, sar_bull, e_fast=e_fast, e_slow=e_slow, close=close
         )
         if not side:
             # 以前这里只 HOLD、不带 blocked，回测「没开成」列表完全看不到。
             # 典型情况：上次死叉仍记空，但 EMA60 已重新站上 EMA120（金叉尚未
             # 被粘性状态吃进 / 或缠绕门判不可信）——图上像多，程序却静默。
             atr_v = self._ensure_atr(bars, atr_now)
-            if e_fast > e_slow:
+            if self.dir_single:
+                tip_side = _single_line_side(close, e_fast)
+                if tip_side not in {"long", "short"}:
+                    tip_side = last_cross if last_cross in {"long", "short"} else "long"
+            elif e_fast > e_slow:
                 tip_side = "long"
             elif e_fast < e_slow:
                 tip_side = "short"
@@ -1074,7 +1108,7 @@ class EmaSwingStrategy(StrategyBase):
                 symbol,
                 bar_id,
                 "dir_filter",
-                side_msg or f"EMA{self.fast_ma}/{self.slow_ma} 方向未定，暂不开仓",
+                side_msg or f"{self._dir_label()} 方向未定，暂不开仓",
                 tip_side,
                 close,
                 entry_stop(tip_side),
@@ -1087,7 +1121,20 @@ class EmaSwingStrategy(StrategyBase):
         # 被拦住时仍可能算一笔假设止损写入 meta，但 announce=False，
         # 不再刷「开空止损方向冲突」——那不是已经下的单。
         if self.use_dir_filter and _broke_stop_ma(side, close, e_side):
-            if side == "short":
+            if self.dir_single:
+                if side == "short":
+                    msg = (
+                        f"大方向仍是空（收盘在单线 {self._dir_label()} 下方）。"
+                        f"价格 {close:.2f} 还在多空分界线 EMA{self.side_ema} {e_side:.2f} 上面，"
+                        f"站错边，等跌破再开空"
+                    )
+                else:
+                    msg = (
+                        f"大方向仍是多（收盘在单线 {self._dir_label()} 上方）。"
+                        f"价格 {close:.2f} 还在多空分界线 EMA{self.side_ema} {e_side:.2f} 下面，"
+                        f"站错边，等站上再开多"
+                    )
+            elif side == "short":
                 msg = (
                     f"大方向仍是空（EMA{self.fast_ma}/{self.slow_ma} 没金叉）。"
                     f"价格 {close:.2f} 还在多空分界线 EMA{self.side_ema} {e_side:.2f} 上面，"
@@ -1515,13 +1562,14 @@ class EmaSwingStrategy(StrategyBase):
             return 0
         close_s = pd.to_numeric(bars["close"], errors="coerce")
         fast = ema_series(close_s, self.fast_ma)
-        slow = ema_series(close_s, self.slow_ma)
+        slow = fast if self.dir_single else ema_series(close_s, self.slow_ma)
         line_a = ema_series(close_s, self.sig_a)
         line_b = ema_series(close_s, self.sig_b)
         line_c = ema_series(close_s, self.sig_c)
         count = 0
         for i in range(len(close_s) - 1, -1, -1):
             values = (
+                close_s.iloc[i],
                 fast.iloc[i],
                 slow.iloc[i],
                 line_a.iloc[i],
@@ -1530,11 +1578,11 @@ class EmaSwingStrategy(StrategyBase):
             )
             if any(pd.isna(item) for item in values):
                 break
-            e_fast, e_slow, va, vb, vc = (float(item) for item in values)
-            # 贴在一起不算站稳，必须快线明确在慢线的趋势一侧。
-            if side == "long" and not (e_fast > e_slow):
+            px, e_fast, e_slow, va, vb, vc = (float(item) for item in values)
+            # 贴在一起不算站稳，必须明确站在趋势一侧；单线看收盘，双线看快慢线。
+            if side == "long" and not (px > e_fast if self.dir_single else e_fast > e_slow):
                 break
-            if side == "short" and not (e_fast < e_slow):
+            if side == "short" and not (px < e_fast if self.dir_single else e_fast < e_slow):
                 break
             if side not in {"long", "short"}:
                 break
@@ -1581,16 +1629,28 @@ class EmaSwingStrategy(StrategyBase):
         *,
         e_fast: float,
         e_slow: float,
+        close: float | None = None,
     ) -> tuple[str, str]:
         """按勾选的开仓条件决定做多/做空。返回 (方向, 不能开仓的说明)。
 
-        关键设计：use_dir_filter=True 时，必须同时满足——
+        关键设计：双线 use_dir_filter=True 时，必须同时满足——
           1. last_cross 存在（历史上发生过金叉/死叉）
           2. 当前 EMA_fast / EMA_slow 方向和 last_cross 一致
           3. EMA_fast / EMA_slow 没有缠绕（差距不能太小）
         否则 last_cross 就是过时的信息，不能用来开仓。
+        单线模式不看交叉：收盘在线上做多、线下做空，贴线不算方向。
         """
         if self.use_dir_filter:
+            if self.dir_single:
+                line = float(e_fast)
+                price = float(close) if close is not None else line
+                side = _single_line_side(price, line)
+                if side:
+                    return side, ""
+                return "", (
+                    f"收盘 {price:.2f} 贴着单线 EMA{self.fast_ma}={line:.2f}，"
+                    f"线上多线下空，方向未定"
+                )
             if not last_cross:
                 return "", (
                     f"还没有 EMA{self.fast_ma}/{self.slow_ma} 金叉或死叉，"
@@ -1831,6 +1891,17 @@ class EmaSwingStrategy(StrategyBase):
             opposite = (pos.side == "long" and cross_down) or (pos.side == "short" and cross_up)
             crossed_down = cross_down
         if self.exit_on_dir and opposite:
+            if self.dir_single:
+                word = "跌破" if pos.side == "long" else "站上"
+                return self._close_decision(
+                    symbol,
+                    pos,
+                    now,
+                    bar_id,
+                    f"收盘 {close:.2f} {word}单线 EMA{self.fast_ma}，"
+                    f"线下空线上多，方向反了，平"
+                    f"{'多' if pos.side == 'long' else '空'}",
+                )
             detail = ""
             if dir_buffer > 0 and dir_gap is not None:
                 detail = f"（快慢线差 {dir_gap:+.2f}，已超过缓冲 {dir_buffer:.2f}）"
@@ -1939,7 +2010,7 @@ class EmaSwingStrategy(StrategyBase):
         else:
             parts: list[str] = []
             if self.use_dir_filter:
-                parts.append(f"EMA{self.fast_ma}/{self.slow_ma}方向")
+                parts.append(f"{self._dir_label()}方向")
             if self.use_sig_filter:
                 parts.append(f"EMA{self.sig_a}/{self.sig_b}/{self.sig_c}排列")
             if self.divergence_gate_on:
@@ -2351,6 +2422,51 @@ def parse_dir_pair(label: Any, fast: Any, slow: Any) -> tuple[int, int]:
     return parse_ema_pair_label(f"{fast}/{slow}", default_fast=60, default_slow=120)
 
 
+def _ints_in_text(text: str) -> list[int]:
+    """把文字里的连续数字挑出来，例如 EMA(21)/EMA(122) → [21, 122]。"""
+    nums: list[int] = []
+    buf = ""
+    for ch in text:
+        if ch.isdigit():
+            buf += ch
+        else:
+            if buf:
+                nums.append(int(buf))
+                buf = ""
+    if buf:
+        nums.append(int(buf))
+    return nums
+
+
+def parse_dir_selection(
+    label: Any,
+    fast: Any,
+    slow: Any,
+) -> tuple[int, int, bool]:
+    """方向选择器。一个数字=单线（线上多、线下空），两个数字=双线交叉。
+
+    返回 (fast_ma, slow_ma, dir_single)。单线时两根都记同一根，方便旧代码取用。
+    """
+    if label:
+        text = str(label).strip().upper()
+        for junk in ("EMA", "(", ")", "（", "）", " "):
+            text = text.replace(junk, "")
+        nums = _ints_in_text(text)
+        if len(nums) >= 2:
+            a, b = _ema_pair_ints(nums[0], nums[1], 60, 120)
+            return a, b, False
+        if len(nums) == 1:
+            value = max(2, min(240, int(nums[0])))
+            return value, value, True
+    a, b = parse_dir_pair(None, fast, slow)
+    return a, b, False
+
+
+def format_dir_selection(fast: int, slow: int, single: bool) -> str:
+    """方向选择器写回配置的文字：单线写一个数，双线写 60/120。"""
+    return str(int(fast)) if single else f"{int(fast)}/{int(slow)}"
+
+
 def parse_sig_triple(
     label: Any,
     a: Any = 5,
@@ -2401,6 +2517,17 @@ def _broke_stop_ma(side: str, close: float, stop_ma: float) -> bool:
     if side == "long":
         return close <= stop_ma
     return close >= stop_ma
+
+
+def _single_line_side(close: float, line: float) -> str:
+    """单线方向：收盘在线上做多、线下做空，正好贴线不算方向。"""
+    if not (math.isfinite(float(close)) and math.isfinite(float(line))):
+        return ""
+    if float(close) > float(line):
+        return "long"
+    if float(close) < float(line):
+        return "short"
+    return ""
 
 
 def _broke_ema120(side: str, close: float, ema120: float) -> bool:

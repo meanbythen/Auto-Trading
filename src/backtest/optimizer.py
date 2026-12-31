@@ -905,9 +905,16 @@ def _factory_values(engine: str) -> dict[str, Any]:
     if engine in ("ema_swing", "macd_swing"):
         box = snap.get("ema_swing") or snap.get("macd_swing") or {}
         values.setdefault("timeframe", snap.get("timeframe", "5"))
+        from src.strategy.ema_swing import format_dir_selection, parse_dir_selection
+
+        _a, _b, _single = parse_dir_selection(
+            box.get("dir_ema_pair"),
+            box.get("dir_ema_fast", 60),
+            box.get("dir_ema_slow", 120),
+        )
         values.setdefault(
             "dir_ema_pair",
-            f"{box.get('dir_ema_fast', 60)}/{box.get('dir_ema_slow', 120)}",
+            format_dir_selection(_a, _b, _single),
         )
         values.setdefault(
             "sig_ema_triple",
@@ -1848,11 +1855,20 @@ def _apply_params(cfg: dict[str, Any], params: dict[str, Any], engine: str | Non
                 "dir_ema_fast",
                 "dir_ema_slow",
             ):
-                from src.strategy.ema_swing import parse_dir_pair, parse_ema_len
+                from src.strategy.ema_swing import (
+                    format_dir_selection,
+                    parse_dir_pair,
+                    parse_dir_selection,
+                    parse_ema_len,
+                )
 
                 # 优化表可写 21/122，也可分开写两根。短的会排到前面。
+                # 只写一个数（如 120）是单线方向选择器：线上多、线下空。
+                single = False
                 if k == "dir_ema_pair":
-                    a, b = parse_dir_pair(v, box.get("dir_ema_fast", 60), box.get("dir_ema_slow", 120))
+                    a, b, single = parse_dir_selection(
+                        v, box.get("dir_ema_fast", 60), box.get("dir_ema_slow", 120)
+                    )
                 elif k == "dir_ema_fast":
                     a, b = parse_dir_pair(
                         None,
@@ -1867,7 +1883,7 @@ def _apply_params(cfg: dict[str, Any], params: dict[str, Any], engine: str | Non
                     )
                 box["dir_ema_fast"] = a
                 box["dir_ema_slow"] = b
-                box["dir_ema_pair"] = f"{a}/{b}"
+                box["dir_ema_pair"] = format_dir_selection(a, b, single)
                 box["ema_fast"] = a
                 box["ema_slow"] = b
                 continue
@@ -3606,7 +3622,14 @@ def current_params_from_config(
             )
             continue
         if key == "dir_ema_pair":
-            out[key] = f"{int(box.get('dir_ema_fast', 5))}/{int(box.get('dir_ema_slow', 20))}"
+            from src.strategy.ema_swing import format_dir_selection, parse_dir_selection
+
+            a, b, single = parse_dir_selection(
+                box.get("dir_ema_pair"),
+                box.get("dir_ema_fast", 5),
+                box.get("dir_ema_slow", 20),
+            )
+            out[key] = format_dir_selection(a, b, single)
             continue
         if key == "session_scope":
             out[key] = schedule.get("session_scope", "all")

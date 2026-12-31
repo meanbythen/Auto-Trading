@@ -493,6 +493,23 @@ class KlineChartWidget(QWidget):
             if values is None:
                 continue
             color = self._overlay_line_color(line)
+            style = str(self._overlay_attr(line, "style", "line") or "line")
+            if style == "dots":
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(color)
+                for offset in range(count):
+                    pos = start + offset
+                    try:
+                        value = float(values.iloc[pos])
+                    except (AttributeError, IndexError, TypeError, ValueError):
+                        continue
+                    if not math.isfinite(value):
+                        continue
+                    x = left + step * (offset + 0.5)
+                    y = top + price_h * (high - value) / price_span
+                    painter.drawEllipse(QPointF(x, y), 3.0, 3.0)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                continue
             pen = QPen(color, 1.4)
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -690,8 +707,16 @@ class KlineChartWidget(QWidget):
             if y > bottom_limit:
                 break
             color = self._overlay_line_color(line)
-            painter.setPen(QPen(color, 1.6))
-            painter.drawLine(QPointF(x, y + line_h / 2), QPointF(x + 10, y + line_h / 2))
+            style = str(self._overlay_attr(line, "style", "line") or "line")
+            if style == "dots":
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(color)
+                painter.drawEllipse(QPointF(x + 5.0, y + line_h / 2), 3.0, 3.0)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+            else:
+                painter.setPen(QPen(color, 1.6))
+                painter.drawLine(QPointF(x, y + line_h / 2), QPointF(x + 10, y + line_h / 2))
+            painter.setPen(QPen(color, 1))
             painter.drawText(
                 QRectF(x + 12, y, item_w, line_h),
                 int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),

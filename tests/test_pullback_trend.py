@@ -91,6 +91,17 @@ def _gate(strategy: PullbackTrendStrategy, **kwargs):
     return strategy._entry_extra_gate(args.pop("side"), args.pop("close"), **args)
 
 
+def test_pullback_single_line_direction_uses_close_vs_line() -> None:
+    """顺大逆小用单线方向：看收盘在线哪侧，不加双线差值缓冲。"""
+    s = PullbackTrendStrategy(_cfg(dir_ema_pair="120", cross_buffer_atr=50.0))
+    assert s.dir_single is True
+    stage, reason, stop = _gate(s, e_fast=100.0, e_slow=100.0, close=100.4)
+    assert reason == "" and stage == "" and stop > 0
+    # 收盘跑到线下面，和大方向多不一致，不做逆势单。
+    stage, reason, stop = _gate(s, side="long", e_fast=100.0, e_slow=100.0, close=99.6)
+    assert stage == "pullback" and "单线 EMA120" in reason and stop == 0.0
+
+
 def test_gate_blocks_while_short_triple_still_with_trend() -> None:
     """短期三线还顺着大方向（没有回调）就不开。"""
     s = PullbackTrendStrategy(_cfg())

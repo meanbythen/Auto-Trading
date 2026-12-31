@@ -386,7 +386,7 @@ PARAM_LABELS_CN: dict[str, str] = {
     "exit_on_dir": "逻辑止损：方向选择器",
     "exit_on_sig": "逻辑止损：信号发生器",
     "exit_on_sar": "逻辑止损：SAR确认",
-    "dir_ema_pair": "方向选择器（2根）",
+    "dir_ema_pair": "方向选择器（单线/双线）",
     "sig_ema_triple": "信号发生器（3根）",
     "stop_ema": "止损均线",
     "side_ema": "多空分界线",
@@ -544,6 +544,7 @@ PARAM_VALUE_LABELS_CN: dict[str, dict[str, str]] = {
         "6/13/5": "6 / 13 / 5",
     },
     "dir_ema_pair": {
+        "120": "单线 EMA120（线上多/线下空）",
         "5/20": "EMA5 / EMA20",
         "20/60": "EMA20 / EMA60",
         "60/120": "EMA60 / EMA120",

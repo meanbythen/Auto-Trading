@@ -338,7 +338,6 @@ class ChartPage(QWidget):
         self.order_combo = self.trade_panel.order_combo
         self.log_box = self.trade_panel.log_box
         self.quote_table = self.watch_panel.table
-        self.watch_line = self.watch_panel.watch_line
         self.sub_btn = self.watch_panel.sub_btn
         self.diag_btn = self.watch_panel.diag_btn
         self.local_time = self.watch_panel.local_time

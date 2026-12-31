@@ -90,6 +90,9 @@ def test_chart_page_compact_single_row_toolbar(qapp, tmp_path: Path) -> None:
             "空白槽位表示缺数据",
             "来自共享行情源",
             "最多关注 5 个合约",
+            "来自策略腿里的合约",
+            "配置关注共",
+            "未占行",
             "常驻已登录时自动接管",
             "点击最新价或五档价格",
         ):

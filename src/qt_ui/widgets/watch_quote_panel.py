@@ -103,11 +103,6 @@ class WatchQuotePanel(QWidget):
         buttons.addWidget(self.local_time)
         root.addLayout(buttons)
 
-        self.watch_line = QLabel("")
-        self.watch_line.setObjectName("CardNote")
-        self.watch_line.setWordWrap(True)
-        root.addWidget(self.watch_line)
-
     # ---------- 合约名单 ----------
     def symbols(self) -> list[str]:
         result: list[str] = []
@@ -152,18 +147,7 @@ class WatchQuotePanel(QWidget):
         if self._suppress or item.column() != 0:
             return
         self._clear_row(item.row())
-        self._paint_watch_line()
         self.symbols_changed.emit()
-
-    def _paint_watch_line(self) -> None:
-        shown = min(max(len(self._watch), len(self.symbols())), WATCH_ROWS)
-        line = f"盘口 {shown} 行来自策略腿里的合约（当前交易合约排第一）。"
-        if len(self._watch) > WATCH_ROWS:
-            line += (
-                f"配置关注共 {len(self._watch)} 个，其余 {len(self._watch) - WATCH_ROWS} 个"
-                "未占行；当前图表合约仍会订阅。"
-            )
-        self.watch_line.setText(line)
 
     def sync_from_cfg(self, cfg: dict[str, Any], *, force: bool = False) -> bool:
         new = watch_seed(cfg)
@@ -182,7 +166,6 @@ class WatchQuotePanel(QWidget):
             if force or seeded or current_key in old_keys or not current_key:
                 if current_key != symbol_key(want):
                     self._set_symbol(row, want)
-        self._paint_watch_line()
         if not force:
             self.symbols_changed.emit()
         return True

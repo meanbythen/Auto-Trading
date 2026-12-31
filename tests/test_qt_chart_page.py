@@ -571,7 +571,7 @@ def test_chart_page_watch_quote_shows_rows_and_click_switches_symbol(
         )
         page.show_series(series)
         page._refresh_quote()
-        assert page.watch_line.text().startswith("盘口 2 行")
+        assert not hasattr(page, "watch_line")
         assert page.quote_table.item(0, 0).text() == "fu2703"
         assert page.quote_table.item(1, 0).text() == "MA2701"
         assert "2400" in page.quote_table.item(1, 1).text()

@@ -93,17 +93,30 @@ class PullbackTrendStrategy(EmaSwingStrategy):
         atr_v = float(atr)
         want = "多" if side == "long" else "空"
 
-        # ① 方向要真的站稳：快慢线差值超过缓冲，且和信号方向同向。
-        gap = float(e_fast) - float(e_slow)
-        buffer_v = max(0.0, float(self.cross_buffer_atr)) * atr_v
-        if buffer_v > 0 and abs(gap) < buffer_v:
-            return (
-                "pullback",
-                f"EMA{self.fast_ma}/{self.slow_ma} 差值 {gap:+.2f} 没超过缓冲 "
-                f"{buffer_v:.2f}（{self.cross_buffer_atr:g}×ATR），方向还没站稳，先不开",
-                0.0,
-            )
+        # ① 方向要真的站稳：双线看快慢线差值超过缓冲；单线只看收盘在线哪一侧，不加缓冲。
+        if self.dir_single:
+            line = float(e_fast)
+            gap = float(close) - line
+        else:
+            line = 0.0
+            gap = float(e_fast) - float(e_slow)
+            buffer_v = max(0.0, float(self.cross_buffer_atr)) * atr_v
+            if buffer_v > 0 and abs(gap) < buffer_v:
+                return (
+                    "pullback",
+                    f"EMA{self.fast_ma}/{self.slow_ma} 差值 {gap:+.2f} 没超过缓冲 "
+                    f"{buffer_v:.2f}（{self.cross_buffer_atr:g}×ATR），方向还没站稳，先不开",
+                    0.0,
+                )
         if (side == "long" and gap <= 0) or (side == "short" and gap >= 0):
+            if self.dir_single:
+                where = "下方" if side == "long" else "上方"
+                return (
+                    "pullback",
+                    f"方向选择器给的是{want}，但收盘 {close:.2f} 已在 "
+                    f"单线 EMA{self.fast_ma}={line:.2f} {where}，不做逆势单",
+                    0.0,
+                )
             return (
                 "pullback",
                 f"方向选择器给的是{want}，但 EMA{self.fast_ma}={e_fast:.2f} 已在 "

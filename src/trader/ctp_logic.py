@@ -737,27 +737,26 @@ def absorb_position_row(view: PositionView, row: dict[str, Any]) -> None:
     position = int(row.get("position") or 0)
     today = int(row.get("today") or 0)
     yesterday = int(row.get("yesterday") or 0)
-    if position == 0 and today == 0 and yesterday == 0:
+    if position <= 0:
+        # Position 是现在还持有的手数。平掉隔夜仓后 YdPosition / TodayPosition
+        # 以及开仓成本可能残留旧值；总持仓已经是 0 就是空仓，不能再拿残留字段兜底。
         return
     direction = str(row.get("direction") or "")
     exchange = str(row.get("exchange") or "").upper()
     product = product_code(str(row.get("symbol") or ""))
     shfe_style = exchange in {"SHFE", "INE"} or product == "bu"
     if shfe_style:
-        # 这一行要么是昨仓，要么是今仓。Position 为 0 时用昨仓/今仓数字兜底。
+        # 上期所/能源中心把昨仓、今仓拆成两行，每行 Position 就是该行剩余手数。
         if yesterday > 0 and today == 0:
-            add_yd = position or yesterday
+            add_yd = position
             add_td = 0
         else:
-            add_td = position or today
+            add_td = position
             add_yd = 0
     else:
         # 现在还剩几手只看 Position。昨仓字段平仓后可能残留，不能再加一次。
-        held = position
-        if held <= 0:
-            return
-        add_td = min(max(today, 0), held)
-        add_yd = held - add_td
+        add_td = min(max(today, 0), position)
+        add_yd = position - add_td
     # 开仓成本和浮盈跟这一行的方向走。上期所今昨拆成两行时，两边各自加一次。
     cost = float(row.get("open_cost") or 0)
     profit = float(row.get("position_profit") or 0)

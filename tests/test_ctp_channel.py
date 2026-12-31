@@ -262,6 +262,44 @@ def test_dce_flat_after_close_ignores_leftover_yesterday() -> None:
     assert closed.short_open_cost == 0.0
 
 
+def test_shfe_flat_after_close_ignores_leftover_yesterday_and_cost() -> None:
+    """上期所平掉昨仓后 Position 已是 0，但 YdPosition、开仓成本可能还残留旧值。"""
+    closed = PositionView()
+    absorb_position_row(
+        closed,
+        {
+            "symbol": "fu2703",
+            "exchange": "SHFE",
+            "direction": "3",
+            "position": 0,
+            "today": 0,
+            "yesterday": 1,
+            "open_cost": 37520.0,
+            "position_profit": 0.0,
+        },
+    )
+    assert closed.short_lots == 0
+    assert closed.short_yesterday == 0
+    assert closed.net == 0
+    assert closed.short_open_cost == 0.0
+    # 同一轮里另一行真正还持有的今仓仍照常收进来。
+    absorb_position_row(
+        closed,
+        {
+            "symbol": "fu2703",
+            "exchange": "SHFE",
+            "direction": "3",
+            "position": 1,
+            "today": 1,
+            "yesterday": 0,
+            "open_cost": 37000.0,
+        },
+    )
+    assert closed.short_lots == 1
+    assert closed.short_today == 1
+    assert closed.short_yesterday == 0
+
+
 def test_dce_yesterday_left_is_position_minus_today() -> None:
     """昨仓字段是昨收时的数。平掉一部分后它不减少，剩余昨仓用总持仓减今仓。"""
     view = PositionView()

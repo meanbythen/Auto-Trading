@@ -50,15 +50,29 @@ def _strategy_facts(strategy: Any, bars: pd.DataFrame) -> str:
     close = pd.to_numeric(bars["close"], errors="coerce")
     parts: list[str] = []
     fast_now = _ema_last(close, fast)
-    slow_now = _ema_last(close, slow)
-    if fast_now is not None and slow_now is not None:
-        if fast_now > slow_now:
-            side = "多头"
-        elif fast_now < slow_now:
-            side = "空头"
-        else:
-            side = "走平"
-        parts.append(f"方向EMA{fast}/{slow}={fast_now:.2f}/{slow_now:.2f}（{side}）")
+    single = bool(getattr(strategy, "dir_single", False))
+    if single:
+        if fast_now is not None and len(close) > 0:
+            price = float(close.iloc[-1])
+            if price > fast_now:
+                side = "多头"
+            elif price < fast_now:
+                side = "空头"
+            else:
+                side = "走平"
+            parts.append(
+                f"方向单线EMA{fast}={fast_now:.2f}（收盘{price:.2f}，{side}）"
+            )
+    else:
+        slow_now = _ema_last(close, slow)
+        if fast_now is not None and slow_now is not None:
+            if fast_now > slow_now:
+                side = "多头"
+            elif fast_now < slow_now:
+                side = "空头"
+            else:
+                side = "走平"
+            parts.append(f"方向EMA{fast}/{slow}={fast_now:.2f}/{slow_now:.2f}（{side}）")
     lengths = [getattr(strategy, name, None) for name in ("sig_a", "sig_b", "sig_c")]
     if all(isinstance(item, int) for item in lengths):
         values = [_ema_last(close, int(item)) for item in lengths]

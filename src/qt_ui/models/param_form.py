@@ -277,16 +277,29 @@ def _deep_merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
 
 
 class _EmaListEditor(QWidget):
-    """方向两根 / 信号三根均线：像旧版那样逐个数字自由改，不再用固定下拉。"""
+    """方向两根 / 信号三根均线：像旧版那样逐个数字自由改，不再用固定下拉。
+
+    方向选择器带「单线」勾选：勾上只显示第一根，表示线上多、线下空，不看双线交叉。
+    """
 
     changed = Signal()
 
-    def __init__(self, count: int, values: list[int], parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        count: int,
+        values: list[int],
+        parent: QWidget | None = None,
+        *,
+        allow_single: bool = False,
+        single: bool = False,
+    ) -> None:
         super().__init__(parent)
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(4)
         self._spins: list[QSpinBox] = []
+        self._separators: list[QLabel] = []
+        self.single_check: QCheckBox | None = None
         for index in range(count):
             spin = QSpinBox()
             # 旧版均线根数是自由填写的，这里只挡 0 和负数，上限放宽到 10000。
@@ -300,11 +313,38 @@ class _EmaListEditor(QWidget):
                 box = QLabel("/")
                 box.setStyleSheet("color: #8A94A6;")
                 row.addWidget(box)
+                self._separators.append(box)
             self._spins.append(spin)
             spin.valueChanged.connect(self.changed)
+        if allow_single:
+            self.single_check = QCheckBox("单线")
+            self.single_check.setToolTip(
+                "只填一根均线：收盘在线上做多、线下做空，不看双线交叉"
+            )
+            self.single_check.setStyleSheet("QCheckBox { spacing: 3px; }")
+            self.single_check.setChecked(bool(single))
+            self.single_check.toggled.connect(self._on_single_toggled)
+            row.addWidget(self.single_check)
+            self._apply_single_visibility()
         row.addStretch(1)
 
+    def _on_single_toggled(self, _checked: bool) -> None:
+        self._apply_single_visibility()
+        self.changed.emit()
+
+    def _apply_single_visibility(self) -> None:
+        single = self.is_single()
+        for spin in self._spins[1:]:
+            spin.setVisible(not single)
+        for sep in self._separators:
+            sep.setVisible(not single)
+
+    def is_single(self) -> bool:
+        return bool(self.single_check is not None and self.single_check.isChecked())
+
     def numbers(self) -> list[int]:
+        if self.is_single():
+            return [int(self._spins[0].value())]
         return [int(spin.value()) for spin in self._spins]
 
 
@@ -426,9 +466,15 @@ class ParamForm(QWidget):
                 )
             # 方向选择器 / 信号发生器：像旧版那样拆成逐个数输入，右边跟开仓/止损开关。
             if not prefix and str(key) in ("dir_ema_pair", "sig_ema_triple"):
+                is_dir = str(key) == "dir_ema_pair"
+                dir_single = is_dir and len(
+                    re.findall(r"\d+", str(values.get(key) or ""))
+                ) == 1
                 editor = _EmaListEditor(
-                    2 if str(key) == "dir_ema_pair" else 3,
+                    2 if is_dir else 3,
                     self._ema_numbers(values, str(key)),
+                    allow_single=is_dir,
+                    single=dir_single,
                 )
                 self._ema_editors[str(key)] = editor
                 self._connect_changed(editor)
@@ -630,6 +676,8 @@ class ParamForm(QWidget):
         """读当前根数：先认「60/120」标签，认不出再用分开的旧键。"""
         count = 2 if key == "dir_ema_pair" else 3
         nums = [int(item) for item in re.findall(r"\d+", str(values.get(key) or ""))]
+        if key == "dir_ema_pair" and len(nums) == 1:
+            return [nums[0], nums[0]]
         if len(nums) >= count:
             return nums[:count]
         if key == "dir_ema_pair":
@@ -753,8 +801,14 @@ class ParamForm(QWidget):
             nums = editor.numbers()
             out[key] = "/".join(str(n) for n in nums)
             if key == "dir_ema_pair":
-                out["dir_ema_fast"], out["dir_ema_slow"] = nums
-                out["ema_fast"], out["ema_slow"] = nums
+                if editor.is_single():
+                    # 单线：标签只写一个数，分开的旧键都记同一根。
+                    out[key] = str(nums[0])
+                    out["dir_ema_fast"] = out["dir_ema_slow"] = nums[0]
+                    out["ema_fast"] = out["ema_slow"] = nums[0]
+                else:
+                    out["dir_ema_fast"], out["dir_ema_slow"] = nums
+                    out["ema_fast"], out["ema_slow"] = nums
             else:
                 out["sig_ema_a"], out["sig_ema_b"], out["sig_ema_c"] = nums
         for key, box in self._flag_boxes.items():

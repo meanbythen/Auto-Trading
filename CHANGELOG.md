@@ -4,6 +4,48 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 74.22.1 — 2026-12-31
+
+### K 线图盘口下方说明文本移除
+
+- [src/qt_ui/widgets/watch_quote_panel.py](src/qt_ui/widgets/watch_quote_panel.py)：删除盘口表格下方的说明标签及刷新逻辑，不再显示「盘口 5 行来自策略腿里的合约……配置关注共 N 个，其余 M 个未占行；当前图表合约仍会订阅」这段文本；盘口表格、订阅/诊断按钮和行情显示不变。
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：移除对应的 `watch_line` 引用。
+- [tests/test_qt_chart_page.py](tests/test_qt_chart_page.py)、[tests/test_chart_layout.py](tests/test_chart_layout.py)：更新断言，确认该说明文本不再出现。`ruff`、`mypy` 通过，默认全量 4148 项测试通过。
+
+## 74.22.0 — 2026-12-31
+
+### K 线图新增主图指标：SAR 红绿点、Keltner、Donchian、SuperTrend、一目均衡表
+
+- [src/data/chart_indicators.py](src/data/chart_indicators.py)：`IndicatorLine` 新增 `style`（`line` 折线 / `dots` 散点）；新增 5 组主图可叠加指标，全部按配置参数计算、按时间槽对齐并独立配色，默认关闭，可在指标设置窗口逐组启用：
+  - **SAR 抛物线转向**：加速步长（0.02）、加速上限（0.2），多头在价格下方画红点、空头在价格上方画绿点（两色可改）。
+  - **KC 肯特纳通道**：EMA(典型价) ± 倍数×ATR，默认 20/10/2，中/上/下三轨。
+  - **DC 唐奇安通道**：近 N 根最高/最低价，默认 20，上/下轨与中轨。
+  - **ST 超级趋势**：ATR 通道趋势线，默认 10/3，多头线/空头线分段显示。
+  - **ICH 一目均衡表**：转换线/基准线/先行 A/先行 B/迟行线，默认 9/26/52。
+- [src/qt_ui/widgets/indicator_settings_dialog.py](src/qt_ui/widgets/indicator_settings_dialog.py)：指标设置左侧新增上述分组，右侧按组显示参数输入框；沿用原有启用勾选、颜色选择和保存持久化，MA/EMA 添加删除均线逻辑不变。
+- [src/qt_ui/widgets/kline_chart.py](src/qt_ui/widgets/kline_chart.py)：主图叠加层支持散点绘制（SAR 红绿点）及对应图例圆点；折线指标绘制不变。
+- [tests/test_chart_overlays.py](tests/test_chart_overlays.py)：补充新指标计算、参数规范化、单线键映射、图例标签、设置窗口参数/颜色/持久化和散点渲染回归用例。`ruff`、`mypy` 通过，默认全量 4148 项测试通过。
+
+## 74.21.1 — 2026-12-31
+
+### 修复平昨后柜台持仓仍显示残留空仓
+
+- [src/trader/ctp_logic.py](src/trader/ctp_logic.py)：`absorb_position_row` 现在只要柜台 `Position <= 0` 就按空仓忽略整行，不再用残留的 `YdPosition` / `TodayPosition` 或 `OpenCost` 兜底。此前上期所/能源中心（SHFE/INE、沥青）昨仓拆行在平掉隔夜仓后，`Position=0` 但 `YdPosition` 仍残留 1，会被误算成还持有空仓，导致柜台持仓、运行页、程序对账持续显示假持仓并把该合约冻结。
+- [tests/test_ctp_channel.py](tests/test_ctp_channel.py)：新增上期所平昨后残留昨仓与开仓成本的回归用例，并验证同一轮真实今仓仍正常累计。
+- 修复后重启程序，启动对账会按柜台空仓清掉本地误认领的假持仓并解除 `fu2703` 冻结；`ruff`、`mypy` 通过，默认全量 4147 项测试通过。
+
+## 74.21.0 — 2026-12-31
+
+### 方向选择器单线模式（线上多、线下空）
+
+- [src/strategy/ema_swing.py](src/strategy/ema_swing.py)：方向选择器支持只填一根均线（如 `dir_ema_pair: "120"` 或 `"EMA120"`）。单线时不看双线金叉/死叉与 `last_cross` 粘性，收盘在均线上方做多、下方做空，正好贴线不算方向；持仓后收盘跌破均线平多、站上均线平空，不加 ATR 缓冲（`cross_buffer_atr` 在单线模式下不生效），也不做双线缠绕差距过滤。双线配置（`60/120`）行为保持不变；新增 `parse_dir_selection` / `format_dir_selection`，旧 `parse_dir_pair` 保留兼容。
+- [src/strategy/pullback_trend.py](src/strategy/pullback_trend.py)：顺大逆小复用单线方向语义，方向站稳检查改为收盘相对单线的位置，单线不加 `cross_buffer_atr` 差值缓冲；双线逻辑不变。
+- [src/strategy/explain.py](src/strategy/explain.py)：扫描解说的方向显示适配单线（输出「方向单线EMA120」及收盘相对位置）。
+- [src/qt_ui/models/param_form.py](src/qt_ui/models/param_form.py)：方向选择器行新增「单线」勾选框，勾选后只保留一根输入框；保存时 `dir_ema_pair` 写一个数字，并把 `dir_ema_fast/slow`、`ema_fast/slow` 统一写成同一根；取消勾选恢复 `a/b` 双线。标签改为「方向选择器（单线/双线）」。
+- [src/backtest/optimizer.py](src/backtest/optimizer.py)、[src/backtest/filter_contribution.py](src/backtest/filter_contribution.py)、[src/backtest/param_meta.py](src/backtest/param_meta.py)：优化参数规范化保留单线标签，不再改写成 `a/b`；过滤器贡献度模拟支持单线收盘穿线离场；补充单线值说明。
+- [docs/配置说明书.md](docs/配置说明书.md)：更新方向选择器条目，说明单线/双线用法。
+- [tests/test_ema_swing.py](tests/test_ema_swing.py)、[tests/test_pullback_trend.py](tests/test_pullback_trend.py)、[tests/test_qt_smoke.py](tests/test_qt_smoke.py)：新增单线解析、开仓方向不看交叉、预计算/单根重算两条路径的开多与跌破平多、优化规范化、顺大逆小单线方向、界面单线勾选与保存回读等回归用例。`ruff`、`mypy` 通过，默认全量 4146 项测试通过。
+
 ## 74.20.1 — 2026-12-31
 
 ### 指标设置窗口复选框对比度修复

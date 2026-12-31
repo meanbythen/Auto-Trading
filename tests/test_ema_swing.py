@@ -12,7 +12,9 @@ from src.strategy.ema_swing import (
     EmaSwingStrategy,
     _broke_ema120,
     _fast_stacked,
+    format_dir_selection,
     parse_dir_pair,
+    parse_dir_selection,
     parse_ema_len,
     parse_sig_triple,
 )
@@ -166,6 +168,97 @@ def test_parse_free_ema_numbers() -> None:
     s = EmaSwingStrategy(_cfg(dir_ema_fast=21, dir_ema_slow=122, dir_ema_pair="", sig_ema_a=8, sig_ema_b=21, sig_ema_c=55))
     assert (s.fast_ma, s.slow_ma) == (21, 122)
     assert (s.sig_a, s.sig_b, s.sig_c) == (8, 21, 55)
+
+
+def test_parse_dir_selection_single_and_dual() -> None:
+    """方向选择器写一个数就是单线（线上多线下空）；写两个数仍是双线交叉。"""
+    assert parse_dir_selection("EMA120", 60, 120) == (120, 120, True)
+    assert parse_dir_selection("120", 60, 120) == (120, 120, True)
+    assert parse_dir_selection("EMA(21)/EMA(122)", 60, 120) == (21, 122, False)
+    assert parse_dir_selection("60/120", 60, 120) == (60, 120, False)
+    assert parse_dir_selection(None, 122, 21) == (21, 122, False)
+    assert format_dir_selection(120, 120, True) == "120"
+    assert format_dir_selection(60, 120, False) == "60/120"
+
+
+def test_single_line_entry_direction_ignores_cross() -> None:
+    """单线只按收盘在线哪一侧定方向，不看双线 last_cross，也不看缠绕差距。"""
+    s = EmaSwingStrategy(_cfg(dir_ema_pair="120", use_sig_filter=False))
+    assert s.dir_single is True
+    assert (s.fast_ma, s.slow_ma) == (120, 120)
+    # 双线粘性还记着空，但单线收盘站上 EMA120 就是多。
+    side, msg = s._entry_side(
+        "short", 8, 9, 10, None, e_fast=100.0, e_slow=100.0, close=101.0
+    )
+    assert side == "long" and msg == ""
+    side, msg = s._entry_side(
+        "long", 10, 9, 8, None, e_fast=100.0, e_slow=100.0, close=99.0
+    )
+    assert side == "short" and msg == ""
+    side, msg = s._entry_side(
+        "long", 10, 9, 8, None, e_fast=100.0, e_slow=100.0, close=100.0
+    )
+    assert side == "" and "贴着单线" in msg
+
+
+def test_single_line_evaluate_opens_above_and_exits_below() -> None:
+    """单线：收盘在线上开多、线下平多；prep 预计算和单根重算两条路一致。"""
+    up = _frame(_steady_up())
+    s = EmaSwingStrategy(
+        _cfg(dir_ema_pair="120", use_sig_filter=False, cross_buffer_atr=50.0)
+    )
+    s.bind_history(up)
+    now = up.index[-1].to_pydatetime()
+    opened = s.evaluate("bu2612", up, now=now)
+    assert opened.action is StrategyAction.BUY_OPEN
+    assert "EMA120方向" in opened.reason
+    assert "EMA120/" not in opened.reason
+    # 单根重算路径（未 bind_history）同样在线上做多。
+    fresh = EmaSwingStrategy(
+        _cfg(dir_ema_pair="120", use_sig_filter=False, cross_buffer_atr=50.0)
+    )
+    opened2 = fresh.evaluate("bu2612", up, now=now)
+    assert opened2.action is StrategyAction.BUY_OPEN
+
+    down = _frame([180.0 - i * 0.25 for i in range(420)])
+    held_pos = PositionState(
+        symbol="bu2612",
+        side="long",
+        volume=1,
+        entry_price=100.0,
+        initial_stop=50.0,
+        trail_stop=50.0,
+    )
+    s.positions["bu2612"] = held_pos
+    s.bind_history(down)
+    now_down = down.index[-1].to_pydatetime()
+    closed = s.evaluate("bu2612", down, now=now_down)
+    assert closed.action is StrategyAction.CLOSE
+    assert "跌破单线 EMA120" in closed.reason
+    # 单根重算路径也一样，且 cross_buffer_atr 再大也不影响单线。
+    fresh.positions["bu2612"] = PositionState(
+        symbol="bu2612",
+        side="long",
+        volume=1,
+        entry_price=100.0,
+        initial_stop=50.0,
+        trail_stop=50.0,
+    )
+    closed2 = fresh.evaluate("bu2612", down, now=now_down)
+    assert closed2.action is StrategyAction.CLOSE
+    assert "跌破单线 EMA120" in closed2.reason
+
+
+def test_optimizer_keeps_single_line_mode() -> None:
+    """优化表写一个方向数字，规范化后仍是单线，不被改成 a/b 双线。"""
+    from src.backtest.optimizer import _apply_params
+
+    out = _apply_params(_cfg(), {"dir_ema_pair": "120"}, "ema_swing")
+    box = out["strategy"]["ema_swing"]
+    assert box["dir_ema_pair"] == "120"
+    assert (box["dir_ema_fast"], box["dir_ema_slow"]) == (120, 120)
+    s = EmaSwingStrategy(out)
+    assert s.dir_single is True and s.fast_ma == 120
 
 
 def test_sar_and_bias_defaults() -> None:

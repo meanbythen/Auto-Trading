@@ -182,7 +182,11 @@ def test_indicator_options_include_strategy_emas() -> None:
         indicator_options_for_cfg,
     )
 
-    for key in ("MA5", "MA10", "MA20", "MA60", "EMA5", "EMA10", "EMA20", "EMA30", "EMA60", "EMA120", "BOLL"):
+    for key in (
+        "MA5", "MA10", "MA20", "MA60",
+        "EMA5", "EMA10", "EMA20", "EMA30", "EMA60", "EMA120", "BOLL",
+        "SAR", "KC", "DC", "ST", "ICH",
+    ):
         assert key in INDICATOR_KEYS
     cfg = {
         "strategy": {
@@ -202,7 +206,9 @@ def test_indicator_options_include_strategy_emas() -> None:
         assert key in keys
     # 静态选项之外，当前策略配置里用到的 EMA 周期也会补进列表
     assert keys.index("EMA20") < keys.index("EMA30") < keys.index("EMA90")
-    assert keys[-1] == "BOLL"
+    assert keys.index("BOLL") < keys.index("SAR") < keys.index("KC") < keys.index("DC") < keys.index("ST") < keys.index("ICH")
+    for key in ("SAR", "KC", "DC", "ST", "ICH"):
+        assert key in keys
 
     series = _series([100.0 + index for index in range(130)])
     lines = compute_indicator_lines(series, ["EMA5", "EMA120"])
@@ -255,8 +261,10 @@ def test_indicator_settings_dialog_groups_lines_parameters_and_colors(qapp) -> N
             dialog.group_list.item(index).text()
             for index in range(dialog.group_list.count())
         ]
-        assert len(names) == 3
+        assert len(names) == 8
         assert "MA" in names[0] and "EMA" in names[1] and "BOLL" in names[2]
+        assert "SAR" in names[3] and "KC" in names[4] and "DC" in names[5]
+        assert "ST" in names[6] and "ICH" in names[7]
         headers = [
             dialog.lines_table.horizontalHeaderItem(index).text()
             for index in range(dialog.lines_table.columnCount())
@@ -337,6 +345,26 @@ def test_indicator_settings_dialog_groups_lines_parameters_and_colors(qapp) -> N
         dialog._apply_color_button(
             dialog.lines_table.cellWidget(1, 3), "#ABCDEF"
         )
+
+        dialog.select_group("SAR")
+        qapp.processEvents()
+        assert not dialog._param_pages["SAR"].isHidden()
+        assert dialog.lines_table.rowCount() == 2
+        dialog._param_spins["SAR"]["step"].setValue(0.03)
+        dialog._param_spins["SAR"]["max"].setValue(0.3)
+        dialog.lines_table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        dialog.lines_table.item(1, 0).setCheckState(Qt.CheckState.Checked)
+        dialog._apply_color_button(dialog.lines_table.cellWidget(0, 3), "#FF1111")
+        dialog._apply_color_button(dialog.lines_table.cellWidget(1, 3), "#11FF11")
+
+        dialog.select_group("ICH")
+        qapp.processEvents()
+        assert not dialog._param_pages["ICH"].isHidden()
+        assert dialog.lines_table.rowCount() == 5
+        dialog._param_spins["ICH"]["tenkan"].setValue(7)
+        dialog._param_spins["ICH"]["kijun"].setValue(21)
+        dialog._param_spins["ICH"]["senkou_b"].setValue(44)
+        dialog.lines_table.item(0, 0).setCheckState(Qt.CheckState.Checked)
         dialog.ok_btn.click()
         qapp.processEvents()
         final = dialog.current_config()
@@ -348,17 +376,97 @@ def test_indicator_settings_dialog_groups_lines_parameters_and_colors(qapp) -> N
             False,
         ]
         assert final["BOLL"]["lines"][1]["color"] == "#ABCDEF"
+        assert final["SAR"]["step"] == 0.03
+        assert final["SAR"]["max"] == 0.3
+        assert [row["enabled"] for row in final["SAR"]["lines"]] == [True, True]
+        assert final["SAR"]["lines"][0]["color"] == "#FF1111"
+        assert final["SAR"]["lines"][1]["color"] == "#11FF11"
+        assert (final["ICH"]["tenkan"], final["ICH"]["kijun"], final["ICH"]["senkou_b"]) == (7, 21, 44)
+        assert final["ICH"]["lines"][0]["enabled"] is True
 
         series = _series([100.0 + index for index in range(60)])
         lines = compute_indicator_lines_for_config(series, final)
         keys = {line.key for line in lines}
-        assert {"BOLL_MID", "BOLL_UP"}.issubset(keys)
+        assert {"BOLL_MID", "BOLL_UP", "SAR_UP", "SAR_DOWN", "ICH_TENKAN"}.issubset(keys)
         assert "BOLL_LOW" not in keys
         ema33 = [line for line in lines if line.key == "EMA33"]
         assert ema33 and ema33[0].color == "#123456"
         assert next(line for line in lines if line.key == "BOLL_UP").color == "#ABCDEF"
+        assert next(line for line in lines if line.key == "SAR_UP").style == "dots"
+        assert next(line for line in lines if line.key == "SAR_DOWN").color == "#11FF11"
     finally:
         dialog.close()
+
+
+def test_chart_new_overlay_indicators_compute_normalize_and_labels() -> None:
+    """SAR 红绿点、肯特纳/唐奇安通道、超级趋势都能按配置计算并正确标注样式。"""
+    import math
+
+    from src.data.chart_indicators import (
+        apply_indicator_keys,
+        compute_indicator_lines,
+        compute_indicator_lines_for_config,
+        default_indicator_color,
+        normalize_indicator_config,
+        selected_indicator_keys,
+        selected_indicator_labels,
+    )
+
+    closes = [100.0 + 6.0 * math.sin(index / 4.0) + index * 0.02 for index in range(80)]
+    series = _series(closes)
+    raw = {
+        "SAR": {
+            "step": 0.05,
+            "max": 9.0,
+            "lines": [
+                {"role": "up", "enabled": True, "color": "#112233"},
+                {"role": "down", "enabled": True},
+            ],
+        },
+        "KC": {"ema": 12, "atr": 8, "mult": 1.5},
+        "DC": {"period": 10},
+        "ST": {"period": 7, "mult": 2.5},
+        "ICH": {"tenkan": 7, "kijun": 21, "senkou_b": 44},
+    }
+    cfg = normalize_indicator_config(raw)
+    assert cfg["SAR"]["step"] == 0.05
+    assert cfg["SAR"]["max"] == 1.0
+    assert cfg["SAR"]["lines"][0]["color"] == "#112233"
+    assert cfg["SAR"]["lines"][1]["color"] == default_indicator_color("SAR_DOWN")
+    assert (cfg["KC"]["ema"], cfg["KC"]["atr"], cfg["KC"]["mult"]) == (12, 8, 1.5)
+    assert cfg["DC"]["period"] == 10
+    assert (cfg["ST"]["period"], cfg["ST"]["mult"]) == (7, 2.5)
+    assert (cfg["ICH"]["tenkan"], cfg["ICH"]["kijun"], cfg["ICH"]["senkou_b"]) == (7, 21, 44)
+    cfg = apply_indicator_keys(cfg, ["SAR", "KC", "DC", "ST", "ICH"])
+    assert selected_indicator_keys(cfg) == ("SAR", "KC", "DC", "ST", "ICH")
+    labels = selected_indicator_labels(cfg)
+    assert labels == (
+        "SAR多", "SAR空", "KC中", "KC上", "KC下", "DC中", "DC上", "DC下",
+        "ST多", "ST空", "ICH转", "ICH基", "ICH云A", "ICH云B", "ICH迟",
+    )
+
+    lines = {line.key: line for line in compute_indicator_lines_for_config(series, cfg)}
+    assert {"SAR_UP", "SAR_DOWN", "KC_MID", "KC_UP", "KC_LOW",
+            "DC_MID", "DC_UP", "DC_LOW", "ST_UP", "ST_DOWN",
+            "ICH_TENKAN", "ICH_KIJUN", "ICH_SENKOU_A", "ICH_SENKOU_B", "ICH_CHIKOU"}.issubset(lines)
+    assert lines["SAR_UP"].style == "dots" and lines["SAR_DOWN"].style == "dots"
+    assert lines["SAR_UP"].color == "#112233"
+    assert lines["KC_UP"].style == "line"
+    valid_sar = (lines["SAR_UP"].values.notna() | lines["SAR_DOWN"].values.notna()).sum()
+    assert valid_sar > 30
+    # 唐奇安中轨等于上下轨均值。
+    index = series.slots[-1]
+    assert lines["DC_MID"].values.loc[index] == pytest.approx(
+        (lines["DC_UP"].values.loc[index] + lines["DC_LOW"].values.loc[index]) / 2.0
+    )
+    assert lines["KC_UP"].values.loc[index] > lines["KC_MID"].values.loc[index] > lines["KC_LOW"].values.loc[index]
+    assert lines["ST_UP"].values.notna().sum() + lines["ST_DOWN"].values.notna().sum() > 60
+
+    legacy = {line.key: line for line in compute_indicator_lines(series, ["SAR", "KC", "DC", "ST", "ICH"])}
+    assert legacy["SAR_UP"].style == "dots"
+    assert legacy["SAR_UP"].color == default_indicator_color("SAR_UP")
+    assert "ST_DOWN" in legacy
+    assert "ICH_KIJUN" in legacy
 
 
 def test_chart_page_indicator_settings_persist_colors_and_params(
@@ -546,7 +654,8 @@ def test_chart_widget_draws_overlays_and_signal_markers(qapp) -> None:
     from src.qt_ui.widgets.kline_chart import KlineChartWidget
 
     series = _series([10.0, 11.0, 12.0, 13.0, 14.0, 15.0])
-    overlays = compute_indicator_lines(series, ["EMA12", "BOLL"])
+    overlays = compute_indicator_lines(series, ["EMA12", "BOLL", "SAR"])
+    assert any(line.style == "dots" for line in overlays)
     signals = [
         SignalMark(
             slot=series.slots[2],
