@@ -4,6 +4,65 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 74.29.1 — 2026-12-31
+
+### 孤立高低点价格标注改为普通数值格式
+
+- [src/qt_ui/widgets/kline_chart.py](src/qt_ui/widgets/kline_chart.py)：新增 `_fmt_plain_price()`，孤立高低点标注不再使用 `3,600.50` 千位分隔格式，改为 `3600.50`（小数位规则与主图价格一致，幅度小于 1 时保留 3 位小数）；右侧价格轴与十字光标仍保持原千位分隔格式。
+- [tests/test_chart_extremes.py](tests/test_chart_extremes.py)：新增普通数值格式断言（无千位符、2/3 位小数规则）。图表相关测试、`ruff`、`mypy` 通过。
+
+## 74.29.0 — 2026-12-31
+
+### K 线主图仿同花顺标注孤立高低点价格
+
+- [src/data/chart_extremes.py](src/data/chart_extremes.py)：新增 `find_isolated_extremes` / `PriceExtreme`。在全量 K 线上用 ZigZag 波段拐点识别高低点，阈值取 `max(平均单根振幅 × 2.2, 最后收盘价 × 0.6%)`，过滤小幅抖动，只保留交替出现、相互孤立的波段高点/低点，并保留当前尚未反向确认的最新一腿极值；再按当前可见窗口过滤，保证缩放/平移时拐点位置稳定。
+- [src/qt_ui/widgets/kline_chart.py](src/qt_ui/widgets/kline_chart.py)：主图在副图和指标上方绘制价格标注：白字 + 深色阴影 + 向左箭头「←价格」，高点标在高点上方、低点标在低点下方，箭头尖指向对应 K 线极值；靠近右边/底部时自动夹回绘图区避免裁切，不改变原有蜡烛、指标、信号与十字光标。
+- [tests/test_chart_extremes.py](tests/test_chart_extremes.py)：新增波段高低点交替输出、全量识别后按可见窗口过滤、小幅噪声过滤、空数据/非法行容错测试。图表回归与性能测试、`ruff`、`mypy` 通过。
+
+## 74.28.1 — 2026-12-31
+
+### 操作台最小化改为收起，恢复入口移至 K 线工具栏避免与任务栏图标重叠
+
+- [src/qt_ui/widgets/trade_desk_window.py](src/qt_ui/widgets/trade_desk_window.py)：`TradeDeskWindow` 监听 `WindowStateChange`，系统最小化时不保留任务栏最小化状态，而是清除最小化并收起窗口（`collapsed` 标记 + `collapsedChanged` 信号），并提供 `restore_from_bar()`、`mark_collapsed()`；避免 Windows 任务栏缩略图中恢复按钮与窗口图标重叠。
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：操作台收起后 K 线工具栏原「操作台」按钮变为高亮「恢复」按钮，点击恢复原位置/尺寸；切走再切回 K 线页保持收起状态，不自动弹出。
+- [src/qt_ui/theme/style.qss](src/qt_ui/theme/style.qss)：增加工具栏恢复按钮高亮样式（`ChartToolbarButton[restore="true"]`）。
+- [tests/test_chart_layout.py](tests/test_chart_layout.py)：新增操作台最小化收起、恢复按钮高亮、切页保持收起及点击恢复的测试。图表布局/指标/页面测试通过，`ruff`、`mypy` 通过。
+
+## 74.28.0 — 2026-12-31
+
+### 新增同级「行情总览」页：迁移全策略腿行情订阅表
+
+- [src/qt_ui/pages/market_overview_page.py](src/qt_ui/pages/market_overview_page.py)：新增 `MarketOverviewPage`，与 K 线图同为左侧「交易」分组一级页面、位于 K 线图菜单下方，名称「行情总览」。页面以扩展表格展示策略腿与当前交易合约（默认至少 20 行，自动容纳全部策略腿，列宽铺满），支持直接修改合约代码、订阅行情、订阅诊断、点击价格切换 K 线并回填下单价格；使用独立共享行情订阅 owner `"market_overview"`。
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：删除 K 线图页右侧「行情订阅表」（`watch_card`、`watch_panel`、`quote_table`、订阅/诊断按钮等）并移除相关 5 行关注列表布局；K 线图页只保留当前图表合约的盘口展示和订阅。原 `_resub`、`_sub_diagnose` 改为可接收总览页合约列表，新增 `subscribe_overview_symbols`、`diagnose_overview_symbols`、`apply_overview_price_click` 供行情总览复用柜台连接。
+- [src/qt_ui/app.py](src/qt_ui/app.py)：侧栏「交易」分组新增「行情总览」并排在「K线图」下方；注册页面、标题说明与视图菜单项，绑定行情总览与 K 线页的柜台连接及点击切图联动。
+- [src/qt_ui/widgets/watch_quote_panel.py](src/qt_ui/widgets/watch_quote_panel.py)：支持自定义行数与 `expanded` 全页模式（列宽 Stretch、行高 28、铺满页面并可滚动），默认 5 行行为保持兼容。
+- [tests/test_chart_layout.py](tests/test_chart_layout.py)、[tests/test_qt_chart_page.py](tests/test_qt_chart_page.py)、[tests/test_qt_smoke.py](tests/test_qt_smoke.py)：更新 K 线图页无行情表、行情总览页 20+ 行表格/行情刷新/点击切图回填、策略腿改名同步、主窗口页面与侧栏顺序断言。相关测试、架构检查、`ruff`、`mypy` 通过；已知 4 项 2026-12-31 交割月提示日期敏感用例仍保持原状。
+
+## 74.27.2 — 2026-12-31
+
+### K 线独立窗口恢复右侧盘口/关注行情侧栏
+
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：之前独立窗口为保持纯图表隐藏了右侧行情侧栏；本版恢复右侧盘口与关注行情展示，弹出窗继续隐藏“再次弹出”和“操作台”入口。每个独立窗口保留独立行情订阅 owner，右侧盘口/关注行情与主页面互不干扰，窗口最小宽度仍按工具栏与右侧栏适配。
+- [tests/test_chart_layout.py](tests/test_chart_layout.py)：补充独立窗口 `right_scroll`、盘口卡片、关注行情卡片可见的断言；图表布局与指标测试通过，`ruff`、`mypy` 通过。
+
+## 74.27.1 — 2026-12-31
+
+### 副图指标下拉框嵌入副图标题行，标题行与绘制区不再重叠
+
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：删除图表下方「副图指标」标题 + 下拉框整行，原空间全部归还副图绘制区域；`sub_indicator_box` 改为 `KlineChartWidget` 的子控件，直接定位在副图顶部标题行左侧。
+- [src/qt_ui/widgets/kline_chart.py](src/qt_ui/widgets/kline_chart.py)：副图高度在原绘制比例基础上增加独立标题行高度（`_SUB_HEADER_H=24px`）；有下拉框时不再绘制纯文字副图名称，下拉框作为当前指标名称展示，右侧各线彩色图例保持不变并紧接下拉框排列；指标柱/线/散的绘制、y 轴刻度与裁剪区域从标题行下方开始，不再与标题/图例重叠。
+- [src/qt_ui/theme/style.qss](src/qt_ui/theme/style.qss)：新增 `SubIndicatorBox` 紧凑样式（22px 高、9pt 字号、圆角边框）。
+- [tests/test_chart_overlays.py](tests/test_chart_overlays.py)：断言下拉框父控件为 K 线画布、页面无「副图指标」文字标签、下拉框位于副图标题行内且不超过标题行高度；图表布局、指标、页面回归与架构循环测试通过，`ruff`、`mypy` 通过。
+
+## 74.27.0 — 2026-12-31
+
+### K 线图支持弹出多个独立窗口，并增加独立策略选择
+
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：新增 `KlineFloatWindow` 独立非模态窗口，原生标题栏支持拖动、边缘缩放、最小化/最大化，标题实时显示「K线图 - 合约 · 周期 · 策略」；每个窗口内嵌独立 `ChartPage`，只显示图表与图表控件，隐藏右侧盘口和操作台入口。工具栏增加「弹出」按钮，可将当前 K 线图弹出为独立窗口；可同时打开多个，每个窗口使用独立行情订阅 owner、独立控件状态、不写主页面状态文件；关闭独立窗口会清理其行情订阅与定时器，主页面关闭时一并关闭所有弹出窗口。
+- 工具栏新增「策略」下拉（默认「跟随配置」，可选内置/自定义规则/插件策略）；选择具体策略后，策略信号回放改用该策略并按当前图表周期执行，不再受配置策略腿周期限制；主页面与各独立窗口的策略互不影响；页面状态持久化增加 `strategy` 字段。
+- [src/data/chart_signals.py](src/data/chart_signals.py)：`replay_signals` 新增 `strategy_engine` 参数，支持手动指定策略回放。
+- [tests/test_chart_layout.py](tests/test_chart_layout.py)、[tests/test_chart_overlays.py](tests/test_chart_overlays.py)：补充策略选择持久化与回放覆盖、多个独立窗口互不影响/关闭清理/窗口最大化最小化标志、工具栏单行适配 1024 宽度的测试。相关测试通过，`ruff`、`mypy` 通过。
+
 ## 74.26.0 — 2026-12-31
 
 ### 全局布局：收窄并支持整块隐藏左侧边栏，顶部菜单迁移为左侧「系统菜单」

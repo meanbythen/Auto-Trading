@@ -11,9 +11,18 @@ from typing import Any
 
 import pandas as pd
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPolygonF,
+    QResizeEvent,
+)
 from PySide6.QtWidgets import QWidget
 
+from src.data.chart_extremes import find_isolated_extremes
 from src.data.chart_timeline import ChartSeries
 from src.data.periods import period_label
 from src.qt_ui.theme import tokens
@@ -77,10 +86,12 @@ class KlineChartWidget(QWidget):
     """蜡烛 + 成交量；可叠加指标线与策略信号标记，缺失槽位为空。"""
 
     hovered = Signal(object)
+    _SUB_HEADER_H = 24.0
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._series: ChartSeries | None = None
+        self._sub_selector: QWidget | None = None
         self._overlays: list[Any] = []
         self._signals: list[Any] = []
         self._signals_by_slot: dict[pd.Timestamp, list[Any]] = {}
@@ -306,10 +317,34 @@ class KlineChartWidget(QWidget):
         bottom = 24
         plot_w = max(80.0, width - left - right)
         plot_h = max(120.0, height - top - bottom)
-        vol_h = max(48.0, plot_h * 0.20)
+        # 副图高度 = 原绘制比例 + 独立的标题/图例行，图例行不再压住指标图形。
+        vol_h = max(48.0, plot_h * 0.20) + self._SUB_HEADER_H
         price_h = max(80.0, plot_h - vol_h - 10.0)
         vol_top = top + price_h + 10.0
         return left, right, top, bottom, plot_w, price_h, vol_top, vol_h
+
+    def set_sub_selector(self, widget: QWidget | None) -> None:
+        """把副图指标下拉框嵌入副图标题行，替代原来的纯文字标题。"""
+        if self._sub_selector is not None and self._sub_selector is not widget:
+            self._sub_selector.hide()
+            self._sub_selector.setParent(None)
+        self._sub_selector = widget
+        if widget is not None:
+            widget.setParent(self)
+            widget.show()
+            widget.raise_()
+            self._position_sub_selector()
+
+    def _position_sub_selector(self) -> None:
+        widget = self._sub_selector
+        if widget is None:
+            return
+        left, _right, _top, _bottom, _plot_w, _price_h, vol_top, _vol_h = self._margins()
+        widget.setGeometry(int(left + 4), int(vol_top + 1), 126, 22)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802 - Qt 命名
+        super().resizeEvent(event)
+        self._position_sub_selector()
 
     def set_sub_title(self, title: str) -> None:
         """设置当前副图区域标题（下拉选中的副图指标名）。"""
@@ -462,6 +497,19 @@ class KlineChartWidget(QWidget):
 
         self._draw_overlays(painter, left, top, plot_w, price_h, high, price_span, start, count, step)
         self._draw_signals(painter, data, left, top, plot_w, price_h, high, price_span, start, count, step)
+        self._draw_extreme_annotations(
+            painter,
+            data,
+            left,
+            top,
+            plot_w,
+            price_h,
+            high,
+            price_span,
+            start,
+            end,
+            step,
+        )
         self._draw_legend(painter, left, top, start, end)
         self._draw_overlay_legend(painter, left, top, plot_w, price_h)
         self._draw_position_markers(painter, left, top, plot_w, price_h, high, price_span)
@@ -702,6 +750,9 @@ class KlineChartWidget(QWidget):
         if not boxes:
             return
         name, lines, pane_top, pane_h = boxes[0]
+        header_h = min(self._SUB_HEADER_H, max(0.0, pane_h - 24.0))
+        plot_top = pane_top + header_h
+        plot_h = max(1.0, pane_h - header_h)
         painter.save()
         painter.setPen(QPen(QColor(tokens.BORDER_SOFT), 1))
         painter.drawLine(QPointF(left, pane_top), QPointF(left + plot_w, pane_top))
@@ -718,7 +769,7 @@ class KlineChartWidget(QWidget):
                 else f"{name} 暂无可显示数据"
             )
             painter.drawText(
-                QRectF(left, pane_top, plot_w, pane_h),
+                QRectF(left, plot_top, plot_w, plot_h),
                 int(Qt.AlignmentFlag.AlignCenter),
                 hint,
             )
@@ -760,17 +811,17 @@ class KlineChartWidget(QWidget):
             low -= pad
             span = max(1e-9, high - low)
         zero_y = (
-            pane_top + pane_h * (high - 0.0) / span
+            plot_top + plot_h * (high - 0.0) / span
             if low <= 0.0 <= high
-            else pane_top + pane_h
+            else plot_top + plot_h
         )
         painter.setPen(QPen(QColor(tokens.BORDER_SOFT), 1, Qt.PenStyle.DotLine))
-        mid_y = pane_top + pane_h * 0.5
+        mid_y = plot_top + plot_h * 0.5
         painter.drawLine(QPointF(left, mid_y), QPointF(left + plot_w, mid_y))
         if low < 0.0 < high:
             painter.drawLine(QPointF(left, zero_y), QPointF(left + plot_w, zero_y))
         painter.setFont(QFont("Consolas", 8))
-        for ratio, y in ((0.0, pane_top), (0.5, mid_y), (1.0, pane_top + pane_h)):
+        for ratio, y in ((0.0, plot_top), (0.5, mid_y), (1.0, plot_top + plot_h)):
             value = high - span * ratio
             painter.setPen(QColor(tokens.TEXT_MUTED))
             painter.drawText(
@@ -778,28 +829,32 @@ class KlineChartWidget(QWidget):
                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                 self._fmt_price(value, span),
             )
-        # 顶部：副图名称 + 各输出线图例（单线且图例名与副图名相同时不重复显示）
+        # 标题行：左侧为嵌入的指标下拉框（未挂载下拉框时才退回文字标题），右侧为各线图例。
         painter.setFont(QFont("Microsoft YaHei UI", 8))
-        legend_x = left + 4.0
-        if name:
-            painter.setPen(QColor(tokens.TEXT_SECONDARY))
-            painter.drawText(
-                QRectF(legend_x, pane_top + 2, 120, 14),
-                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                name,
-            )
-            legend_x += painter.fontMetrics().horizontalAdvance(name) + 8.0
+        legend_y = pane_top + (header_h - 14.0) / 2.0
+        if self._sub_selector is not None:
+            legend_x = self._sub_selector.geometry().x() + self._sub_selector.width() + 8.0
+        else:
+            legend_x = left + 4.0
+            if name:
+                painter.setPen(QColor(tokens.TEXT_SECONDARY))
+                painter.drawText(
+                    QRectF(legend_x, legend_y, 120, 14),
+                    int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                    name,
+                )
+                legend_x += painter.fontMetrics().horizontalAdvance(name) + 8.0
         for label, color in self._sub_legend_entries(name, lines):
             painter.setPen(color)
             width = painter.fontMetrics().horizontalAdvance(label)
             painter.drawText(
-                QRectF(legend_x, pane_top + 2, width + 2, 14),
+                QRectF(legend_x, legend_y, width + 2, 14),
                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                 label,
             )
             legend_x += width + 8.0
         painter.save()
-        painter.setClipRect(QRectF(left, pane_top, plot_w, pane_h))
+        painter.setClipRect(QRectF(left, plot_top, plot_w, plot_h))
         bars_w = max(1.0, min(step * 0.68, 9.0))
         hist_w = max(1.0, min(step * 0.56, 7.0))
         for line in lines:
@@ -820,7 +875,7 @@ class KlineChartWidget(QWidget):
                     if not math.isfinite(value):
                         continue
                     x = left + step * (offset + 0.5)
-                    y = pane_top + pane_h * (high - value) / span
+                    y = plot_top + plot_h * (high - value) / span
                     if style == "bars":
                         try:
                             row = data.bars.iloc[pos]
@@ -847,7 +902,7 @@ class KlineChartWidget(QWidget):
                     if not math.isfinite(value):
                         continue
                     x = left + step * (offset + 0.5)
-                    y = pane_top + pane_h * (high - value) / span
+                    y = plot_top + plot_h * (high - value) / span
                     painter.drawEllipse(QPointF(x, y), 2.6, 2.6)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 continue
@@ -866,7 +921,7 @@ class KlineChartWidget(QWidget):
                     started = False
                     continue
                 x = left + step * (offset + 0.5)
-                y = pane_top + pane_h * (high - value) / span
+                y = plot_top + plot_h * (high - value) / span
                 if started:
                     path.lineTo(x, y)
                 else:
@@ -875,6 +930,90 @@ class KlineChartWidget(QWidget):
             if not path.isEmpty():
                 painter.drawPath(path)
         painter.restore()
+        painter.restore()
+
+    def _draw_extreme_annotations(
+        self,
+        painter: QPainter,
+        data: ChartSeries,
+        left: int,
+        top: float,
+        plot_w: float,
+        price_h: float,
+        high: float,
+        price_span: float,
+        start: int,
+        end: int,
+        step: float,
+    ) -> None:
+        """孤立高低点价格标注：仿同花顺，白字“←价格”贴在极值外侧。"""
+        extremes = find_isolated_extremes(data.bars, start=start, end=end)
+        if not extremes:
+            return
+        painter.save()
+        painter.setClipRect(QRectF(left, top, plot_w, price_h))
+        painter.setFont(QFont("Consolas", 9))
+        metrics = painter.fontMetrics()
+        text_color = QColor(tokens.TEXT)
+        shadow_color = QColor(0, 0, 0, 185)
+        arrow_len = 12.0
+        arrow_head = 5.0
+        for extreme in extremes:
+            try:
+                row = data.bars.iloc[extreme.index]
+                price = float(row["high" if extreme.kind == "high" else "low"])
+            except (IndexError, KeyError, TypeError, ValueError):
+                continue
+            if not math.isfinite(price):
+                continue
+            x = left + step * (extreme.index - start + 0.5)
+            y_point = top + price_h * (high - price) / price_span
+            text = self._fmt_plain_price(price, price_span)
+            text_w = float(metrics.horizontalAdvance(text))
+            text_h = float(metrics.height())
+            text_top = (
+                y_point - text_h - 5.0
+                if extreme.kind == "high"
+                else y_point + 5.0
+            )
+            text_top = max(top + 3.0, min(top + price_h - text_h - 3.0, text_top))
+            total_w = arrow_len + 3.0 + text_w
+            anchor_x = x
+            if anchor_x + total_w > left + plot_w - 4.0:
+                anchor_x = max(left + 4.0, left + plot_w - 4.0 - total_w)
+            cy = text_top + text_h / 2.0
+            for dx, dy, color, width in (
+                (1.2, 1.2, shadow_color, 1.8),
+                (0.0, 0.0, text_color, 1.4),
+            ):
+                pen = QPen(color, width)
+                painter.setPen(pen)
+                painter.drawLine(
+                    QPointF(anchor_x + dx, cy + dy),
+                    QPointF(anchor_x + arrow_len + dx, cy + dy),
+                )
+                head = QPolygonF(
+                    [
+                        QPointF(anchor_x + dx, cy + dy),
+                        QPointF(anchor_x + arrow_head + dx, cy - 3.4 + dy),
+                        QPointF(anchor_x + arrow_head + dx, cy + 3.4 + dy),
+                    ]
+                )
+                painter.setBrush(color)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawPolygon(head)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(color, 1))
+                painter.drawText(
+                    QRectF(
+                        anchor_x + arrow_len + 3.0 + dx,
+                        text_top + dy,
+                        text_w + 2.0,
+                        text_h,
+                    ),
+                    int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                    text,
+                )
         painter.restore()
 
     def _draw_legend(self, painter: QPainter, left: int, top: int, start: int, end: int) -> None:
@@ -1174,6 +1313,12 @@ class KlineChartWidget(QWidget):
     def _fmt_price(value: float, span: float) -> str:
         digits = 3 if abs(span) < 1.0 else 2
         return f"{value:,.{digits}f}"
+
+    @staticmethod
+    def _fmt_plain_price(value: float, span: float) -> str:
+        """孤立高低点标注用普通数值格式，不加千位符。"""
+        digits = 3 if abs(span) < 1.0 else 2
+        return f"{value:.{digits}f}"
 
     @staticmethod
     def _fmt_number(value: Any) -> str:

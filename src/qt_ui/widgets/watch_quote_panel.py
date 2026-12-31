@@ -1,6 +1,7 @@
 """多合约关注盘口（原交易台 5 行盘口迁移到 K 线图页）。
 
-显示最多 5 个关注合约的最新价/买一/卖一/涨跌停，点击价格可切图表或回填下单价格。
+默认显示 5 行关注合约的最新价/买一/卖一/涨跌停，点击价格可切图表或回填下单价格；
+「行情总览」页使用 expanded 模式展示完整策略腿/关注合约列表。
 """
 
 from __future__ import annotations
@@ -58,10 +59,19 @@ class WatchQuotePanel(QWidget):
     diagnose_requested = Signal()
     message = Signal(str)
 
-    def __init__(self, cfg: dict[str, Any], parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        cfg: dict[str, Any],
+        parent: QWidget | None = None,
+        *,
+        rows: int = WATCH_ROWS,
+        expanded: bool = False,
+    ) -> None:
         super().__init__(parent)
+        self._rows = max(1, int(rows))
+        self._expanded = bool(expanded)
         self._watch = watch_seed(cfg)
-        self._quote_sig: list[Any] = [None] * WATCH_ROWS
+        self._quote_sig: list[Any] = [None] * self._rows
         self._suppress = False
         self._build_ui()
         self.sync_from_cfg(cfg, force=True)
@@ -71,14 +81,22 @@ class WatchQuotePanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(6)
 
-        self.table = QTableWidget(WATCH_ROWS, len(WATCH_COLUMNS))
+        self.table = QTableWidget(self._rows, len(WATCH_COLUMNS))
         self.table.setHorizontalHeaderLabels(list(WATCH_COLUMNS))
         self.table.verticalHeader().setVisible(False)
-        self.table.setMinimumHeight(24 + WATCH_ROWS * 22 + 4)
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        if self._expanded:
+            self.table.setMinimumHeight(240)
+            self.table.verticalHeader().setDefaultSectionSize(28)
+            self.table.horizontalHeader().setSectionResizeMode(
+                QHeaderView.ResizeMode.Stretch
+            )
+        else:
+            self.table.setMinimumHeight(24 + self._rows * 22 + 4)
+            self.table.horizontalHeader().setSectionResizeMode(
+                QHeaderView.ResizeMode.ResizeToContents
+            )
         self.table.setAlternatingRowColors(True)
-        for row in range(WATCH_ROWS):
+        for row in range(self._rows):
             for col in range(len(WATCH_COLUMNS)):
                 item = QTableWidgetItem("" if col == 0 else QUOTE_DEFAULTS.get(col, "—"))
                 if col == 0:
@@ -87,7 +105,7 @@ class WatchQuotePanel(QWidget):
                 self.table.setItem(row, col, item)
         self.table.itemChanged.connect(self._on_item_changed)
         self.table.cellClicked.connect(self._on_cell_clicked)
-        root.addWidget(self.table)
+        root.addWidget(self.table, 1)
 
         buttons = QHBoxLayout()
         buttons.setSpacing(6)
@@ -107,7 +125,7 @@ class WatchQuotePanel(QWidget):
     def symbols(self) -> list[str]:
         result: list[str] = []
         seen: set[str] = set()
-        for row in range(WATCH_ROWS):
+        for row in range(self._rows):
             text = self._row_symbol(row)
             key = symbol_key(text)
             if text and key and key not in seen:
@@ -123,7 +141,7 @@ class WatchQuotePanel(QWidget):
         key = symbol_key(symbol)
         if not key:
             return -1
-        for row in range(WATCH_ROWS):
+        for row in range(self._rows):
             if symbol_key(self._row_symbol(row)) == key:
                 return row
         return -1
@@ -154,12 +172,12 @@ class WatchQuotePanel(QWidget):
         old = list(self._watch)
         old_keys = [symbol_key(item) for item in old]
         new_keys = [symbol_key(item) for item in new]
-        row_keys = [symbol_key(self._row_symbol(row)) for row in range(WATCH_ROWS)]
+        row_keys = [symbol_key(self._row_symbol(row)) for row in range(self._rows)]
         seeded = row_keys[: len(old_keys)] == old_keys and not any(row_keys[len(old_keys) :])
         if not force and new_keys == old_keys and seeded:
             return False
         self._watch = list(new)
-        for row in range(WATCH_ROWS):
+        for row in range(self._rows):
             want = new[row] if row < len(new) else ""
             current = self._row_symbol(row)
             current_key = symbol_key(current)

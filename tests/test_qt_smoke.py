@@ -78,6 +78,7 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
         "run",
         "account_analysis",
         "chart",
+        "market_overview",
         "accounts",
         "config",
         "strategy_legs",
@@ -103,6 +104,7 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
         "run",
         "account_analysis",
         "chart",
+        "market_overview",
         "accounts",
         "config",
         "strategy_legs",
@@ -711,9 +713,21 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     assert isinstance(window.current_page(), ChartPage)
     chart_page = window._pages["chart"]
     assert "未连接柜台" in chart_page.hint.text()
-    # 原交易台功能已并入 K 线页：5 行盘口、操作账含自测选项、连接与全部操作按钮。
-    assert chart_page.quote_table.rowCount() == 5
-    assert chart_page.quote_table.columnCount() == 9
+    # K线页仅保留当前合约盘口；全策略腿行情表已迁到同级「行情总览」页。
+    assert not hasattr(chart_page, "quote_table")
+    assert not hasattr(chart_page, "watch_card")
+    assert chart_page.quote_card.isVisible()
+    window.navigate("market_overview")
+    qapp.processEvents()
+    overview = window._pages["market_overview"]
+    assert overview.quote_table.rowCount() >= 5
+    assert overview.quote_table.columnCount() == 9
+    assert window.sidebar.keys().index("market_overview") == (
+        window.sidebar.keys().index("chart") + 1
+    )
+    window.navigate("chart")
+    qapp.processEvents()
+    chart_page = window._pages["chart"]
     assert chart_page.connect_btn.text() == "连接登录"
     options = [chart_page.kind_combo.itemText(i) for i in range(chart_page.kind_combo.count())]
     assert "程序自测仿真柜台" in options
@@ -3408,18 +3422,18 @@ def test_chart_page_busy_keeps_session_for_resident(qapp, tmp_path) -> None:
     assert context.desk_login_busy is False
 
 
-def test_chart_quote_follows_renamed_strategy_leg(qapp, tmp_path) -> None:
-    """策略腿改了合约后，K线页盘口换成新代码。郑商所三位显示成四位。"""
+def test_market_overview_quote_follows_renamed_strategy_leg(qapp, tmp_path) -> None:
+    """策略腿改了合约后，行情总览列表换成新代码。郑商所三位显示成四位。"""
     import copy
 
     from src.qt_ui.context import AppContext
-    from src.qt_ui.pages.chart_page import ChartPage
+    from src.qt_ui.pages.market_overview_page import MarketOverviewPage
 
     cfg = copy.deepcopy(MIN_CFG)
     cfg["trade"]["symbol"] = "fu2703"
     cfg["strategy"]["symbols"] = ["fu2703", "SH2703"]
     context = AppContext(root=tmp_path, cfg=cfg)
-    page = ChartPage(context)
+    page = MarketOverviewPage(context)
     try:
         assert page.quote_table.item(0, 0).text() == "fu2703"
         assert page.quote_table.item(1, 0).text() == "SH2703"

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 import threading
 import time
@@ -18,9 +19,11 @@ from typing import Any, Callable
 import pandas as pd
 from loguru import logger
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -73,7 +76,7 @@ from src.data.periods import canonical_period, period_label
 from src.domain import trading_account as ta
 from src.domain.contracts import DEFAULT_MULTIPLIER
 from src.qt_ui.context import AppContext
-from src.qt_ui.models.catalog import period_combo, symbol_combo
+from src.qt_ui.models.catalog import engine_choices, period_combo, symbol_combo
 from src.qt_ui.pages.backtest_page import symbols_from_cfg
 from src.qt_ui.widgets.card import Card
 from src.qt_ui.widgets.indicator_settings_dialog import IndicatorSettingsDialog
@@ -81,7 +84,6 @@ from src.qt_ui.widgets.kline_chart import KlineChartWidget
 from src.qt_ui.widgets.market_quote_panel import MarketQuotePanel
 from src.qt_ui.widgets.trade_desk_window import TradeDeskWindow
 from src.qt_ui.widgets.trade_order_panel import TradeOrderPanel
-from src.qt_ui.widgets.watch_quote_panel import WatchQuotePanel
 from src.trader.ctp_logic import (
     ctp_kind_label,
     normalize_ctp_kind,
@@ -104,6 +106,7 @@ RANGE_DAYS: tuple[tuple[str, int], ...] = (
     ("250 天", 250),
 )
 DEFAULT_RANGE_INDEX = 2
+_FLOAT_OWNER_SEQ = itertools.count(1)
 
 
 class ChartPage(QWidget):
@@ -117,11 +120,24 @@ class ChartPage(QWidget):
         local_service: Any = None,
         remote_service: Any = None,
         quote_feed: Any = None,
+        initial_state: dict[str, Any] | None = None,
+        persist_state: bool = True,
+        quote_owner: str = "chart",
+        floating: bool = False,
     ) -> None:
         super().__init__(parent)
         self.context = context
         self._local_service = local_service
         self._remote_service = remote_service
+        self._floating = bool(floating)
+        self._persist_state = bool(persist_state)
+        self._quote_owner = str(quote_owner or "chart")
+        self._watch_owner = f"{self._quote_owner}_watch"
+        self._initial_state_override = (
+            copy.deepcopy(initial_state) if initial_state is not None else None
+        )
+        self._float_windows: list[Any] = []
+        self._float_offset = 0
         if quote_feed is not None:
             self._quote_feed = quote_feed
         else:
@@ -160,6 +176,7 @@ class ChartPage(QWidget):
         self._signal_seq = 0
         self._signal_digest: Any = None
         self._trade_desk_was_open = False
+        self._trade_desk_was_collapsed = False
         self._indicator_dialog: IndicatorSettingsDialog | None = None
         self.trader: CtpTrader | None = None
         self.md: Any = None
@@ -168,11 +185,8 @@ class ChartPage(QWidget):
         self._followed_symbols: tuple[str, ...] = ()
         self._band_quotes: dict[str, dict[str, Any]] = {}
         self._last_session_said = ""
-        self.context.desk_session_closer = self._drop_session
-        self._watch_resub_timer = QTimer(self)
-        self._watch_resub_timer.setSingleShot(True)
-        self._watch_resub_timer.setInterval(600)
-        self._watch_resub_timer.timeout.connect(self._resub_if_ready)
+        if not self._floating:
+            self.context.desk_session_closer = self._drop_session
         self._build_ui()
         self._connect_signals()
         if self._current_symbol():
@@ -190,7 +204,7 @@ class ChartPage(QWidget):
         self.toolbar_row_host = row_host
         row = QHBoxLayout(row_host)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(8)
+        row.setSpacing(6)
 
         row.addWidget(QLabel("合约"))
         saved_symbol = str(self._page_state.get("symbol") or "").strip()
@@ -199,6 +213,7 @@ class ChartPage(QWidget):
             default_symbol,
             self._cfg,
             extra=symbols_from_cfg(self._cfg),
+            width=112,
         )
         row.addWidget(self.symbol_box)
 
@@ -206,8 +221,25 @@ class ChartPage(QWidget):
         saved_period = str(self._page_state.get("period") or "").strip()
         initial_period = canonical_period(saved_period) if saved_period else "15"
         self.period_box = period_combo(initial_period)
-        self.period_box.setMaximumWidth(120)
+        self.period_box.setMaximumWidth(94)
         row.addWidget(self.period_box)
+
+        row.addWidget(QLabel("策略"))
+        saved_strategy = str(self._page_state.get("strategy") or "").strip()
+        self.strategy_box = QComboBox()
+        self.strategy_box.setToolTip(
+            "策略信号使用的策略引擎；「跟随配置」按当前合约策略腿/全局策略回放"
+        )
+        self.strategy_box.addItem("跟随配置", "")
+        for label, code in engine_choices():
+            self.strategy_box.addItem(label, code)
+        saved_strategy_index = self.strategy_box.findData(saved_strategy)
+        self.strategy_box.setCurrentIndex(
+            saved_strategy_index if saved_strategy_index >= 0 else 0
+        )
+        self.strategy_box.setMinimumWidth(98)
+        self.strategy_box.setMaximumWidth(120)
+        row.addWidget(self.strategy_box)
 
         row.addWidget(QLabel("区间"))
         self.range_box = QComboBox()
@@ -225,14 +257,16 @@ class ChartPage(QWidget):
                     initial_range_index = index
                     break
         self.range_box.setCurrentIndex(initial_range_index)
-        self.range_box.setMaximumWidth(96)
+        self.range_box.setMaximumWidth(78)
         row.addWidget(self.range_box)
 
         self.load_btn = QPushButton("重新加载")
+        self.load_btn.setObjectName("ChartToolbarButton")
         self.load_btn.clicked.connect(lambda: self.load_chart(reset_view=True))
         row.addWidget(self.load_btn)
 
         self.backfill_btn = QPushButton("网络补全")
+        self.backfill_btn.setObjectName("ChartToolbarButton")
         self.backfill_btn.setToolTip("后台从本地 tick 和网络历史源补齐当前区间的缺口")
         self.backfill_btn.clicked.connect(self._on_backfill)
         self.backfill_btn.setEnabled(False)
@@ -240,6 +274,7 @@ class ChartPage(QWidget):
 
         self._indicator_config = self._initial_indicator_config()
         self.indicator_btn = QPushButton("指标设置")
+        self.indicator_btn.setObjectName("ChartToolbarButton")
         self.indicator_btn.setMinimumHeight(32)
         self.indicator_btn.clicked.connect(self._open_indicator_settings)
         self._update_indicator_button()
@@ -254,7 +289,17 @@ class ChartPage(QWidget):
         self.signal_check.toggled.connect(self._on_signal_toggled)
         row.addWidget(self.signal_check)
 
+        self.popout_btn = QPushButton("弹出")
+        self.popout_btn.setObjectName("ChartToolbarButton")
+        self.popout_btn.setMinimumHeight(32)
+        self.popout_btn.setToolTip(
+            "弹出为独立窗口：可同时打开多个，各自独立设置合约、周期、策略"
+        )
+        self.popout_btn.clicked.connect(self._open_float_window)
+        row.addWidget(self.popout_btn)
+
         self.trade_desk_btn = QPushButton("操作台")
+        self.trade_desk_btn.setObjectName("ChartToolbarButton")
         self.trade_desk_btn.setMinimumHeight(32)
         self.trade_desk_btn.setToolTip("打开/收起独立操作台窗口；可拖动并调整大小")
         self.trade_desk_btn.clicked.connect(self._toggle_trade_desk)
@@ -279,17 +324,14 @@ class ChartPage(QWidget):
         self.chart_card.setMinimumWidth(360)
         self.chart = KlineChartWidget()
         chart_card.body().addWidget(self.chart, 1)
-        sub_row_host = QWidget()
-        sub_row = QHBoxLayout(sub_row_host)
-        sub_row.setContentsMargins(0, 0, 0, 0)
-        sub_row.setSpacing(8)
-        sub_row.addWidget(QLabel("副图指标"))
+        # 副图指标下拉框直接嵌入副图顶部标题行，替代副图名称文字。
         self.sub_indicator_box = QComboBox()
-        self.sub_indicator_box.setMinimumWidth(150)
+        self.sub_indicator_box.setObjectName("SubIndicatorBox")
+        self.sub_indicator_box.setFixedSize(126, 22)
+        self.sub_indicator_box.setMaxVisibleItems(18)
+        self.sub_indicator_box.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sub_indicator_box.setToolTip("选择下方副图区域当前展示的指标（在指标设置里勾选启用）")
-        sub_row.addWidget(self.sub_indicator_box)
-        sub_row.addStretch(1)
-        chart_card.body().addWidget(sub_row_host)
+        self.chart.set_sub_selector(self.sub_indicator_box)
         self._refresh_sub_indicator_box()
 
         right_scroll = QScrollArea()
@@ -308,12 +350,6 @@ class ChartPage(QWidget):
         self.quote_panel = MarketQuotePanel()
         quote_card.body().addWidget(self.quote_panel, 1)
         right_layout.addWidget(quote_card)
-
-        watch_card = Card()
-        self.watch_card = watch_card
-        self.watch_panel = WatchQuotePanel(self.context.cfg)
-        watch_card.body().addWidget(self.watch_panel, 1)
-        right_layout.addWidget(watch_card)
 
         right_layout.addStretch(1)
         right_scroll.setWidget(right_content)
@@ -335,6 +371,7 @@ class ChartPage(QWidget):
         self.trade_card = self.trade_desk.card
         self.trade_panel = TradeOrderPanel(self.context)
         self.trade_desk.set_content(self.trade_panel)
+        self.trade_desk.collapsedChanged.connect(self._on_trade_desk_collapsed)
         self.trade_desk.hide()
 
         # 原交易台控件入口在 K 线页继续可用，方便旧脚本/自检直接定位。
@@ -352,10 +389,6 @@ class ChartPage(QWidget):
         self.stop_price_edit = self.trade_panel.stop_price_edit
         self.order_combo = self.trade_panel.order_combo
         self.log_box = self.trade_panel.log_box
-        self.quote_table = self.watch_panel.table
-        self.sub_btn = self.watch_panel.sub_btn
-        self.diag_btn = self.watch_panel.diag_btn
-        self.local_time = self.watch_panel.local_time
         self._action_buttons = self.trade_panel._action_buttons
 
         self.hover_label = QLabel(
@@ -364,6 +397,10 @@ class ChartPage(QWidget):
         self.hover_label.setObjectName("CardNote")
         self.hover_label.setWordWrap(True)
         self.hover_label.hide()
+        if self._floating:
+            # 独立弹出窗保留右侧盘口/行情侧栏，隐藏再次弹出和操作台入口。
+            self.trade_desk_btn.hide()
+            self.popout_btn.hide()
 
     def _connect_signals(self) -> None:
         self.symbol_box.activated.connect(lambda _index: self.load_chart(reset_view=True))
@@ -378,6 +415,7 @@ class ChartPage(QWidget):
         if period_line is not None:
             period_line.editingFinished.connect(self._reload_from_controls)
             period_line.editingFinished.connect(self._schedule_save_state)
+        self.strategy_box.currentIndexChanged.connect(self._on_strategy_changed)
         self.range_box.currentIndexChanged.connect(lambda _index: self._reload_from_controls())
         self.range_box.currentIndexChanged.connect(lambda _index: self._schedule_save_state())
         self.chart.hovered.connect(self._on_hover)
@@ -385,11 +423,6 @@ class ChartPage(QWidget):
         self.quote_panel.price_clicked.connect(self._on_quote_price_clicked)
         self.trade_panel.connect_requested.connect(self._connect)
         self.trade_panel.kind_changed.connect(self._on_kind_change)
-        self.watch_panel.price_clicked.connect(self._on_watch_price_clicked)
-        self.watch_panel.message.connect(self.trade_panel.notify)
-        self.watch_panel.subscribe_requested.connect(self._resub)
-        self.watch_panel.diagnose_requested.connect(self._sub_diagnose)
-        self.watch_panel.symbols_changed.connect(self._on_watch_symbols_changed)
 
     # ---------- 指标叠加与策略信号 ----------
     def _initial_indicator_config(self) -> dict[str, Any]:
@@ -529,6 +562,13 @@ class ChartPage(QWidget):
         self._schedule_save_state()
         self._refresh_signals(force=True)
 
+    def _selected_strategy_override(self) -> str:
+        return str(self.strategy_box.currentData() or "").strip()
+
+    def _on_strategy_changed(self, _index: int) -> None:
+        self._schedule_save_state()
+        self._refresh_signals(force=True)
+
     def _refresh_signals(self, *, force: bool = False) -> None:
         if self._shutting_down:
             return
@@ -558,9 +598,11 @@ class ChartPage(QWidget):
             self.chart.set_signals([])
             self.signal_label.setText("策略信号：当前区间没有已收盘 K 线")
             return
+        strategy_code = self._selected_strategy_override()
         digest = (
             series.symbol,
             series.period,
+            strategy_code,
             len(frame),
             frame.index[-1],
             float(frame["close"].iloc[-1]),
@@ -591,6 +633,7 @@ class ChartPage(QWidget):
                     bars,
                     warmup_bars=warmup,
                     cancel=lambda: self._shutting_down or seq != self._signal_seq,
+                    strategy_engine=strategy_code or None,
                 )
             except Exception as exc:  # noqa: BLE001 - 回放异常只回显，不崩界面
                 logger.exception("K线图策略信号回放失败")
@@ -628,6 +671,8 @@ class ChartPage(QWidget):
         return self.context.root_dir / "data" / "chart_page_state.json"
 
     def _load_page_state(self) -> dict[str, Any]:
+        if self._initial_state_override is not None:
+            return copy.deepcopy(self._initial_state_override)
         path = self._page_state_path()
         if not path.exists():
             return {}
@@ -644,11 +689,16 @@ class ChartPage(QWidget):
             "saved_at": datetime.now().isoformat(timespec="seconds"),
             "symbol": self._current_symbol(),
             "period": self._current_period(),
+            "strategy": self._selected_strategy_override(),
             "range_days": self._range_days(),
             "indicators": list(self.selected_indicators()),
             "indicator_config": self.indicator_config(),
             "strategy_signals": bool(self.signal_check.isChecked()),
         }
+
+    def export_state(self) -> dict[str, Any]:
+        """当前页控件快照，用于弹出独立窗口时复制一份初始设置。"""
+        return self._collect_page_state()
 
     def _schedule_save_state(self) -> None:
         if self._shutting_down or not hasattr(self, "_state_save_timer"):
@@ -656,6 +706,8 @@ class ChartPage(QWidget):
         self._state_save_timer.start()
 
     def _save_page_state(self) -> None:
+        if not self._persist_state:
+            return
         if not hasattr(self, "symbol_box") or not hasattr(self, "signal_check"):
             return
         try:
@@ -726,11 +778,11 @@ class ChartPage(QWidget):
             clear = getattr(feed, "clear_owner", None)
             if callable(unregister):
                 try:
-                    unregister("chart", old_md)
+                    unregister(self._quote_owner, old_md)
                 except Exception:  # noqa: BLE001 - 清理不抛
                     pass
             if callable(clear):
-                for owner in ("chart", "chart_watch"):
+                for owner in (self._quote_owner, self._watch_owner):
                     try:
                         clear(owner)
                     except Exception:  # noqa: BLE001 - 清理不抛
@@ -986,48 +1038,18 @@ class ChartPage(QWidget):
             self.trade_panel.set_page_busy(False)
             self._refresh_quote()
 
-    # ---------- 行情订阅与关注盘口 ----------
+    # ---------- 当前合约行情订阅 ----------
     def _watch_symbols(self) -> list[str]:
+        """K 线图页只订阅当前图表合约；全策略腿行情由行情总览页维护。"""
         symbols: list[str] = []
         seen: set[str] = set()
-        for item in [*self.watch_panel.symbols(), self._quote_symbol, self._current_symbol()]:
+        for item in (self._quote_symbol, self._current_symbol()):
             text = str(item or "").strip()
             key = symbol_key(text)
             if text and key and key not in seen:
                 seen.add(key)
                 symbols.append(text)
         return symbols
-
-    def _sync_watch_from_cfg(self) -> None:
-        if self.watch_panel.sync_from_cfg(self.context.cfg):
-            self._watch_resub_timer.start()
-
-    def _on_watch_symbols_changed(self) -> None:
-        feed = self._quote_feed
-        update = getattr(feed, "update_symbols", None)
-        if callable(update):
-            try:
-                update("chart_watch", self._watch_symbols())
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("更新关注合约订阅失败: {}", exc)
-        ensure = getattr(feed, "ensure_symbols", None)
-        if callable(ensure):
-            try:
-                ensure("chart_watch")
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("补订关注合约失败: {}", exc)
-        self._watch_resub_timer.start()
-
-    def _watch_quote_row(
-        self, symbol: str, feed: Any
-    ) -> dict[str, Any] | None:
-        try:
-            row = feed.latest_for(symbol)
-        except Exception:  # noqa: BLE001
-            row = None
-        if row is None:
-            row = self._band_quotes.get(symbol_key(symbol))
-        return row
 
     def _open_market(self, trader: CtpTrader, symbols: list[str], symbol: str) -> None:
         if trader.settings.is_self_test:
@@ -1047,7 +1069,7 @@ class ChartPage(QWidget):
         register = getattr(self._quote_feed, "register_source", None)
         if callable(register):
             try:
-                register("chart", self.md)
+                register(self._quote_owner, self.md)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("登记图表行情源失败: {}", exc)
         self._follow_symbols_list(trader, symbols)
@@ -1061,7 +1083,7 @@ class ChartPage(QWidget):
         update = getattr(feed, "update_symbols", None)
         if callable(update):
             try:
-                symbols = update("chart_watch", symbols)
+                symbols = update(self._watch_owner, symbols)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("合并关注合约失败: {}", exc)
         key = tuple(symbol_key(symbol) for symbol in symbols)
@@ -1096,49 +1118,49 @@ class ChartPage(QWidget):
         except Exception:  # noqa: BLE001
             pass
 
-    def _resub_if_ready(self) -> None:
-        if self._shutting_down:
-            return
-        trader = self.trader
-        session = getattr(getattr(trader, "gateway", None), "session", None) if trader else None
-        if self.md is None or session is None or not bool(getattr(session, "ready", False)):
-            return
-        if self._session_busy:
-            self._watch_resub_timer.start(500)
-            return
-        symbols = self._watch_symbols()
-        symbol = self._quote_symbol or self._current_symbol()
-
-        def work() -> None:
-            self._follow_symbols_list(trader, symbols)
-            self._load_price_band(trader, symbol)
-
-        self._run_session_bg("关注合约已变，正在重新订阅行情。", work)
-
-    def _resub(self) -> None:
+    def _resub(self, symbols: list[str] | None = None) -> None:
         trader = self._need_login()
         if trader is None:
             return
-        symbols = self._watch_symbols()
+        target = list(symbols) if symbols is not None else self._watch_symbols()
         symbol = self._quote_symbol or self._current_symbol()
 
         def work() -> None:
-            self._follow_symbols_list(trader, symbols)
+            self._follow_symbols_list(trader, target)
             self._load_price_band(trader, symbol)
 
         self._run_session_bg("正在订阅行情。", work)
 
-    def _sub_diagnose(self) -> None:
+    def subscribe_overview_symbols(self, symbols: list[str]) -> str:
+        """行情总览页「订阅行情」：复用 K 线页柜台连接，追加订阅总览页合约。"""
+        self._try_attach_resident()
+        trader = self.trader
+        session = (
+            getattr(getattr(trader, "gateway", None), "session", None)
+            if trader is not None
+            else None
+        )
+        if trader is None or session is None or not bool(getattr(session, "ready", False)):
+            return (
+                "还没有行情连接：请到「K线图」页操作台点「连接登录」，"
+                "或先在「运行」页启动常驻，连接后本页会自动订阅。"
+            )
+        self._resub(list(symbols))
+        return f"正在订阅行情：共 {len(symbols)} 个合约。"
+
+    def _sub_diagnose(self, symbols: list[str] | None = None) -> str:
         if self.md is None:
-            self._say("还没有行情连接。请先连接登录，再点订阅行情。")
-            return
-        symbols = self._watch_symbols()
-        if not symbols:
-            self._say("盘口和上方合约都是空的，没有可诊断的订阅。")
-            return
+            text = "还没有行情连接。请先连接登录，再点订阅行情。"
+            self._say(text)
+            return text
+        target = list(symbols) if symbols is not None else self._watch_symbols()
+        if not target:
+            text = "盘口和上方合约都是空的，没有可诊断的订阅。"
+            self._say(text)
+            return text
         status = dict(getattr(self.md, "sub_status", {}) or {})
-        lines = [f"订阅诊断（{len(symbols)} 个合约）："]
-        for symbol in symbols:
+        lines = [f"订阅诊断（{len(target)} 个合约）："]
+        for symbol in target:
             shown = program_symbol(symbol) or symbol
             wire = ctp_instrument_id(symbol)
             label = shown if shown.upper() == wire.upper() else f"{shown}（柜台 {wire}）"
@@ -1153,15 +1175,25 @@ class ChartPage(QWidget):
             stale = float(self.md.stale_seconds_for(symbol))
             age = "还没收到行情" if stale >= 9999 else f"{stale:.0f} 秒前有行情"
             lines.append(f"{label}：已接受，{age}")
-        self._say("\n".join(lines))
+        text = "\n".join(lines)
+        self._say(text)
+        return text
 
-    def _on_watch_price_clicked(self, symbol: str, price_text: str) -> None:
+    def diagnose_overview_symbols(self, symbols: list[str]) -> str:
+        return self._sub_diagnose(list(symbols))
+
+    def apply_overview_price_click(self, symbol: str, price_text: str) -> str:
         text = symbol.strip()
         if text and symbol_key(text) != symbol_key(self._current_symbol()):
             self.symbol_box.setCurrentText(text)
             self.load_chart(symbol=text, reset_view=True)
         self.trade_panel.fill_price(price_text)
-        self.hover_label.setText(f"已切到 {text or self._current_symbol()}，并把盘口价 {price_text} 填入下单价格")
+        message = (
+            f"已切到 {text or self._current_symbol()}，"
+            f"并把盘口价 {price_text} 填入下单价格"
+        )
+        self.hover_label.setText(message)
+        return message
 
     # ---------- 操作台独立窗口 ----------
     def _show_trade_desk(self, *, reset_position: bool = True) -> None:
@@ -1173,20 +1205,86 @@ class ChartPage(QWidget):
             return
         desk.attach_to(host)
         desk.show_at_bottom(reset_position=reset_position)
+        self._update_trade_desk_button()
+
+    def _update_trade_desk_button(self) -> None:
+        desk = getattr(self, "trade_desk", None)
+        collapsed = bool(getattr(desk, "collapsed", False))
+        btn = getattr(self, "trade_desk_btn", None)
+        if btn is None:
+            return
+        btn.setText("恢复" if collapsed else "操作台")
+        btn.setToolTip(
+            "恢复已最小化的操作台窗口"
+            if collapsed
+            else "打开/收起独立操作台窗口；可拖动并调整大小"
+        )
+        btn.setProperty("restore", collapsed)
+        style = btn.style()
+        if style is not None:
+            style.unpolish(btn)
+            style.polish(btn)
+
+    def _on_trade_desk_collapsed(self, collapsed: bool) -> None:
+        _ = collapsed
+        self._update_trade_desk_button()
 
     def _toggle_trade_desk(self) -> None:
         desk = getattr(self, "trade_desk", None)
         if desk is None:
+            return
+        if bool(getattr(desk, "collapsed", False)):
+            self._restore_trade_desk()
             return
         if desk.isVisible():
             desk.hide()
             return
         self._show_trade_desk(reset_position=not desk.geometry_initialized)
 
+    def _restore_trade_desk(self) -> None:
+        desk = getattr(self, "trade_desk", None)
+        if desk is None:
+            return
+        if not desk.geometry_initialized:
+            self._show_trade_desk(reset_position=True)
+            return
+        desk.restore_from_bar()
+        self._update_trade_desk_button()
+
+    # ---------- 弹出独立窗口 ----------
+    def _open_float_window(self) -> Any:
+        """把当前图表弹出为独立窗口；每个窗口拥有自己的合约/周期/策略控件。"""
+        host = self.window() or self
+        owner = f"chart_float_{next(_FLOAT_OWNER_SEQ)}"
+        window = KlineFloatWindow(
+            self.context,
+            initial_state=self.export_state(),
+            quote_feed=self._quote_feed,
+            quote_owner=owner,
+            parent=host,
+        )
+        self._float_windows.append(window)
+        window.finished.connect(
+            lambda _result, target=window: self._on_float_closed(target)
+        )
+        geo = host.frameGeometry()
+        offset = 28 + 26 * (self._float_offset % 6)
+        self._float_offset += 1
+        if geo.width() > 0 and geo.height() > 0:
+            window.move(geo.left() + offset, geo.top() + offset)
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        return window
+
+    def _on_float_closed(self, window: Any) -> None:
+        if window in self._float_windows:
+            self._float_windows.remove(window)
+        window.deleteLater()
+
     # ---------- 对外操作 ----------
     def on_show(self) -> None:
         """首次切到本页时自动读取本地数据；之后切换页面不重复加载。"""
-        self._sync_watch_from_cfg()
         self._try_attach_resident()
         self._quote_timer.start()
         self._refresh_quote()
@@ -1195,23 +1293,27 @@ class ChartPage(QWidget):
 
     def showEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
         super().showEvent(event)
-        self._sync_watch_from_cfg()
         self._try_attach_resident()
         self._quote_timer.start()
         self._refresh_quote()
         if self._trade_desk_was_open:
-            self._show_trade_desk(reset_position=False)
+            desk = getattr(self, "trade_desk", None)
+            if self._trade_desk_was_collapsed and desk is not None:
+                desk.mark_collapsed()
+                self._update_trade_desk_button()
+            else:
+                self._show_trade_desk(reset_position=False)
 
     def hideEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
         desk = getattr(self, "trade_desk", None)
         if desk is not None:
-            self._trade_desk_was_open = bool(desk.isVisible())
+            self._trade_desk_was_collapsed = bool(getattr(desk, "collapsed", False))
+            self._trade_desk_was_open = bool(desk.isVisible()) or self._trade_desk_was_collapsed
             desk.hide()
         dialog = getattr(self, "_indicator_dialog", None)
         if dialog is not None and dialog.isVisible():
             dialog.hide()
         self._quote_timer.stop()
-        self._watch_resub_timer.stop()
         super().hideEvent(event)
 
     def shutdown(self) -> None:
@@ -1224,7 +1326,6 @@ class ChartPage(QWidget):
         self._state_save_timer.stop()
         self._signal_seq += 1
         self._quote_timer.stop()
-        self._watch_resub_timer.stop()
         self._drop_session(force=True)
         self.trade_panel.shutdown()
         desk = getattr(self, "trade_desk", None)
@@ -1233,6 +1334,20 @@ class ChartPage(QWidget):
             desk.hide()
             desk.deleteLater()
         self._clear_indicator_dialog()
+        for window in list(self._float_windows):
+            try:
+                window.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("关闭K线独立窗口失败: {}", exc)
+        self._float_windows.clear()
+        if self._floating:
+            clear = getattr(self._quote_feed, "clear_owner", None)
+            if callable(clear):
+                for owner in (self._quote_owner, self._watch_owner):
+                    try:
+                        clear(owner)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("清理独立窗口行情订阅失败: {}", exc)
         for service in (self._local_service, self._remote_service):
             if service is not None:
                 try:
@@ -1490,7 +1605,7 @@ class ChartPage(QWidget):
         request = getattr(self._quote_feed, "request_symbols", None)
         if callable(request):
             try:
-                request("chart", [text])
+                request(self._quote_owner, [text])
             except Exception as exc:  # noqa: BLE001 - 订阅失败不影响看图
                 logger.debug("图表页请求行情订阅失败: {}", exc)
         self._refresh_quote()
@@ -1661,7 +1776,7 @@ class ChartPage(QWidget):
         ensure = getattr(feed, "ensure_symbols", None)
         if callable(ensure):
             try:
-                ensure("chart")
+                ensure(self._quote_owner)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("补订图表页行情失败: {}", exc)
         row = None
@@ -1680,10 +1795,6 @@ class ChartPage(QWidget):
                 row = dict(band)
                 stale = 0.0
                 source = "自测柜台"
-        for watch_symbol in self.watch_panel.symbols():
-            watch_row = self._watch_quote_row(watch_symbol, feed)
-            if watch_row is not None:
-                self.watch_panel.show_quote(watch_row)
         now = pd.Timestamp.now()
         row_signature = repr(row) if row else ""
         if row_signature != self._quote_row_sig:
@@ -1870,3 +1981,71 @@ class ChartPage(QWidget):
         if extras:
             base_text = f"{base_text} · {' · '.join(extras)}"
         self.hover_label.setText(base_text)
+
+
+class KlineFloatWindow(QDialog):
+    """独立的非模态 K 线图窗口。
+
+    内嵌一份独立的 ChartPage（不写主页面状态文件、使用独立行情订阅 owner），
+    可同时打开多个互不影响；窗口使用原生标题栏，可拖动、缩放、最小化、最大化。
+    """
+
+    WINDOW_FLAGS = (
+        Qt.WindowType.Dialog
+        | Qt.WindowType.WindowTitleHint
+        | Qt.WindowType.WindowSystemMenuHint
+        | Qt.WindowType.WindowMinimizeButtonHint
+        | Qt.WindowType.WindowMaximizeButtonHint
+        | Qt.WindowType.WindowCloseButtonHint
+    )
+
+    def __init__(
+        self,
+        context: AppContext,
+        *,
+        initial_state: dict[str, Any] | None = None,
+        quote_feed: Any = None,
+        quote_owner: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("KlineFloatWindow")
+        self.setWindowFlags(self.WINDOW_FLAGS)
+        self.setWindowModality(Qt.WindowModality.NonModal)
+        self.setSizeGripEnabled(True)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.page = ChartPage(
+            context,
+            self,
+            quote_feed=quote_feed,
+            initial_state=initial_state,
+            persist_state=False,
+            quote_owner=quote_owner or "chart_float",
+            floating=True,
+        )
+        outer.addWidget(self.page, 1)
+        toolbar_width = self.page.toolbar_row_host.sizeHint().width()
+        self.setMinimumSize(max(860, toolbar_width + 28), 540)
+        self.resize(1280, 820)
+        self._closed = False
+        self.page.symbol_box.currentTextChanged.connect(self._update_title)
+        self.page.period_box.currentTextChanged.connect(self._update_title)
+        self.page.strategy_box.currentTextChanged.connect(self._update_title)
+        self._update_title()
+
+    def _update_title(self, *_args: Any) -> None:
+        symbol = self.page._current_symbol() or "未选择合约"
+        period = period_label(self.page._current_period())
+        strategy = self.page.strategy_box.currentText().strip() or "跟随配置"
+        self.setWindowTitle(f"K线图 - {symbol} · {period} · {strategy}")
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt 命名
+        if not self._closed:
+            self._closed = True
+            try:
+                self.page.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+        super().closeEvent(event)

@@ -59,6 +59,7 @@ NAV_GROUPS: NavGroups = [
     ("监控", [("run", "运行"), ("account_analysis", "账户分析")]),
     ("交易", [
         ("chart", "K线图"),
+        ("market_overview", "行情总览"),
         ("accounts", "交易账号"),
         ("config", "交易配置"),
         ("strategy_legs", "策略腿"),
@@ -93,6 +94,10 @@ PAGE_META: dict[str, tuple[str, str]] = {
     "run": ("运行", "启动、停止、暂停与运行日志"),
     "account_analysis": ("账户分析", "权益、程序/柜台持仓、委托、成交、资金与合约"),
     "chart": ("K线图", ""),
+    "market_overview": (
+        "行情总览",
+        "全策略腿与关注合约行情列表；可编辑合约、订阅行情/诊断，点击价格切到 K 线并回填下单价",
+    ),
     "accounts": ("交易账号", "仿真/真实账户与 CTP 登录"),
     "config": ("交易配置", "各策略共用的开仓、时段、仓位、开仓设置与止损设置"),
     "strategy_legs": ("策略腿", "每条腿的合约、策略、周期，以及独立风控与策略外止损"),
@@ -313,6 +318,7 @@ class MainWindow(QMainWindow):
         from src.qt_ui.pages.data_page import DataPage
         from src.qt_ui.pages.full_self_test_page import FullSelfTestPage
         from src.qt_ui.pages.go_live_page import GoLivePage
+        from src.qt_ui.pages.market_overview_page import MarketOverviewPage
         from src.qt_ui.pages.order_simulator_page import OrderSimulatorPage
         from src.qt_ui.pages.research_cross_page import CrossTestPage
         from src.qt_ui.pages.ai_analysis_page import AiAnalysisPage
@@ -332,6 +338,17 @@ class MainWindow(QMainWindow):
         _add("run", lambda: RunPage(self.context), "运行")
         _add("account_analysis", lambda: AccountsPage(self.context), "账户分析")
         _add("chart", lambda: ChartPage(self.context), "K线图")
+        _add(
+            "market_overview",
+            lambda: MarketOverviewPage(
+                self.context, quote_feed=getattr(self.context, "quote_feed", None)
+            ),
+            "行情总览",
+        )
+        overview = self._pages.get("market_overview")
+        chart_page = self._pages.get("chart")
+        if hasattr(overview, "bind_chart_page") and chart_page is not None:
+            overview.bind_chart_page(chart_page)
         _add("accounts", lambda: CredentialsPage(self.context), "交易账号")
         _add("config", lambda: ConfigPage(self.context, self), "交易配置")
         _add("strategy_legs", lambda: StrategyLegsPage(self.context, self), "策略腿")

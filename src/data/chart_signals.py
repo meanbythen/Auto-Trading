@@ -19,7 +19,7 @@ from loguru import logger
 from src.data.periods import canonical_period, period_label
 from src.strategy import PositionState, StrategyAction, create_strategy
 from src.strategy.engine_labels import label_for_engine
-from src.strategy.factory import normalize_engine
+from src.strategy.factory import normalize_engine, sanitize_strategy_config
 from src.strategy.leg_config import cfg_for_leg, legs_for_symbol
 from src.strategy.params import DEFAULT_ENGINE
 from src.utils.trading_day import futures_trading_day
@@ -184,9 +184,34 @@ def _resolve_signal_config(
     cfg: dict[str, Any] | None,
     symbol: str,
     period: str,
+    strategy_engine: str | None = None,
 ) -> tuple[dict[str, Any], str, str, str]:
-    """返回 (单腿 cfg, 引擎名, 策略腿信号周期, 来源 leg|global)。"""
+    """返回 (单腿 cfg, 引擎名, 策略腿信号周期, 来源 leg|global|manual)。"""
     base = cfg if isinstance(cfg, dict) else {}
+    override = str(strategy_engine or "").strip()
+    if override:
+        # K 线页/独立窗口手动指定策略：不套合约绑定的策略腿，按当前图表周期回放所选引擎。
+        local = copy.deepcopy(base)
+        st = local.setdefault("strategy", {})
+        if not isinstance(st, dict):
+            st = {}
+            local["strategy"] = st
+        engine_name = normalize_engine(override) or override
+        st["engine"] = engine_name
+        st["symbols"] = [symbol]
+        st["timeframe"] = period
+        trade = local.setdefault("trade", {})
+        if isinstance(trade, dict):
+            trade["symbol"] = symbol
+        try:
+            sanitize_strategy_config(local)
+        except Exception as exc:  # noqa: BLE001 - 配置补全失败仍按原样回放
+            logger.debug("指定策略回放配置补全失败: engine={} error={}", engine_name, exc)
+        st = local.get("strategy") if isinstance(local.get("strategy"), dict) else {}
+        st["engine"] = normalize_engine(engine_name) or engine_name
+        st["symbols"] = [symbol]
+        st["timeframe"] = period
+        return local, str(st["engine"]), period, "manual"
     leg = legs_for_symbol(base, symbol)
     if leg is not None:
         local = cfg_for_leg(base, leg, symbol)
@@ -286,15 +311,19 @@ def replay_signals(
     *,
     warmup_bars: pd.DataFrame | None = None,
     cancel: Callable[[], bool] | None = None,
+    strategy_engine: str | None = None,
 ) -> SignalReplayResult:
     """回放已收盘 K 线，返回开多/开空/平多/平空标记。
 
     `warmup_bars` 是可见区间之前的历史：只用来预热策略指标和建立持仓状态，
-    返回的 marks 只保留可见区间内的信号。
+    返回的 marks 只保留可见区间内的信号。传入 `strategy_engine` 时不使用
+    配置里绑定的策略腿，改按所选策略在当前图表周期回放。
     """
     code = canonical_period(period)
     result = SignalReplayResult(symbol=symbol, period=code)
-    local, engine, leg_tf, source = _resolve_signal_config(cfg, symbol, code)
+    local, engine, leg_tf, source = _resolve_signal_config(
+        cfg, symbol, code, strategy_engine
+    )
     result.engine = engine
     result.engine_label = label_for_engine(engine)
     result.source = source

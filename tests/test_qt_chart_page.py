@@ -501,12 +501,12 @@ def test_chart_page_trade_panel_attaches_shared_trader_and_places_orders(
         page.shutdown()
 
 
-def test_chart_page_watch_quote_shows_rows_and_click_switches_symbol(
+def test_market_overview_quote_shows_rows_and_click_switches_symbol(
     qapp, tmp_path: Path
 ) -> None:
-    from src.data.chart_timeline import build_chart_series
     from src.qt_ui.context import AppContext
     from src.qt_ui.pages.chart_page import ChartPage
+    from src.qt_ui.pages.market_overview_page import MarketOverviewPage
 
     rows = {
         "fu2703": {
@@ -560,38 +560,36 @@ def test_chart_page_watch_quote_shows_rows_and_click_switches_symbol(
         "strategy": {"symbols": ["fu2703", "MA2701"]},
     }
     context = AppContext(root=tmp_path, cfg=cfg)
-    page = ChartPage(context, quote_feed=FakeFeed())
+    feed = FakeFeed()
+    chart_page = ChartPage(context, quote_feed=feed)
+    page = MarketOverviewPage(context, quote_feed=feed, chart_page=chart_page)
     try:
-        series = build_chart_series(
-            "fu2703",
-            "15",
-            "2026-12-30 09:00",
-            "2026-12-30 09:30",
-            _bars([("2026-12-30 09:15", 3600.0), ("2026-12-30 09:30", 3610.0)]),
-        )
-        page.show_series(series)
-        page._refresh_quote()
-        assert not hasattr(page, "watch_line")
+        assert not hasattr(chart_page, "watch_card")
+        assert not hasattr(chart_page, "quote_table")
+        page._refresh_quotes()
         assert page.quote_table.item(0, 0).text() == "fu2703"
         assert page.quote_table.item(1, 0).text() == "MA2701"
         assert "2400" in page.quote_table.item(1, 1).text()
         assert "2399" in page.quote_table.item(1, 2).text()
         assert page.quote_table.item(1, 8).text() == "09:30:01"
+        assert page.quote_table.rowCount() >= 20
 
         called: list[str] = []
 
         def fake_load(symbol: str | None = None, **_kwargs: Any) -> None:
             called.append(str(symbol or ""))
-            page.trade_panel.set_symbol(str(symbol or ""))
+            chart_page.trade_panel.set_symbol(str(symbol or ""))
 
-        page.load_chart = fake_load  # type: ignore[method-assign]
+        chart_page.load_chart = fake_load  # type: ignore[method-assign]
         page.watch_panel.price_clicked.emit("MA2701", "2400.00")
         assert called == ["MA2701"]
-        assert page.trade_panel.symbol_label.text() == "MA2701"
-        assert page.price_mode.currentText() == "手动"
-        assert page.price_edit.text() == "2400.00"
+        assert chart_page.trade_panel.symbol_label.text() == "MA2701"
+        assert chart_page.price_mode.currentText() == "手动"
+        assert chart_page.price_edit.text() == "2400.00"
+        assert "已切到 MA2701" in page.status_label.text()
     finally:
         page.shutdown()
+        chart_page.shutdown()
 
 
 def test_chart_page_backfill_button_updates_gap_series(qapp, tmp_path: Path) -> None:

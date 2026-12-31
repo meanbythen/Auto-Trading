@@ -882,6 +882,29 @@ def test_load_local_warmup_bars_reads_only_before_visible(tmp_path: Path) -> Non
     assert warmup.index.is_monotonic_increasing
 
 
+def test_replay_signals_strategy_override_uses_selected_engine_and_chart_period() -> None:
+    from src.data.chart_signals import replay_signals
+
+    # 配置里的腿周期是 15，图表是 5；手动指定策略后不套腿周期，按当前图表周期回放。
+    result = replay_signals(
+        _dual_ma_cfg("15"),
+        "fu2703",
+        "5",
+        _signal_bars(),
+        strategy_engine="daily_body",
+    )
+    assert result.engine == "daily_body"
+    assert result.source == "manual"
+    assert result.period_mismatch is False
+    assert result.leg_timeframe == "5"
+
+    default = replay_signals(
+        _dual_ma_cfg("15"), "fu2703", "15", _signal_bars(), cancel=lambda: False
+    )
+    assert default.engine == "dual_ma"
+    assert default.source == "leg"
+
+
 def test_replay_signals_refuses_period_mismatch() -> None:
     from src.data.chart_signals import replay_signals
 
@@ -1072,6 +1095,9 @@ def test_chart_page_overlays_and_signal_toggle(qapp, tmp_path: Path) -> None:
     context = AppContext(root=tmp_path, cfg=cfg)
     page = ChartPage(context)
     try:
+        page.resize(1000, 720)
+        page.show()
+        qapp.processEvents()
         page.set_indicators(["EMA12"])
         page.chart.set_series(
             _series([10.0, 11.0, 12.0, 13.0]), reset_view=True
@@ -1083,6 +1109,22 @@ def test_chart_page_overlays_and_signal_toggle(qapp, tmp_path: Path) -> None:
         box = page.sub_indicator_box
         assert box.currentData() == "VOL" and box.currentText() == "成交量"
         assert page.chart._sub_title == "成交量"
+        # 下拉框直接嵌在副图标题行，底部不再有「副图指标」标题行；
+        # 标题行与指标绘制区分离，下拉框底边不超过副图 header 下边界。
+        from PySide6.QtWidgets import QLabel
+
+        assert box.parentWidget() is page.chart
+        assert not any(
+            isinstance(widget, QLabel) and widget.text() == "副图指标"
+            for widget in page.findChildren(QLabel)
+        )
+        _left, _right, _top, _bottom, _plot_w, _price_h, vol_top, _vol_h = (
+            page.chart._margins()
+        )
+        geo = box.geometry()
+        assert geo.top() >= int(vol_top)
+        assert geo.bottom() <= int(vol_top + page.chart._SUB_HEADER_H)
+        assert page.chart._SUB_HEADER_H >= geo.height()
         # 下拉切换副图：MAIN 保持，副图线换成 MACD 三线。
         box.setCurrentIndex(box.findData("MACD"))
         qapp.processEvents()
