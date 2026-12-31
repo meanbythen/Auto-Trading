@@ -63,6 +63,7 @@ def test_chart_page_compact_single_row_toolbar(qapp, tmp_path: Path) -> None:
             for widget in controls
         ]
         assert max(centers) - min(centers) <= 2
+        assert page.indicator_btn.text().startswith("指标设置")
         assert page.signal_check.geometry().right() <= page.toolbar_row_host.width()
         assert page.toolbar_card.height() <= 70
         assert page.chart.height() > page.toolbar_card.height() * 6

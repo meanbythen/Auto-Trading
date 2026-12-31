@@ -85,6 +85,7 @@ class KlineChartWidget(QWidget):
         self._signals: list[Any] = []
         self._signals_by_slot: dict[pd.Timestamp, list[Any]] = {}
         self._position_markers: list[dict[str, Any]] = []
+        self._sub_title = ""
         self._preferred_count = 120
         self._view_start = 0
         self._hover_index: int | None = None
@@ -310,6 +311,30 @@ class KlineChartWidget(QWidget):
         vol_top = top + price_h + 10.0
         return left, right, top, bottom, plot_w, price_h, vol_top, vol_h
 
+    def set_sub_title(self, title: str) -> None:
+        """设置当前副图区域标题（下拉选中的副图指标名）。"""
+        self._sub_title = str(title or "")
+        self.update()
+
+    def _sub_panes(self) -> list[tuple[str, list[Any]]]:
+        """单个副图区域：装当前下拉选中的副图指标全部输出线。"""
+        sub_lines = [
+            line
+            for line in self._overlays
+            if str(self._overlay_attr(line, "panel", "main") or "main") == "sub"
+        ]
+        return [(self._sub_title, sub_lines)]
+
+    def _sub_pane_boxes(
+        self,
+        vol_top: float,
+        vol_h: float,
+    ) -> list[tuple[str, list[Any], float, float]]:
+        return [(title, lines, vol_top, vol_h) for title, lines in self._sub_panes()]
+
+    def _plot_bottom(self, vol_top: float, vol_h: float) -> float:
+        return vol_top + vol_h
+
     def _price_bounds(self, start: int, end: int) -> tuple[float, float] | None:
         if self._series is None:
             return None
@@ -321,8 +346,11 @@ class KlineChartWidget(QWidget):
         low = float(valid["low"].min())
         if not (high == high) or not (low == low):
             return None
-        # 叠加线也在主图里，布林肯特纳等通道跑出新高新低时价格轴要装得下。
+        # 主图叠加线跑出新高新低时价格轴要装得下；副图指标不参与价格轴。
         for line in self._overlays:
+            panel = str(self._overlay_attr(line, "panel", "main") or "main")
+            if panel != "main":
+                continue
             values = self._overlay_attr(line, "values", None)
             if values is None:
                 continue
@@ -373,14 +401,6 @@ class KlineChartWidget(QWidget):
             return
         high, low = bounds
         price_span = max(1e-9, high - low)
-        frame = data.bars.iloc[start:end]
-        max_vol = 0.0
-        for value in frame["volume"].dropna().tolist():
-            try:
-                max_vol = max(max_vol, float(value))
-            except (TypeError, ValueError):
-                continue
-        max_vol = max_vol or 1.0
         body_w = _candle_body_width(step)
 
         # 横轴价格刻度
@@ -398,7 +418,7 @@ class KlineChartWidget(QWidget):
                 self._fmt_price(price, price_span),
             )
 
-        # 蜡烛与成交量
+        # 蜡烛（成交量等副图指标在下方的副图区域按下拉选择绘制）
         for offset in range(count):
             pos = start + offset
             if not bool(data.present.iloc[pos]):
@@ -409,7 +429,6 @@ class KlineChartWidget(QWidget):
                 high_p = float(row["high"])
                 low_p = float(row["low"])
                 close_p = float(row["close"])
-                volume = float(row["volume"]) if pd.notna(row["volume"]) else 0.0
             except (TypeError, ValueError):
                 continue
             if not all(value == value for value in (open_p, high_p, low_p, close_p)):
@@ -441,21 +460,12 @@ class KlineChartWidget(QWidget):
             else:
                 painter.fillRect(body_rect, color)
 
-            if volume > 0:
-                bar_h = max(1.0, vol_h * min(1.0, volume / max_vol))
-                vol_color = QColor(color)
-                if is_forming:
-                    vol_color.setAlpha(130)
-                painter.fillRect(
-                    QRectF(x - body_w / 2, vol_top + vol_h - bar_h, body_w, bar_h),
-                    vol_color,
-                )
-
         self._draw_overlays(painter, left, top, plot_w, price_h, high, price_span, start, count, step)
         self._draw_signals(painter, data, left, top, plot_w, price_h, high, price_span, start, count, step)
         self._draw_legend(painter, left, top, start, end)
         self._draw_overlay_legend(painter, left, top, plot_w, price_h)
         self._draw_position_markers(painter, left, top, plot_w, price_h, high, price_span)
+        self._draw_sub_panes(painter, data, left, plot_w, vol_top, vol_h, start, count, step)
         self._draw_time_axis(painter, left, top, plot_w, price_h, vol_top, vol_h, start, end)
         self._draw_crosshair(
             painter,
@@ -489,6 +499,9 @@ class KlineChartWidget(QWidget):
             return
         _ = plot_w
         for line in self._overlays:
+            panel = str(self._overlay_attr(line, "panel", "main") or "main")
+            if panel != "main":
+                continue
             values = self._overlay_attr(line, "values", None)
             if values is None:
                 continue
@@ -652,7 +665,204 @@ class KlineChartWidget(QWidget):
         painter.drawLine(QPointF(left, top), QPointF(left, top + price_h))
         painter.drawLine(QPointF(left + plot_w, top), QPointF(left + plot_w, top + price_h))
         painter.drawLine(QPointF(left, vol_top - 5), QPointF(left + plot_w, vol_top - 5))
-        painter.drawLine(QPointF(left, vol_top + vol_h), QPointF(left + plot_w, vol_top + vol_h))
+        bottom = self._plot_bottom(vol_top, vol_h)
+        painter.drawLine(QPointF(left, bottom), QPointF(left + plot_w, bottom))
+
+    def _draw_sub_panes(
+        self,
+        painter: QPainter,
+        data: ChartSeries,
+        left: int,
+        plot_w: float,
+        vol_top: float,
+        vol_h: float,
+        start: int,
+        count: int,
+        step: float,
+    ) -> None:
+        """单个副图区域：按下拉选中的副图指标画柱状/柱线/折线/散点。"""
+        boxes = self._sub_pane_boxes(vol_top, vol_h)
+        if not boxes:
+            return
+        name, lines, pane_top, pane_h = boxes[0]
+        painter.save()
+        painter.setPen(QPen(QColor(tokens.BORDER_SOFT), 1))
+        painter.drawLine(QPointF(left, pane_top), QPointF(left + plot_w, pane_top))
+        painter.drawLine(
+            QPointF(left, pane_top + pane_h),
+            QPointF(left + plot_w, pane_top + pane_h),
+        )
+        if not lines:
+            painter.setFont(QFont("Microsoft YaHei UI", 9))
+            painter.setPen(QColor(tokens.TEXT_MUTED))
+            hint = (
+                "未启用副图指标，请在指标设置窗口勾选"
+                if not name
+                else f"{name} 暂无可显示数据"
+            )
+            painter.drawText(
+                QRectF(left, pane_top, plot_w, pane_h),
+                int(Qt.AlignmentFlag.AlignCenter),
+                hint,
+            )
+            painter.restore()
+            return
+        low = math.inf
+        high = -math.inf
+        styles: set[str] = set()
+        for line in lines:
+            style = str(self._overlay_attr(line, "style", "line") or "line")
+            styles.add(style)
+            values = self._overlay_attr(line, "values", None)
+            if values is None:
+                continue
+            try:
+                visible = pd.to_numeric(
+                    values.iloc[start : start + count], errors="coerce"
+                ).dropna()
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if len(visible):
+                low = min(low, float(visible.min()))
+                high = max(high, float(visible.max()))
+        if not (math.isfinite(low) and math.isfinite(high)):
+            low, high = 0.0, 1.0
+        if "bars" in styles:
+            low = 0.0
+            high = max(1.0, high * 1.08)
+            span = max(1e-9, high - low)
+        else:
+            if "hist" in styles:
+                low = min(low, 0.0)
+                high = max(high, 0.0)
+            span = high - low
+            if span < 1e-9:
+                span = max(abs(high) * 0.002, 1.0)
+            pad = span * 0.10
+            high += pad
+            low -= pad
+            span = max(1e-9, high - low)
+        zero_y = (
+            pane_top + pane_h * (high - 0.0) / span
+            if low <= 0.0 <= high
+            else pane_top + pane_h
+        )
+        painter.setPen(QPen(QColor(tokens.BORDER_SOFT), 1, Qt.PenStyle.DotLine))
+        mid_y = pane_top + pane_h * 0.5
+        painter.drawLine(QPointF(left, mid_y), QPointF(left + plot_w, mid_y))
+        if low < 0.0 < high:
+            painter.drawLine(QPointF(left, zero_y), QPointF(left + plot_w, zero_y))
+        painter.setFont(QFont("Consolas", 8))
+        for ratio, y in ((0.0, pane_top), (0.5, mid_y), (1.0, pane_top + pane_h)):
+            value = high - span * ratio
+            painter.setPen(QColor(tokens.TEXT_MUTED))
+            painter.drawText(
+                QRectF(left + plot_w + 6, y - 7, 68, 14),
+                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                self._fmt_price(value, span),
+            )
+        # 顶部：副图名称 + 各输出线图例
+        painter.setFont(QFont("Microsoft YaHei UI", 8))
+        legend_x = left + 4.0
+        if name:
+            painter.setPen(QColor(tokens.TEXT_SECONDARY))
+            painter.drawText(
+                QRectF(legend_x, pane_top + 2, 120, 14),
+                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                name,
+            )
+            legend_x += painter.fontMetrics().horizontalAdvance(name) + 8.0
+        for line in lines:
+            label = str(self._overlay_attr(line, "label", "") or "")
+            if not label:
+                continue
+            color = self._overlay_line_color(line)
+            painter.setPen(color)
+            width = painter.fontMetrics().horizontalAdvance(label)
+            painter.drawText(
+                QRectF(legend_x, pane_top + 2, width + 2, 14),
+                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                label,
+            )
+            legend_x += width + 8.0
+        painter.save()
+        painter.setClipRect(QRectF(left, pane_top, plot_w, pane_h))
+        bars_w = max(1.0, min(step * 0.68, 9.0))
+        hist_w = max(1.0, min(step * 0.56, 7.0))
+        for line in lines:
+            values = self._overlay_attr(line, "values", None)
+            if values is None:
+                continue
+            color = self._overlay_line_color(line)
+            style = str(self._overlay_attr(line, "style", "line") or "line")
+            if style in {"bars", "hist"}:
+                painter.setPen(Qt.PenStyle.NoPen)
+                bar_w = bars_w if style == "bars" else hist_w
+                for offset in range(count):
+                    pos = start + offset
+                    try:
+                        value = float(values.iloc[pos])
+                    except (AttributeError, IndexError, TypeError, ValueError):
+                        continue
+                    if not math.isfinite(value):
+                        continue
+                    x = left + step * (offset + 0.5)
+                    y = pane_top + pane_h * (high - value) / span
+                    if style == "bars":
+                        try:
+                            row = data.bars.iloc[pos]
+                            close_p = float(row["close"])
+                            open_p = float(row["open"])
+                            bar_color = color if close_p >= open_p else QColor(DOWN_COLOR)
+                        except (KeyError, TypeError, ValueError):
+                            bar_color = color
+                    else:
+                        bar_color = color if value >= 0 else QColor(DOWN_COLOR)
+                    top_y = min(y, zero_y)
+                    height = max(1.0, abs(y - zero_y))
+                    painter.fillRect(QRectF(x - bar_w / 2, top_y, bar_w, height), bar_color)
+                continue
+            if style == "dots":
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(color)
+                for offset in range(count):
+                    pos = start + offset
+                    try:
+                        value = float(values.iloc[pos])
+                    except (AttributeError, IndexError, TypeError, ValueError):
+                        continue
+                    if not math.isfinite(value):
+                        continue
+                    x = left + step * (offset + 0.5)
+                    y = pane_top + pane_h * (high - value) / span
+                    painter.drawEllipse(QPointF(x, y), 2.6, 2.6)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                continue
+            painter.setPen(QPen(color, 1.4))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            path = QPainterPath()
+            started = False
+            for offset in range(count):
+                pos = start + offset
+                try:
+                    value = float(values.iloc[pos])
+                except (AttributeError, IndexError, TypeError, ValueError):
+                    started = False
+                    continue
+                if not math.isfinite(value):
+                    started = False
+                    continue
+                x = left + step * (offset + 0.5)
+                y = pane_top + pane_h * (high - value) / span
+                if started:
+                    path.lineTo(x, y)
+                else:
+                    path.moveTo(x, y)
+                    started = True
+            if not path.isEmpty():
+                painter.drawPath(path)
+        painter.restore()
+        painter.restore()
 
     def _draw_legend(self, painter: QPainter, left: int, top: int, start: int, end: int) -> None:
         if self._series is None:
@@ -693,6 +903,9 @@ class KlineChartWidget(QWidget):
         right_limit = left + plot_w - 8.0
         bottom_limit = top + price_h - line_h
         for line in self._overlays:
+            panel = str(self._overlay_attr(line, "panel", "main") or "main")
+            if panel != "main":
+                continue
             label = str(
                 self._overlay_attr(line, "label", None)
                 or self._overlay_attr(line, "key", "")
@@ -846,7 +1059,7 @@ class KlineChartWidget(QWidget):
                 )
             )
             painter.drawText(
-                QRectF(x - 50, vol_top + vol_h + 4, 100, 18),
+                QRectF(x - 50, self._plot_bottom(vol_top, vol_h) + 4, 100, 18),
                 int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop),
                 label,
             )
@@ -872,7 +1085,7 @@ class KlineChartWidget(QWidget):
         offset = pos - start
         x = left + step * (offset + 0.5)
         painter.setPen(QPen(QColor(tokens.TEXT_MUTED), 1, Qt.PenStyle.DashLine))
-        painter.drawLine(QPointF(x, top), QPointF(x, vol_top + vol_h))
+        painter.drawLine(QPointF(x, top), QPointF(x, self._plot_bottom(vol_top, vol_h)))
         if top <= self._mouse_y <= top + price_h:
             painter.drawLine(QPointF(left, self._mouse_y), QPointF(left + plot_w, self._mouse_y))
         stamp = data.slots[pos]

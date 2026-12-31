@@ -47,9 +47,12 @@ from src.data.chart_indicators import (
     IndicatorLine,
     apply_indicator_keys,
     compute_indicator_lines_for_config,
+    compute_sub_indicator_lines,
     config_from_indicator_keys,
+    enabled_sub_indicators,
     normalize_indicator_config,
     normalize_indicator_keys,
+    resolve_sub_indicator,
     selected_indicator_keys,
     selected_indicator_labels,
 )
@@ -236,7 +239,7 @@ class ChartPage(QWidget):
         row.addWidget(self.backfill_btn)
 
         self._indicator_config = self._initial_indicator_config()
-        self.indicator_btn = QPushButton("指标")
+        self.indicator_btn = QPushButton("指标设置")
         self.indicator_btn.setMinimumHeight(32)
         self.indicator_btn.clicked.connect(self._open_indicator_settings)
         self._update_indicator_button()
@@ -276,6 +279,18 @@ class ChartPage(QWidget):
         self.chart_card.setMinimumWidth(360)
         self.chart = KlineChartWidget()
         chart_card.body().addWidget(self.chart, 1)
+        sub_row_host = QWidget()
+        sub_row = QHBoxLayout(sub_row_host)
+        sub_row.setContentsMargins(0, 0, 0, 0)
+        sub_row.setSpacing(8)
+        sub_row.addWidget(QLabel("副图指标"))
+        self.sub_indicator_box = QComboBox()
+        self.sub_indicator_box.setMinimumWidth(150)
+        self.sub_indicator_box.setToolTip("选择下方副图区域当前展示的指标（在指标设置里勾选启用）")
+        sub_row.addWidget(self.sub_indicator_box)
+        sub_row.addStretch(1)
+        chart_card.body().addWidget(sub_row_host)
+        self._refresh_sub_indicator_box()
 
         right_scroll = QScrollArea()
         self.right_scroll = right_scroll
@@ -366,6 +381,7 @@ class ChartPage(QWidget):
         self.range_box.currentIndexChanged.connect(lambda _index: self._reload_from_controls())
         self.range_box.currentIndexChanged.connect(lambda _index: self._schedule_save_state())
         self.chart.hovered.connect(self._on_hover)
+        self.sub_indicator_box.currentIndexChanged.connect(self._on_sub_indicator_changed)
         self.quote_panel.price_clicked.connect(self._on_quote_price_clicked)
         self.trade_panel.connect_requested.connect(self._connect)
         self.trade_panel.kind_changed.connect(self._on_kind_change)
@@ -393,9 +409,42 @@ class ChartPage(QWidget):
         return copy.deepcopy(self._indicator_config)
 
     def set_indicator_config(self, config: object) -> None:
-        """应用指标设置窗口的配置，并立即重算叠加线和保存。"""
+        """应用指标设置窗口的配置，并立即重算叠加线、副图和保存。"""
         self._indicator_config = normalize_indicator_config(config, self._cfg)
+        self._refresh_sub_indicator_box()
         self._update_indicator_button()
+        self._apply_indicators()
+        self._schedule_save_state()
+
+    def _refresh_sub_indicator_box(self) -> None:
+        options = enabled_sub_indicators(self._indicator_config)
+        selected = resolve_sub_indicator(self._indicator_config)
+        selected_id = str(selected.get("id") or "") if selected is not None else ""
+        if selected_id:
+            self._indicator_config["selected_sub"] = selected_id
+        else:
+            self._indicator_config["selected_sub"] = ""
+        self.sub_indicator_box.blockSignals(True)
+        self.sub_indicator_box.clear()
+        for item_id, label in options:
+            self.sub_indicator_box.addItem(label, item_id)
+        if selected_id:
+            index = self.sub_indicator_box.findData(selected_id)
+            if index >= 0:
+                self.sub_indicator_box.setCurrentIndex(index)
+        else:
+            self.sub_indicator_box.addItem("未启用副图指标", "")
+            self.sub_indicator_box.setCurrentIndex(0)
+        self.sub_indicator_box.setEnabled(bool(options))
+        self.sub_indicator_box.blockSignals(False)
+
+    def _on_sub_indicator_changed(self, index: int) -> None:
+        if index < 0:
+            return
+        sub_id = str(self.sub_indicator_box.itemData(index) or "")
+        if not sub_id or sub_id == str(self._indicator_config.get("selected_sub") or ""):
+            return
+        self._indicator_config["selected_sub"] = sub_id
         self._apply_indicators()
         self._schedule_save_state()
 
@@ -413,9 +462,11 @@ class ChartPage(QWidget):
 
     def _update_indicator_button(self) -> None:
         labels = selected_indicator_labels(self._indicator_config)
-        self.indicator_btn.setText(f"指标 ({len(labels)})" if labels else "指标")
+        self.indicator_btn.setText(
+            f"指标设置 ({len(labels)})" if labels else "指标设置"
+        )
         self.indicator_btn.setToolTip(
-            "指标设置：打开独立窗口按指标分组启用/调参数/改颜色"
+            "指标设置：打开独立窗口按主图/副图分组启用、调参数、改颜色"
             + ("\n当前：" + "、".join(labels) if labels else "")
         )
 
@@ -455,10 +506,14 @@ class ChartPage(QWidget):
         if series is None:
             self._overlay_lines = []
             self.chart.set_overlays([])
+            self.chart.set_sub_title("")
             return
-        lines = compute_indicator_lines_for_config(series, self._indicator_config)
+        main_lines = compute_indicator_lines_for_config(series, self._indicator_config)
+        sub_title, sub_lines = compute_sub_indicator_lines(series, self._indicator_config)
+        lines = main_lines + sub_lines
         self._overlay_lines = lines
         self.chart.set_overlays(lines)
+        self.chart.set_sub_title(sub_title)
 
     def _closed_bars(self, series: ChartSeries | None = None) -> pd.DataFrame:
         target = series if series is not None else self._series

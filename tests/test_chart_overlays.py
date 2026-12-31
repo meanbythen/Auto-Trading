@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import time
 from pathlib import Path
@@ -257,14 +258,21 @@ def test_indicator_settings_dialog_groups_lines_parameters_and_colors(qapp) -> N
     try:
         dialog.show()
         qapp.processEvents()
-        names = [
-            dialog.group_list.item(index).text()
-            for index in range(dialog.group_list.count())
-        ]
+        assert dialog.windowFlags() & Qt.WindowType.WindowMaximizeButtonHint
+        assert dialog.windowFlags() & Qt.WindowType.WindowMinimizeButtonHint
+        main_root = dialog.indicator_tree.topLevelItem(0)
+        sub_root = dialog.indicator_tree.topLevelItem(1)
+        assert main_root.text(0) == "主图"
+        assert sub_root.text(0).startswith("副图")
+        assert main_root.isExpanded() and sub_root.isExpanded()
+        names = [main_root.child(index).text(0) for index in range(main_root.childCount())]
         assert len(names) == 8
         assert "MA" in names[0] and "EMA" in names[1] and "BOLL" in names[2]
         assert "SAR" in names[3] and "KC" in names[4] and "DC" in names[5]
         assert "ST" in names[6] and "ICH" in names[7]
+        # 添加/删除按钮在「已添加」树上方，不夹在主图与副图之间。
+        assert dialog.add_indicator_btn.geometry().bottom() < dialog.indicator_tree.geometry().top()
+        assert dialog.remove_indicator_btn.geometry().bottom() < dialog.indicator_tree.geometry().top()
         headers = [
             dialog.lines_table.horizontalHeaderItem(index).text()
             for index in range(dialog.lines_table.columnCount())
@@ -467,6 +475,256 @@ def test_chart_new_overlay_indicators_compute_normalize_and_labels() -> None:
     assert legacy["SAR_UP"].color == default_indicator_color("SAR_UP")
     assert "ST_DOWN" in legacy
     assert "ICH_KIJUN" in legacy
+
+
+def test_chart_custom_indicators_from_library_config_compute_and_render(qapp) -> None:
+    """指标库添加的自定义指标：参数规范化、主图/副图分流、取值计算和实际绘制。"""
+    import math
+
+    from src.data.chart_indicators import (
+        compute_indicator_lines_for_config,
+        compute_sub_indicator_lines,
+        default_indicator_config,
+        new_custom_indicator,
+        normalize_indicator_config,
+        selected_indicator_labels,
+    )
+    from src.qt_ui.widgets.kline_chart import KlineChartWidget
+    from src.strategy.rule_dsl import (
+        INDICATOR_LIBRARY,
+        validate_indicator_params,
+    )
+
+    assert len(INDICATOR_LIBRARY) == 40
+    existing: list[dict[str, Any]] = []
+    psar_item = new_custom_indicator("psar", {}, existing=existing)
+    existing.append(psar_item)
+    ema_item = new_custom_indicator("ema", {"period": 30}, existing=existing)
+    existing.append(ema_item)
+    rsi_item = new_custom_indicator("rsi", {"period": 14}, existing=existing)
+    existing.append(rsi_item)
+    wr_item = new_custom_indicator("williams_r", {"period": 14}, existing=existing)
+    existing.append(wr_item)
+    assert ema_item["panel"] == "main" and ema_item["label"] == "EMA30"
+    assert rsi_item["panel"] == "sub" and rsi_item["pane"] == "RSI"
+    assert wr_item["panel"] == "sub" and wr_item["pane"] == "WR"
+    assert psar_item["style"] == "dots"
+    for item in existing:
+        validate_indicator_params(item["kind"], item["params"])
+
+    raw_cfg = {
+        "custom": [
+            {"kind": "rsi", "params": {"period": 12}, "label": "RSI12"},
+            {"kind": "williams_r", "params": {"period": 14}},
+            {"kind": "psar", "params": {"af_step": 0.03, "af_max": 0.3}},
+            {"kind": "ema", "params": {"period": 20}, "enabled": False},
+            {"kind": "不存在的指标"},
+        ]
+    }
+    normalized = normalize_indicator_config(raw_cfg)
+    custom = normalized["custom"]
+    # 副图类指标库条目自动进副图列表，不再堆在主图自定义列表里。
+    assert len(custom) == 2
+    assert custom[0]["kind"] == "psar" and custom[0]["style"] == "dots"
+    assert custom[1]["kind"] == "ema" and custom[1]["enabled"] is False
+    migrated = [row for row in normalized["sub"] if row["kind"] in {"rsi", "williams_r"}]
+    assert {row["kind"] for row in migrated} == {"rsi", "williams_r"}
+    rsi_custom = next(row for row in migrated if row["label"] == "RSI12")
+    assert rsi_custom["params"]["period"] == 12
+    assert rsi_custom["id"] not in {"RSI", "WR"}
+    normalized_labels = selected_indicator_labels(normalized)
+    assert "EMA30" not in normalized_labels
+    assert any(label.startswith("SAR(") for label in normalized_labels)
+    assert all("RSI" not in label and "%R" not in label for label in normalized_labels)
+
+    closes = [100.0 + 4.0 * math.sin(index / 5.0) + index * 0.03 for index in range(90)]
+    slots = pd.date_range("2026-01-05 09:30", periods=len(closes), freq="15min")
+    bars = pd.DataFrame(
+        {
+            "open": [value - 0.1 for value in closes],
+            "high": [value + 1.0 for value in closes],
+            "low": [value - 1.0 for value in closes],
+            "close": closes,
+            "volume": [10.0] * len(closes),
+            "oi": [100.0] * len(closes),
+        },
+        index=slots,
+    )
+    from src.data.chart_timeline import ChartSeries
+
+    series = ChartSeries(
+        symbol="fu2703",
+        period="15",
+        start=slots[0],
+        end=slots[-1],
+        slots=slots,
+        bars=bars,
+        present=bars["close"].notna(),
+        missing_slots=slots[:0],
+        gaps=(),
+    )
+    migrated_cfg = normalized
+    cfg = {"custom": [psar_item, ema_item]}
+    normalized = normalize_indicator_config(cfg)
+    labels = selected_indicator_labels(normalized)
+    assert "EMA30" in labels
+    lines = {line.key: line for line in compute_indicator_lines_for_config(series, normalized)}
+    assert {"CUSTOM_ema-2", "CUSTOM_psar-1"}.issubset(lines)
+    ema_line = lines["CUSTOM_ema-2"]
+    psar_line = lines["CUSTOM_psar-1"]
+    assert ema_line.panel == "main" and ema_line.style == "line"
+    assert psar_line.style == "dots"
+    assert ema_line.values.dropna().sum() > 0
+
+    # 旧版挂在 custom 里的副图指标迁移成副图项后，也能被下拉选中并算出 RSI/%R。
+    rsi_migrated = next(row for row in migrated_cfg["sub"] if row["label"] == "RSI12")
+    sub_cfg = copy.deepcopy(migrated_cfg)
+    sub_cfg["selected_sub"] = rsi_migrated["id"]
+    title, sub_lines = compute_sub_indicator_lines(series, sub_cfg)
+    assert title == "RSI12" and sub_lines and sub_lines[0].panel == "sub"
+    rsi_values = sub_lines[0].values.dropna()
+    assert len(rsi_values) > 20 and rsi_values.min() >= 0 and rsi_values.max() <= 100
+
+    builtin = default_indicator_config()
+    builtin["selected_sub"] = "MACD"
+    title, macd_lines = compute_sub_indicator_lines(series, builtin)
+    macd_lines_by_key = {line.key: line for line in macd_lines}
+    assert title == "MACD"
+    assert {"MACD_HIST", "MACD_DIF", "MACD_DEA"}.issubset(macd_lines_by_key)
+    assert macd_lines_by_key["MACD_HIST"].style == "hist"
+    assert macd_lines_by_key["MACD_DEA"].style == "line"
+    assert macd_lines_by_key["MACD_HIST"].values.notna().sum() > 20
+
+    widget = KlineChartWidget()
+    widget.resize(920, 640)
+    widget.set_series(series)
+    widget.set_overlays(list(lines.values()) + macd_lines)
+    widget.set_sub_title(title)
+    widget.show()
+    qapp.processEvents()
+    assert not widget.grab().isNull()
+    _left, _right, _top, _bottom, _plot_w, price_h, vol_top, vol_h = widget._margins()
+    # 副图指标不参与主图价格轴。
+    bounds = widget._price_bounds(*widget.visible_range())
+    assert bounds is not None and bounds[1] > 80.0 and bounds[0] < 130.0
+    assert widget._plot_bottom(vol_top, vol_h) == pytest.approx(vol_top + vol_h)
+    assert price_h == pytest.approx(max(80.0, widget.height() - 48 - vol_h - 10.0))
+    widget.close()
+
+
+def test_chart_indicator_dialog_add_from_library_and_customize(qapp) -> None:
+    """指标设置窗口的‘添加指标’：从指标库加入、改参数/名称/颜色并回写配置。"""
+    from PySide6.QtCore import Qt
+
+    from src.data.chart_indicators import (
+        compute_indicator_lines_for_config,
+        compute_sub_indicator_lines,
+        default_indicator_config,
+    )
+    from src.qt_ui.widgets.indicator_settings_dialog import (
+        AddIndicatorDialog,
+        IndicatorSettingsDialog,
+    )
+    from src.strategy.rule_dsl import RuleConfigError
+
+    dialog = IndicatorSettingsDialog(default_indicator_config(), None)
+    qapp.processEvents()
+    assert dialog.add_indicator_btn.text() == "添加指标"
+    assert not dialog.remove_indicator_btn.isEnabled()
+
+    def _tree_counts() -> tuple[int, int]:
+        return (
+            dialog.indicator_tree.topLevelItem(0).childCount(),
+            dialog.indicator_tree.topLevelItem(1).childCount(),
+        )
+
+    base_count, base_sub_count = _tree_counts()
+
+    # 副图勾选启用/取消启用写回配置。
+    sub_root = dialog.indicator_tree.topLevelItem(1)
+    macd_item = next(
+        sub_root.child(row)
+        for row in range(sub_root.childCount())
+        if sub_root.child(row).data(0, Qt.ItemDataRole.UserRole) == "MACD"
+    )
+    macd_item.setCheckState(0, Qt.CheckState.Unchecked)
+    qapp.processEvents()
+    assert all(
+        not row["enabled"]
+        for row in dialog.current_config()["sub"]
+        if row["id"] == "MACD"
+    )
+    macd_item.setCheckState(0, Qt.CheckState.Checked)
+    qapp.processEvents()
+    assert any(
+        row["enabled"]
+        for row in dialog.current_config()["sub"]
+        if row["id"] == "MACD"
+    )
+
+    # 副图类指标库项进入副图列表，不混入主图组列表。
+    rsi_id = dialog.add_indicator("rsi", {"period": 14})
+    qapp.processEvents()
+    assert _tree_counts() == (base_count, base_sub_count + 1)
+    assert dialog.remove_indicator_btn.isEnabled()
+    assert not dialog.custom_params_page.isHidden()
+    assert dialog.lines_table.rowCount() == 1
+    assert dialog._custom_item(rsi_id) is None
+    assert dialog._sub_item(rsi_id)["label"] == "RSI14"
+    period_spin = dialog._custom_param_widgets["period"]
+    period_spin.setValue(6)
+    dialog.custom_name_edit.setText("我的RSI6")
+    dialog._apply_color_button(dialog.lines_table.cellWidget(0, 3), "#123456")
+    final = dialog.current_config()
+    item = next(row for row in final["sub"] if row["id"] == rsi_id)
+    assert item["label"] == "我的RSI6"
+    assert item["params"]["period"] == 6
+    assert item["lines"][0]["color"] == "#123456"
+    assert item["enabled"] is True
+
+    final["selected_sub"] = rsi_id
+    series = _series([100.0 + index * 0.2 for index in range(60)])
+    title, sub_lines = compute_sub_indicator_lines(series, final)
+    assert title == "我的RSI6"
+    assert len(sub_lines) == 1
+    assert sub_lines[0].label == "我的RSI6"
+    assert sub_lines[0].panel == "sub"
+    assert all(
+        not line.key.startswith(f"CUSTOM_{rsi_id}")
+        for line in compute_indicator_lines_for_config(series, final)
+    )
+
+    ema_id = dialog.add_indicator("ema", {"period": 30}, label="我的EMA")
+    qapp.processEvents()
+    assert _tree_counts() == (base_count + 1, base_sub_count + 1)
+    final = dialog.current_config()
+    ema = next(row for row in final["custom"] if row["id"] == ema_id)
+    assert ema["panel"] == "main" and ema["label"] == "我的EMA"
+
+    with pytest.raises(RuleConfigError):
+        dialog.add_indicator("rsi", {"period": "abc"})
+
+    # 内置副图不可删除，自定义副图可删除。
+    dialog.select_group("MACD")
+    qapp.processEvents()
+    assert not dialog.remove_indicator_btn.isEnabled()
+    dialog.select_group(rsi_id)
+    qapp.processEvents()
+    dialog._remove_current_custom()
+    qapp.processEvents()
+    remaining = [row["id"] for row in dialog.current_config()["custom"]]
+    assert remaining == [ema_id]
+    assert all(row["id"] != rsi_id for row in dialog.current_config()["sub"])
+    assert _tree_counts() == (base_count + 1, base_sub_count)
+
+    picker = AddIndicatorDialog([])
+    qapp.processEvents()
+    picker._filter_kinds("rsi")
+    assert picker._kind == "rsi"
+    assert picker._current_params() == {"period": 14}
+    picker._on_add()
+    assert picker.result_item is not None
+    assert picker.result_item["kind"] == "rsi" and picker.result_item["panel"] == "sub"
 
 
 def test_chart_page_indicator_settings_persist_colors_and_params(
@@ -809,8 +1067,37 @@ def test_chart_page_overlays_and_signal_toggle(qapp, tmp_path: Path) -> None:
         )
         page._series = page.chart.series
         page._apply_indicators()
-        assert [line.key for line in page._overlay_lines] == ["EMA12"]
-        assert page.chart.view_info()["overlay_count"] == 1
+        assert [line.key for line in page._overlay_lines] == ["EMA12", "VOL"]
+        assert page.chart.view_info()["overlay_count"] == 2
+        box = page.sub_indicator_box
+        assert box.currentData() == "VOL" and box.currentText() == "成交量"
+        assert page.chart._sub_title == "成交量"
+        # 下拉切换副图：MAIN 保持，副图线换成 MACD 三线。
+        box.setCurrentIndex(box.findData("MACD"))
+        qapp.processEvents()
+        assert page.indicator_config()["selected_sub"] == "MACD"
+        assert [line.key for line in page._overlay_lines] == [
+            "EMA12",
+            "MACD_HIST",
+            "MACD_DIF",
+            "MACD_DEA",
+        ]
+        assert page.chart._sub_title == "MACD"
+        box.setCurrentIndex(box.findData("VOL"))
+        qapp.processEvents()
+        assert [line.key for line in page._overlay_lines] == ["EMA12", "VOL"]
+        # 当前选中副图被停用后，下拉自动回退到第一条已启用副图。
+        box.setCurrentIndex(box.findData("ATR"))
+        qapp.processEvents()
+        assert page.indicator_config()["selected_sub"] == "ATR"
+        disabled_cfg = page.indicator_config()
+        for row in disabled_cfg["sub"]:
+            if row["id"] == "ATR":
+                row["enabled"] = False
+        page.set_indicator_config(disabled_cfg)
+        qapp.processEvents()
+        assert page.indicator_config()["selected_sub"] == "VOL"
+        assert box.currentData() == "VOL"
 
         page.load_chart(
             "fu2703",
@@ -827,15 +1114,15 @@ def test_chart_page_overlays_and_signal_toggle(qapp, tmp_path: Path) -> None:
             time.sleep(0.01)
         assert page._series is not None
         page.set_indicators(["MA5", "BOLL"])
-        assert len(page._overlay_lines) == 4
-        assert page.chart.view_info()["overlay_count"] == 4
+        assert len(page._overlay_lines) == 5
+        assert page.chart.view_info()["overlay_count"] == 5
         ema_periods = {
             int(row["period"]) for row in page.indicator_config()["EMA"]["lines"]
         }
         for period in (5, 10, 20, 60, 120):
             assert period in ema_periods
         page.set_indicators(["EMA5", "EMA120"])
-        assert [line.key for line in page._overlay_lines] == ["EMA5", "EMA120"]
+        assert [line.key for line in page._overlay_lines] == ["EMA5", "EMA120", "VOL"]
 
         page.signal_check.setChecked(True)
         deadline = time.time() + 10.0

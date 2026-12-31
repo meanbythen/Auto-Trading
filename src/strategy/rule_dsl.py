@@ -1154,6 +1154,29 @@ def _compute_indicator(
     raise RuleConfigError(f"内部错误：未知指标 {spec.kind!r}")
 
 
+def validate_indicator_params(kind: str, params: Mapping[str, Any] | None = None) -> None:
+    """按指标库规则校验单个指标参数；不合法时抛 RuleConfigError。"""
+    raw: dict[str, Any] = {"kind": str(kind or "").strip().lower()}
+    raw.update(dict(params or {}))
+    _parse_indicators({"value": raw})
+
+
+def compute_indicator_values(
+    kind: str,
+    params: Mapping[str, Any] | None,
+    bars: pd.DataFrame,
+) -> pd.Series:
+    """计算指标库中的单个指标，返回与 bars 同索引的序列；供图表等只读展示复用。"""
+    raw: dict[str, Any] = {"kind": str(kind or "").strip().lower()}
+    raw.update(dict(params or {}))
+    spec = _parse_indicators({"value": raw})["value"]
+    values: dict[str, pd.Series] = {}
+    for name in _BAR_FIELDS:
+        if name in bars.columns:
+            values[name] = pd.to_numeric(bars[name], errors="coerce")
+    return _compute_indicator(spec, values, bars.index)
+
+
 # ---------------------------------------------------------------- 编译入口
 
 

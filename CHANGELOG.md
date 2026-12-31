@@ -4,6 +4,37 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 74.25.0 — 2026-12-31
+
+### 指标设置窗口仿同花顺「已添加」树布局、支持最大化，主界面按钮改名「指标设置」
+
+- [src/qt_ui/widgets/indicator_settings_dialog.py](src/qt_ui/widgets/indicator_settings_dialog.py)：左侧改为仿照同花顺指标管理的「已添加」单棵树（`indicator_tree`），按「主图 / 副图（勾选启用）」分组折叠展示，每项带彩色竖条标识；副图项在树内直接勾选启用。原先夹在主图与副图列表之间的「添加指标」「删除自定义」按钮移到「已添加」标题下方、树的上方，二者对主图和副图都生效：添加指标按指标库分类自动进主图或副图，删除自定义删除当前选中的自定义项（主图/副图均可，内置项不可删），并补充悬停说明。
+- [src/qt_ui/widgets/indicator_settings_dialog.py](src/qt_ui/widgets/indicator_settings_dialog.py)：指标设置窗口窗口标志补齐最小化、最大化按钮（与「控制变量对照」窗口一致：原生标题栏、系统菜单、最小化、最大化、关闭、右下角尺寸手柄），默认大小调整为 920×560、最小 720×420，可拖动标题栏、自由缩放与最大化/还原。
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：K 线页工具栏按钮名称由「指标」改为「指标设置」，带主图指标数量时显示「指标设置 (N)」，悬停说明同步更新。
+- [tests/test_chart_overlays.py](tests/test_chart_overlays.py)、[tests/test_chart_layout.py](tests/test_chart_layout.py)：更新指标设置窗口为「已添加」树结构（主图/副图分组、副图树内勾选、添加/删除按钮位于树上方）的断言，补充最大化/最小化窗口标志和主界面「指标设置」按钮文案断言。定向测试 35 项通过；`ruff`、`mypy` 通过。
+
+## 74.24.0 — 2026-12-31
+
+### K 线指标按常见交易软件分为主图/副图，副图区域下拉切换
+
+- 明确原实现：K 线图下方固定画的是**成交量柱**（`bars["volume"]`），不是持仓量。本版把成交量做成副图指标之一，并新增持仓量副图。
+- [src/data/chart_indicators.py](src/data/chart_indicators.py)：指标配置按常见交易软件拆为主图与副图。指标库 40 项按量纲分类：`MAIN_PANEL_KINDS`（均线、SAR、布林/肯特纳/唐奇安轨道、SuperTrend、一目均衡、VWAP、当日开盘/昨高低收、开盘区间、公式等 21 项）可叠加主图价格轴，其余 19 项（ATR/ADX/RSI/MACD/KDJ/DMI/CCI/WR/ROC/OBV/量均/标准差/ATR占比/BOLL带宽/Mass 等）归副图。配置新增 `sub` 列表与 `selected_sub`，内置 16 个副图预设（VOL 成交量、OI 持仓量、MACD、KDJ、RSI、ATR、CCI、WR、DMI、OBV、ROC 默认启用；ATR占比、量均、标准差、BOLL带宽、Mass 默认关闭），每条可独立启用、改参数/名称/线颜色。旧版 `custom` 中 `panel=="sub"` 的条目自动迁移进 `sub`。新增 `compute_sub_indicator_lines`、`resolve_sub_indicator` 等接口，仅计算当前选中的一条副图。
+- [src/qt_ui/widgets/indicator_settings_dialog.py](src/qt_ui/widgets/indicator_settings_dialog.py)：指标设置左栏改为「主图指标」列表 +「副图指标（勾选启用）」可勾选列表；主图继续按 MA/EMA/BOLL/SAR/KC/DC/ST/ICH 或自定义库指标编辑，副图选中后可编辑参数、显示名称、各线启用与颜色；「添加指标」按指标库分类自动进入主图或副图列表，自定义副图可删除、内置副图不可删除。
+- [src/qt_ui/widgets/kline_chart.py](src/qt_ui/widgets/kline_chart.py)：恢复单一固定副图区域（不再按指标堆叠多个副图小窗），支持成交量柱（按阳阴着色）、MACD 柱状图、折线/散点及副图标题、图例；副图指标不参与主图价格轴边界，空副图显示引导提示。
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：图表下方新增「副图指标」下拉框，只列出已在设置中勾选启用的副图，默认选中成交量；切换后立即重算并写入 `selected_sub` 持久化，当前选中项被停用时自动回退到第一条已启用副图，全部停用时禁用下拉并提示「未启用副图指标」。
+- [src/strategy/rule_dsl.py](src/strategy/rule_dsl.py)：新增公开只读接口 `validate_indicator_params`、`compute_indicator_values`，供图表与指标库共用同一套计算/校验口径。
+- [tests/test_chart_overlays.py](tests/test_chart_overlays.py)：更新并补充主图/副图分类、旧配置迁移、副图预设计算、副图下拉切换与停用回退、设置窗口勾选启用、从指标库添加副图与删除等回归用例。定向图表测试 35 项通过；`ruff`、`mypy` 通过。全量 4150 项运行后 4146 通过、4 项失败均为当前日期 2026-12-31 触发 fu2701 交割月禁开仓/提示的既有日期敏感用例，与本次改动无关。
+
+## 74.23.0 — 2026-12-31
+
+### K 线指标设置新增「添加指标」按钮，可直接从项目指标库添加
+
+- [src/qt_ui/widgets/indicator_settings_dialog.py](src/qt_ui/widgets/indicator_settings_dialog.py)：左侧指标列表下方新增「添加指标」和「删除自定义」按钮。点击「添加指标」打开指标库选择窗口，支持按名称/kind 搜索全部 40 项指标，右侧可查看指标说明、公式、参数控件，填写显示名称与颜色后加入左侧列表；选中自定义指标可修改参数、名称、启用状态、颜色或删除。
+- [src/data/chart_indicators.py](src/data/chart_indicators.py)：指标配置新增 `custom` 列表（随 `chart_page_state.json` 持久化），通过指标库统一计算函数取值。价格轴量纲一致的指标（EMA/SMA、布林上/中/下轨、肯特纳上/下轨、唐奇安中轨、SuperTrend、SAR、一目均衡、VWAP、当日开盘、昨高/昨低/昨收、开盘区间、公式等）叠加在主图；RSI、MACD、KDJ、DMI、CCI、WR、ROC、OBV、成交量均线、ATR/ATR%、标准差、BOLL 带宽、Mass 等画到独立副图，同类指标自动共用副图，不污染主图价格轴。
+- [src/qt_ui/widgets/kline_chart.py](src/qt_ui/widgets/kline_chart.py)：主图/副图分流绘制；副图按可见数据自适应纵轴，支持折线、散点和独立图例，主图价格边界、十字光标、时间轴和布局随副图数量自适应。
+- [src/strategy/rule_dsl.py](src/strategy/rule_dsl.py)：新增公开只读复用接口 `validate_indicator_params`、`compute_indicator_values`，图表和指标库共用同一套计算与校验口径。
+- [tests/test_chart_overlays.py](tests/test_chart_overlays.py)：新增自定义指标规范化/计算/主图与副图绘制/设置窗口从指标库添加、改参数名称颜色、删除及选择窗口过滤的回归用例。`ruff`、`mypy` 通过，默认全量 4150 项测试通过。
+
 ## 74.22.1 — 2026-12-31
 
 ### K 线图盘口下方说明文本移除
