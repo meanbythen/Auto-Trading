@@ -5,7 +5,9 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QFrame,
+    QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -44,7 +46,7 @@ class _NavGroup(QWidget):
         self.body = QWidget()
         self.body.setObjectName("NavGroupBody")
         self.body_layout = QVBoxLayout(self.body)
-        self.body_layout.setContentsMargins(12, 0, 0, 2)
+        self.body_layout.setContentsMargins(8, 0, 0, 2)
         self.body_layout.setSpacing(2)
         layout.addWidget(self.body)
         # 根据 default_open 同步初始可见性；Qt 默认 visible=True，不加这行全部展开
@@ -85,6 +87,7 @@ class Sidebar(QFrame):
     """窄竖向树形导航：分组可展开/收起，叶子节点切换页面。"""
 
     navigate = Signal(str)
+    collapse_requested = Signal()
 
     def __init__(
         self,
@@ -104,18 +107,29 @@ class Sidebar(QFrame):
         default_open = default_open_groups or set()
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 16, 8, 12)
+        layout.setContentsMargins(6, 10, 6, 10)
         layout.setSpacing(2)
 
+        brand_row = QHBoxLayout()
+        brand_row.setContentsMargins(0, 0, 0, 0)
+        brand_row.setSpacing(4)
         brand = QLabel(title)
         brand.setObjectName("SidebarTitle")
-        layout.addWidget(brand)
+        brand_row.addWidget(brand, 1)
+        self.collapse_btn = QPushButton("《")
+        self.collapse_btn.setObjectName("SidebarCollapseButton")
+        self.collapse_btn.setFixedSize(22, 22)
+        self.collapse_btn.setCursor(Qt.PointingHandCursor)
+        self.collapse_btn.setToolTip("隐藏左侧边栏")
+        self.collapse_btn.clicked.connect(self.collapse_requested.emit)
+        brand_row.addWidget(self.collapse_btn, 0, Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(brand_row)
         if subtitle:
             note = QLabel(subtitle)
             note.setObjectName("SidebarSubtitle")
             note.setWordWrap(True)
             layout.addWidget(note)
-        layout.addSpacing(8)
+        layout.addSpacing(6)
 
         scroll = QScrollArea()
         scroll.setObjectName("SidebarScroll")
@@ -127,6 +141,12 @@ class Sidebar(QFrame):
         tree = QVBoxLayout(container)
         tree.setContentsMargins(0, 0, 0, 0)
         tree.setSpacing(1)
+
+        self.system_menu_btn = QPushButton("≡  系统菜单")
+        self.system_menu_btn.setObjectName("NavSystemMenuButton")
+        self.system_menu_btn.setCursor(Qt.PointingHandCursor)
+        self.system_menu_btn.setToolTip("文件 / 视图 / 帮助 / 系统功能菜单")
+        tree.addWidget(self.system_menu_btn)
 
         for group_name, items in groups:
             # 只有显式声明在 default_open_groups 里的才默认展开；全部收起后 set_active 会自动展开选中项所在分组
@@ -141,6 +161,10 @@ class Sidebar(QFrame):
         tree.addStretch(1)
         scroll.setWidget(container)
         layout.addWidget(scroll, 1)
+
+    def set_system_menu(self, menu: QMenu) -> None:
+        """把主窗口的「系统菜单」（文件/视图/帮助/系统）挂到左侧一级菜单按钮。"""
+        self.system_menu_btn.setMenu(menu)
 
     def set_active(self, key: str) -> None:
         """选中页面；该页所在分组若被收起，自动展开。"""

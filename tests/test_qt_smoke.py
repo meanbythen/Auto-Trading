@@ -232,6 +232,51 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
     assert window.sidebar.button("config").isChecked()
     assert not window.sidebar.button("run").isChecked()
 
+    # 顶部菜单栏整块移除，迁到左侧「系统菜单」一级入口，文件/视图/帮助/系统为二级子菜单。
+    from PySide6.QtWidgets import QMenuBar
+
+    assert not window.findChildren(QMenuBar)
+    system_btn = window.sidebar.system_menu_btn
+    assert "系统菜单" in system_btn.text()
+    assert system_btn.menu() is window.system_menu
+    assert [action.text() for action in window.system_menu.actions()] == [
+        "文件",
+        "视图",
+        "帮助",
+        "系统",
+    ]
+
+    def _submenu_actions(name: str) -> dict[str, object]:
+        return {
+            action.text(): action
+            for action in window._system_submenus[name].actions()
+            if not action.isSeparator()
+        }
+
+    file_actions = _submenu_actions("文件")
+    assert list(file_actions) == ["保存配置", "重新载入配置", "退出"]
+    assert file_actions["保存配置"].shortcut().toString() == "Ctrl+S"
+    assert file_actions["退出"].shortcut().toString() == "Ctrl+Q"
+    view_actions = _submenu_actions("视图")
+    assert "K线图" in view_actions and "日志中心" in view_actions
+    assert list(_submenu_actions("帮助")) == ["关于 Auto-Trading"]
+    assert list(_submenu_actions("系统")) == ["系统设置…", "打开配置目录", "打开日志目录"]
+
+    # 左侧边栏收窄，可整块隐藏/恢复：隐藏按钮《，展开按钮》。
+    assert window.sidebar.collapse_btn.text() == "《"
+    assert window.show_sidebar_btn.text() == "》"
+    assert window.sidebar.width() <= 160
+    assert window.sidebar.isVisible() and not window.sidebar_rail.isVisible()
+    window.sidebar.collapse_btn.click()
+    qapp.processEvents()
+    assert not window.sidebar.isVisible()
+    assert window.sidebar_rail.isVisible()
+    assert window.show_sidebar_btn.isVisible()
+    window.show_sidebar_btn.click()
+    qapp.processEvents()
+    assert window.sidebar.isVisible()
+    assert not window.sidebar_rail.isVisible()
+
     window.navigate("config")
     qapp.processEvents()
     page = window._pages["config"]

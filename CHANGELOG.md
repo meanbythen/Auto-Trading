@@ -4,6 +4,21 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 74.26.0 — 2026-12-31
+
+### 全局布局：收窄并支持整块隐藏左侧边栏，顶部菜单迁移为左侧「系统菜单」
+
+- [src/qt_ui/theme/tokens.py](src/qt_ui/theme/tokens.py)、[src/qt_ui/widgets/sidebar.py](src/qt_ui/widgets/sidebar.py)、[src/qt_ui/theme/style.qss](src/qt_ui/theme/style.qss)：左侧边栏宽度由 188px 收窄到 156px，导航项高度 34→30，缩小左右内边距、分组标题与侧栏标题字号；品牌行右侧增加仿同花顺的「《」按钮隐藏整个左侧边栏，隐藏后左侧保留 22px 窄把手并通过「》」按钮恢复侧栏，主内容区随之扩大。
+- [src/qt_ui/app.py](src/qt_ui/app.py)：删除顶部 QMenuBar（文件/视图/帮助/系统整块 UI 移除）。原生 Windows 标题栏无法直接嵌入应用菜单控件（需改无边框自绘标题栏并失去系统贴靠/边缘缩放），按备选方案在左侧边栏增加一级「系统菜单」按钮，弹出二级子菜单「文件（保存配置 Ctrl+S / 重新载入配置 / 退出 Ctrl+Q）、视图（各页面导航 + 日志中心）、帮助（关于）、系统（系统设置 / 打开配置目录 / 打开日志目录）」，功能与快捷键完整迁移；Ctrl+S / Ctrl+Q 直接注册到主窗口保证可用。
+- [tests/test_qt_smoke.py](tests/test_qt_smoke.py)：补充无 QMenuBar、系统菜单二级结构与文件/视图/帮助/系统动作完整性、快捷键、侧栏收窄与《/》隐藏恢复的回归断言。相关测试通过，`ruff`、`mypy` 通过。
+
+## 74.25.1 — 2026-12-31
+
+### 副图单线指标不再重复显示名称
+
+- [src/qt_ui/widgets/kline_chart.py](src/qt_ui/widgets/kline_chart.py)：副图顶部仍先显示指标标题（如「成交量」「持仓量」），后方的彩色文字是各输出线图例（颜色与图中曲线一致，如 MACD 的 DIF 白色、DEA 橙色）。新增 `_sub_legend_entries`：当副图只有一条线且图例名与标题相同时，不再重复绘制图例（成交量、持仓量、ATR、RSI 等单线副图只显示一次名称）；MACD、KDJ、DMI 等多线副图继续显示彩色图例。
+- [tests/test_chart_overlays.py](tests/test_chart_overlays.py)：补充单线副图图例去重、MACD 柱/DIF/DEA 图例名称与颜色一致性的断言。相关图表测试 40 项通过，`ruff`、`mypy` 通过。
+
 ## 74.25.0 — 2026-12-31
 
 ### 指标设置窗口仿同花顺「已添加」树布局、支持最大化，主界面按钮改名「指标设置」

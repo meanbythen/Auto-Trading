@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -229,7 +230,30 @@ class MainWindow(QMainWindow):
             default_open_groups={"监控", "交易"},
         )
         self.sidebar.navigate.connect(self.navigate)
+        self.sidebar.collapse_requested.connect(self._hide_sidebar)
         layout.addWidget(self.sidebar)
+
+        # 收起整个左侧边栏后保留一条窄把手，随时可用「》」展开。
+        self.sidebar_rail = QFrame()
+        self.sidebar_rail.setObjectName("SidebarRail")
+        self.sidebar_rail.setFixedWidth(22)
+        rail_layout = QVBoxLayout(self.sidebar_rail)
+        rail_layout.setContentsMargins(0, 8, 0, 0)
+        rail_layout.setSpacing(0)
+        self.show_sidebar_btn = QPushButton("》")
+        self.show_sidebar_btn.setObjectName("SidebarRailButton")
+        self.show_sidebar_btn.setFixedSize(22, 38)
+        self.show_sidebar_btn.setCursor(Qt.PointingHandCursor)
+        self.show_sidebar_btn.setToolTip("显示左侧边栏")
+        self.show_sidebar_btn.clicked.connect(self._show_sidebar)
+        rail_layout.addWidget(
+            self.show_sidebar_btn,
+            0,
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+        )
+        rail_layout.addStretch(1)
+        self.sidebar_rail.setVisible(False)
+        layout.addWidget(self.sidebar_rail)
 
         right = QWidget()
         right_layout = QVBoxLayout(right)
@@ -583,13 +607,19 @@ class MainWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     def _build_menus(self) -> None:
-        menu = self.menuBar()
+        # 原生标题栏不能直接嵌入菜单按钮，按备选方案迁到左侧「系统菜单」：
+        # 一级入口在左侧边栏，文件/视图/帮助/系统作为二级子菜单。
+        self.system_menu = QMenu(self)
+        self.system_menu.setObjectName("SystemPopupMenu")
+        self._system_submenus: dict[str, QMenu] = {}
 
-        file_menu = menu.addMenu("文件")
+        file_menu = self.system_menu.addMenu("文件")
+        self._system_submenus["文件"] = file_menu
         save_action = QAction("保存配置", self)
         save_action.setShortcut("Ctrl+S")
         save_action.triggered.connect(self._save_config)
         file_menu.addAction(save_action)
+        self.addAction(save_action)
         reload_action = QAction("重新载入配置", self)
         reload_action.triggered.connect(self._reload_config)
         file_menu.addAction(reload_action)
@@ -598,8 +628,10 @@ class MainWindow(QMainWindow):
         quit_action.setShortcut("Ctrl+Q")
         quit_action.triggered.connect(self.close)
         file_menu.addAction(quit_action)
+        self.addAction(quit_action)
 
-        view_menu = menu.addMenu("视图")
+        view_menu = self.system_menu.addMenu("视图")
+        self._system_submenus["视图"] = view_menu
         for key in self._pages:
             action = QAction(PAGE_META.get(key, (key, ""))[0], self)
             action.triggered.connect(lambda _checked=False, k=key: self.navigate(k))
@@ -613,12 +645,14 @@ class MainWindow(QMainWindow):
         self._log_action = log_action
         view_menu.addAction(log_action)
 
-        help_menu = menu.addMenu("帮助")
+        help_menu = self.system_menu.addMenu("帮助")
+        self._system_submenus["帮助"] = help_menu
         about_action = QAction("关于 Auto-Trading", self)
         about_action.triggered.connect(self._show_about)
         help_menu.addAction(about_action)
 
-        system_menu = menu.addMenu("系统")
+        system_menu = self.system_menu.addMenu("系统")
+        self._system_submenus["系统"] = system_menu
         settings_action = QAction("系统设置…", self)
         settings_action.triggered.connect(self._show_system_settings)
         system_menu.addAction(settings_action)
@@ -630,12 +664,27 @@ class MainWindow(QMainWindow):
         open_logs.triggered.connect(lambda: self._open_dir(self._log_dir()))
         system_menu.addAction(open_logs)
 
+        self.sidebar.set_system_menu(self.system_menu)
+
     def _wire_context(self) -> None:
         # 日志中心用带类别的信号；log_line 留给运行页等只关心文本的页面。
         self.context.bridge.log_record.connect(self._append_log_record)
         self.context.bridge.event.connect(self._on_event)
 
     # ---------- 导航 ----------
+    def _hide_sidebar(self) -> None:
+        self._set_sidebar_collapsed(True)
+
+    def _show_sidebar(self) -> None:
+        self._set_sidebar_collapsed(False)
+
+    def _toggle_sidebar(self) -> None:
+        self._set_sidebar_collapsed(self.sidebar.isVisible())
+
+    def _set_sidebar_collapsed(self, collapsed: bool) -> None:
+        self.sidebar.setVisible(not collapsed)
+        self.sidebar_rail.setVisible(collapsed)
+
     def navigate(self, key: str) -> None:
         page = self._pages.get(key)
         if page is None:

@@ -668,6 +668,23 @@ class KlineChartWidget(QWidget):
         bottom = self._plot_bottom(vol_top, vol_h)
         painter.drawLine(QPointF(left, bottom), QPointF(left + plot_w, bottom))
 
+    def _sub_legend_entries(
+        self,
+        title: str,
+        lines: list[Any],
+    ) -> list[tuple[str, QColor]]:
+        """副图顶部各线图例；单线指标图例名与标题相同时只保留标题。"""
+        entries: list[tuple[str, QColor]] = []
+        title_key = str(title or "").strip().casefold()
+        for line in lines:
+            label = str(self._overlay_attr(line, "label", "") or "").strip()
+            if not label:
+                continue
+            if len(lines) == 1 and title_key and label.casefold() == title_key:
+                continue
+            entries.append((label, self._overlay_line_color(line)))
+        return entries
+
     def _draw_sub_panes(
         self,
         painter: QPainter,
@@ -761,7 +778,7 @@ class KlineChartWidget(QWidget):
                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                 self._fmt_price(value, span),
             )
-        # 顶部：副图名称 + 各输出线图例
+        # 顶部：副图名称 + 各输出线图例（单线且图例名与副图名相同时不重复显示）
         painter.setFont(QFont("Microsoft YaHei UI", 8))
         legend_x = left + 4.0
         if name:
@@ -772,11 +789,7 @@ class KlineChartWidget(QWidget):
                 name,
             )
             legend_x += painter.fontMetrics().horizontalAdvance(name) + 8.0
-        for line in lines:
-            label = str(self._overlay_attr(line, "label", "") or "")
-            if not label:
-                continue
-            color = self._overlay_line_color(line)
+        for label, color in self._sub_legend_entries(name, lines):
             painter.setPen(color)
             width = painter.fontMetrics().horizontalAdvance(label)
             painter.drawText(

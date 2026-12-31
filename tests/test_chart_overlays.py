@@ -597,6 +597,17 @@ def test_chart_custom_indicators_from_library_config_compute_and_render(qapp) ->
 
     widget = KlineChartWidget()
     widget.resize(920, 640)
+    vol_cfg = default_indicator_config()
+    vol_cfg["selected_sub"] = "VOL"
+    vol_title, vol_lines = compute_sub_indicator_lines(series, vol_cfg)
+    assert vol_title == "成交量"
+    # 单线副图（成交量/持仓量等）图例名与标题相同，不再重复画一遍。
+    assert widget._sub_legend_entries(vol_title, vol_lines) == []
+    # 多线副图的彩色图例与各线颜色一致。
+    macd_entries = widget._sub_legend_entries(title, macd_lines)
+    assert [label for label, _color in macd_entries] == ["MACD柱", "DIF", "DEA"]
+    assert macd_entries[0][1].name() == macd_lines_by_key["MACD_HIST"].color.lower()
+    assert macd_entries[2][1].name() == macd_lines_by_key["MACD_DEA"].color.lower()
     widget.set_series(series)
     widget.set_overlays(list(lines.values()) + macd_lines)
     widget.set_sub_title(title)
