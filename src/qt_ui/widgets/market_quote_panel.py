@@ -137,11 +137,6 @@ class MarketQuotePanel(QWidget):
             self.book_table.setItem(row, 2, self._book_item("—", muted=True))
         root.addWidget(self.book_table)
 
-        self.click_hint = QLabel("点击最新价或五档价格，可填入下单价格（自动切到手动）")
-        self.click_hint.setObjectName("CardNote")
-        self.click_hint.setWordWrap(True)
-        root.addWidget(self.click_hint)
-
         self.delta_label = QLabel("")
         self.delta_label.setObjectName("CardNote")
         self.delta_label.setWordWrap(True)

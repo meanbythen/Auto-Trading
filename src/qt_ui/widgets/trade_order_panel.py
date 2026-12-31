@@ -59,19 +59,18 @@ class TradeOrderPanel(QWidget):
 
     # ---------- 界面 ----------
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
+        """横向交易台布局：左账户状态、中下单表单与按钮、右限额与回显。"""
+        root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(7)
+        root.setSpacing(10)
 
-        self.conn_label = QLabel("未连接柜台")
-        self.conn_label.setObjectName("CardNote")
-        self.conn_label.setWordWrap(True)
-        root.addWidget(self.conn_label)
-
-        self.money_label = QLabel("")
-        self.money_label.setObjectName("CardNote")
-        self.money_label.setWordWrap(True)
-        root.addWidget(self.money_label)
+        # 左列：柜台连接、资金、当前合约持仓
+        left_host = QWidget()
+        left_host.setMinimumWidth(205)
+        left_host.setMaximumWidth(235)
+        left = QVBoxLayout(left_host)
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(6)
 
         conn_row = QHBoxLayout()
         conn_row.setSpacing(6)
@@ -85,17 +84,32 @@ class TradeOrderPanel(QWidget):
         self.connect_btn = QPushButton("连接登录")
         self.connect_btn.clicked.connect(self.connect_requested.emit)
         conn_row.addWidget(self.connect_btn)
-        root.addLayout(conn_row)
+        left.addLayout(conn_row)
         self._action_buttons: dict[str, QPushButton] = {"连接登录": self.connect_btn}
 
-        self.limit_line = QLabel("")
-        self.limit_line.setObjectName("CardNote")
-        self.limit_line.setWordWrap(True)
-        root.addWidget(self.limit_line)
-        self.count_line = QLabel("今日报单 0 笔，撤单 0 笔（笔数不是手数）")
-        self.count_line.setObjectName("CardNote")
-        self.count_line.setWordWrap(True)
-        root.addWidget(self.count_line)
+        self.conn_label = QLabel("未连接柜台")
+        self.conn_label.setObjectName("CardNote")
+        self.conn_label.setWordWrap(True)
+        left.addWidget(self.conn_label)
+
+        self.money_label = QLabel("")
+        self.money_label.setObjectName("CardNote")
+        self.money_label.setWordWrap(True)
+        left.addWidget(self.money_label)
+
+        self.position_label = QLabel("当前合约持仓：—")
+        self.position_label.setObjectName("CardNote")
+        self.position_label.setWordWrap(True)
+        left.addWidget(self.position_label)
+        left.addStretch(1)
+        root.addWidget(left_host, 0)
+
+        # 中列：下单表单与可撤委托
+        mid_host = QWidget()
+        mid_host.setMinimumWidth(320)
+        mid = QVBoxLayout(mid_host)
+        mid.setContentsMargins(0, 0, 0, 0)
+        mid.setSpacing(6)
 
         top = QGridLayout()
         top.setContentsMargins(0, 0, 0, 0)
@@ -126,13 +140,20 @@ class TradeOrderPanel(QWidget):
         top.addWidget(self.stop_price_edit, 2, 3)
         top.setColumnStretch(1, 1)
         top.setColumnStretch(3, 2)
-        root.addLayout(top)
+        mid.addLayout(top)
 
-        self.position_label = QLabel("当前合约持仓：—")
-        self.position_label.setObjectName("CardNote")
-        self.position_label.setWordWrap(True)
-        root.addWidget(self.position_label)
+        self.order_combo = QComboBox()
+        self.order_combo.setToolTip("当前柜台里可撤的未成交委托；选中后点「撤选中」")
+        mid.addWidget(self.order_combo)
+        mid.addStretch(1)
+        root.addWidget(mid_host, 1)
 
+        # 按钮列：4 列 × 4 行，适合宽屏交易台
+        buttons_host = QWidget()
+        buttons_host.setMinimumWidth(382)
+        buttons_host.setMaximumWidth(400)
+        buttons_layout = QVBoxLayout(buttons_host)
+        buttons_layout.setContentsMargins(0, 0, 0, 0)
         buttons = QGridLayout()
         buttons.setContentsMargins(0, 0, 0, 0)
         buttons.setHorizontalSpacing(6)
@@ -141,9 +162,9 @@ class TradeOrderPanel(QWidget):
             ("买开", lambda: self._submit("buy_open"), BUY_COLOR),
             ("卖开", lambda: self._submit("sell_open"), SELL_COLOR),
             ("反手", self._reverse, None),
+            ("平仓", self._flatten, None),
             ("买平", lambda: self._submit("buy_close"), BUY_COLOR),
             ("卖平", lambda: self._submit("sell_close"), SELL_COLOR),
-            ("平仓", self._flatten, None),
             ("刷新持仓", self._refresh_positions, None),
             ("刷新委托", self._refresh_orders, None),
             ("刷新成交", self._refresh_trades, None),
@@ -157,28 +178,54 @@ class TradeOrderPanel(QWidget):
         )
         for index, (text, slot, color) in enumerate(specs):
             button = QPushButton(text)
+            button.setMinimumHeight(30)
             if color is not None:
                 button.setStyleSheet(f"color: {color}; font-weight: 600;")
             if text in {"撤选中委托", "全撤未成交"}:
                 button.setObjectName("Danger")
             button.clicked.connect(slot)
-            buttons.addWidget(button, index // 3, index % 3)
+            buttons.addWidget(button, index // 4, index % 4)
             self._buttons.append(button)
             self._action_buttons[text] = button
-        root.addLayout(buttons)
+        for column in range(4):
+            buttons.setColumnStretch(column, 1)
+        buttons_layout.addLayout(buttons)
+        buttons_layout.addStretch(1)
+        root.addWidget(buttons_host, 0)
 
-        self.order_combo = QComboBox()
-        self.order_combo.setToolTip("当前柜台里可撤的未成交委托；选中后点「撤选中」")
-        root.addWidget(self.order_combo)
-
+        # 右列：今日限额、报单统计与操作回显
+        right_host = QWidget()
+        right_host.setMinimumWidth(150)
+        right = QVBoxLayout(right_host)
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(6)
+        self.limit_line = QLabel("")
+        self.limit_line.setObjectName("CardNote")
+        self.limit_line.setWordWrap(True)
+        right.addWidget(self.limit_line)
+        self.count_line = QLabel("今日报单 0 笔，撤单 0 笔（笔数不是手数）")
+        self.count_line.setObjectName("CardNote")
+        self.count_line.setWordWrap(True)
+        right.addWidget(self.count_line)
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
         self.log_box.setMaximumBlockCount(80)
-        self.log_box.setMaximumHeight(66)
+        self.log_box.setMinimumHeight(96)
         self.log_box.setPlaceholderText("交易操作回显")
-        root.addWidget(self.log_box)
+        right.addWidget(self.log_box, 1)
+        root.addWidget(right_host, 2)
 
     # ---------- 外部数据 ----------
+    def position_view(self) -> Any:
+        """当前已接入柜台的当前合约持仓视图；未接入或没有该合约返回 None。"""
+        trader = self._trader if self._ready else None
+        if trader is None:
+            return None
+        positions = getattr(getattr(trader, "gateway", None), "positions", {}) or {}
+        if not hasattr(positions, "get"):
+            return None
+        return positions.get(symbol_key(self._symbol))
+
     def set_symbol(self, symbol: str) -> None:
         text = str(symbol or "").strip()
         if text == self._symbol:
@@ -356,8 +403,7 @@ class TradeOrderPanel(QWidget):
             self._paint_order_combo([])
             return
         gateway = getattr(trader, "gateway", None)
-        positions = getattr(gateway, "positions", {}) or {}
-        view = positions.get(symbol_key(self._symbol)) if hasattr(positions, "get") else None
+        view = self.position_view()
         if view is None:
             self.position_label.setText("当前合约持仓：无")
         else:

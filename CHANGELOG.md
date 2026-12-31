@@ -4,6 +4,163 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 74.20.1 — 2026-12-31
+
+### 指标设置窗口复选框对比度修复
+
+- [src/qt_ui/widgets/indicator_settings_dialog.py](src/qt_ui/widgets/indicator_settings_dialog.py)：指标设置窗口「启用」列改用自绘复选框委托，未勾选为浅色底框、已勾选为强调蓝底配白色勾号，与深色窗口背景形成清晰对比；保留点击切换及应用/持久化行为。
+- [tests/test_chart_overlays.py](tests/test_chart_overlays.py)：补充指标设置窗口启用列鼠标点击切换的回归断言。
+- `ruff`、`mypy` 通过，默认全量 4140 项测试通过。
+
+## 74.20.0 — 2026-12-31
+
+### 独立指标设置窗口
+
+- 新增 [src/qt_ui/widgets/indicator_settings_dialog.py](src/qt_ui/widgets/indicator_settings_dialog.py)：仿照同花顺的原生独立「指标设置」窗口（可拖动、带原生标题栏/关闭按钮/尺寸手柄）；左侧指标列表为 MA 均线 / EMA 均线 / BOLL 布林带，右侧按行设置启用、周期参数、颜色，MA/EMA 支持添加/删除均线；不提供线宽设置，线宽沿用系统当前样式；底部支持「应用 / 确定 / 取消」。
+- [src/data/chart_indicators.py](src/data/chart_indicators.py)：新增指标分组配置模型与读写接口（`default_indicator_config` / `normalize_indicator_config` / `apply_indicator_keys` / `config_from_indicator_keys` / `selected_indicator_keys` / `compute_indicator_lines_for_config`），支持每条 MA/EMA 线独立周期与颜色、BOLL 自定义周期/标准差倍数并只启用所需轨道；`IndicatorLine` 增加 `color` 字段；旧版按指标键计算接口保持兼容；旧配置缺少后来策略新增 EMA 周期时自动补成未勾选行。
+- [src/qt_ui/widgets/kline_chart.py](src/qt_ui/widgets/kline_chart.py)：叠加线和图例优先使用每条线配置的颜色，未配置时沿用原有默认配色与绘制线宽。
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：顶部「指标」按钮从 `QToolButton+QMenu` 下拉多选改为打开独立指标设置窗口；`set_indicators`/`selected_indicators` 兼容保留并保留已有颜色参数；页面配置持久化新增 `indicator_config`，并继续同步旧字段 `indicators` 兼容旧版本；切换页面或关闭时收起/销毁设置窗口。
+- [src/qt_ui/theme/style.qss](src/qt_ui/theme/style.qss)：增加指标设置窗口背景样式。
+- [tests/test_chart_overlays.py](tests/test_chart_overlays.py)：新增指标设置窗口分组/表格/周期/颜色/布尔轨道/渲染测试，以及 K 线页自定义指标参数颜色跨重启持久化测试；更新旧下拉菜单断言。`ruff`、`mypy`、默认全量 4140 项测试通过。
+
+## 74.19.1 — 2026-12-31
+
+### 操作台连接与常驻防重复登录
+
+- 排查结论：已覆盖「操作台已就绪再启动常驻」「操作台接管常驻不重复登录」「启动常驻中点击操作台连接改为接管/提示」等路径；发现一个竞态缺口：操作台刚点击「连接登录」、后台线程尚未把 `session.phase` 推到 `connected` 时仍为 `idle`，此时启动常驻/定时自动启动会认为操作台没连接，从而可能同时拉起第二条真实 CTP 登录。
+- [src/qt_ui/context.py](src/qt_ui/context.py)：新增 `desk_login_busy` 标志；`desk_login_block_reason()` 在 `desk_login_busy=True` 时即使 `phase=idle` 也返回「交易台正在登录柜台」提示（包含账号与会被柜台踢掉的说明）；`release_desk_session()` 断开成功后清除该标志。
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：`_connect()` 在启动后台连接前同步置位 `desk_login_busy`，`_finish_session_bg()` 与 `_drop_session()` 清理；后台任务仍忙时手动确认断开会返回等待提示，运行页放弃启动，不会硬开第二条连接。
+- [tests/test_qt_smoke.py](tests/test_qt_smoke.py)：补充 `phase=idle` 但登录忙时拦截、页面 `_connect()` 置位与后台收尾清理、强制/普通断开清理标志等回归。`ruff`、`mypy`、默认全量 4138 项测试通过。
+
+## 74.19.0 — 2026-12-31
+
+### K 线持仓图形化
+
+- [src/qt_ui/widgets/kline_chart.py](src/qt_ui/widgets/kline_chart.py)：新增 `set_position_markers()` / `position_markers` 与 `_draw_position_markers()`：按当前合约持仓绘制开仓均价实线，左上方标签为「多/空X手，开仓价」；止损价绘制同方向颜色虚线并标注「止损 价格」；多头红色、空头绿色；持仓与止损价格纳入主图价格范围，避免线落在视野外；重叠标签自动错开，`view_info()` 增加 `position_lines`。
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：行情刷新时同步持仓线：已接通柜台优先用柜台持仓手数 + 开仓成本反推均价；未接通时回退常驻程序持仓快照与当前账本未平仓；止损优先取常驻快照 `stop_price`（含移动止损），再取当前账本 `stop_price`；切换合约或清仓后自动清除线条。
+- [src/qt_ui/widgets/trade_order_panel.py](src/qt_ui/widgets/trade_order_panel.py)：抽出 `position_view()` 供 K 线页读取当前合约柜台持仓，复用原有持仓展示逻辑。
+- [tests/test_chart_overlays.py](tests/test_chart_overlays.py)、[tests/test_qt_chart_page.py](tests/test_qt_chart_page.py)：新增持仓线控件渲染、账本持仓开仓价/止损线、柜台持仓按开仓成本反推均价、切换合约清除持仓线等用例。相关回归与默认全量 4137 项测试通过，`ruff`、`mypy` 通过。
+
+## 74.18.0 — 2026-12-31
+
+### 操作台自由窗口与 K 线分栏
+
+- [src/qt_ui/widgets/trade_desk_window.py](src/qt_ui/widgets/trade_desk_window.py)：操作台从贴在主窗口内的 QFrame 浮层改为仿照「控制变量对照」的独立非模态 `QDialog` 窗口（带原生标题栏、最小化/最大化/关闭按钮和右下角尺寸手柄）；首次打开宽度等于主界面宽度并贴底，初始高度按内容收紧为 190~230px，不再留大片空白；可自由拖动位置、从窗口边沿用鼠标调整宽高，宽度不再锁死，主窗口缩放时不再强制同步宽度；最小尺寸跟随四列交易台内容，避免缩得太小挤坏控件；收起后重新打开保留用户调整的位置和尺寸。
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：K 线图与右侧边栏由固定 326px 的 `QScrollArea` 改为可左右拖动的 `QSplitter`（`body_splitter`），关闭子控件折叠，右侧行情栏只保留最小宽度 240px，不再固定宽度；操作台按钮改为首次初始化几何、之后保留用户位置。
+- [src/qt_ui/theme/style.qss](src/qt_ui/theme/style.qss)：移除旧浮层标题栏样式，新增 `QDialog#TradeDeskWindow` 背景与 `QSplitter` 横向分界线悬停/按压高亮样式。
+- [tests/test_chart_layout.py](tests/test_chart_layout.py)：新增 K 线/右侧栏分界线宽度调整测试，改写操作台窗口测试为独立窗口标志、初始宽度/贴底/收紧高度、自由移动与缩放、收起重开及切页隐藏恢复，并校验按钮不被挤压。相关回归与默认全量 4135 项测试通过，`ruff`、`mypy`、编译检查通过。
+
+## 74.17.1 — 2026-12-30
+
+### 全量测试稳定性修复
+
+- [tests/conftest.py](tests/conftest.py)：`qapp` 夹具对同一个 `QApplication` 只调用一次 `apply_theme`。此前每个界面用例都重复 `setStyleSheet`，会把前面测试遗留的控件反复重新 polish，累积到 `tests/test_research_hub.py` 时主进程 CPU 打满并长时间卡死；改为只应用一次后，Qt 冒烟与研究页组合测试和默认全量测试都能跑完。
+- 排查结果：`python -m compileall -q src app_entry.py` 通过，`ruff check src tests tools app_entry.py` 通过，`mypy src` 428 个文件无问题；默认测试集 4134 项通过（`pytest -q -o faulthandler_timeout=60` 退出码 0，另有 11 项 perf/soak 按配置排除）；最新运行日志（12-31 08:16~08:33）无 ERROR/WARNING；从源码启动 GUI 与真实主窗口打开操作台均无异常输出。未发现其他可复现的运行时错误。
+
+## 74.17.0 — 2026-12-30
+
+### 操作台独立浮层
+
+- 新增 [src/qt_ui/widgets/trade_desk_window.py](src/qt_ui/widgets/trade_desk_window.py)：`TradeDeskWindow` 独立操作台浮层，带标题栏（「操作台」+ 拖动提示 + 关闭）、贴在主窗口底部、宽度跟随主窗口、高度约为主窗口 35%（280~370px）；支持按住标题栏鼠标拖动（纵向夹紧在父窗口内），父窗口缩放时同步宽度并夹紧/贴底，Esc 或关闭按钮隐藏。
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：
+  - 右侧边栏移除操作台卡片，只保留行情与关注盘口；
+  - 顶部设置栏新增「操作台」按钮，点击展开/收起浮层；浮层挂到主窗口（`self.window()`）上，切走 K 线页自动隐藏、返回时恢复，关闭页面时清理；
+  - 原有 `trade_panel/trade_card/connect_btn` 等自检与脚本入口保持不变。
+- [src/qt_ui/widgets/trade_order_panel.py](src/qt_ui/widgets/trade_order_panel.py)：操作台改为四列横向交易台布局——左列账户状态/连接/持仓，中列下单表单与可撤委托，按钮列 4×4（开仓/平仓/刷新/撤单/风控验证等完整功能），右列限额/报单统计与操作回显；保持全部原有控件与字段名。
+- [src/qt_ui/theme/style.qss](src/qt_ui/theme/style.qss)：新增 `TradeDeskWindow/TradeDeskTitleBar/TradeDeskTitle/TradeDeskHint/TradeDeskCard` 样式。
+- [tests/test_chart_layout.py](tests/test_chart_layout.py)：新增「操作台浮层默认贴底满宽且不在右侧边栏」「标题栏拖动/父窗口缩放/切页隐藏恢复」测试，并把「操作台」按钮纳入工具栏单行对齐断言；K 线相关回归 + Qt 冒烟共 109 项通过，`ruff`、`mypy`、`check_doc_versions.py` 通过。
+
+## 74.16.0 — 2026-12-30
+
+### K线图页设置持久化
+
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：
+  - 页面设置自动保存到 `data/chart_page_state.json`，含合约、周期、区间天数、指标勾选列表、策略信号开关；
+  - 控件变化后 350ms 防抖保存（QTimer），`shutdown()` 时同步再保存一次；写文件用临时文件替换，避免中断写坏；
+  - 启动构建界面时读取上次状态恢复合约/周期/区间/指标/信号开关；空指标列表按「全部不选」恢复，未知指标或损坏文件退回默认值。
+- [tests/test_chart_layout.py](tests/test_chart_layout.py)：新增跨实例重启恢复、控件变化自动保存、空选择恢复与损坏状态回退 3 项测试；K 线相关回归共 30 项通过，`ruff`、`mypy`、`check_doc_versions.py` 通过。
+- EXE 重新打包为 74.16.0：`verify_dist` 通过（395 个关键模块已在 PYZ），exe 61.06 MB、发布目录 574.20 MB、SHA256 `4563664991CA6F990E6F1B41DEED10B2644B223A48E328CFC6096F6FC9279213`；`--no-single-instance` 启动冒烟存活 12 秒通过。
+
+## 74.15.0 — 2026-12-30
+
+### 策略信号预热与箭头标记
+
+- 根因：均线波段 `required_bars` 至少需要 360 根（3×EMA120），而 20 天 15 分钟视图只有约 200 根，逐根回放全部停在「K线不足，算不出 EMA120」，因此勾选策略信号后图上没有任何标记。
+- [src/data/chart_signals.py](src/data/chart_signals.py)：
+  - 新增 `load_local_warmup_bars()`，从本地 `market.sqlite` 读取可见区间之前的尾段历史（默认最多 1200 根），只读不联网，读不到时退回仅当前区间。
+  - `replay_signals(..., warmup_bars=...)` 先在「预热 + 可见」合并序列上预热指标并建立持仓状态，返回的标记只保留可见区间；新增 `warmup_n`、历史不足时在 `summary_text()` 明示「历史K线不足（策略至少需要 N 根…）」。
+  - `SignalMark` 新增 `side`（long/short），平仓信号标签区分「平多」「平空」。
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：后台信号回放前调用 `load_local_warmup_bars()` 取预热历史传入回放。
+- [src/qt_ui/widgets/kline_chart.py](src/qt_ui/widgets/kline_chart.py)：信号标记改为分色箭头 + 文字——开多/平多红色、开空/平空绿色；开多与平空向上箭头标在 K 线下方，开空与平多向下箭头标在 K 线上方；悬停信号明细带上 `side` 与对应中文标签。
+- [tests/test_chart_overlays.py](tests/test_chart_overlays.py)：新增预热回放（无预热提示历史不足、有预热只在可见区间出开空信号）、本地预热读取范围与数量、信号 side/label 断言；K 线相关回归共 27 项通过，`ruff`、`mypy` 通过。
+- EXE 重新打包为 74.15.0：`verify_dist` 通过（395 个关键模块已在 PYZ），exe 61.06 MB、发布目录 574.19 MB、SHA256 `AC25AB06BA9628EF1B3609BE81F405E083AB831B2AC59742EEA765C23274E30F`；`--no-single-instance` 启动冒烟存活 12 秒通过。
+
+## 74.14.1 — 2026-12-30
+
+### 指标线自动配色
+
+- [src/qt_ui/widgets/kline_chart.py](src/qt_ui/widgets/kline_chart.py)：修正多条 EMA 共用 `tokens.ACCENT` 同一种颜色的问题。`OVERLAY_COLORS` 补齐 EMA5/10/12/20/26/30/60/120 与 MA5/10/20/60 的互不相同高对比色；新增 `overlay_color(key)`，配置动态提取出的其它 EMA/MA 周期按周期号生成 HSL 色相，绘图、图例和十字光标统一走该函数。
+- [tests/test_chart_overlays.py](tests/test_chart_overlays.py)：新增颜色断言（EMA5/10/20/60/120 互不相同、常用 MA/EMA 共 11 色不撞色、动态 EMA90 有效且不与常用色重复）；K 线相关回归共 25 项通过，`ruff`、`mypy` 通过。
+- EXE 重新打包为 74.14.1：`verify_dist` 通过（395 个关键模块已在 PYZ），exe 61.06 MB、发布目录 574.19 MB、SHA256 `A4EFE8DDCACB2799038130BE53067C62A8492A63E85988C00A33CED6B2790485`；`--no-single-instance` 启动冒烟存活 12 秒通过。
+
+## 74.14.0 — 2026-12-30
+
+### 指标列表扩充与策略指标自动带入
+
+- [src/data/chart_indicators.py](src/data/chart_indicators.py)：静态指标项补齐 `EMA5/EMA10/EMA20/EMA30/EMA60/EMA120`（保留 MA5/10/20/60、EMA12/26、BOLL(20,2)）；新增 `indicator_options_for_cfg(cfg)`，从当前配置的 `strategy` 节与 `legs` 策略腿参数中提取实际使用的 EMA 周期（`dir_ema_pair`、`sig_ema_triple`、`ema_fast/slow`、`sig_ema_a/b/c`、`stop_ema`、`side_ema`、`slope_ema`、`ema_period`、`trend_ema`、`ma_short/long`、`chase_ma`、`bias_ma`，以及 `dual_ma` 的短长周期），去重补入菜单并按 MA/EMA/BOLL 分组排序；`normalize_indicator_keys` 支持配置动态 EMA 键与 `allowed` 白名单顺序。
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：指标菜单按 `indicator_options_for_cfg(self._cfg)` 生成，MA/EMA/BOLL 之间加分隔线；`selected_indicators/set_indicators` 按菜单白名单保留动态 EMA 项。
+- [tests/test_chart_overlays.py](tests/test_chart_overlays.py)：新增策略 EMA 列表与动态提取断言、EMA5/EMA120 计算断言、页面菜单与叠加线断言；K 线相关回归共 24 项通过，`ruff`、`mypy` 通过。
+- EXE 重新打包为 74.14.0：`verify_dist` 通过（395 个关键模块已在 PYZ），exe 61.06 MB、发布目录 574.18 MB、SHA256 `F99AD94A22A751A7CBC13934BB9FDFB25B80551A38684AF82A9B466085229252`；`--no-single-instance` 启动冒烟存活 12 秒通过。
+
+## 74.13.1 — 2026-12-30
+
+### K线紧凑间距
+
+- [src/qt_ui/widgets/kline_chart.py](src/qt_ui/widgets/kline_chart.py)：新增 `_candle_body_width(step)`，参照同花顺比例把 K 线实体宽度定为步距的 72%、上限 26px（旧为 0.68、上限 18px，24 根可见时实体被卡在 18px，间距接近一根 K 线宽）；成交量柱同步使用该宽度。
+- [tests/test_chart_layout.py](tests/test_chart_layout.py)：新增实体宽度比例断言（60 根步距 15.5px → 实体 11.16px；24 根步距 36.7px → 实体 26px、间距约 10.7px；极窄/极宽步距边界）。
+- 验证：`pytest tests/test_chart_layout.py tests/test_qt_chart_page.py tests/test_chart_overlays.py tests/test_chart_regression.py` 共 23 项通过，`ruff`、`mypy` 通过。
+- EXE 重新打包为 74.13.1：`verify_dist` 通过（395 个关键模块已在 PYZ），exe 61.05 MB、发布目录 574.18 MB、SHA256 `22C63E8D7C83D84959B23C72BD8EB7FF398B617620097FA8D3895C32AEA94331`；本机已有源码实例占单实例锁，改用 `--no-single-instance` 启动冒烟存活 12 秒通过。
+
+## 74.13.0 — 2026-12-30
+
+### K线图页布局精简
+
+- [src/qt_ui/app.py](src/qt_ui/app.py)：K线图页隐藏整条顶部标题/说明栏（`K线图` 及说明），切到其他页自动恢复；`PAGE_META["chart"]` 说明置空。
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：
+  - 删除「行情图表」「K线」「盘口行情」「关注盘口」「交易操作」卡片标题与说明文字，删除工具栏状态行和底部悬停说明行，释放纵向空间给图表与右侧行情面板；
+  - 合约/周期/区间/重新加载/网络补全/指标/策略信号合并为单行工具栏，页面边距收紧为 10/8；
+  - 状态、策略信号、悬停文字对象保留但隐藏，供自检读取；策略信号结果同步写入「策略信号」勾选框悬浮提示，图表明细继续由 K 线图例/十字光标展示。
+- [src/qt_ui/widgets/market_quote_panel.py](src/qt_ui/widgets/market_quote_panel.py)：删除「点击最新价或五档价格…」说明行。
+- 新增 [tests/test_chart_layout.py](tests/test_chart_layout.py)：校验工具栏单行对齐不溢出、卡片无标题/说明、说明文字不再显示、切到 K 线图隐藏顶栏且切回其他页恢复；`pytest tests/test_chart_layout.py tests/test_qt_chart_page.py tests/test_chart_overlays.py tests/test_chart_regression.py` 共 22 项通过。
+- EXE 重新打包为 74.13.0：`verify_dist` 通过（395 个关键模块已在 PYZ），exe 61.05 MB、发布目录 574.17 MB、SHA256 `80DA170E68295842867132D2E95869C913B04D4E00DEFC205A1AED03C4A0429B`；因本机已有源码运行实例占用单实例锁，默认冒烟按保护逻辑以退出码 2 拦截，改用 `AUTO_TRADING_ALLOW_MULTI=1 AUTO_TRADING_NO_TQ_LOGIN=1` 做启动冒烟存活 12 秒通过。
+
+## 74.12.0 — 2026-12-30
+
+### K线图阶段7：性能基准、边界回归与 EXE 打包
+
+- 新增 [tests/perf/test_perf_chart.py](tests/perf/test_perf_chart.py)：
+  - PERF-14：约 5000 个时间槽计算 MA5/10/20/60 + EMA12/26 + BOLL(20,2)，本机中位数约 1.4 ms（阈值 800 ms）。
+  - PERF-15：4000 根 15 分钟 K 线按双均线策略逐根回放信号，本机中位数约 0.8 s（阈值 5000 ms）。
+  - PERF-16：全量 5000 根 K 线 + 6 条指标线 + 信号标记 offscreen 绘制，本机中位数约 0.33 s（阈值 1500 ms）。
+- 新增 [tests/test_chart_regression.py](tests/test_chart_regression.py)：
+  - 离线无缓存：时间槽全部留空、状态栏显示缺口、图表可渲染，补全源断网失败时保留原序列并显示 `remote失败`；
+  - 缺数据：缺口槽位保持空白与断线，EMA/BOLL 跳过缺口计算，信号回放只吃已有 K 线不崩；
+  - 断线：行情源抛异常不崩页面，过期快照与非法价格不覆盖形成中 K 线，重连后继续更新并在超时后正常收线；
+  - 夜盘：贵金属夜盘跨零点时间槽、本地 K 线加载与凌晨实时形成柱；
+  - 节假日：2026 国庆长假期间 15 分钟/日线时间槽跳过休市日，节前无夜盘，页面加载与缺口状态正确。
+- EXE 打包：`python tools/build_exe.py` 全流程通过（PyInstaller 6.22.3，onedir，12 秒启动冒烟存活，dist 验收 395 个关键模块已在 PYZ）；产出版本 74.12.0，exe 61.05 MB，发布目录 574.16 MB，SHA256 `813207F83F575546307EFF7D90FCE7EFD0337CD15F0FD82DDE2608E8BF31535A`，元数据在 `build/packaging/build-info.json`。
+
+## 74.11.0 — 2026-12-30
+
+### K线图阶段6：指标叠加与策略信号标记
+
+- 新增 [src/data/chart_indicators.py](src/data/chart_indicators.py)：支持 MA5/MA10/MA20/MA60、EMA12/EMA26、BOLL(20,2) 叠加线；只按有数据的 K 线计算窗口，再按完整时间槽重对齐，缺失槽位保持 NaN，绘制时断线、时间轴不压缩。
+- 新增 [src/data/chart_signals.py](src/data/chart_signals.py)：按当前合约所属策略腿的引擎与参数，复用 `create_strategy()` 和 `dispatch_evaluate()` 逐根回放已收盘 K 线，输出开多/开空/平仓标记；图表周期与策略腿信号周期不一致时不回放并提示；分钟周期策略需要日线方向时按期货交易日聚合当前区间日线，避免看到未走完的当天。
+- [src/qt_ui/widgets/kline_chart.py](src/qt_ui/widgets/kline_chart.py)：主图绘制指标折线（缺口断线、价格轴自动容纳通道），在 K 线上绘制开多/开空三角和清仓菱形标记；十字光标与悬停明细增加指标值、信号方向/价格/原因。
+- [src/qt_ui/pages/chart_page.py](src/qt_ui/pages/chart_page.py)：工具栏新增可勾选「指标」菜单与「策略信号」开关；信号回放在后台线程执行，切换合约/周期/重载时取消旧回放；状态行显示回放引擎与开多/开空/平仓计数。
+- 修复 [src/indicators/channel.py](src/indicators/channel.py) 中 `bollinger_bands()` 对 TA-Lib 返回值顺序的解包：TA-Lib 返回 `(上轨, 中轨, 下轨)`，现按文档返回 `(中轨, 上轨, 下轨)`，使布林带叠加与 `bollinger_bands_df`/位置/带宽口径正确。
+- 测试：新增 [tests/test_chart_overlays.py](tests/test_chart_overlays.py) 覆盖指标对齐与缺口、布林带、信号回放与周期不一致、日线聚合、控件绘制/悬停和页面开关；`pytest tests/test_chart_overlays.py tests/test_qt_chart_page.py tests/test_chart_series.py` 共 26 项通过，`ruff check`、`mypy` 与 `python tools/check_doc_versions.py` 通过。
+
 ## 74.10.1 — 2026-12-30
 
 ### 文档检查修复

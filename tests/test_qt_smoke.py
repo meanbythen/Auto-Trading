@@ -3204,6 +3204,14 @@ def test_context_desk_session_guard(qapp, tmp_path) -> None:
     )
     assert context.desk_login_block_reason() == ""
 
+    # 刚点下连接登录、phase 还是 idle，但后台任务已经开始：同样必须拦住常驻。
+    context.desk_login_busy = True
+    busy_reason = context.desk_login_block_reason()
+    assert "正在登录" in busy_reason
+    assert "20318052" in busy_reason
+    assert "踢" in busy_reason
+    context.desk_login_busy = False
+
     context.desk_session = SimpleNamespace(
         settings=SimpleNamespace(user_id="20318052"),
         gateway=SimpleNamespace(session=SimpleNamespace(phase="ready", ready=True)),
@@ -3226,6 +3234,56 @@ def test_context_desk_session_guard(qapp, tmp_path) -> None:
     assert "等" in context.release_desk_session()
     assert context.desk_session is not None
 
+    context.desk_session_closer = lambda: ""
+    context.desk_login_busy = True
+    assert context.release_desk_session() == ""
+    assert context.desk_login_busy is False
+
+
+def test_chart_page_marks_desk_login_busy_before_background_connect(
+    qapp, tmp_path
+) -> None:
+    """连接刚点下、phase 仍为 idle 时，启动常驻也必须被拦住。"""
+    from types import SimpleNamespace
+
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.chart_page import ChartPage
+
+    context = AppContext(root=tmp_path, cfg=MIN_CFG)
+    page = ChartPage(context)
+    try:
+        fake_trader = SimpleNamespace(
+            settings=SimpleNamespace(
+                user_id="20318052",
+                account_kind="live",
+                is_self_test=False,
+            ),
+            gateway=SimpleNamespace(
+                session=SimpleNamespace(phase="idle", ready=False)
+            ),
+        )
+
+        def fake_ensure():
+            context.desk_session = fake_trader
+            return fake_trader
+
+        started: list[tuple[str, object]] = []
+        page._ensure = fake_ensure  # type: ignore[method-assign]
+        page._run_session_bg = (  # type: ignore[method-assign]
+            lambda waiting, work: started.append((waiting, work))
+        )
+        page._connect()
+        assert started
+        assert context.desk_login_busy is True
+        reason = context.desk_login_block_reason()
+        assert "正在登录" in reason
+        assert "20318052" in reason
+
+        page._finish_session_bg()
+        assert context.desk_login_busy is False
+    finally:
+        page.shutdown()
+
 
 def test_release_desk_session_falls_back_to_shutdown(qapp, tmp_path) -> None:
     """没有页面注册 closer 时也要能断开，不能带着第二天连接启动常驻。"""
@@ -3236,9 +3294,11 @@ def test_release_desk_session_falls_back_to_shutdown(qapp, tmp_path) -> None:
     context = AppContext(root=tmp_path, cfg=MIN_CFG)
     closed: list[int] = []
     context.desk_session = SimpleNamespace(shutdown=lambda: closed.append(1))
+    context.desk_login_busy = True
     context.release_desk_session()
     assert closed == [1]
     assert context.desk_session is None
+    assert context.desk_login_busy is False
 
 
 def test_chart_page_busy_keeps_session_for_resident(qapp, tmp_path) -> None:
@@ -3255,15 +3315,17 @@ def test_chart_page_busy_keeps_session_for_resident(qapp, tmp_path) -> None:
     page.trader = trader
 
     page._session_busy = True
-    reason = context.desk_login_block_reason()
-    assert reason == ""  # 没真登进柜台，只是页面忙
+    context.desk_login_busy = True
+    assert "正在登录" in context.desk_login_block_reason()
     assert "等" in page._drop_session()
     assert page.trader is trader
+    assert context.desk_login_busy is True
 
     page._session_busy = False
     assert page._drop_session() == ""
     assert closed == [1]
     assert page.trader is None
+    assert context.desk_login_busy is False
 
 
 def test_chart_quote_follows_renamed_strategy_leg(qapp, tmp_path) -> None:

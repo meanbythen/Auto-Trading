@@ -91,7 +91,7 @@ NAV_GROUPS: NavGroups = [
 PAGE_META: dict[str, tuple[str, str]] = {
     "run": ("运行", "启动、停止、暂停与运行日志"),
     "account_analysis": ("账户分析", "权益、程序/柜台持仓、委托、成交、资金与合约"),
-    "chart": ("K线图", "K线、盘口、关注行情、连接登录与手工开平撤；明细在账户分析"),
+    "chart": ("K线图", ""),
     "accounts": ("交易账号", "仿真/真实账户与 CTP 登录"),
     "config": ("交易配置", "各策略共用的开仓、时段、仓位、开仓设置与止损设置"),
     "strategy_legs": ("策略腿", "每条腿的合约、策略、周期，以及独立风控与策略外止损"),
@@ -235,7 +235,8 @@ class MainWindow(QMainWindow):
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(0)
-        right_layout.addWidget(self._build_top_bar())
+        self._top_bar = self._build_top_bar()
+        right_layout.addWidget(self._top_bar)
 
         self.stack = QStackedWidget()
         right_layout.addWidget(self.stack, 1)
@@ -644,6 +645,8 @@ class MainWindow(QMainWindow):
         title, subtitle = PAGE_META.get(key, (key, ""))
         self.page_title.setText(title)
         self.page_subtitle.setText(subtitle)
+        # K线图以图表和盘口为主体，不占顶部标题/说明栏高度。
+        self._top_bar.setVisible(key != "chart")
         action = self._nav_actions.get(key)
         if action is not None and not action.isChecked():
             action.setChecked(True)

@@ -68,6 +68,8 @@ class AppContext:
         # 否则同一账号会有两条登录，柜台会踢掉其中一条。
         self.desk_session: Any = None
         self.desk_session_closer: Callable[[], str] | None = None
+        # 交易台正在执行「连接登录」后台任务（此时 session.phase 可能仍是 idle）。
+        self.desk_login_busy = False
         # 历史回测页「把条件同步到策略优化页」的临时中转；优化页 on_show 取走即清空。
         self.research_prefill: dict[str, Any] = {}
         self.research_busy = ""
@@ -237,16 +239,21 @@ class AppContext:
         self.worker.start(cfg, on_stopped, ui_events=self.events)
 
     def desk_login_block_reason(self) -> str:
-        """交易台自己还登着柜台时返回提示；只是接管常驻连接不算重复登录。"""
+        """交易台自己还登着柜台或正在登录时返回提示；只是接管常驻连接不算重复登录。"""
         trader = self.desk_session
-        if trader is None:
+        busy = bool(self.desk_login_busy)
+        if trader is None and not busy:
             return ""
         session = getattr(getattr(trader, "gateway", None), "session", None)
         phase = str(getattr(session, "phase", "") or "").strip().lower()
-        if phase in {"", "idle"}:
+        # 连接刚点下时 phase 还是 idle，但后台登录任务已经开始；
+        # 仅凭 phase 放行会让常驻和交易台同时登录同一真实账号。
+        if phase in {"", "idle"} and not busy:
             return ""
         user = str(getattr(getattr(trader, "settings", None), "user_id", "") or "").strip()
         account = f"（{user}）" if user else ""
+        if busy and phase in {"", "idle"}:
+            return f"交易台正在登录柜台{account}。同一账号开两条连接，柜台会踢掉先登录的那条。"
         return f"交易台还登着柜台{account}。同一账号开两条连接，柜台会踢掉先登录的那条。"
 
     def release_desk_session(self) -> str:
@@ -268,6 +275,7 @@ class AppContext:
                 except Exception as exc:  # noqa: BLE001 - 断开失败也要继续启动常驻
                     logger.warning("断开交易台连接失败: {}", exc)
         self.desk_session = None
+        self.desk_login_busy = False
         return ""
 
     def stop_bot(self, *, wait: bool = False) -> bool:

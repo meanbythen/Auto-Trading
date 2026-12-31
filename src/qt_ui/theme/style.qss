@@ -153,6 +153,19 @@ QFrame#CardInner {
     border-radius: {{radius_card}}px;
 }
 
+QDialog#TradeDeskWindow {
+    background-color: {{surface_1}};
+}
+
+QDialog#IndicatorSettingsDialog {
+    background-color: {{bg}};
+}
+
+QFrame#TradeDeskCard {
+    background-color: transparent;
+    border: none;
+}
+
 QLabel#CardTitle {
     color: {{text}};
     font-size: 10pt;
@@ -439,6 +452,15 @@ QPlainTextEdit, QTextEdit {
 
 QSplitter::handle {
     background-color: {{edge_soft}};
+}
+
+QSplitter::handle:horizontal {
+    background-color: {{edge_soft}};
+}
+
+QSplitter::handle:horizontal:hover,
+QSplitter::handle:horizontal:pressed {
+    background-color: {{accent}};
 }
 
 QToolTip {

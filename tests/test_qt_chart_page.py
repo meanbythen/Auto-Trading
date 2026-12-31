@@ -397,7 +397,9 @@ def test_chart_page_trade_panel_attaches_shared_trader_and_places_orders(
             )
             self.gateway = SimpleNamespace(
                 session=SimpleNamespace(ready=True),
-                positions={"fu2703": PositionView(long_today=2)},
+                positions={
+                    "fu2703": PositionView(long_today=2, long_open_cost=72_000.0)
+                },
                 table=SimpleNamespace(orders={"7": order}),
                 account={"balance": 100000.0, "available": 80000.0, "margin": 20000.0},
             )
@@ -450,6 +452,9 @@ def test_chart_page_trade_panel_attaches_shared_trader_and_places_orders(
         page._refresh_quote()
         assert "已接入K线图柜台" in panel.conn_label.text()
         assert "多 2 手" in panel.position_label.text()
+        assert page.chart.position_markers == [
+            {"side": "long", "lots": 2, "price": 3600.0, "stop": 0.0}
+        ]
         assert "7 fu2703 3599" in panel.order_combo.itemText(0)
         assert all(button.isEnabled() for button in panel._buttons)
 

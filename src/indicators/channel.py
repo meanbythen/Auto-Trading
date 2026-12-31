@@ -30,8 +30,8 @@ def bollinger_bands(
     s = pd.to_numeric(close, errors="coerce")
     k_upper = float(nbdevup)
     k_lower = float(nbdevdn if nbdevdn is not None else nbdevup)
-    # TA-Lib BBANDS 用 SMA 中轨（和自实现一致）
-    m_arr, u_arr, l_arr = _talib.BBANDS(
+    # TA-Lib BBANDS 用 SMA 中轨（和自实现一致），返回顺序是 (上轨, 中轨, 下轨)。
+    u_arr, m_arr, l_arr = _talib.BBANDS(
         s.to_numpy(dtype=np.float64, na_value=np.nan, copy=False),
         timeperiod=int(period),
         nbdevup=k_upper,

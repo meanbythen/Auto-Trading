@@ -68,16 +68,24 @@ def _isolated_alert_store(tmp_path, monkeypatch):
     yield tmp_path
 
 
+_THEMED_APP: Any = None
+
+
 @pytest.fixture
 def qapp():
     """给界面测试一个已经套好主题的 Qt 应用。没有显示器时走离屏，不弹出窗口。"""
+    global _THEMED_APP
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
 
     from src.qt_ui.theme.qss import apply_theme
 
     app = QApplication.instance() or QApplication([])
-    apply_theme(app)
+    if _THEMED_APP is not app:
+        # 同一个 QApplication 只需套一次主题；重复 setStyleSheet 会把历史测试
+        # 遗留的控件全部重新 polish，累积到后面会让整个测试进程卡死。
+        apply_theme(app)
+        _THEMED_APP = app
     yield app
 
 

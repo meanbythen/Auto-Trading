@@ -6,11 +6,12 @@ x 轴按 ChartSeries 的时间槽序号排列：缺失 K 线的槽位留空，�
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import pandas as pd
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from src.data.chart_timeline import ChartSeries
@@ -19,16 +20,71 @@ from src.qt_ui.theme import tokens
 
 UP_COLOR = "#E5484D"
 DOWN_COLOR = "#2ECC8A"
+CLOSE_MARK_COLOR = "#FF9F0A"
+SIGNAL_SHORT_LABELS: dict[str, str] = {
+    "buy_open": "多",
+    "sell_open": "空",
+    "close": "平",
+}
+
+
+def _candle_body_width(step: float) -> float:
+    """K 线实体宽度：参照同花顺的紧凑比例，实体约占步距 72%，最宽 26px。
+
+    旧口径 0.68 且上限 18px，在可见 K 线较少（如 24 根）时步距约 36px，
+    实体被卡在 18px，留出的间距接近一根 K 线宽；抬高上限后间距收窄到实体
+    宽度的四成左右，与同花顺图上的线宽/间距比例接近。
+    """
+    return max(1.0, min(step * 0.72, 26.0))
+
+OVERLAY_COLORS: dict[str, str] = {
+    "MA5": "#F5C542",
+    "MA10": "#4DA3FF",
+    "MA20": "#C084FC",
+    "MA60": "#E5E7EB",
+    "EMA5": "#FF9F0A",
+    "EMA10": "#2DD4BF",
+    "EMA12": "#F472B6",
+    "EMA20": "#A3E635",
+    "EMA26": "#38BDF8",
+    "EMA30": "#FBBF24",
+    "EMA60": "#FB7185",
+    "EMA120": "#34D399",
+    "BOLL_MID": "#8A94A6",
+    "BOLL_UP": "#64748B",
+    "BOLL_LOW": "#64748B",
+}
+
+
+def overlay_color(key: str) -> QColor:
+    """按指标键分配颜色：常用均线用固定高对比色，其余周期自动生成不同色相。"""
+    explicit = OVERLAY_COLORS.get(key)
+    if explicit is not None:
+        return QColor(explicit)
+    period_text = ""
+    if key.startswith("EMA"):
+        period_text = key[3:]
+    elif key.startswith("MA"):
+        period_text = key[2:]
+    if period_text.isdigit():
+        period = int(period_text)
+        hue = (period * 137.508) % 360.0
+        return QColor.fromHslF(hue / 360.0, 0.78, 0.64)
+    return QColor(tokens.ACCENT)
 
 
 class KlineChartWidget(QWidget):
-    """蜡烛 + 成交量；缺失槽位为空。"""
+    """蜡烛 + 成交量；可叠加指标线与策略信号标记，缺失槽位为空。"""
 
     hovered = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._series: ChartSeries | None = None
+        self._overlays: list[Any] = []
+        self._signals: list[Any] = []
+        self._signals_by_slot: dict[pd.Timestamp, list[Any]] = {}
+        self._position_markers: list[dict[str, Any]] = []
         self._preferred_count = 120
         self._view_start = 0
         self._hover_index: int | None = None
@@ -38,6 +94,93 @@ class KlineChartWidget(QWidget):
         self.setMouseTracking(True)
         self.setMinimumSize(640, 360)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    # ---------- 指标与信号 ----------
+    def set_overlays(self, overlays: list[Any] | None) -> None:
+        """设置指标叠加线；每条线提供 key/label/values（values 按时间槽对齐）。"""
+        self._overlays = list(overlays or [])
+        self.update()
+
+    def set_signals(self, signals: list[Any] | None) -> None:
+        """设置策略信号标记；每个标记提供 slot/action/price/reason。"""
+        marks = list(signals or [])
+        self._signals = marks
+        by_slot: dict[pd.Timestamp, list[Any]] = {}
+        for mark in marks:
+            slot = self._mark_attr(mark, "slot", None)
+            if slot is None:
+                continue
+            try:
+                key = pd.Timestamp(slot)
+            except (TypeError, ValueError):
+                continue
+            by_slot.setdefault(key, []).append(mark)
+        self._signals_by_slot = by_slot
+        self.update()
+
+    def set_position_markers(self, markers: list[Any] | None) -> None:
+        """设置当前合约持仓线：每项含 side/lots/price/stop。"""
+        cleaned: list[dict[str, Any]] = []
+        for item in markers or []:
+            if not isinstance(item, dict):
+                continue
+            side = str(item.get("side") or "").strip().lower()
+            if side not in {"long", "short"}:
+                continue
+            lots_value = self._finite(item.get("lots"))
+            price = self._finite(item.get("price"))
+            stop = self._finite(item.get("stop"))
+            if lots_value is None or price is None:
+                continue
+            lots = int(lots_value)
+            if lots <= 0 or price <= 0:
+                continue
+            cleaned.append(
+                {
+                    "side": side,
+                    "lots": lots,
+                    "price": price,
+                    "stop": stop if stop is not None and stop > 0 else 0.0,
+                }
+            )
+        if cleaned == self._position_markers:
+            return
+        self._position_markers = cleaned
+        self.update()
+
+    @property
+    def position_markers(self) -> list[dict[str, Any]]:
+        return [dict(item) for item in self._position_markers]
+
+    @staticmethod
+    def _overlay_attr(line: Any, name: str, default: Any = None) -> Any:
+        if isinstance(line, dict):
+            return line.get(name, default)
+        return getattr(line, name, default)
+
+    def _overlay_line_color(self, line: Any) -> QColor:
+        """优先用指标设置里选的颜色；未配置则沿用系统默认配色。"""
+        raw = str(self._overlay_attr(line, "color", "") or "").strip()
+        if raw:
+            color = QColor(raw)
+            if color.isValid():
+                return color
+        key = str(self._overlay_attr(line, "key", "") or "")
+        return overlay_color(key)
+
+    @staticmethod
+    def _mark_attr(mark: Any, name: str, default: Any = None) -> Any:
+        if isinstance(mark, dict):
+            return mark.get(name, default)
+        return getattr(mark, name, default)
+
+    @staticmethod
+    def _finite(value: Any) -> float | None:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
 
     # ---------- 数据与视图 ----------
     @property
@@ -102,6 +245,8 @@ class KlineChartWidget(QWidget):
                 "visible_missing": 0,
                 "visible_gaps": 0,
                 "forming_visible": False,
+                "overlay_count": len(self._overlays),
+                "position_lines": len(self._position_markers),
             }
         start, end = self.visible_range()
         present = self._series.present.iloc[start:end]
@@ -110,6 +255,9 @@ class KlineChartWidget(QWidget):
             for gap in self._series.gaps
             if gap.end_index >= start and gap.start_index < end
         ]
+        visible_signals = 0
+        for slot in self._series.slots[start:end]:
+            visible_signals += len(self._signals_by_slot.get(slot, ()))
         return {
             "view_start": start,
             "view_count": end - start,
@@ -120,6 +268,9 @@ class KlineChartWidget(QWidget):
                 self._series.forming_slot is not None
                 and self._series.forming_slot in self._series.slots[start:end]
             ),
+            "visible_signals": visible_signals,
+            "overlay_count": len(self._overlays),
+            "position_lines": len(self._position_markers),
         }
 
     def pan_by(self, slots: int) -> None:
@@ -170,6 +321,26 @@ class KlineChartWidget(QWidget):
         low = float(valid["low"].min())
         if not (high == high) or not (low == low):
             return None
+        # 叠加线也在主图里，布林肯特纳等通道跑出新高新低时价格轴要装得下。
+        for line in self._overlays:
+            values = self._overlay_attr(line, "values", None)
+            if values is None:
+                continue
+            try:
+                visible = pd.to_numeric(values.iloc[start:end], errors="coerce").dropna()
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if len(visible):
+                high = max(high, float(visible.max()))
+                low = min(low, float(visible.min()))
+        # 持仓开仓价和止损价也纳入主图价格范围，避免画出视野看不到。
+        for marker in self._position_markers:
+            for field in ("price", "stop"):
+                value = self._finite(marker.get(field))
+                if value is None or value <= 0:
+                    continue
+                high = max(high, value)
+                low = min(low, value)
         span = high - low
         if span < 1e-9:
             span = max(abs(high) * 0.002, 1.0)
@@ -210,7 +381,7 @@ class KlineChartWidget(QWidget):
             except (TypeError, ValueError):
                 continue
         max_vol = max_vol or 1.0
-        body_w = max(1.0, min(step * 0.68, 18.0))
+        body_w = _candle_body_width(step)
 
         # 横轴价格刻度
         painter.setFont(QFont("Consolas", 9))
@@ -280,7 +451,11 @@ class KlineChartWidget(QWidget):
                     vol_color,
                 )
 
+        self._draw_overlays(painter, left, top, plot_w, price_h, high, price_span, start, count, step)
+        self._draw_signals(painter, data, left, top, plot_w, price_h, high, price_span, start, count, step)
         self._draw_legend(painter, left, top, start, end)
+        self._draw_overlay_legend(painter, left, top, plot_w, price_h)
+        self._draw_position_markers(painter, left, top, plot_w, price_h, high, price_span)
         self._draw_time_axis(painter, left, top, plot_w, price_h, vol_top, vol_h, start, end)
         self._draw_crosshair(
             painter,
@@ -296,6 +471,150 @@ class KlineChartWidget(QWidget):
             step,
             price_span,
         )
+
+    def _draw_overlays(
+        self,
+        painter: QPainter,
+        left: int,
+        top: int,
+        plot_w: float,
+        price_h: float,
+        high: float,
+        price_span: float,
+        start: int,
+        count: int,
+        step: float,
+    ) -> None:
+        if not self._overlays:
+            return
+        _ = plot_w
+        for line in self._overlays:
+            values = self._overlay_attr(line, "values", None)
+            if values is None:
+                continue
+            color = self._overlay_line_color(line)
+            pen = QPen(color, 1.4)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            path = QPainterPath()
+            started = False
+            for offset in range(count):
+                pos = start + offset
+                try:
+                    value = float(values.iloc[pos])
+                except (AttributeError, IndexError, TypeError, ValueError):
+                    started = False
+                    continue
+                if not math.isfinite(value):
+                    # 缺口或未预热：断开折线，不把前后两根硬连起来。
+                    started = False
+                    continue
+                x = left + step * (offset + 0.5)
+                y = top + price_h * (high - value) / price_span
+                if started:
+                    path.lineTo(x, y)
+                else:
+                    path.moveTo(x, y)
+                    started = True
+            if not path.isEmpty():
+                painter.drawPath(path)
+
+    def _draw_signals(
+        self,
+        painter: QPainter,
+        data: ChartSeries,
+        left: int,
+        top: int,
+        plot_w: float,
+        price_h: float,
+        high: float,
+        price_span: float,
+        start: int,
+        count: int,
+        step: float,
+    ) -> None:
+        if not self._signals_by_slot:
+            return
+        _ = plot_w
+        painter.setFont(QFont("Microsoft YaHei UI", 9))
+        bottom = top + price_h
+        for offset in range(count):
+            pos = start + offset
+            if not bool(data.present.iloc[pos]):
+                continue
+            marks = self._signals_by_slot.get(data.slots[pos])
+            if not marks:
+                continue
+            row = data.bars.iloc[pos]
+            try:
+                high_p = float(row["high"])
+                low_p = float(row["low"])
+            except (TypeError, ValueError):
+                continue
+            if not all(math.isfinite(value) for value in (high_p, low_p)):
+                continue
+            x = left + step * (offset + 0.5)
+            y_high = top + price_h * (high - high_p) / price_span
+            y_low = top + price_h * (high - low_p) / price_span
+            for mark in marks:
+                action = str(self._mark_attr(mark, "action", "") or "")
+                side = str(self._mark_attr(mark, "side", "") or "")
+                if action == "buy_open":
+                    color, label, up, anchor = QColor(UP_COLOR), "开多", True, y_low
+                elif action == "sell_open":
+                    color, label, up, anchor = QColor(DOWN_COLOR), "开空", False, y_high
+                elif action == "close" and side == "long":
+                    # 平多：红色、向下箭头，标在 K 线上方
+                    color, label, up, anchor = QColor(UP_COLOR), "平多", False, y_high
+                elif action == "close" and side == "short":
+                    # 平空：绿色、向上箭头，标在 K 线下方
+                    color, label, up, anchor = QColor(DOWN_COLOR), "平空", True, y_low
+                else:
+                    color, label, up, anchor = (
+                        QColor(CLOSE_MARK_COLOR),
+                        "平仓",
+                        False,
+                        y_high,
+                    )
+                self._draw_signal_arrow(painter, x, anchor, color, label, up, top, bottom)
+
+    def _draw_signal_arrow(
+        self,
+        painter: QPainter,
+        x: float,
+        anchor_y: float,
+        color: QColor,
+        label: str,
+        up: bool,
+        top: float,
+        bottom: float,
+    ) -> None:
+        painter.setPen(QPen(color, 1))
+        painter.setBrush(color)
+        if up:
+            tip = min(max(anchor_y + 4.0, top + 4.0), bottom - 24.0)
+            base = tip + 10.0
+            points = [
+                QPointF(x, tip),
+                QPointF(x - 5.5, base),
+                QPointF(x + 5.5, base),
+            ]
+            text_rect = QRectF(x - 26, base + 1, 52, 14)
+            align = int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        else:
+            tip = max(min(anchor_y - 4.0, bottom - 24.0), top + 28.0)
+            base = tip - 10.0
+            points = [
+                QPointF(x, tip),
+                QPointF(x - 5.5, base),
+                QPointF(x + 5.5, base),
+            ]
+            text_rect = QRectF(x - 26, base - 15, 52, 14)
+            align = int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom)
+        painter.drawPolygon(QPolygonF(points))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(color)
+        painter.drawText(text_rect, align, label)
 
     def _draw_center_hint(self, painter: QPainter, text: str) -> None:
         painter.setPen(QColor(tokens.TEXT_MUTED))
@@ -337,6 +656,135 @@ class KlineChartWidget(QWidget):
         painter.setFont(QFont("Microsoft YaHei UI", 9))
         painter.setPen(QColor(tokens.TEXT_SECONDARY))
         painter.drawText(QRectF(left + 4, 2, max(100, self.width() - 90), 20), int(Qt.AlignmentFlag.AlignVCenter), text)
+
+    def _draw_overlay_legend(
+        self,
+        painter: QPainter,
+        left: int,
+        top: int,
+        plot_w: float,
+        price_h: float,
+    ) -> None:
+        """主图左上角的指标图例：颜色和名称，数值看十字光标/悬停。"""
+        if not self._overlays:
+            return
+        painter.setFont(QFont("Microsoft YaHei UI", 8))
+        metrics = painter.fontMetrics()
+        x = left + 6.0
+        y = top + 4.0
+        line_h = 14.0
+        right_limit = left + plot_w - 8.0
+        bottom_limit = top + price_h - line_h
+        for line in self._overlays:
+            label = str(
+                self._overlay_attr(line, "label", None)
+                or self._overlay_attr(line, "key", "")
+                or ""
+            )
+            if not label:
+                continue
+            item_w = metrics.horizontalAdvance(label) + 16.0
+            if x + item_w > right_limit and x > left + 6.0:
+                x = left + 6.0
+                y += line_h
+            if y > bottom_limit:
+                break
+            color = self._overlay_line_color(line)
+            painter.setPen(QPen(color, 1.6))
+            painter.drawLine(QPointF(x, y + line_h / 2), QPointF(x + 10, y + line_h / 2))
+            painter.drawText(
+                QRectF(x + 12, y, item_w, line_h),
+                int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                label,
+            )
+            x += item_w + 6.0
+
+    def _draw_position_markers(
+        self,
+        painter: QPainter,
+        left: int,
+        top: float,
+        plot_w: float,
+        price_h: float,
+        high: float,
+        price_span: float,
+    ) -> None:
+        """绘制持仓开仓价实线与止损虚线；标签贴在左侧线上方。"""
+        if not self._position_markers:
+            return
+        bottom = top + price_h
+        labels: list[tuple[float, str, QColor]] = []
+        painter.save()
+        painter.setClipRect(QRectF(left, top, plot_w, price_h))
+        for marker in self._position_markers:
+            side = str(marker.get("side") or "")
+            lots = int(marker.get("lots") or 0)
+            price = float(marker.get("price") or 0)
+            stop = float(marker.get("stop") or 0)
+            color = QColor(UP_COLOR if side == "long" else DOWN_COLOR)
+            open_y = top + price_h * (high - price) / price_span
+            if top - 1 <= open_y <= bottom + 1:
+                painter.setPen(QPen(color, 1.4))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawLine(QPointF(left, open_y), QPointF(left + plot_w, open_y))
+                side_cn = "多" if side == "long" else "空"
+                labels.append(
+                    (
+                        open_y,
+                        f"{side_cn}{lots}手，{self._fmt_price(price, price_span)}",
+                        color,
+                    )
+                )
+            if stop > 0:
+                stop_y = top + price_h * (high - stop) / price_span
+                if top - 1 <= stop_y <= bottom + 1:
+                    stop_color = QColor(color)
+                    stop_color.setAlpha(190)
+                    painter.setPen(QPen(stop_color, 1.2, Qt.PenStyle.DashLine))
+                    painter.drawLine(QPointF(left, stop_y), QPointF(left + plot_w, stop_y))
+                    labels.append(
+                        (
+                            stop_y,
+                            f"止损 {self._fmt_price(stop, price_span)}",
+                            stop_color,
+                        )
+                    )
+        painter.restore()
+        if not labels:
+            return
+        painter.setFont(QFont("Microsoft YaHei UI", 9))
+        metrics = painter.fontMetrics()
+        label_h = 18.0
+        occupied: list[QRectF] = []
+        for line_y, text, color in labels:
+            width = float(metrics.horizontalAdvance(text) + 12)
+            rect = QRectF(left + 6.0, line_y - label_h - 2.0, width, label_h)
+            if rect.top() < top:
+                rect.moveTop(line_y + 2.0)
+            if rect.bottom() > bottom:
+                rect.moveBottom(bottom)
+            for other in occupied:
+                if not rect.intersects(other):
+                    continue
+                rect.moveTop(other.bottom() + 2.0)
+                if rect.bottom() > bottom:
+                    rect.moveBottom(other.top() - 2.0)
+            if rect.top() < top:
+                rect.moveTop(top)
+            if rect.bottom() > bottom:
+                rect.moveBottom(bottom)
+            background = QColor(tokens.SURFACE_2)
+            background.setAlpha(225)
+            painter.fillRect(rect, background)
+            painter.setPen(QPen(QColor(tokens.BORDER), 1))
+            painter.drawRect(rect)
+            painter.setPen(color)
+            painter.drawText(
+                rect.adjusted(4, 0, -4, 0),
+                int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                text,
+            )
+            occupied.append(rect)
 
     def _draw_time_axis(
         self,
@@ -419,8 +867,43 @@ class KlineChartWidget(QWidget):
         else:
             title = stamp.strftime("%Y-%m-%d %H:%M")
             lines = ["该槽位无 K 线（缺口）"]
+        overlay_parts: list[str] = []
+        for line in self._overlays:
+            values = self._overlay_attr(line, "values", None)
+            if values is None:
+                continue
+            try:
+                value = float(values.iloc[pos])
+            except (AttributeError, IndexError, TypeError, ValueError):
+                continue
+            if not math.isfinite(value):
+                continue
+            label = str(
+                self._overlay_attr(line, "label", None)
+                or self._overlay_attr(line, "key", "")
+                or ""
+            )
+            overlay_parts.append(f"{label} {self._fmt_price(value, price_span)}")
+        for start_at in range(0, len(overlay_parts), 2):
+            lines.append("  ".join(overlay_parts[start_at : start_at + 2]))
+        for mark in self._signals_by_slot.get(stamp, ()):
+            action = str(self._mark_attr(mark, "action", "") or "")
+            label = str(
+                self._mark_attr(mark, "label", None)
+                or SIGNAL_SHORT_LABELS.get(action, action)
+            )
+            price = self._finite(self._mark_attr(mark, "price", None))
+            text = f"信号 {label}"
+            if price is not None:
+                text += f" @{self._fmt_price(price, price_span)}"
+            reason = str(self._mark_attr(mark, "reason", "") or "").strip()
+            if reason:
+                text += f" {reason}"
+            if len(text) > 34:
+                text = text[:33] + "…"
+            lines.append(text)
         lines.insert(0, title)
-        box_w = 188
+        box_w = 236
         box_h = 18 * len(lines) + 10
         box_x = min(max(left + 8, left + plot_w - box_w - 8), self.width() - box_w - 4)
         box_y = top + 4
@@ -543,4 +1026,44 @@ class KlineChartWidget(QWidget):
                     "oi": float(row["oi"]) if pd.notna(row.get("oi")) else None,
                 }
             )
+        overlays: dict[str, float] = {}
+        for line in self._overlays:
+            values = self._overlay_attr(line, "values", None)
+            if values is None:
+                continue
+            try:
+                value = float(values.iloc[pos])
+            except (AttributeError, IndexError, TypeError, ValueError):
+                continue
+            if not math.isfinite(value):
+                continue
+            label = str(
+                self._overlay_attr(line, "label", None)
+                or self._overlay_attr(line, "key", "")
+                or ""
+            )
+            if label:
+                overlays[label] = value
+        payload["overlays"] = overlays
+        signals_payload: list[dict[str, Any]] = []
+        for mark in self._signals_by_slot.get(stamp, ()):
+            action = str(self._mark_attr(mark, "action", "") or "")
+            side = str(self._mark_attr(mark, "side", "") or "")
+            label = str(self._mark_attr(mark, "label", None) or "")
+            if not label:
+                if action == "close":
+                    label = "平多" if side == "long" else "平空" if side == "short" else "平仓"
+                else:
+                    label = SIGNAL_SHORT_LABELS.get(action, action)
+            price = self._finite(self._mark_attr(mark, "price", None))
+            signals_payload.append(
+                {
+                    "action": action,
+                    "side": side,
+                    "label": label,
+                    "price": price,
+                    "reason": str(self._mark_attr(mark, "reason", "") or ""),
+                }
+            )
+        payload["signals"] = signals_payload
         self.hovered.emit(payload)
