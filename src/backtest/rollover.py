@@ -306,9 +306,16 @@ def _relabel_rollover_exits(trades: list[TradeRecord], map_mode: str = "notional
     映射模式把仓搬到新合约；不接仓则等新主力自己出信号。这里只改旧段的平仓说明。
     """
     reason = ROLLOVER_SIGNAL_REASON if str(map_mode) == "signal" else ROLLOVER_FLAT_REASON
+    from src.backtest.stop_tags import classify_exit
+
     for trade in trades[:-1]:
         if _is_segment_end_flatten(trade.reason_exit):
             trade.reason_exit = reason
+            tag = classify_exit(reason, override="rollover")
+            trade.stop_kind = tag.kind
+            trade.stop_subtype = tag.subtype
+            trade.exit_is_stop = False
+            trade.stop_price = None
 
 
 def _fallback(
@@ -830,6 +837,28 @@ def run_backtest_rollover(
     th = EvaluationThresholds.from_cfg(cfg)
     if th.enabled:
         result.evaluation = evaluate_backtest(result, thresholds=th)
+    # 事后止损评估：换月按分段各自回看再汇总，跨段不硬配再入。
+    try:
+        from src.backtest.stop_eval import (
+            StopEvalParams,
+            collect_stop_outcomes,
+            summarize_stop_outcomes,
+        )
+
+        params = StopEvalParams.from_cfg(cfg)
+        outcomes: list[dict[str, Any]] = []
+        bars_ok = False
+        for item in lasts:
+            frame = (getattr(item, "_experiment_data", None) or {}).get("signal")
+            if frame is not None:
+                bars_ok = True
+            outcomes.extend(collect_stop_outcomes(item.trades, frame, params=params))
+        result.stop_evaluation = summarize_stop_outcomes(
+            outcomes, params=params, bars_available=bars_ok
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("换月止损事后评估失败（不影响回测结果）: {}", exc)
+        result.stop_evaluation = {}
     return result
 
 

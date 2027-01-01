@@ -52,6 +52,9 @@ class BacktestResult:
     joint_perturbation: dict[str, Any] = field(default_factory=dict)
     # L2/L3 分析包：路径风险（日波动/VaR）+ 成交层蒙特卡洛等；引擎不算，analyze_backtest 写入。
     analysis: dict[str, Any] = field(default_factory=dict)
+    # 止损事后评估：MFE/MAE、趋势未变再入损失、反转判定准确率、防损反事实。
+    # 只做事后统计，不参与开平仓决策；老结果没有这个字段时为空字典。
+    stop_evaluation: dict[str, Any] = field(default_factory=dict)
     # 这次回测跑完的本地时间。导出 Excel 时原样写进每一行，用来区分前后几次回测。
     ran_at: str = ""
     # 实验清单与归档前暂存的 K 线副本。老结果不填也能继续读取和导出。
@@ -82,6 +85,7 @@ class BacktestResult:
             "evaluation": self.evaluation.to_dict() if self.evaluation else {},
             "joint_perturbation": self.joint_perturbation,
             "analysis": dict(self.analysis or {}),
+            "stop_evaluation": dict(self.stop_evaluation or {}),
             "experiment": self.experiment,
             "run": self.run,
         }

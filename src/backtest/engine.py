@@ -44,6 +44,7 @@ from src.backtest.limits import (
 )
 from src.backtest.metrics import TradeRecord, calc_performance, peak_margin, resolve_margin_rate
 from src.backtest.models import BacktestResult, RejectedSignal
+from src.backtest.stop_tags import StopTag, classify_exit
 from src.domain.contracts import MARGIN_RATE
 from src.strategy.cta_factors import factor_fields_for_trade
 from src.strategy.market_state import adx_series
@@ -269,11 +270,14 @@ def _make_trade_record(
     multiplier: float,
     adx_at_entry: float | None = None,
     volume_slip_exit: float | None = None,
+    stop_tag: StopTag | None = None,
+    stop_price: float | None = None,
 ) -> TradeRecord:
     """记一笔已平仓交易；多因子会附上四因子得分和分摊盈亏。
 
     volume_slip_entry / volume_slip_exit 只是「按成交量滑点会差多少」的对照，
     不参与上面已经算好的 entry_price、exit_price 和 pnl。
+    stop_tag / stop_price 是结构化止损标签，只写记录，不影响成交价。
     """
     extra = factor_fields_for_trade(open_meta, pnl)
     try:
@@ -298,6 +302,11 @@ def _make_trade_record(
         risk=risk,
         volume_slip_entry=_optional_price(open_meta.get("volume_slip_entry")),
         volume_slip_exit=_optional_price(volume_slip_exit),
+        stop_kind=stop_tag.kind if stop_tag is not None else "",
+        stop_subtype=stop_tag.subtype if stop_tag is not None else "",
+        exit_is_stop=bool(stop_tag.is_stop) if stop_tag is not None else False,
+        stop_price=_optional_price(stop_price),
+        initial_stop=_optional_price(open_meta.get("initial_stop")),
         **extra,
     )
 
@@ -1412,6 +1421,8 @@ def _open_position(run: _BacktestRun, ctx: _BarContext) -> bool | None:
                 volume_slip_exit=_volume_compare(
                     run, exit_ref, held == "short", vol_now, exit_volume_bar
                 ),
+                stop_tag=classify_exit(decision.reason, override="reverse"),
+                stop_price=None,
             )
         )
         strategy.on_filled(symbol, StrategyAction.CLOSE, exit_px, vol_now)
@@ -1789,6 +1800,7 @@ def _open_position(run: _BacktestRun, ctx: _BarContext) -> bool | None:
             "open_fee": open_fee,
             "open_volume": open_vol,
             "risk_per_lot": abs(float(entry) - float(stop)) * float(mult) if float(stop or 0) > 0 else 0.0,
+            "initial_stop": float(stop) if float(stop or 0) > 0 else None,
             "lots": [
                 {
                     "time": _ts_to_dt(entry_ts).isoformat(timespec="seconds"),
@@ -1973,6 +1985,14 @@ def _close_position(run: _BacktestRun, ctx: _BarContext) -> bool:
         ambiguity["pnl_impact_vs_optimistic"] = round(pnl - optimistic_pnl, 2)
         run.ambiguities.append(ambiguity)
     run.cash += pnl
+    stop_tag = classify_exit(
+        decision.reason,
+        meta=meta,
+        generic_kind=str(getattr(run.generic_stop.cfg, "kind", "") or ""),
+        strategy=strategy,
+        used_stop=use_stop,
+    )
+    trade_stop_price = float(pos_stop) if stop_tag.is_stop and pos_stop > 0 else None
     run.trades.append(
         _make_trade_record(
             symbol=symbol,
@@ -2009,6 +2029,8 @@ def _close_position(run: _BacktestRun, ctx: _BarContext) -> bool:
                     next_open=exit_next_open,
                 ),
             ),
+            stop_tag=stop_tag,
+            stop_price=trade_stop_price,
         )
     )
     strategy.on_filled(symbol, StrategyAction.CLOSE, exit_px, vol)
@@ -2137,6 +2159,8 @@ def _force_close_at_end(run: _BacktestRun) -> None:
             volume_slip_exit=_volume_compare(
                 run, px, side == "short", vol, run.bars_signal.iloc[-1]
             ),
+            stop_tag=classify_exit("回测结束强平", override="end_of_backtest"),
+            stop_price=None,
         )
     )
     run.equity.append(run.cash)
@@ -2529,6 +2553,14 @@ def run_backtest(
     )
     if eval_thresholds.enabled:
         result.evaluation = evaluate_backtest(result, thresholds=eval_thresholds)
+    # 事后止损评估：只读成交和出场后 K 线做回看，不参与上面的开平仓决策。
+    try:
+        from src.backtest.stop_eval import evaluate_stops
+
+        result.stop_evaluation = evaluate_stops(trades, bars_signal, cfg=cfg)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("止损事后评估失败（不影响回测结果）: {}", exc)
+        result.stop_evaluation = {}
     return result
 
 

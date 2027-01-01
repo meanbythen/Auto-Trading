@@ -4,6 +4,19 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 74.30.0 — 2027-01-01
+
+### 回测新增结构化止损标签与事后止损评估模块
+
+- [src/backtest/stop_tags.py](src/backtest/stop_tags.py)：新增结构化离场/止损标签。按平仓原因与引擎元数据归入固定大类：初始/灾难硬止损、趋势逻辑反转止损、纯技术触发止损、浮盈保护/跟踪止损、非止损离场，并细分 `dir_cross`、`stack_break`、`sar_flip`、`boundary_break`、`fixed_atr`、`trail_stop`、`generic_breakeven`、`generic_chandelier`、`generic_prior_extreme`、`close_flatten`、`rollover`、`end_of_backtest` 等子类型；只做归类，不改任何成交价与信号。
+- [src/domain/trade.py](src/domain/trade.py)：`TradeRecord` 新增 `stop_kind`、`stop_subtype`、`exit_is_stop`、`stop_price`、`initial_stop` 字段（默认空值，兼容旧结果）。
+- [src/backtest/engine.py](src/backtest/engine.py)：开仓元数据记录初始止损价 `initial_stop`；平仓时按真实原因写入结构化标签与触发止损线，反手平仓和回测结束强平明确归为非止损；回测结束后调用事后评估写入 `result.stop_evaluation`，失败只记调试日志、不影响回测结果。
+- [src/backtest/stop_eval.py](src/backtest/stop_eval.py)：新增事后止损评估模块（仅回测出结果后运行，不参与开平仓）。计算逐笔 MFE/MAE、已实现 R；扫描出场后 K 线统计继续不利/有利波动、真反转/误判/未定/同根歧义标签；用离场前已收 K 线 EMA 斜率判定参照趋势是否未变，统计同向再入率、再入点差（R）、再入前踏空、未再入踏空；汇总防损成功率（后续继续不利 ≥1R/≥2R）、误止损率与避免损失 R，并按止损大类与子类型分组。阈值与窗口可在配置 `backtest.stop_eval` 覆盖，默认 20 根回看、60 根再入窗口、反转/防损阈值 1R、参照 EMA120（斜率回看 10 根）。
+- [src/backtest/rollover.py](src/backtest/rollover.py)：换月平仓重标为 `rollover` 非止损；换月合并结果按各分段事后回看汇总，不跨段硬配再入。
+- [src/backtest/models.py](src/backtest/models.py)：`BacktestResult` 新增 `stop_evaluation` 并写入 `to_dict()`，归档报告可直接保留。
+- [src/backtest/report_text.py](src/backtest/report_text.py)：回测报告新增「止损事后评估」段落（样本、反转判定、趋势未变再入、踏空、防损、按大类/子类型拆分），成交明细行末显示结构化止损标签。
+- [tests/test_stop_eval.py](tests/test_stop_eval.py)：新增 5 项测试：止损标签分类覆盖；趋势未变再入损失/防损反事实；改未来 K 线不改变事前趋势标签（仅改变事后结果）；回测引擎写入标签/初始止损/`stop_evaluation` 并进入报告；截断未来 K 线后已发生的开仓、止损与标签一致（无未来函数校验）。相关回归 141 项通过，`ruff`、`mypy`、`tools/check_doc_versions.py` 通过。
+
 ## 74.29.1 — 2026-12-31
 
 ### 孤立高低点价格标注改为普通数值格式

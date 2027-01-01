@@ -52,6 +52,13 @@ class TradeRecord:
     # 真正的 entry_price / exit_price / pnl 仍按跳数，这两列只给报告对照。
     volume_slip_entry: float | None = None
     volume_slip_exit: float | None = None
+    # 结构化止损标签：大类/子类型/是否止损/触发线，给事后止损评估分组用。
+    # 老结果没有这些字段时为空，评估模块会按 reason_exit 文本兜底归类。
+    stop_kind: str = ""
+    stop_subtype: str = ""
+    exit_is_stop: bool = False
+    stop_price: float | None = None
+    initial_stop: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """导出可 JSON 的成交字典。"""

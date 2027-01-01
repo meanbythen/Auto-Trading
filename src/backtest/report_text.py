@@ -79,6 +79,22 @@ def _analysis_lines(result: Any, cfg: dict[str, Any] | None) -> list[str]:
     return format_analysis_lines(analysis)
 
 
+def _stop_eval_lines(result: Any, cfg: dict[str, Any] | None) -> list[str]:
+    """止损事后评估。优先用引擎挂好的 stop_evaluation，没有就用信号K线现场回看。"""
+    from src.backtest.stop_eval import evaluate_stops, format_stop_eval_lines
+
+    payload = getattr(result, "stop_evaluation", None) or {}
+    if not payload:
+        bars = (getattr(result, "_experiment_data", None) or {}).get("signal")
+        try:
+            payload = evaluate_stops(
+                list(getattr(result, "trades", None) or []), bars, cfg=cfg
+            )
+        except Exception:  # noqa: BLE001
+            payload = {}
+    return format_stop_eval_lines(payload)
+
+
 def _robustness_lines(result: Any) -> list[str]:
     """稳健性分区：优先读 analysis.robustness，否则现场 bootstrap。"""
     from src.backtest.robustness import analyze_experiment, format_robustness_lines
@@ -139,6 +155,7 @@ def backtest_summary_text(
     )
     from src.backtest.rollover import format_rollover_lines
     from src.backtest.slippage import build_ladder, ladder_lines
+    from src.backtest.stop_tags import stop_kind_label
     from src.data.periods import period_label
     from src.research.kernel import result_summary
     from src.screen.picker import format_cover_lines
@@ -231,6 +248,7 @@ def backtest_summary_text(
         ),
         stress_note,
         *format_evaluation_lines(result.evaluation),
+        *_stop_eval_lines(result, cfg),
         # 批次1可信度底座：按笔风险指标（只展示，不改变评估结论）。
         *format_risk_metrics_lines(p),
         # L2/L3：路径风险 + 成交层蒙特卡洛；没有 analysis 时现场算一份（旧结果兼容）。
@@ -246,10 +264,15 @@ def backtest_summary_text(
     for t in result.trades[-max_trades:]:
         # 换月连续时必须写出合约，否则 lh2609 平仓和 lh2611 开仓会看成同一张合约被强平。
         exit_txt = str(t.reason_exit or "")
+        tag_txt = (
+            f" [{stop_kind_label(t.stop_kind, t.stop_subtype)}]"
+            if getattr(t, "stop_kind", "")
+            else ""
+        )
         lines.append(
             f"{t.symbol} {t.entry_time[:16]}→{t.exit_time[:16]} {t.side}{t.volume}手 "
             f"{t.entry_price:.1f}->{t.exit_price:.1f} "
-            f"pnl={t.pnl:.0f} | {exit_txt[:48]}"
+            f"pnl={t.pnl:.0f} | {exit_txt[:48]}{tag_txt}"
             + format_trade_compare(t)
         )
     if result.rejected:
