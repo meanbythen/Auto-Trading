@@ -1389,6 +1389,102 @@ class KlineProvider(BaseDatafeed):
         )
         return self._store_ths_batch(symbol, period, fresh, start=start, end=end)
 
+    def synthesize_ths_bars(
+        self,
+        symbol: str,
+        period: str,
+        *,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        用本地同花顺 15 / 5 分钟 K 线，按本程序的时间切分规则合成 30 / 60 分钟。
+
+        合成前先查这段短周期是否齐全：有缺失就报出来、不合成也不写库。
+        只写清洗库，不改接口原样库（原样库只存同花顺图读到的原始周期）。
+        """
+        from src.data.coverage import coverage_report, expected_bar_times
+        from src.data.periods import bars_from_lower_bars, period_label
+        from src.data.quote_check import storage_symbol
+        from src.timeutil import to_db_time
+
+        code = canonical_period(period)
+        if not (code.isdigit() and int(code) >= 30):
+            raise ValueError(
+                f"只能用本地 5/15 分钟合成 30 分钟及以上周期，当前选的是 {period_label(code)}。"
+            )
+        step = int(code)
+        src = "15" if step % 15 == 0 else ("5" if step % 5 == 0 else "")
+        if not src:
+            raise ValueError(
+                f"「{period_label(code)}」不是 5 或 15 分钟的整数倍，不能合成。"
+            )
+        src_label = period_label(src)
+        dst_label = period_label(code)
+        stored_name = storage_symbol(symbol, "ths")
+        lower = self.store.load(stored_name, src)
+        if lower is None or len(lower) == 0:
+            raise ValueError(
+                f"本地还没有同花顺 {src_label} K 线。请先用同花顺读图把 {src_label} 读进来，"
+                f"再合成 {dst_label}；未执行合成。"
+            )
+        if start is not None and end is not None:
+            low_report = coverage_report(lower, start, end, src, symbol=symbol)
+            if low_report.missing_n > 0:
+                first_gap = ""
+                if low_report.missing_ranges:
+                    a, b, _n = low_report.missing_ranges[0]
+                    first_gap = f"，最近一处 {a} ~ {b}"
+                raise ValueError(
+                    f"本地同花顺 {src_label} 在所选时段还缺 {low_report.missing_n} 根"
+                    f"{first_gap}。请先用同花顺读图把 {src_label} 补全，再合成 {dst_label}；"
+                    "未执行合成。"
+                )
+        built = bars_from_lower_bars(lower, code, src, symbol=symbol)
+        if built is None or len(built) == 0:
+            raise ValueError(
+                f"本地同花顺 {src_label} 没能按本程序口径拼出 {dst_label}，未执行合成。"
+            )
+        built = built.sort_index()
+        if start is not None and end is not None:
+            lo = pd.Timestamp(to_db_time(start))
+            hi = pd.Timestamp(to_db_time(end))
+            built = built.loc[(built.index >= lo) & (built.index <= hi)]
+            expected = expected_bar_times(start, end, code, symbol=symbol)
+            have = set(pd.DatetimeIndex(built.index))
+            lacking = [stamp for stamp in expected if stamp not in have]
+            if lacking:
+                raise ValueError(
+                    f"按本地 {src_label} 合成后，所选时段的 {dst_label} 仍缺 {len(lacking)} 根"
+                    f"（第一根 {pd.Timestamp(lacking[0]).strftime('%Y-%m-%d %H:%M')}）。"
+                    f"请先补全 {src_label}，未执行合成。"
+                )
+        if len(built) == 0:
+            raise ValueError(f"所选时段没有可合成的 {dst_label}，未执行合成。")
+        local = self.store.load(stored_name, code)
+        before = 0 if local is None or len(local) == 0 else len(local)
+        merged = self._archive_bars(symbol, code, built, local=local, full_history=True)
+        added = max(0, len(merged) - before)
+        logger.info(
+            "由本地同花顺 {} 合成 {}：{} 根（{} ~ {}），新增入库 {} 根，库存 {} 根",
+            src_label,
+            dst_label,
+            len(built),
+            built.index[0],
+            built.index[-1],
+            added,
+            len(merged),
+        )
+        return {
+            "added": added,
+            "synth_n": len(built),
+            "source_period": src,
+            "period": code,
+            "bar_from": str(built.index[0]),
+            "bar_to": str(built.index[-1]),
+            "inventory_n": len(merged),
+        }
+
     def _store_ths_batch(
         self,
         symbol: str,
@@ -1414,7 +1510,7 @@ class KlineProvider(BaseDatafeed):
         stored = self.store.load(stored_name, period)
         report = None
         if start is not None and end is not None:
-            report = coverage_report(stored, start, end, period)
+            report = coverage_report(stored, start, end, period, symbol=symbol)
         notes: list[str] = []
         if report is not None and report.missing_n > 0:
             notes.append(f"时段内仍缺 {report.missing_n} 根")

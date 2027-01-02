@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 from src.qt_ui.context import AppContext
 from src.qt_ui.widgets.card import Card
 from src.qt_ui.widgets.watch_quote_panel import WatchQuotePanel, watch_seed
+from src.trader.ctp_logic import symbol_key
 from src.trader.quote_feed import QuoteFeed
 
 OVERVIEW_MIN_ROWS = 20
@@ -44,6 +45,8 @@ class MarketOverviewPage(QWidget):
             context.quote_feed = feed
         self._quote_feed = feed
         self._shutting_down = False
+        self._restored_symbols: list[str] | None = None
+        self._cfg_watch_keys = [symbol_key(item) for item in watch_seed(self._cfg)]
         self._timer = QTimer(self)
         self._timer.setInterval(500)
         self._timer.timeout.connect(self._refresh_quotes)
@@ -56,7 +59,28 @@ class MarketOverviewPage(QWidget):
         self.local_time = self.watch_panel.local_time
         self._build_ui()
         self._connect_signals()
+        self._setup_page_state()
         self._request_feed_symbols()
+
+    def _setup_page_state(self) -> None:
+        """记住改过的合约清单；配置里的关注名单变了时仍以配置为准。"""
+        from src.qt_ui.page_state import PageState
+
+        self._page_state = PageState(
+            self.context,
+            "market_overview",
+            extra=lambda: {"symbols": self.watch_panel.symbols()},
+        )
+        state = self._page_state.restore()
+        saved = [
+            str(item).strip()
+            for item in (state.get("symbols") or [])
+            if str(item).strip()
+        ]
+        if saved:
+            self._restored_symbols = saved
+            self.watch_panel.set_symbols(saved)
+        self.watch_panel.symbols_changed.connect(self._page_state.save)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -116,6 +140,14 @@ class MarketOverviewPage(QWidget):
         self._refresh_quotes()
 
     def _sync_watch_from_cfg(self) -> bool:
+        cfg_keys = [symbol_key(item) for item in watch_seed(self.context.cfg)]
+        if cfg_keys != self._cfg_watch_keys:
+            # 品种与合约/策略腿配置变了，关注名单以配置为准。
+            self._cfg_watch_keys = cfg_keys
+            self._restored_symbols = None
+        if self._restored_symbols is not None:
+            self._request_feed_symbols()
+            return False
         changed = self.watch_panel.sync_from_cfg(self.context.cfg)
         if not changed:
             self._request_feed_symbols()

@@ -3734,6 +3734,75 @@ def test_data_pages_split_and_keep_old_features(qapp, tmp_path) -> None:
         page.shutdown()
 
 
+def test_purge_dialogs_read_contract_from_editable_combo(qapp, tmp_path, monkeypatch) -> None:
+    """删除本地K线 / 查看这根K线 / 删除本地tick 的合约框是可编辑下拉框，取合约不能用 QComboBox.text()。"""
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QPushButton
+
+    import src.data.bar_inspect as bar_inspect
+    import src.data.inventory as inventory
+    import src.data.tick.manage as tick_manage
+    import src.qt_ui.pages.kline_manage_page as kline_page
+    import src.qt_ui.pages.tick_collect_page as tick_page
+    from src.qt_ui.context import AppContext
+    from src.qt_ui.pages.kline_manage_page import KlineManagePage
+    from src.qt_ui.pages.tick_collect_page import TickCollectPage
+
+    cfg = copy.deepcopy(MIN_CFG)
+    cfg["data"] = {"source": "akshare", "tick": {}, "_project_root": str(tmp_path)}
+    cfg["_project_root"] = str(tmp_path)
+    context = AppContext(root=tmp_path, cfg=cfg)
+    kline = KlineManagePage(context)
+    tick = TickCollectPage(context)
+    qapp.processEvents()
+
+    seen: dict[str, dict] = {}
+    shown: list[str] = []
+    for module in (kline_page, tick_page):
+        monkeypatch.setattr(module, "info", lambda *a, **k: shown.append("info"))
+        monkeypatch.setattr(module, "error", lambda *a, **k: shown.append(f"error:{a[2]}"))
+
+    def _run(button_text: str, opener) -> None:
+        def _click() -> None:
+            dlg = qapp.activeModalWidget()
+            try:
+                assert dlg is not None
+                next(b for b in dlg.findChildren(QPushButton) if b.text() == button_text).click()
+            finally:
+                if dlg is not None:
+                    dlg.reject()
+
+        QTimer.singleShot(50, _click)
+        opener()
+
+    def _fake_preview(root, **kwargs):
+        seen["purge_kline"] = kwargs
+        return {"clean_n": 0, "raw_n": 0}
+
+    def _fake_inspect(root, **kwargs):
+        seen["inspect"] = kwargs
+        raise ValueError("只看参数")
+
+    def _fake_tick_preview(database, **kwargs):
+        seen["purge_tick"] = kwargs
+        return {"exchange": "SHFE", "symbol": "fu2701", "count": 0, "start": "", "end": ""}
+
+    monkeypatch.setattr(inventory, "preview_purge", _fake_preview)
+    monkeypatch.setattr(bar_inspect, "inspect_kline", _fake_inspect)
+    monkeypatch.setattr(tick_manage, "preview_purge_ticks", _fake_tick_preview)
+
+    _run("确认删除", kline._on_purge_local_klines)
+    _run("查看", kline._on_inspect_local_kline)
+    _run("确认删除", tick._on_purge_ticks)
+
+    assert seen["purge_kline"]["symbol"] == "fu2701"
+    assert seen["inspect"]["symbol"] == "fu2701"
+    assert seen["purge_tick"]["symbol"] == "fu2701"
+    assert not any(item.startswith("error:") for item in shown), shown
+    kline.shutdown()
+    tick.shutdown()
+
+
 def test_filter_editor_groups_related_gates(qapp) -> None:
     """信号过滤器按闸门分组，并写明指标跟这条腿的信号周期，不能另选 K 线级别。"""
     from PySide6.QtWidgets import QLabel

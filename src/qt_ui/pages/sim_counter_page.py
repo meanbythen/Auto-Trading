@@ -76,9 +76,21 @@ class SimCounterPage(QWidget):
         self._instrument_symbols: set[str] = set()
         self._signature: Any = None
         self._build_ui()
+        self._setup_page_state()
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
         self._timer.setInterval(1000)
+
+    def _setup_page_state(self) -> None:
+        """记住手填的合约与行情；报单场景和跟随开关是柜台进程状态，不在这里存。"""
+        from src.qt_ui.page_state import PageState
+
+        self._page_state = PageState(self.context, "sim_counter")
+        self._page_state.bind("symbol", self.symbol_edit)
+        self._page_state.bind("last", self.last_edit)
+        self._page_state.bind("bid", self.bid_edit)
+        self._page_state.bind("ask", self.ask_edit)
+        self._page_state.restore()
 
     # ---------- 界面 ----------
     def _build_ui(self) -> None:

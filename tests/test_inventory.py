@@ -268,3 +268,88 @@ def test_purge_refuses_to_wipe_everything(tmp_path) -> None:
 
     with pytest.raises(ValueError, match="至少选一个"):
         preview_purge(tmp_path)
+
+
+def test_purge_also_clears_matching_ingest_log(tmp_path) -> None:
+    """删本地K线时，对应的历史读取记录一起清掉，别的合约记录不动。"""
+    import pandas as pd
+
+    from src.data.bar_store import BarStore
+    from src.data.inventory import preview_purge, purge_klines
+
+    store = BarStore(tmp_path / "data" / "klines" / "market.sqlite")
+    stamps = pd.date_range("2026-12-14 09:00", periods=3, freq="60min")
+    frame = pd.DataFrame(
+        {
+            "open": [1.0, 2.0, 3.0],
+            "high": [1.0, 2.0, 3.0],
+            "low": [1.0, 2.0, 3.0],
+            "close": [1.0, 2.0, 3.0],
+            "volume": [1.0, 1.0, 1.0],
+        },
+        index=stamps,
+    )
+    store.upsert("au2702@ths", "60", frame)
+    store.upsert("fu2701@tq", "60", frame)
+    store.record_ingest(
+        source="ths",
+        symbol="au2702@ths",
+        period="60",
+        requested_from="2026-11-30 21:00:00",
+        requested_to="2026-12-31 15:00:00",
+        read_from="2026-12-11 00:00:00",
+        read_to="2026-12-31 15:00:00",
+        read_n=148,
+        added_n=88,
+        expected_n=138,
+        missing_n=95,
+    )
+    store.record_ingest(
+        source="tq",
+        symbol="fu2701@tq",
+        period="60",
+        requested_from="2026-12-01 00:00:00",
+        requested_to="2026-12-31 15:00:00",
+        read_from="2026-12-01 00:00:00",
+        read_to="2026-12-31 15:00:00",
+    )
+    seen = preview_purge(
+        tmp_path,
+        source="ths",
+        symbol="au2702",
+        period="60",
+        ts_from="2026-12-03 00:00:00",
+        ts_to="2027-01-02 15:00:00",
+    )
+    assert seen["clean_n"] == 3
+    assert seen["ingest_n"] == 1
+    result = purge_klines(
+        tmp_path,
+        source="ths",
+        symbol="au2702",
+        period="60",
+        ts_from="2026-12-03 00:00:00",
+        ts_to="2027-01-02 15:00:00",
+    )
+    assert result["clean_deleted"] == 3
+    assert result["ingest_deleted"] == 1
+    left = store.list_ingests()
+    assert [row["symbol"] for row in left] == ["fu2701@tq"]
+
+    # K线已经删空但记录还在时，再点删除也要能清记录
+    store.record_ingest(
+        source="ths",
+        symbol="au2702@ths",
+        period="60",
+        read_from="2026-12-11 00:00:00",
+        read_to="2026-12-31 15:00:00",
+    )
+    again = preview_purge(
+        tmp_path,
+        source="ths",
+        symbol="au2702",
+        period="60",
+        ts_from="2026-12-03 00:00:00",
+        ts_to="2027-01-02 15:00:00",
+    )
+    assert again["clean_n"] == 0 and again["ingest_n"] == 1

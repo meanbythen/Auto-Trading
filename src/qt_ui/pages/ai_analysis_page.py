@@ -215,6 +215,19 @@ class AiAnalysisPage(QWidget):
         self.ask_btn.clicked.connect(self.ask)
         self.ask_edit.returnPressed.connect(self.ask)
         self.table.itemSelectionChanged.connect(self._on_select)
+        self._setup_page_state()
+
+    def _setup_page_state(self) -> None:
+        """记住筛选条件；结束日期默认仍跟今天走。下拉项是打开时才填的，填完再套一次。"""
+        from src.qt_ui.page_state import PageState
+
+        self._page_state = PageState(self.context, "ai_analysis")
+        self._page_state.bind("date_from", self.date_from)
+        self._page_state.bind("date_to", self.date_to, rolling_today=True)
+        self._page_state.bind("symbol", self.sym_box)
+        self._page_state.bind("engine", self.engine_box)
+        self._page_state.bind("tf", self.tf_box)
+        self._page_state.restore()
 
     # ---------- 生命周期 ----------
 
@@ -224,6 +237,7 @@ class AiAnalysisPage(QWidget):
             return
         self._loaded_once = True
         self._fill_filters()
+        self._page_state.apply_values()
         self.refresh()
         self._refresh_key_hint()
 

@@ -60,7 +60,19 @@ class KlineValidatePage(QWidget):
         self._closing = False
         self._build_ui()
         self._reload_symbols()
+        self._setup_page_state()
         self._on_period_changed(self.period_combo.currentText())
+
+    def _setup_page_state(self) -> None:
+        """记住上次选的合约、周期和结果筛选，重启不用重新点。"""
+        from src.qt_ui.page_state import PageState
+
+        self._page_state = PageState(self.context, "kline_validate")
+        self._page_state.bind("symbol", self.symbol_combo)
+        self._page_state.bind("period", self.period_combo)
+        self._page_state.bind("period_custom", self.period_custom)
+        self._page_state.bind("filter", self.filter_combo)
+        self._page_state.restore()
 
     # ------------------------------ 构建 ------------------------------
 
@@ -420,3 +432,6 @@ class KlineValidatePage(QWidget):
 
     def shutdown(self) -> None:
         self._closing = True
+        state = getattr(self, "_page_state", None)
+        if state is not None:
+            state.flush()

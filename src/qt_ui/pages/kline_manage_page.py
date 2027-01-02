@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QVBoxLayout,
@@ -56,6 +57,7 @@ class KlineManagePage(QWidget):
         self._closing = False
         self._build_ui()
         self._reload_symbols()
+        self._setup_page_state()
         self._refresh_estimate()
         self.refresh()
         self._shortcut = QShortcut(QKeySequence("Escape"), self)
@@ -114,6 +116,54 @@ class KlineManagePage(QWidget):
 
     def shutdown(self) -> None:
         self._closing = True
+        state = getattr(self, "_page_state", None)
+        if state is not None:
+            state.flush()
+
+    def _setup_page_state(self) -> None:
+        """恢复上次改过的合约、周期和时段；结束时间默认仍跟当前时间走。"""
+        from src.qt_ui.page_state import PageState
+
+        self._page_state = PageState(
+            self.context, "kline_manage", extra=self._extra_page_state
+        )
+        self._page_state.bind("symbol", self.symbol_combo)
+        self._page_state.bind("period", self.period_combo)
+        self._page_state.bind("period_custom", self.period_custom)
+        self._page_state.bind("start_date", self.start_date)
+        self._page_state.bind("start_time", self.start_time)
+        # 结束时间只在上次明确固定在历史时段时才恢复；否则保持「现在」。
+        self._page_state.bind("end_date", self.end_date, restore=False)
+        self._page_state.bind("end_time", self.end_time, restore=False)
+        state = self._page_state.restore()
+        if str(state.get("end_mode") or "") == "fixed":
+            saved_date = QDate.fromString(str(state.get("end_date") or ""), "yyyy-MM-dd")
+            saved_time = QTime.fromString(str(state.get("end_time") or ""), "HH:mm")
+            if saved_date.isValid():
+                self.end_date.setDate(saved_date)
+            if saved_time.isValid():
+                self.end_time.setTime(saved_time)
+        try:
+            self._dm_range()
+        except ValueError:
+            # 隔了几天再打开时，上次的开始时间可能已晚于「现在」，退回默认近 7 天。
+            self.start_date.setDate(QDate.currentDate().addDays(-7))
+            self.start_time.setTime(QTime.currentTime())
+        self._on_period_changed(self.period_combo.currentText())
+
+    def _extra_page_state(self) -> dict[str, str]:
+        from src.data.ths_chart import _target_is_latest
+
+        end_text = f"{date_text(self.end_date)} {self.end_time.time().toString('HH:mm')}:00"
+        try:
+            latest = _target_is_latest(datetime.fromisoformat(end_text), self._dm_period())
+        except Exception:  # noqa: BLE001 - 时间没填对时按「跟随现在」处理
+            latest = True
+        return {
+            "end_mode": "latest" if latest else "fixed",
+            "end_date": date_text(self.end_date),
+            "end_time": self.end_time.time().toString("HH:mm"),
+        }
 
     def _open_local_file(self, path: Path | str) -> bool:
         return open_local_file(path)
@@ -180,17 +230,38 @@ class KlineManagePage(QWidget):
         self.estimate_label.setWordWrap(True)
         card.body().addWidget(self.estimate_label)
 
+        self.ths_period_hint = QLabel(
+            "同花顺读图只支持 15 分钟及以下（1/5/15 分钟）。同花顺 30/60 分钟的切分和本程序不同，"
+            "不要用同花顺图读 30/60 分钟；需要本程序口径的 30/60 分钟时，用本地已保存的 5/15 分钟 K 线合成，"
+            "合成前会检查 5/15 分钟是否齐全，缺了会先提醒补全且不合成。"
+        )
+        self.ths_period_hint.setObjectName("CardNote")
+        self.ths_period_hint.setWordWrap(True)
+        card.body().addWidget(self.ths_period_hint)
+
         row = QHBoxLayout()
         row.setSpacing(8)
         self.scrape_btn = QPushButton("从同花顺读取K线")
-        self.scrape_btn.setObjectName("Primary")
+        self.scrape_btn.setObjectName("Ghost")
         self.scrape_btn.clicked.connect(self._on_scrape_ths)
         row.addWidget(self.scrape_btn, 1)
         self.stop_btn = QPushButton("停止读图")
         self.stop_btn.setObjectName("Ghost")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self._on_stop_scrape)
-        row.addWidget(self.stop_btn)
+        row.addWidget(self.stop_btn, 1)
+        self.synth_btn = QPushButton("由本地5/15分钟合成30/60")
+        self.synth_btn.setObjectName("Ghost")
+        self.synth_btn.setToolTip(
+            "用本地同花顺 15（或 5）分钟 K 线按本程序切分规则合成 30/60 分钟；"
+            "所选时段的 5/15 分钟有缺根时只提示补全，不会合成"
+        )
+        self.synth_btn.clicked.connect(self._on_synthesize_ths_bars)
+        row.addWidget(self.synth_btn, 1)
+        # 三个按钮同一风格、等宽等高，整齐排一行。
+        for button in (self.scrape_btn, self.stop_btn, self.synth_btn):
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            button.setMinimumHeight(34)
         card.body().addLayout(row)
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
@@ -222,33 +293,36 @@ class KlineManagePage(QWidget):
         note.setWordWrap(True)
         card.body().addWidget(note)
 
-        row = QHBoxLayout()
-        row.setSpacing(8)
+        # 按功能分组：第一行三个都是「看/查」（库存表、单根K线、持仓量审计），
+        # 第二行两个是「清」（按条件删K线、只清拼合K线），每行内按钮等宽铺满。
+        row_view = QHBoxLayout()
+        row_view.setSpacing(8)
         show = QPushButton("查看本地K线库存")
         show.setObjectName("Ghost")
         show.clicked.connect(self._on_show_kline_inventory)
-        row.addWidget(show, 1)
+        row_view.addWidget(show, 1)
+        inspect = QPushButton("查看这根K线")
+        inspect.setObjectName("Ghost")
+        inspect.clicked.connect(self._on_inspect_local_kline)
+        row_view.addWidget(inspect, 1)
+        audit = QPushButton("持仓量覆盖审计")
+        audit.setObjectName("Ghost")
+        audit.clicked.connect(self._on_audit_oi_coverage)
+        row_view.addWidget(audit, 1)
+        card.body().addLayout(row_view)
+
+        row_clean = QHBoxLayout()
+        row_clean.setSpacing(8)
         purge = QPushButton("删除本地K线")
         purge.setObjectName("Ghost")
         purge.clicked.connect(self._on_purge_local_klines)
-        row.addWidget(purge)
-        card.body().addLayout(row)
-
+        row_clean.addWidget(purge, 1)
         clear = QPushButton("清除拼合K线")
         clear.setObjectName("Ghost")
         clear.setToolTip("只清拼合K线，保留 1 分钟和 tick 数据")
         clear.clicked.connect(self._on_clear_rebuilt_klines)
-        card.body().addWidget(clear)
-
-        inspect = QPushButton("查看这根K线")
-        inspect.setObjectName("Ghost")
-        inspect.clicked.connect(self._on_inspect_local_kline)
-        card.body().addWidget(inspect)
-
-        audit = QPushButton("持仓量覆盖审计")
-        audit.setObjectName("Ghost")
-        audit.clicked.connect(self._on_audit_oi_coverage)
-        card.body().addWidget(audit)
+        row_clean.addWidget(clear, 1)
+        card.body().addLayout(row_clean)
         return card
 
     def _build_cache_card(self) -> Card:
@@ -342,12 +416,24 @@ class KlineManagePage(QWidget):
         return start, end
 
     def _refresh_estimate(self) -> None:
+        from src.data.ths_chart import ths_period_allowed
+
+        period = self._dm_period()
+        if not ths_period_allowed(period):
+            self.estimate_label.setText(
+                "同花顺读图只支持 15 分钟及以下；当前周期的 30/60 分钟请点「由本地5/15分钟合成30/60」"
+                "（本地 5/15 分钟有缺根会先提示补全，不合成）。"
+            )
+            return
         try:
             start, end = self._dm_range()
             from src.data.coverage import expected_bar_count
             from src.data.periods import period_label
 
-            need = expected_bar_count(start, end, self._dm_period())
+            symbol = self.symbol_combo.currentText().strip()
+            if symbol == PLACEHOLDER_SYMBOL:
+                symbol = ""
+            need = expected_bar_count(start, end, period, symbol=symbol)
         except Exception as exc:  # noqa: BLE001
             self.estimate_label.setText(str(exc))
             return
@@ -359,7 +445,7 @@ class KlineManagePage(QWidget):
                 f"这次读最近 {cap} 根；剩下的可以改时段分几次读，库会按时间接上。"
             )
         else:
-            text = f"{span} 按{period_label(self._dm_period())}约需 {need} 根（单次上限 {cap} 根）。"
+            text = f"{span} 按{period_label(period)}约需 {need} 根（单次上限 {cap} 根）。"
         self.estimate_label.setText(text)
 
     def _reload_symbols(self) -> None:
@@ -369,7 +455,13 @@ class KlineManagePage(QWidget):
         self.symbol_combo.clear()
         self.symbol_combo.addItems(symbols)
         index = self.symbol_combo.findText(current)
-        self.symbol_combo.setCurrentIndex(index if index >= 0 else 0)
+        if index >= 0:
+            self.symbol_combo.setCurrentIndex(index)
+        else:
+            self.symbol_combo.setCurrentIndex(0)
+            if current.strip() and current.strip() != PLACEHOLDER_SYMBOL:
+                # 手填的合约不在启用名单里，刷新名单时保留，不能悄悄换回第一项。
+                self.symbol_combo.setCurrentText(current.strip())
         self.symbol_combo.blockSignals(False)
 
     def _set_scraping(self, busy: bool) -> None:
@@ -448,6 +540,17 @@ class KlineManagePage(QWidget):
             warn(self, "时间不对", str(exc))
             return
         period = self._dm_period()
+        from src.data.ths_chart import ths_period_allowed
+
+        if not ths_period_allowed(period):
+            warn(
+                self,
+                "同花顺读图只支持 15 分钟及以下",
+                "同花顺 30/60 分钟的时间切分和本程序不一样，读进来会缺根，所以不读同花顺 30/60 分钟图。\n"
+                "需要本程序口径的 30/60 分钟，请把时段和周期选好后点「由本地5/15分钟合成30/60」；"
+                "本地 5/15 分钟有缺根时会先提醒补全，且不执行合成。",
+            )
+            return
         cap = self._dm_cap()
         if not self._confirm_scrape(start, end, period):
             return
@@ -520,6 +623,65 @@ class KlineManagePage(QWidget):
                 self.context.post_to_main(lambda: self._set_scraping(False))
 
         threading.Thread(target=work, name="QtThsScrape", daemon=True).start()
+
+    @wrap_slot
+    def _on_synthesize_ths_bars(self) -> None:
+        """用本地同花顺 5/15 分钟按本程序口径合成 30/60 分钟，短周期不全时不合成。"""
+        from src.data.kline import KlineProvider
+        from src.data.periods import period_label
+
+        symbol = self.symbol_combo.currentText().strip()
+        if not symbol or symbol == PLACEHOLDER_SYMBOL:
+            warn(self, "还没有品种", "请先在「品种与合约.xlsx」里把要用的合约启用。")
+            return
+        try:
+            start, end = self._dm_range()
+        except ValueError as exc:
+            warn(self, "时间不对", str(exc))
+            return
+        period = self._dm_period()
+        try:
+            minutes = int(str(period).strip())
+        except (TypeError, ValueError):
+            minutes = 0
+        if minutes < 30:
+            warn(
+                self,
+                "周期不对",
+                f"当前周期是 {period_label(period)}。要合成 30/60 分钟，请先把上方周期选成 30 或 60 分钟。",
+            )
+            return
+        start_text = start.strftime("%Y-%m-%d %H:%M:%S")
+        end_text = end.strftime("%Y-%m-%d %H:%M:%S")
+        self._dm_write(
+            f"开始由本地同花顺 5/15 分钟合成 {symbol} {period_label(period)}：{start_text} ~ {end_text} ..."
+        )
+
+        def work() -> None:
+            try:
+                cfg = self.context.clone_cfg()
+                data = cfg.setdefault("data", {})
+                data["source"] = "ths"
+                provider = KlineProvider(cfg)
+                result = provider.synthesize_ths_bars(
+                    symbol, period, start=start_text, end=end_text
+                )
+                text = "\n".join(
+                    [
+                        f"合成完成：由本地同花顺 {period_label(result['source_period'])} 合成 "
+                        f"{symbol} {period_label(result['period'])}，{result['synth_n']} 根，"
+                        f"{result['bar_from']} ~ {result['bar_to']}",
+                        f"新增入库 {result['added']} 根，库存 {result['inventory_n']} 根",
+                    ]
+                )
+                self.context.post_to_main(lambda t=text: self._dm_write(t))
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc)
+                logger.exception("由本地短周期合成同花顺K线失败")
+                self.context.post_to_main(lambda m=err: self._dm_write(f"合成失败：{m}"))
+                self.context.post_to_main(lambda m=err: warn(self, "没有合成", m))
+
+        threading.Thread(target=work, name="QtThsSynth", daemon=True).start()
 
     @wrap_slot
     def _on_show_kline_inventory(self) -> None:
@@ -663,7 +825,7 @@ class KlineManagePage(QWidget):
                 layers = "raw"
             return {
                 "source": source,
-                "symbol": symbol_edit.text().strip() or None,
+                "symbol": symbol_edit.currentText().strip() or None,
                 "period": period,
                 "ts_from": from_widget.value() or None,
                 "ts_to": to_widget.value() or None,
@@ -677,7 +839,8 @@ class KlineManagePage(QWidget):
                 hint.setText(str(exc))
                 return
             hint.setText(
-                f"将删除清洗后 {seen['clean_n']} 根、接口原样 {seen['raw_n']} 根。"
+                f"将删除清洗后 {seen['clean_n']} 根、接口原样 {seen['raw_n']} 根，"
+                f"并清掉对应的读取记录 {seen.get('ingest_n', 0)} 行。"
                 "确认后不可恢复，请再点下面的删除。"
             )
 
@@ -687,13 +850,14 @@ class KlineManagePage(QWidget):
             except Exception as exc:  # noqa: BLE001
                 error(dialog, "还不能删", str(exc))
                 return
-            if seen["clean_n"] + seen["raw_n"] <= 0:
-                info(dialog, "没有可删的", "按现在的条件，库里没有匹配的K线。")
+            if seen["clean_n"] + seen["raw_n"] + seen.get("ingest_n", 0) <= 0:
+                info(dialog, "没有可删的", "按现在的条件，库里没有匹配的K线或读取记录。")
                 return
             if not confirm(
                 dialog,
                 "确认删除",
-                f"将删除清洗后 {seen['clean_n']} 根、接口原样 {seen['raw_n']} 根。\n"
+                f"将删除清洗后 {seen['clean_n']} 根、接口原样 {seen['raw_n']} 根，"
+                f"并清掉对应的读取记录 {seen.get('ingest_n', 0)} 行。\n"
                 "删完若要再用，请重新拉这一家。不可恢复。",
                 ok_text="删除",
                 cancel_text="取消",
@@ -705,7 +869,10 @@ class KlineManagePage(QWidget):
                 logger.exception("删除本地K线失败")
                 error(dialog, "删除失败", str(exc))
                 return
-            msg = f"已删除清洗后 {result['clean_deleted']} 根、接口原样 {result['raw_deleted']} 根。"
+            msg = (
+                f"已删除清洗后 {result['clean_deleted']} 根、接口原样 {result['raw_deleted']} 根，"
+                f"清掉读取记录 {result.get('ingest_deleted', 0)} 行。"
+            )
             locked = list(result.get("csv_locked") or [])
             if locked:
                 msg += (
@@ -798,7 +965,7 @@ class KlineManagePage(QWidget):
                 book = inspect_kline(
                     self.context.root_dir,
                     source=normalize_source(source_combo.currentText()),
-                    symbol=symbol_edit.text().strip(),
+                    symbol=symbol_edit.currentText().strip(),
                     period=canonical_period(period_pick.currentText()),
                     date_text=date_text(when_date),
                     time_text=when_time.value(),

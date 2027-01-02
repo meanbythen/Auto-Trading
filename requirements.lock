@@ -10,6 +10,7 @@ openpyxl==3.1.5
 akshare==1.20.6
 Pillow==13.0.0
 pyautogui==0.9.54
+rapidocr_onnxruntime==1.4.4
 pygetwindow==0.0.9
 PyYAML==6.0.3
 schedule==1.2.2

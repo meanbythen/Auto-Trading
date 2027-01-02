@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 __all__ = ["run_app"]
 
 
-def run_app() -> None:
+def run_app(splash: Any = None) -> None:
     """启动 Qt 界面（延迟导入，避免无 GUI 环境误加载）。"""
     from .app import main
 
-    main()
+    main(splash=splash)

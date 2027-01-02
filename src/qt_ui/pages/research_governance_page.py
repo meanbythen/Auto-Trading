@@ -50,8 +50,29 @@ class GovernancePage(QWidget):
         self._cap_running = False
         self._build_ui()
         self._refresh_symbols()
+        self._setup_page_state()
         self._refresh_hypotheses()
         self._refresh_governance()
+
+    def _setup_page_state(self) -> None:
+        """记住假设登记、留痕查询和容量估算里填过的条件。"""
+        from src.qt_ui.page_state import PageState
+
+        self._page_state = PageState(self.context, "research_governance")
+        for key, widget in (
+            ("hyp_title", self.hyp_title),
+            ("hyp_statement", self.hyp_statement),
+            ("hyp_symbol", self.hyp_symbol),
+            ("hyp_period", self.hyp_period),
+            ("hyp_params", self.hyp_params),
+            ("hyp_accept", self.hyp_accept),
+            ("trace_strategy", self.trace_strategy),
+            ("trace_symbol", self.trace_symbol),
+            ("cap_participation", self.cap_participation),
+            ("cap_lookback", self.cap_lookback),
+        ):
+            self._page_state.bind(key, widget)
+        self._page_state.restore()
 
     # ------------------------------ 构建 ------------------------------
 

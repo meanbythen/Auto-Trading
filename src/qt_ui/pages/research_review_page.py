@@ -140,9 +140,23 @@ class ReviewPage(QWidget):
         self._review_tf = ""
         self._review_strategy = ""
         self._build_ui()
+        self._setup_page_state()
         self._refresh_sources_hint()
         self._load_llm_fields()
         self._refresh_llm_key_status()
+
+    def _setup_page_state(self) -> None:
+        """记住复盘条件（品种、看哪段、周期、策略对照）；复盘日期默认仍跟今天走。"""
+        from src.qt_ui.page_state import PageState
+
+        self._page_state = PageState(self.context, "research_review")
+        self._page_state.bind("date", self.date_edit, rolling_today=True)
+        self._page_state.bind("symbol", self.symbol)
+        self._page_state.bind("scope", self.scope)
+        self._page_state.bind("tf", self.tf)
+        self._page_state.bind("trail", self.trail)
+        self._page_state.bind("engine", self.engine)
+        self._page_state.restore()
 
     # ---------- 界面 ----------
     def _build_ui(self) -> None:

@@ -75,11 +75,14 @@ def expected_bar_times(
     start: datetime | pd.Timestamp,
     end: datetime | pd.Timestamp,
     period: str,
+    *,
+    symbol: str = "",
 ) -> pd.DatetimeIndex:
     """
     这段时间按交易时段应该出现的 K 线结束时刻。
 
-    分钟线按 session_bar_times 逐日生成；日线每个交易日 15:00 一根；
+    分钟线按 session_bar_times 逐日生成；带 symbol 时按该品种的夜盘/日盘时段
+    （例如沪金夜盘到 02:30，00:00~02:30 的根也要算）。日线每个交易日 00:00 一根；
     周线每周五 15:00 一根。开始和结束都按分钟边界算，两端都包含。
     """
     first = _naive(start)
@@ -97,6 +100,10 @@ def expected_bar_times(
             elif code == "D":
                 # 程序里日线时间戳是交易日 00:00，不是 15:00。
                 stamps.append(datetime.combine(day, time(0, 0)))
+            elif symbol:
+                for stamp in _symbol_session_times(day, max(1, int(code)), symbol):
+                    if first <= stamp <= last:
+                        stamps.append(stamp)
             else:
                 for stamp in _session_times(day, max(1, int(code))):
                     if first <= stamp <= last:
@@ -107,13 +114,24 @@ def expected_bar_times(
     return pd.DatetimeIndex(stamps)
 
 
+def _symbol_session_times(day: date, step: int, symbol: str) -> list[datetime]:
+    """按品种时段算这一天的收线时刻；次日休市时当晚不算夜盘。"""
+    from src.data.periods import session_close_times
+    from src.data.sessions import _closed_day
+
+    night_ok = not _closed_day(day + timedelta(days=1))
+    return session_close_times(day, step, symbol=symbol, include_night=night_ok)
+
+
 def expected_bar_count(
     start: datetime | pd.Timestamp,
     end: datetime | pd.Timestamp,
     period: str,
+    *,
+    symbol: str = "",
 ) -> int:
     """这段时间应该有多少根。"""
-    return len(expected_bar_times(start, end, period))
+    return len(expected_bar_times(start, end, period, symbol=symbol))
 
 
 def coverage_report(
@@ -123,6 +141,7 @@ def coverage_report(
     period: str,
     *,
     max_ranges: int | None = 5,
+    symbol: str = "",
 ) -> CoverageReport:
     """
     算请求时段内已经存了多少根、还缺多少根。
@@ -130,7 +149,7 @@ def coverage_report(
     bars 可以是整库（时段外的不算）。缺口按预期时间顺序连着数，
     跨午休的两段不会被合成一段。
     """
-    expected = expected_bar_times(start, end, period)
+    expected = expected_bar_times(start, end, period, symbol=symbol)
     present: set[pd.Timestamp] = set()
     if bars is not None and len(bars) > 0:
         index = pd.DatetimeIndex(pd.to_datetime(bars.index)).floor("s")

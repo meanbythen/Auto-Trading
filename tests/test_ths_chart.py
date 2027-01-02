@@ -10,9 +10,12 @@ import pytest
 from src.data.kline import KlineProvider
 from src.data.ths_chart import (
     _chart_score,
+    _find_tooltip_rect,
+    _normalize_ocr_line,
     _target_is_latest,
     advance_to_latest,
     bars_from_tooltips,
+    collect_chart_texts,
     parse_ths_tooltip,
     walk_tooltips,
 )
@@ -331,3 +334,69 @@ def test_import_ths_chart_empty_raises(tmp_path) -> None:
     )
     with pytest.raises(RuntimeError, match="没有读到"):
         provider.import_ths_chart("fu2701", "5")
+def test_parse_compact_ocr_panel_order_without_spaces() -> None:
+    """同花顺紧凑信息框（开盘/最高/最低/收盘）且 OCR 去掉空格后仍能解析。"""
+    lines = [
+        "12-31 15:00",
+        "开盘769.65",
+        "最高769.80",
+        "最低768.78",
+        "收盘769.80",
+        "成交量6353.00",
+        "持仓131246",
+        "日增仓-829",
+        "日增仓%-0.63",
+    ]
+    blob = "\n".join(_normalize_ocr_line(line) for line in lines)
+    row = parse_ths_tooltip(blob, now=datetime(2027, 1, 1, 9, 0, 0))
+    assert row is not None
+    assert row["datetime"] == datetime(2026, 12, 31, 15, 0, 0)
+    assert row["open"] == 769.65
+    assert row["high"] == 769.80
+    assert row["low"] == 768.78
+    assert row["close"] == 769.80
+    assert row["volume"] == 6353.0
+    assert row["oi"] == 131246
+
+
+def test_normalize_ocr_line_cleans_spacing() -> None:
+    assert _normalize_ocr_line("12 - 29 01 : 00") == "12-29 01:00"
+    assert _normalize_ocr_line("773 . 10") == "773.10"
+    assert _normalize_ocr_line("开盘：769.65") == "开盘:769.65"
+
+
+def test_find_tooltip_rect_from_screen() -> None:
+    """截图里按蓝色边框找到信息框矩形；不依赖真实窗口。"""
+    import numpy as np
+
+    rgb = np.full((320, 480, 3), 18, dtype=np.uint8)
+    x0, y0, x1, y1 = 40, 30, 130, 230
+    border = (25, 86, 127)
+    rgb[y0, x0:x1 + 1] = border
+    rgb[y1, x0:x1 + 1] = border
+    rgb[y0:y1 + 1, x0] = border
+    rgb[y0:y1 + 1, x1] = border
+    # y1 是竖线扫描的结束下标（开区间），所以底边在 230 时返回 231。
+    assert _find_tooltip_rect(rgb) == (x0, y0, x1, y1 + 1)
+    assert _find_tooltip_rect(np.full((20, 20, 3), 18, dtype=np.uint8)) is None
+
+
+def test_collect_chart_texts_prefers_ocr_when_uia_has_labels_only(monkeypatch) -> None:
+    import src.data.ths_chart as ths
+
+    ocr_blob = "\n".join(
+        [
+            "12-31 15:00",
+            "开盘769.65",
+            "最高769.80",
+            "最低768.78",
+            "收盘769.80",
+            "成交量6353.00",
+        ]
+    )
+    monkeypatch.setattr(ths, "_ocr_tooltip_text", lambda hwnd: ocr_blob)
+    monkeypatch.setattr(ths, "_info_panel_texts", lambda hwnd: "\n".join(["开盘", "收盘", "最高", "最低"]))
+    monkeypatch.setattr(ths, "_cursor_texts", lambda: "")
+    monkeypatch.setattr(ths, "_window_texts", lambda hwnd: "")
+    monkeypatch.setattr(ths, "_same_pid_texts", lambda hwnd: "")
+    assert collect_chart_texts(123) == ocr_blob

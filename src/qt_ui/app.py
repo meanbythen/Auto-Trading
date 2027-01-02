@@ -182,8 +182,16 @@ def log_key_of(line: str) -> tuple[str, str]:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, context: AppContext | None = None) -> None:
+    def __init__(
+        self,
+        context: AppContext | None = None,
+        *,
+        progress: Any = None,
+    ) -> None:
         super().__init__()
+        # 启动画面刷新用：主窗口还没出来时把当前加载到哪一步写出来。
+        self._boot_progress = progress if callable(progress) else (lambda _msg: None)
+        self._boot_progress("正在读取配置…")
         self.context = context or AppContext()
         from src.qt_ui.widgets.wheel_guard import install_wheel_guard
 
@@ -206,11 +214,14 @@ class MainWindow(QMainWindow):
         self._tray: QSystemTrayIcon | None = None
         self._force_quit = False  # True=托盘「退出」或关托盘后确认退出，不再藏托盘
 
+        self._boot_progress("正在构建界面…")
         self._build_ui()
+        self._boot_progress("正在准备菜单与状态栏…")
         self._build_menus()
         self._wire_context()
         self._apply_tray_from_prefs()
         self._sync_autostart_from_prefs()
+        self._boot_progress("正在显示运行页…")
         self.navigate("run")
 
         self._status_timer = QTimer(self)
@@ -282,7 +293,9 @@ class MainWindow(QMainWindow):
         right_layout.addWidget(self.stack, 1)
         layout.addWidget(right, 1)
 
+        self._boot_progress("正在构建侧栏…")
         self._register_pages()
+        self._boot_progress("正在连接后台控制…")
         self._bind_remote_control()
         self._build_status_bar()
         self._build_log_window()
@@ -314,6 +327,7 @@ class MainWindow(QMainWindow):
         from loguru import logger
 
         def _add(key: str, factory: object, title: str) -> None:
+            self._boot_progress(f"正在加载页面：{title}…")
             try:
                 page = factory()  # type: ignore[operator]
             except Exception as exc:  # noqa: BLE001 - 单页异常不能让整个外壳打不开
@@ -723,6 +737,15 @@ class MainWindow(QMainWindow):
         page = self._pages.get(key)
         if page is None:
             return
+        # 离开页面前把还没落盘的页面设置写掉，切页后立即生效。
+        previous = self.stack.currentWidget()
+        previous_state = getattr(previous, "_page_state", None)
+        flush_state = getattr(previous_state, "flush", None)
+        if callable(flush_state) and previous is not page:
+            try:
+                flush_state()
+            except Exception as exc:  # noqa: BLE001 - 保存页面设置失败不挡切页
+                logger.exception("切页前保存页面设置失败: {}", exc)
         self.stack.setCurrentWidget(page)
         self.sidebar.set_active(key)
         title, subtitle = PAGE_META.get(key, (key, ""))
@@ -738,8 +761,6 @@ class MainWindow(QMainWindow):
             try:
                 on_show()
             except Exception as exc:  # noqa: BLE001
-                from loguru import logger
-
                 logger.exception("页面 {} 刷新失败: {}", key, exc)
 
     def current_page(self) -> QWidget | None:
@@ -1011,6 +1032,14 @@ class MainWindow(QMainWindow):
                     saver()
         except Exception as exc:  # noqa: BLE001 - 关窗口前尽力保存
             logger.exception("关闭前保存配置失败: {}", exc)
+        for page in self._pages.values():
+            page_state = getattr(page, "_page_state", None)
+            flush_state = getattr(page_state, "flush", None)
+            if callable(flush_state):
+                try:
+                    flush_state()
+                except Exception as exc:  # noqa: BLE001 - 单页设置保存失败不能拦住关窗
+                    logger.exception("关闭前保存页面设置失败: {}", exc)
         try:
             if self.context.running:
                 self.context.stop_bot(wait=False)
@@ -1091,7 +1120,25 @@ def _install_console_interrupt_quit(app: QApplication) -> None:
     app.aboutToQuit.connect(_on_about_to_quit)
 
 
-def main() -> None:
+def _boot_status(splash: Any, message: str) -> None:
+    setter = getattr(splash, "set_status", None)
+    if callable(setter):
+        try:
+            setter(message)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _close_splash(splash: Any) -> None:
+    closer = getattr(splash, "close", None)
+    if callable(closer):
+        try:
+            closer()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def main(splash: Any = None) -> None:
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("Auto-Trading")
     # 藏到托盘后主窗口 hide，不能跟着退出；真正退出在 closeEvent 里 app.quit()
@@ -1099,8 +1146,24 @@ def main() -> None:
     icon = app_icon_path()
     if icon is not None:
         app.setWindowIcon(QIcon(str(icon)))
-    apply_theme(app)
-    _install_console_interrupt_quit(app)
-    window = MainWindow()
-    window.show()
-    sys.exit(app.exec())
+    try:
+        _boot_status(splash, "正在应用主题…")
+        apply_theme(app)
+        _install_console_interrupt_quit(app)
+        _boot_status(splash, "正在读取配置…")
+        window = MainWindow(progress=lambda msg: _boot_status(splash, msg))
+        _boot_status(splash, "正在显示主界面…")
+        window.show()
+        window.raise_()
+        finisher = getattr(splash, "finish", None)
+        if callable(finisher):
+            try:
+                finisher(window)
+            except Exception:  # noqa: BLE001
+                _close_splash(splash)
+        else:
+            _close_splash(splash)
+        sys.exit(app.exec())
+    except BaseException:
+        _close_splash(splash)
+        raise

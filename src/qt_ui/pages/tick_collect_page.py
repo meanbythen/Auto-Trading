@@ -774,7 +774,7 @@ class TickCollectPage(QWidget):
             try:
                 book = inspect_ticks(
                     database=settings["database"],
-                    symbol=symbol_edit.text().strip(),
+                    symbol=symbol_edit.currentText().strip(),
                     ts_from=from_widget.value() or None,
                     ts_to=to_widget.value() or None,
                 )
@@ -855,7 +855,7 @@ class TickCollectPage(QWidget):
 
         def _args() -> dict[str, Any]:
             return {
-                "symbol": symbol_edit.text().strip(),
+                "symbol": symbol_edit.currentText().strip(),
                 "ts_from": from_widget.value() or None,
                 "ts_to": to_widget.value() or None,
             }

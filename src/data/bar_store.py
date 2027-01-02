@@ -510,6 +510,21 @@ class BarStore:
             conn.commit()
             return int(cur.lastrowid or 0)
 
+    def count_ingests_where(self, where: str, params: tuple[Any, ...]) -> int:
+        """数一数符合条件的历史读取记录条数（删K线时一起清理用）。"""
+        with _STORE_LOCK, self._connect() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM ingest_log WHERE {where}", params
+            ).fetchone()
+        return int(row[0] or 0) if row else 0
+
+    def delete_ingests_where(self, where: str, params: tuple[Any, ...]) -> int:
+        """删掉符合条件的历史读取记录，返回删除行数。"""
+        with _STORE_LOCK, self._connect() as conn:
+            cur = conn.execute(f"DELETE FROM ingest_log WHERE {where}", params)
+            conn.commit()
+            return int(cur.rowcount or 0)
+
     def list_ingests(self, limit: int = 200) -> list[dict[str, Any]]:
         """最近的读取批次，最新在前。"""
         with _STORE_LOCK, self._connect() as conn:

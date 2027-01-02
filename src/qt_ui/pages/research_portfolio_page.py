@@ -540,12 +540,69 @@ class PortfolioTab(QWidget):
         self._add_leg()
         self._add_leg()
         self._suggest_ta0_hc0()
+        self._setup_page_state()
+
+    def _setup_page_state(self) -> None:
+        """记住组合参数和每条腿的合约/引擎/周期/权重，重启不用重配。"""
+        from src.qt_ui.page_state import PageState
+
+        self._page_state = PageState(
+            self.context,
+            "research_portfolio_tab",
+            extra=lambda: {"legs": [card.data() for card in self._legs]},
+        )
+        for key, widget in (
+            ("capital", self.capital),
+            ("weight_mode", self.weight_mode),
+            ("margin_cap", self.margin_cap),
+            ("daily_loss", self.daily_loss),
+            ("live_sim", self.live_sim),
+            ("rollover", self.rollover),
+        ):
+            self._page_state.bind(key, widget)
+        state = self._page_state.restore()
+        saved_legs = state.get("legs")
+        if isinstance(saved_legs, list) and saved_legs:
+            self._restore_legs(saved_legs)
+
+    def _restore_legs(self, legs: list[dict[str, Any]]) -> None:
+        for card in list(self._legs):
+            self._legs.remove(card)
+            card.setParent(None)
+            card.deleteLater()
+        for item in legs:
+            if not isinstance(item, dict):
+                continue
+            self._add_leg()
+            card = self._legs[-1]
+            symbol = str(item.get("symbol") or "").strip()
+            if symbol:
+                card.symbol.setCurrentText(symbol)
+            engine = str(item.get("engine") or "").strip()
+            if engine:
+                card.engine.setCurrentText(engine)
+            period = str(item.get("timeframe") or "").strip()
+            if period:
+                card.period_combo.setCurrentText(period)
+            try:
+                card.weight_pct.setValue(float(item.get("weight") or 0.0) * 100.0)
+            except (TypeError, ValueError):
+                card.weight_pct.setValue(0.0)
 
     def _add_leg(self) -> None:
         idx = len(self._legs)
         card = _LegCard(self.context, self._remove_leg, idx)
         self._legs.append(card)
         self.legs_layout.addWidget(card)
+        state = getattr(self, "_page_state", None)
+        if state is not None:
+            for signal in (
+                card.symbol.currentTextChanged,
+                card.engine.currentTextChanged,
+                card.period_combo.currentTextChanged,
+                card.weight_pct.valueChanged,
+            ):
+                signal.connect(lambda *_args: state.touch())
 
     def _remove_leg(self, card: _LegCard) -> None:
         if len(self._legs) <= 1:
@@ -554,6 +611,9 @@ class PortfolioTab(QWidget):
         self._legs.remove(card)
         card.setParent(None)
         card.deleteLater()
+        state = getattr(self, "_page_state", None)
+        if state is not None:
+            state.touch()
 
     def _suggest_ta0_hc0(self) -> None:
         while len(self._legs) < 2:
@@ -1214,6 +1274,27 @@ class FactorComboTab(QWidget):
         splitter.setStretchFactor(1, 3)
         splitter.setSizes([480, 720])
         root.addWidget(splitter, 1)
+        self._setup_page_state()
+
+    def _setup_page_state(self) -> None:
+        """记住 ML 因子组合的品种、周期、权重参数和勾选的因子。"""
+        from src.qt_ui.page_state import PageState
+
+        self._page_state = PageState(self.context, "research_factor_combo_tab")
+        for key, widget in (
+            ("symbol", self.symbol),
+            ("period", self.period_combo),
+            ("weight_mode", self.weight_mode),
+            ("train_ratio", self.train_ratio),
+            ("q_long", self.q_long),
+            ("thr_win", self.thr_win),
+            ("rollover", self.rollover),
+        ):
+            self._page_state.bind(key, widget)
+        self._page_state.bind_checked(
+            "factors", [(name, box) for name, box, _kind, _val in self.fact_checks]
+        )
+        self._page_state.restore()
 
     @wrap_slot
     def _run(self) -> None:

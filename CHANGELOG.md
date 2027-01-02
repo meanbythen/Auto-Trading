@@ -4,6 +4,119 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 74.35.0 — 2027-01-02
+
+### 双击启动后立即显示 Qt 启动画面（不再像没启动）
+
+- 背景：主界面要等加载完配置、构建 28 个页面后才 `show()`，等待期间无任何提示，打包给普通用户时容易误以为没启动成功。
+- 新增 [splash_screen.py](splash_screen.py)（项目根目录、不 import `src` 里任何模块，保证能最早弹出）：深色无边框置顶卡片，显示图标、标题、版本（直接读 `VERSION`）、状态文字、来回滑动的忙碌进度条；只依赖 PySide6，Qt 不可用时返回 `None`、不挡启动；`SplashHandle` 提供 `set_status` / `finish` / `close`，内部吞掉界面异常。
+- [app_entry.py](app_entry.py)：GUI 分支在 `ensure_runtime_layout()`、单实例锁、`src.qt_ui` 导入之前先 `show_splash()`；命令分支（`--once` / `--tick-*` / `--sim-counter` / `--pick-coords` 等）仍不创建 Qt、不弹启动画面（原先前置的 `ensure_runtime_layout()` 改到各分支内调用）；单实例冲突、ImportError、启动异常时都会先关掉启动画面。
+- [src/qt_ui/__init__.py](src/qt_ui/__init__.py) 与 [src/qt_ui/app.py](src/qt_ui/app.py)：`run_app(splash=...)` → `main(splash=...)` 复用已创建的 `QApplication`，构建 `MainWindow(progress=...)` 时按阶段刷新启动画面文字（正在读取配置 / 构建界面 / 加载各页面标题 / 显示运行页…），`window.show()` 后 `splash.finish(window)` 再把主窗口置前并关启动画面；`MainWindow.__init__` 新增可选 `progress` 回调，`_register_pages._add` 每建一页刷新一次。
+- 测试：新增 [tests/test_splash.py](tests/test_splash.py)（启动画面创建/刷新文字/关闭/重复关闭、异常句柄不抛错、`_want_gui` 行为、入口和 app 的 `splash`/`progress` 参数接线），`tests/test_splash.py` + `tests/test_page_state.py` 共 8 项通过；`ruff`、`mypy`、`tools/check_doc_versions.py` 通过。
+- 打包 exe 实测（2027-01-02，onedir 74.35.0，`tools/build_exe.py` 打包 + 验收 + 12 秒启动冒烟均通过，exe 56.83 MB / 目录 668.19 MB）：双击到启动画面可见约 **0.33~0.36 秒**，启动画面持续到主窗口出现约 **10.3~11.0 秒**；期间状态文字按阶段刷新（启动 0.6 秒时显示「正在加载界面模块…」，5.0 秒时显示「正在加载页面：全流程优化…」），忙碌进度条动画正常；主窗口显示后启动画面关闭，运行页正常打开。截图为 `build/splash-test/`（`after_build_splash_fixed.png`、`mid_splash.png`、`main_window.png`），原始计时在 `timings.json`。注：打包脚本收尾自带 12 秒冒烟启动，之后测的两次属于系统文件缓存已部分预热的启动，重启电脑后的首次启动磁盘读取会略慢，但 exe 启动后启动画面仍会最先出现；CLI 行为无改动。
+
+## 74.34.5 — 2027-01-02
+
+### 同花顺读图开读前先核对合约和周期
+
+- 现象：主图是 15 分钟、选的 5 分钟，程序把整批都读完后才抛「周期不一致」，白等很久。
+- 修复：[ths_chart.py](src/data/ths_chart.py)
+  - 新增 `_check_chart_symbol`：开读前从主图窗口界面文字里识别「燃油2703 / 沪金2702」这类合约名（排除「最新/均价/开盘」等价格标签），与所选合约的月份和品种名核对（简称按顺序包含即可，如「燃油」对「燃料油」）；不一致时在读第一根前就报错并说明主图当前显示哪个合约；窗口里读不到合约名时只记日志、不拦读图。
+  - 新增 `_preflight_period_rows`：定位光标后先读 6 根算相邻时间差中位数核对周期，和所选不一致立刻抛 `PeriodMismatchError`；通过后把这 6 根作为 `seed` 交给 `walk_tooltips` 继续往回读，不丢根也不重复。
+  - `walk_tooltips` 增加 `seed` 参数（把预检已读的根并入结果与去重集）；`scrape_ths_klines` 在主图就绪后先做合约核对、定位后做周期预检。
+- 测试：[tests/test_ths_period_rules.py](tests/test_ths_period_rules.py) 新增 `test_check_chart_symbol_catches_wrong_contract_early` 与 `test_preflight_period_rejects_mismatch_after_few_bars`（分钟/品种不符要报错、简称可匹配、读不到合约名不拦、预检读不超过 8 根就抛错、周期一致时返回 6 根），`tests/test_ths_period_rules.py` + `tests/test_ths_chart.py` 共 29 项通过；`ruff`、`mypy`、`tools/check_doc_versions.py` 通过。
+
+## 74.34.4 — 2027-01-02
+
+### 修同花顺读图年份补错：开年读去年 10/11 月被记成 2027 年
+
+- 现象：2027-01-02 读 `au2702` 5 分钟的历史时段（请求 2026-10-30 ~ 2026-11-30、2026-11-30 ~ 2026-12-31），实读范围出现 `2027-10-30`、`2027-11-30 23:55`，入库 5000 根里 2482 根是未来的 2027 年 11 月。
+- 原因：[ths_chart.py](src/data/ths_chart.py) 信息框只显示 `MM-DD HH:MM` 不显示年份，`_stamp_from_match` 以前直接用当前年份，只在「1 月看到 12 月」时退一年。开年读去年 11 月的历史数据就被补成今年（未来日期），跨到 12 月又按特例补回 2026，导致同一次读数里 2026-12 与 2027-11 混杂、去重失效、读 5000 根还停在原地。
+- 修复：[ths_chart.py](src/data/ths_chart.py#L207-L248)：`parse_ths_tooltip` 增加 `ref` 参照时刻，缺年份时在参照年 ±1 里取离参照最近的一年；读图时 `_manual_start` 用请求结束时间当参照，`scrape_ths_klines` 首根用结束时间、之后每读到一根就把它当下一根的参照（往回跨年也能正确落到上一年）；未传 `ref` 时按当前时间就近取年。
+- 清理误入库数据：删掉 `au2702@ths` 5 分钟里 2027 年的 2481 根清洗库 / 2482 根原样库记录及对应的 2 条读取记录；保留 2026-12-01 ~ 2026-12-31 的 2518 根。2026-11-30 22:00 ~ 23:55 被误标成 2027-11-30 的那部分已随清理删掉，重启后重读该时段即可补回。
+- 测试：[tests/test_ths_period_rules.py](tests/test_ths_period_rules.py) 新增 `test_tooltip_year_follows_ref_not_system_year`（按参照补年、默认按当前时间就近补年、往回跨年取上一年、读 2025 年老数据），`tests/test_ths_period_rules.py` + `tests/test_ths_chart.py` 共 27 项通过；`ruff`、`mypy`、`tools/check_doc_versions.py` 通过。
+
+## 74.34.3 — 2027-01-02
+
+### 「从同花顺读取K线」卡片三个按钮统一风格和尺寸
+
+- [src/qt_ui/pages/kline_manage_page.py](src/qt_ui/pages/kline_manage_page.py#L242-L265)：原来「从同花顺读取K线」是亮蓝色 Primary 且独占大部分宽度，「停止读图」很窄、「由本地5/15分钟合成30/60」又是另一宽度；现三个按钮统一 `Ghost` 样式、同一最小高度 34、水平策略都为 `Expanding`，`QHBoxLayout` 每个给 stretch 1，三枚按钮等宽等高并排一行。
+- 只改外观与尺寸，按钮文字、提示、`enable/disable` 逻辑和点击行为未变。验证：`ruff` 通过，`tests/test_page_state.py` 5 项通过，`tools/check_doc_versions.py` 通过。
+
+## 74.34.2 — 2027-01-02
+
+### 「本地库存」卡片 5 个按钮按功能分成 3+2 两行
+
+- [src/qt_ui/pages/kline_manage_page.py](src/qt_ui/pages/kline_manage_page.py#L291-L321)：原来是「查看本地K线库存 + 删除本地K线」挤一行、其余三个各占一整行；现按功能分组：
+  - 第一行 3 个（看/查类）：查看本地K线库存、查看这根K线、持仓量覆盖审计；
+  - 第二行 2 个（清理类）：删除本地K线、清除拼合K线。
+  - 每行内按钮等宽铺满（`QHBoxLayout` 各给 stretch 1），不再出现一宽一窄或单按钮占满整行。
+- 只改布局与分组，按钮文字、对象名、点击逻辑、提示文案均未变。验证：`ruff` 通过，`tests/test_page_state.py` 5 项通过（含 K线管理页构造与设置恢复），`tools/check_doc_versions.py` 通过。
+
+## 74.34.1 — 2027-01-02
+
+### 删除本地K线时一起清掉对应的「读取记录」
+
+- 现象核实：删除 `au2702@ths` 后清洗库、原样库里的 `@ths` 行确实已清空（清洗 794 组 / 原样 848 组就是删后的数），但库存 Excel 的「读取记录」页仍显示那几批同花顺读图的旧记录（来自 `ingest_log`，删除时没清），看起来像没删干净。
+- [src/data/bar_store.py](src/data/bar_store.py#L513-L528)：新增 `count_ingests_where` / `delete_ingests_where`。
+- [src/data/inventory.py](src/data/inventory.py#L475-L547)：新增 `_ingest_where`（按来源/合约/周期，时间段按读取范围与删除时段是否重叠判断）；`preview_purge` 返回 `ingest_n`，`purge_klines` 在删清洗库时同步删除对应读取记录并返回 `ingest_deleted`；只删原样层时不动读取记录。
+- [src/qt_ui/pages/kline_manage_page.py](src/qt_ui/pages/kline_manage_page.py#L825-L880)：「删除本地K线」的先看/确认/结果提示都带上读取记录行数；即使 K 线已删空、只剩旧读取记录，也能再点一次删掉记录。
+- 顺手清掉本机库里已无对应 K 线的 3 条旧同花顺读取记录（`au2702@ths 60` 一条、`bu2612@ths 5` 两条），`ingest_log` 现为 0 条。
+- 测试：[tests/test_inventory.py](tests/test_inventory.py) 新增 `test_purge_also_clears_matching_ingest_log`，覆盖按来源/合约/周期/时段重叠清理读取记录、其他合约记录不受影响、只剩记录时仍可清理；`tests/test_inventory.py` 与 `tests/test_page_state.py` 合计 16 项通过；`ruff`、`mypy` 通过；`tools/check_doc_versions.py` 通过。
+
+## 74.34.0 — 2027-01-02
+
+### 同花顺读图只收 15 分钟及以下：修读取上限与假缺口，并加本地 5/15 分钟合成 30/60
+
+- 根因（实机核对 `raw.sqlite` 的 148 根同花顺读数）：同花顺 `60分` 的切分和本程序不同——同花顺 au 每交易日 10 根（日盘 `09:30/10:45/13:45/14:45/15:00` + 夜盘 `22:00/23:00/00:00/01:00/02:00`），本程序 60 分钟是「连续交易分钟累计」的 `10:00/11:15/14:15/15:00/22:00/23:00/00:00/01:00/02:00/02:30`。`aligned_bars` 只留本程序网格，同花顺 4 根日盘被当脏时间戳丢掉（148→88）；读取上限按不带品种的通用时段只估出 138 根（设成 148），截图实际只够倒读 15 个交易日（12-31 回到 12-11），更早的 11-30~12-11 没走到；缺口统计也用通用网格算，把 43 根对不上格子的算成「还缺 95 根」。
+- [src/data/ths_chart.py](src/data/ths_chart.py)：新增 `ths_period_allowed` / `_require_ths_period`，同花顺读图只允许 1/5/15 分钟；30/60 分钟直接拒绝并说明原因（`scrape_ths_klines` 与 `scrape_ths_klines_range` 两个入口都拦）。读取不再按「预计根数」截断：`walk_tooltips` 加 `stop_before`，走到开始时间才停，单次上限只作硬上限；进度条仍按预计根数显示。
+- [src/data/coverage.py](src/data/coverage.py)：`expected_bar_times` / `expected_bar_count` / `coverage_report` 增加可选 `symbol`，按品种时段计算（沪金夜盘跨零点的 00:00~02:30 也算），读取上限和缺口提示改用带品种口径；不传 symbol 时行为与原来一致。[src/data/kline.py](src/data/kline.py) 的同花顺入库缺口统计传 `symbol`。
+- [src/data/kline.py](src/data/kline.py)：新增 `KlineProvider.synthesize_ths_bars`——用本地同花顺 15（不能整除 15 时用 5）分钟，经 `bars_from_lower_bars` 按本程序切分口径合成 30/60 分钟写入清洗库；合成前先对本地短周期做带品种覆盖检查，短周期缺根、或合成后目标时段仍缺根时报错并拒绝合成，不写库。
+- [src/qt_ui/pages/kline_manage_page.py](src/qt_ui/pages/kline_manage_page.py)：读图卡片加文字提醒（30/60 分钟不要用同花顺图读）；周期选 30/60 等大于 15 的周期时，预计根数栏改成提示，点「从同花顺读取K线」会弹出说明并拦下；新增按钮「由本地5/15分钟合成30/60」，按所选合约、周期和时段调用 `synthesize_ths_bars`，缺数据时弹「没有合成」并显示缺根数。
+- 测试：新增 [tests/test_ths_period_rules.py](tests/test_ths_period_rules.py) 5 项（周期白名单、30/60 拦截、按开始时间停且不受预计根数截断、带品种时段覆盖含跨零点夜盘、本地 15 分钟合成 60 分钟以及缺一根时拒绝合成且不写库），5 项通过；`tests/test_ths_chart.py` 与 `tests/test_page_state.py` 合计 31 项通过；相关历史用例（coverage/walk/scrape/aligned/import_ths 等）31 项通过；`ruff`、`mypy` 对改动文件通过；`tools/check_doc_versions.py` 通过。
+
+## 74.33.0 — 2027-01-02
+
+### 功能页设置项持久化：改完的界面配置不再一重启就丢
+
+- 新增 [src/qt_ui/page_state.py](src/qt_ui/page_state.py)：把页面控件绑成「改了就存、打开就恢复」，写 `data/<页面名>_page_state.json`（原子写，改动后 400ms 合并落盘）；[src/qt_ui/app.py](src/qt_ui/app.py) 在切页和关窗口前统一立即落盘。只存设置项，不存结果输出和日志。
+- **K线管理页**（用户点名）：恢复合约、K线周期、自定义周期、开始日期/开始时间。结束时间按语义区分：上次结束时间是「现在（最新一根）」时，每次启动仍取当前时间；上次明确固定在历史时段时才恢复旧值（`end_mode=fixed`）。刷新合约名单时保留手填的合约，不再悄悄换回第一项。
+- **K线校验页**：恢复校验合约、周期、自定义周期、结果筛选。
+- **复盘页**：恢复品种、看哪段、信号周期、止损周期、策略对照；复盘日期上次若是当天则跟今天走，固定在历史日期才保留。
+- **因子挖掘页**：恢复研究目标、模式、持仓量、非交易时段补齐、数据源、品种、范围、周期、时间段、开始日期、夜盘、跨品种、自定义因子、Alpha 批量；结束日期跟今天走。
+- **AI 分析页**：恢复起止日期、品种、策略、周期筛选；结束日期跟今天走。
+- **研究治理页**：恢复假设登记、留痕查询、容量估算里填过的条件。
+- **组合回测页**：恢复组合参数（资金、权重模式、保证金上限、日亏限额、实盘模拟、换月）、ML 因子组合参数与因子勾选，以及腿列表（合约、引擎、周期、权重）。
+- **点击下单自检页**：恢复品种、手数、价格、操作方向；**仿真柜台页**：恢复手填的合约与最新/买一/卖一（报单场景、跟随天勤是柜台进程状态，不存）。
+- **行情总览页**：恢复改过的合约清单；配置里的关注名单（交易合约 / 策略腿）变了时仍以配置为准，不会被旧清单盖住。
+- 检查过但原本已持久化、本次未改的页：K线图、历史回测、策略优化、交叉测试、全流程优化（各自已有页面状态和「保存当前页配置」）；配置、风控、策略腿、规则编辑器、行情数据源、账户与凭据、上线阶段、运行页自动复盘开关、K线自动采集开关（写 `config.yaml` 或各自文件）；全量自检、单次运行（只有输出框，没有设置）。
+- 不持久化的项：纯结果输出/日志、默认「现在/今天」且应自动推进的结束时间、柜台进程状态开关。
+- 测试：新增 [tests/test_page_state.py](tests/test_page_state.py) 5 项（K线管理两种结束时间语义，以及校验/复盘/下单自检/因子/AI/治理/组合回测/仿真柜台/行情总览的重启恢复），5 项通过；`ruff` 与 `mypy` 对 13 个改动源文件通过。`tests/test_qt_smoke.py` 中 `test_run_page_notice_card` 失败：今日 2027-01-02 时 fu2701 已进入交割月，提示文案与用例期望的「最晚换月」分支不同，属日期敏感的既有用例，与本次改动无关；其余冒烟用例通过。未改读图、删除与下单逻辑。
+
+## 74.32.1 — 2027-01-02
+
+### 修复「删除本地K线」等弹窗读合约报 QComboBox 没有 text 的问题
+
+- 根因（实机核对）：`symbol_combo()` 返回的是可编辑 `QComboBox`，但 [src/qt_ui/pages/kline_manage_page.py](src/qt_ui/pages/kline_manage_page.py) 的「删除本地K线」（第 666 行）与「查看这根K线」（第 801 行）、[src/qt_ui/pages/tick_collect_page.py](src/qt_ui/pages/tick_collect_page.py) 的「查看这段tick」（第 777 行）与「删除本地tick」（第 858 行）都按 `symbol_edit.text()` 取合约。点击「确认删除」后 `preview_purge` 调用前就抛 `'PySide6.QtWidgets.QComboBox' object has no attribute 'text'`，被弹窗的异常处理兜住，只显示「还不能删」。该写法在拆页前的 `data_page.py` 里就存在，74.31.0 拆页时原样搬入。
+- 修复：上述四处改为 `symbol_edit.currentText().strip()`，与主界面合约下拉的取值口径一致；只改取值方式，不改库存删除与校验逻辑。
+- [tests/test_qt_smoke.py](tests/test_qt_smoke.py) 新增 `test_purge_dialogs_read_contract_from_editable_combo`：真实弹出三个弹窗点「确认删除」「查看」，断言传给 `preview_purge` / `inspect_kline` / `preview_purge_ticks` 的合约都是 `fu2701`；把任一处置回 `.text()` 后该测试失败，已实测可复现原报错路径。
+- 验证：该测试与 `test_data_pages_split_and_keep_old_features`、`test_symbol_combo_reads_enabled_universe_contracts` 3 项通过；`tests/test_inventory.py`、`tests/test_tick_manage.py` 13 项通过；`ruff`、`mypy` 对两个改动页面通过；`tools/check_doc_versions.py` 通过。未改读图与下单逻辑。
+
+## 74.32.0 — 2027-01-02
+
+### 修复同花顺读图「光标已悬停但总是提示没读到」
+
+- 根因（实机核对）：当前同花顺期货通的信息框在 UIA 树里只暴露「开盘/收盘/最高/最低」等标签，数字数值是自绘的，不在无障碍树里；旧 `_info_panel_texts` 还用 `auto.Control(searchFromControl=...)` 查找，控件/超时异常会拖到 10 秒并抛出 `LookupError`，最终解析器只收到标签，`parse_ths_tooltip` 返回 `None`，界面就报「还没有从信息框读到当前K线」。
+- [src/data/ths_chart.py](src/data/ths_chart.py) 修复：
+  - 截图 OCR 兜底：定位同花顺信息框蓝色细边矩形，首次整框 OCR 学到逐行位置，后续只做逐行识别（不重复做检测），把识别出的「时间 + 开盘/收盘/最高/最低/成交量/持仓」行交给原 `parse_ths_tooltip`，不另写解析口径；优先 OCR，失败再退回 UIA/鼠标下/同进程弹层。
+  - OCR 模型在「3 秒准备时间」里后台预热，不额外阻塞第一根；逐行识别实测约 0.15 秒/根（首根含模型加载与版式识别约 4 秒）。
+  - `_info_panel_texts` 改为有界广度优先找「开盘」标签，异常全部兜底，不再出现 10 秒 UIA 查找超时。
+  - OCR 行文本会清理日期/小数/冒号旁散空格；兼容紧凑信息框「开盘/最高/最低/收盘」顺序与无空格行；实测 OCR 结果与截图数值一致。
+  - 依赖与打包：`requirements.txt` / `requirements.lock` 增加 `rapidocr_onnxruntime`，`Auto-Trading.spec` 用 `collect_all` 收集 `rapidocr_onnxruntime` 与 `onnxruntime`，避免打包版缺模型。
+- [tests/test_ths_chart.py](tests/test_ths_chart.py) 新增 4 项测试：紧凑无空格信息框解析、OCR 空格清理、截图蓝框定位、UIA 只有标签时优先走 OCR；该文件 21 项测试全部通过；`ruff`、`mypy` 对 `ths_chart.py` 通过。
+- 实机验证（如实报告）：在当前打开的期货通（fu2703 60 分钟，主屏）上，UIA 路径确实只返回标签；接上 OCR 后 `collect_chart_texts` 连续读到 3 根（2026-12-29 01:00 收 774.44、00:00 收 775.42、23:00 收 774.16），每根约 0.15 秒；`scrape_ths_klines` 手动历史路径读取 2 根用时 2.93 秒（含预热与准备）；最新路径也读到 2 根（推到最新按右键 84 次约 25 秒）。本次未替用户改读 AU2702 合约，需在目标主图上点一次「从同花顺读取K线」复核。
+- 已知限制：OCR 兜底按主屏截图和当前深色主题蓝色边框定位信息框；期货通挪到副屏或换浅色主题时可能定位不到，会退回原窗口文字路径。未改任何下单或行情源逻辑。
+
 ## 74.31.0 — 2027-01-02
 
 ### 数据管理拆成四页，并新增多源 K 线校验（同口径 15 分钟复核 + EMA60/120 交叉）

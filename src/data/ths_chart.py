@@ -148,7 +148,9 @@ def _fields_from_pairs(blob: str) -> dict[str, float]:
     return out
 
 
-def parse_ths_tooltip(text: str, *, now: datetime | None = None) -> dict[str, Any] | None:
+def parse_ths_tooltip(
+    text: str, *, now: datetime | None = None, ref: Any = None
+) -> dict[str, Any] | None:
     """
     把信息框里的字收成一根 K 线。
 
@@ -166,12 +168,12 @@ def parse_ths_tooltip(text: str, *, now: datetime | None = None) -> dict[str, An
             continue
         match = _TIME_LINE.match(line)
         if match and ("开盘" not in line and "收盘" not in line and "数值" not in line):
-            stamp = _stamp_from_match(match, now=now)
+            stamp = _stamp_from_match(match, now=now, ref=ref)
             break
     if stamp is None:
         match = _TIME_LINE.search(blob[:80])
         if match:
-            stamp = _stamp_from_match(match, now=now)
+            stamp = _stamp_from_match(match, now=now, ref=ref)
     if stamp is None:
         return None
     fields: dict[str, float] = _fields_from_pairs(blob)
@@ -202,18 +204,43 @@ def parse_ths_tooltip(text: str, *, now: datetime | None = None) -> dict[str, An
     return row
 
 
-def _stamp_from_match(match: re.Match[str], *, now: datetime | None) -> datetime:
-    """缺年份时用今年；时间缺了就 00:00（日线常见）。"""
+def _stamp_from_match(
+    match: re.Match[str], *, now: datetime | None, ref: Any = None
+) -> datetime:
+    """
+    缺年份时按「离参照时刻最近的那一年」补年份；时间缺了就 00:00（日线常见）。
+
+    信息框只写「11-30 15:00」不写年份。以前只在 1 月看到 12 月才往回退一年，
+    开年读去年 10、11 月的历史数据会被补成今年（未来日期）。现在拿参照时刻
+    （读取时段、上一根读到的K线或现在）就近取年，跨年、读旧时段都不会偏。
+    """
     clock = now or datetime.now()
-    year = int(match.group("year") or clock.year)
     month = int(match.group("month"))
     day = int(match.group("day"))
     hour = int(match.group("hour") or 0)
     minute = int(match.group("minute") or 0)
-    # 年底看到次年 1 月的框极少；开年看到去年 12 月更常见。
-    if match.group("year") is None and month == 12 and clock.month == 1:
-        year = clock.year - 1
-    return datetime(year, month, day, hour, minute, 0)
+    explicit = match.group("year")
+    if explicit is not None:
+        return datetime(int(explicit), month, day, hour, minute, 0)
+    base = ref if ref is not None else clock
+    try:
+        base_dt = pd.Timestamp(base).to_pydatetime()
+        if base_dt.tzinfo is not None:
+            base_dt = base_dt.replace(tzinfo=None)
+    except Exception:  # noqa: BLE001 - 参照时间解析不了就退回用当前时间
+        base_dt = clock
+    best: tuple[float, datetime] | None = None
+    for year in (base_dt.year - 1, base_dt.year, base_dt.year + 1):
+        try:
+            candidate = datetime(year, month, day, hour, minute, 0)
+        except ValueError:
+            continue
+        gap = abs((candidate - base_dt).total_seconds())
+        if best is None or gap < best[0]:
+            best = (gap, candidate)
+    if best is not None:
+        return best[1]
+    return datetime(clock.year, month, day, hour, minute, 0)
 
 
 def bars_from_tooltips(rows: list[dict[str, Any]]) -> pd.DataFrame:
@@ -234,6 +261,144 @@ def bars_from_tooltips(rows: list[dict[str, Any]]) -> pd.DataFrame:
     return out if out is not None else frame
 
 
+THS_MAX_PERIOD_MINUTES = 15
+
+
+def ths_period_allowed(period: str) -> bool:
+    """同花顺读图只收 15 分钟及以下周期；30/60 分钟的切分和本程序不同，不读同花顺图。"""
+    from src.data.periods import canonical_period
+
+    raw = str(period or "").strip()
+    if not raw:
+        return False
+    try:
+        code = canonical_period(raw)
+    except Exception:  # noqa: BLE001 - 周期写坏了按不支持处理
+        return False
+    return code.isdigit() and 1 <= int(code) <= THS_MAX_PERIOD_MINUTES
+
+
+def _require_ths_period(period: str) -> None:
+    if ths_period_allowed(period):
+        return
+    raise ValueError(
+        "同花顺读图只支持 15 分钟及以下周期（1/5/15 分钟）。"
+        "同花顺 30/60 分钟的时间切分和本程序不一样，不要用同花顺图读；"
+        "需要用本程序的 30/60 分钟口径时，请用本地已保存的 5 或 15 分钟 K 线合成，"
+        "合成前会检查 5/15 分钟是否齐全，缺了会先提醒补全且不合成。"
+    )
+
+
+_CONTRACT_LINE = re.compile(r"^([\u4e00-\u9fffA-Za-z]{1,8})\s*(\d{3,4})$")
+_PRICE_LINE_PREFIXES = {
+    "最新", "均价", "开盘", "收盘", "最高", "最低", "涨跌", "涨幅", "跌幅", "振幅",
+    "持仓", "现价", "昨收", "昨结", "成交量", "成交额", "日增仓", "现增仓", "涨速",
+}
+
+
+def _chart_contract_tokens(hwnd: int) -> list[tuple[str, str]]:
+    """从主图窗口的界面文字里找「燃油2703 / 沪金2702」这类合约名。"""
+    tokens: list[tuple[str, str]] = []
+    try:
+        text = _window_texts(hwnd)
+    except Exception:  # noqa: BLE001 - 界面文字读不到就不核对，不拦读图
+        return tokens
+    for line in (text or "").splitlines():
+        hit = _CONTRACT_LINE.match(line.strip())
+        if not hit:
+            continue
+        name, digits = hit.group(1), hit.group(2)
+        if name in _PRICE_LINE_PREFIXES:
+            continue
+        if (name, digits) not in tokens:
+            tokens.append((name, digits))
+    return tokens
+
+
+def _name_like(shown: str, expected: str) -> bool:
+    """同花顺简称可能比品种全名短（燃油 vs 燃料油），按顺序包含即可。"""
+    a = "".join(ch for ch in shown if ch.isalnum()).upper()
+    b = "".join(ch for ch in expected if ch.isalnum()).upper()
+    if not a or not b:
+        return False
+    if a in b or b in a:
+        return True
+    it = iter(b)
+    return all(ch in it for ch in a)
+
+
+def _check_chart_symbol(hwnd: int, symbol: str) -> None:
+    """开始读之前先核对主图合约和选的合约是否一致；窗口里读不到合约名就跳过。"""
+    match = re.search(r"(\d{3,4})$", str(symbol or "").strip())
+    if not match:
+        return
+    digits = match.group(1)
+    tokens = _chart_contract_tokens(hwnd)
+    if not tokens:
+        logger.info("窗口里没读到主图合约名，跳过合约核对（目标 {}）", symbol)
+        return
+    from src.domain.products import product_of
+
+    code, name, _keys = product_of(symbol)
+    known = name != code.upper()
+    for shown_name, shown_digits in tokens:
+        if shown_digits != digits:
+            continue
+        if known and not _name_like(shown_name, name):
+            continue
+        logger.info("主图合约核对通过：{}{}（目标 {}）", shown_name, shown_digits, symbol)
+        return
+    shown = "、".join(f"{name}{digit}" for name, digit in tokens[:4])
+    raise RuntimeError(
+        f"期货通主图上现在显示的是「{shown}」，和要读的「{symbol}」不一致。"
+        f"请先把主图切到 {symbol} 再读一次；这次没有读也没有存库。"
+    )
+
+
+def _preflight_period_rows(
+    read_bar: Callable[[], dict[str, Any] | None],
+    press: Callable[[str], None],
+    period: str,
+    *,
+    pause_sec: float,
+    should_stop: Callable[[], bool] | None = None,
+    sample: int = 6,
+) -> list[dict[str, Any]]:
+    """先读几根核对周期，不对立刻报错，不用等几千根读完才发现选错周期。"""
+    from src.data.coverage import ensure_period
+
+    rows: list[dict[str, Any]] = []
+    seen: set[pd.Timestamp] = set()
+    attempts = 0
+    while len(rows) < sample and attempts < sample * 2:
+        attempts += 1
+        if should_stop is not None and should_stop():
+            break
+        row = read_bar()
+        if not row:
+            time.sleep(pause_sec)
+            continue
+        try:
+            stamp = pd.Timestamp(row["datetime"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if stamp in seen:
+            # 按键还没生效，或已到图上最老一根；按左键再试。
+            press("left")
+            time.sleep(pause_sec)
+            continue
+        seen.add(stamp)
+        rows.append(row)
+        if len(rows) < sample and not (should_stop is not None and should_stop()):
+            press("left")
+            time.sleep(pause_sec)
+    if len(rows) >= 2:
+        frame = pd.DataFrame(rows)
+        frame.index = pd.DatetimeIndex(pd.to_datetime([r["datetime"] for r in rows]))
+        ensure_period(frame.sort_index(), period)
+    return rows
+
+
 def walk_tooltips(
     read_bar: Callable[[], dict[str, Any] | None],
     press: Callable[[str], None],
@@ -242,6 +407,8 @@ def walk_tooltips(
     pause_sec: float = 0.18,
     should_stop: Callable[[], bool] | None = None,
     on_read: Callable[[int, dict[str, Any]], None] | None = None,
+    stop_before: Any = None,
+    seed: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """
     从当前这根往更早走：每读完一根按一次左方向键。
@@ -251,14 +418,34 @@ def walk_tooltips(
     on_read 每读到一根就回调一次，给界面刷进度用。
     """
     want = max(2, int(limit))
+    stop_ts: pd.Timestamp | None = None
+    if stop_before is not None:
+        try:
+            stop_ts = pd.Timestamp(stop_before)
+        except (TypeError, ValueError):
+            stop_ts = None
     collected: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    misses = 0
-    same = 0
-    last_key = ""
 
     def _key(row: dict[str, Any]) -> str:
         return pd.Timestamp(row["datetime"]).strftime("%Y-%m-%d %H:%M:%S")
+
+    seen: set[str] = set()
+    for row in seed or []:
+        key = _key(row)
+        if key not in seen:
+            seen.add(key)
+            collected.append(row)
+    misses = 0
+    same = 0
+    last_key = _key(collected[-1]) if collected else ""
+    if len(collected) >= want:
+        return collected
+    if collected and stop_ts is not None:
+        try:
+            if pd.Timestamp(collected[-1]["datetime"]) <= stop_ts:
+                return collected
+        except (KeyError, TypeError, ValueError):
+            pass
 
     for _ in range(want + 8):
         if should_stop is not None and should_stop():
@@ -297,6 +484,12 @@ def walk_tooltips(
             try:
                 on_read(len(collected), row)
             except Exception:  # noqa: BLE001
+                pass
+        if stop_ts is not None:
+            try:
+                if pd.Timestamp(row["datetime"]) <= stop_ts:
+                    break
+            except (KeyError, TypeError, ValueError):
                 pass
         if len(collected) >= want:
             break
@@ -421,7 +614,8 @@ def _manual_start(hwnd: int, *, end: Any, period: str, margin: int) -> str:
     再向右多走 margin 根读作余量，和上一批已经存过的K线重叠一点，接续不留缝。
     返回预读到的这一根时间。
     """
-    row = parse_ths_tooltip(collect_chart_texts(hwnd))
+    # 历史批次的结束时间就是这根K线的参照时刻，年份按它就近补，别补成今年。
+    row = parse_ths_tooltip(collect_chart_texts(hwnd), ref=end)
     if row is None:
         raise RuntimeError(
             "还没有从信息框读到当前K线。请把光标停在结束时间那根K线上，"
@@ -452,6 +646,272 @@ def _manual_start(hwnd: int, *, end: Any, period: str, margin: int) -> str:
             pyautogui.PAUSE = old_pause
         time.sleep(0.45)
     return current.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _normalize_ocr_line(text: str) -> str:
+    """OCR 行去掉小数/冒号/日期两侧的散空格，方便沿用原字段正则。"""
+    line = str(text or "").strip()
+    if not line:
+        return ""
+    line = line.replace("，", ".").replace("．", ".").replace("：", ":")
+    line = re.sub(r"(?<=\d)\s*([.:])\s*(?=\d)", r"\1", line)
+    line = re.sub(r"(?<=\d)\s*-\s*(?=\d)", "-", line)
+    return line
+
+
+def _find_tooltip_rect(rgb: Any) -> tuple[int, int, int, int] | None:
+    """在屏幕截图里找同花顺信息框的蓝色细边矩形，返回 (x0, y0, x1, y1)。"""
+    try:
+        import numpy as np
+    except Exception:  # noqa: BLE001
+        return None
+    if rgb is None or getattr(rgb, "ndim", 0) != 3:
+        return None
+    r = rgb[:, :, 0].astype(np.int16)
+    g = rgb[:, :, 1].astype(np.int16)
+    b = rgb[:, :, 2].astype(np.int16)
+    mask = (
+        (b > 100)
+        & (b < 165)
+        & (g > 65)
+        & (g < 115)
+        & (r < 60)
+        & (b - g > 20)
+        & (g - r > 35)
+    )
+    if not bool(mask.any()):
+        return None
+
+    def _segments(bits: Any, min_len: int) -> list[tuple[int, int]]:
+        padded = np.concatenate(([False], bits, [False]))
+        starts = np.where(padded[1:] & ~padded[:-1])[0]
+        ends = np.where(~padded[1:] & padded[:-1])[0]
+        return [(int(s), int(e)) for s, e in zip(starts, ends) if int(e) - int(s) >= min_len]
+
+    candidates = np.where(mask.sum(axis=0) >= 80)[0]
+    raw_lines: list[tuple[int, int, int]] = []
+    for x in candidates:
+        for y0, y1 in _segments(mask[:, int(x)], 80):
+            raw_lines.append((int(x), y0, y1))
+    groups: list[list[tuple[int, int, int]]] = []
+    for x, y0, y1 in sorted(raw_lines):
+        for group in groups:
+            gx, gy0, gy1 = group[-1]
+            if abs(x - gx) <= 3 and abs(y0 - gy0) <= 3 and abs(y1 - gy1) <= 3:
+                group.append((x, y0, y1))
+                break
+        else:
+            groups.append([(x, y0, y1)])
+    verts = [(group[0][0], group[-1][0], group[0][1], group[0][2]) for group in groups]
+
+    def _has_hline(y: int, x0: int, x1: int) -> bool:
+        band = mask[max(0, y - 2) : y + 3, x0 : x1 + 1]
+        return bool(band.any(axis=0).mean() > 0.7)
+
+    best: tuple[float, tuple[int, int, int, int]] | None = None
+    for i, (lx, rx, y0, y1) in enumerate(verts):
+        for lx2, rx2, y02, y12 in verts[i + 1 :]:
+            if abs(y0 - y02) > 4 or abs(y1 - y12) > 4:
+                continue
+            x0 = min(lx, lx2)
+            x1 = max(rx, rx2)
+            w = x1 - x0
+            h = abs(y1 - y0)
+            if not (40 <= w <= 500 and 100 <= h <= 1200 and 1.2 <= h / max(w, 1) <= 12):
+                continue
+            if not (_has_hline(y0, x0, x1) and _has_hline(y1, x0, x1)):
+                continue
+            score = abs(h / max(w, 1) - 2.8)
+            if best is None or score < best[0]:
+                best = (score, (x0, y0, x1, y1))
+    return None if best is None else best[1]
+
+
+def _ocr_bands_from_result(result: Any, height: int) -> list[tuple[int, int]]:
+    """按 OCR 检测框的 y 坐标把信息框分成一行一行，供后续只做识别不做检测。"""
+    items: list[tuple[float, float, float, int, int]] = []
+    for entry in result or []:
+        if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+            continue
+        box = entry[0]
+        try:
+            ys = [float(point[1]) for point in box]
+        except Exception:  # noqa: BLE001
+            continue
+        if not ys:
+            continue
+        items.append((min(ys), max(ys), (min(ys) + max(ys)) / 2.0, 0, 0))
+    if not items:
+        return []
+    items.sort(key=lambda item: item[2])
+    avg_h = sum(item[1] - item[0] for item in items) / len(items)
+    tolerance = max(6.0, min(18.0, avg_h * 0.75))
+    groups: list[list[tuple[float, float, float, int, int]]] = []
+    current: list[tuple[float, float, float, int, int]] = []
+    last_center = 0.0
+    for item in items:
+        if not current or abs(item[2] - last_center) <= tolerance:
+            current.append(item)
+            last_center = item[2]
+        else:
+            groups.append(current)
+            current = [item]
+            last_center = item[2]
+    if current:
+        groups.append(current)
+    pad = max(3, int(round(avg_h * 0.22)))
+    bands: list[tuple[int, int]] = []
+    for group in groups:
+        top = max(0, int(min(item[0] for item in group)) - pad)
+        bottom = min(int(height), int(max(item[1] for item in group)) + pad)
+        if bottom - top >= 8:
+            bands.append((top, bottom))
+    return bands
+
+
+_OCR_ENGINE: Any = None
+_OCR_ENGINE_FAILED = False
+_OCR_INIT_LOCK = threading.Lock()
+_OCR_READERS: dict[int, "_OcrTooltipReader"] = {}
+
+
+def _get_ocr_engine() -> Any:
+    global _OCR_ENGINE, _OCR_ENGINE_FAILED
+    if _OCR_ENGINE is not None:
+        return _OCR_ENGINE
+    if _OCR_ENGINE_FAILED:
+        return None
+    with _OCR_INIT_LOCK:
+        if _OCR_ENGINE is not None:
+            return _OCR_ENGINE
+        if _OCR_ENGINE_FAILED:
+            return None
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+
+            _OCR_ENGINE = RapidOCR()
+        except Exception as exc:  # noqa: BLE001
+            _OCR_ENGINE_FAILED = True
+            logger.warning("同花顺信息框截图 OCR 不可用（请确认已安装 rapidocr_onnxruntime）：{}", exc)
+            return None
+    return _OCR_ENGINE
+
+
+class _OcrTooltipReader:
+    """新版同花顺信息框数值是自绘的，UIA 只有标签；这里用截图 OCR 兜底。"""
+
+    def __init__(self, hwnd: int) -> None:
+        self.hwnd = int(hwnd)
+        self.rect: tuple[int, int, int, int] | None = None
+        self.bands: list[tuple[int, int]] = []
+        self._layout_ok = False
+
+    @staticmethod
+    def _grab(bbox: tuple[int, int, int, int] | None = None) -> Any:
+        import numpy as np
+        from PIL import ImageGrab
+
+        image = ImageGrab.grab(bbox=bbox) if bbox is not None else ImageGrab.grab()
+        return np.array(image.convert("RGB"))
+
+    def _ocr_panel(self, panel_rgb: Any) -> tuple[str, list[tuple[int, int]]]:
+        engine = _get_ocr_engine()
+        if engine is None or panel_rgb is None or panel_rgb.size == 0:
+            return "", []
+        try:
+            result, _ = engine(panel_rgb[:, :, ::-1])
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("同花顺信息框整框 OCR 失败：{}", exc)
+            return "", []
+        if not result:
+            return "", []
+        ordered = sorted(
+            result,
+            key=lambda item: (
+                min(float(point[1]) for point in item[0]),
+                min(float(point[0]) for point in item[0]),
+            ),
+        )
+        blob = "\n".join(_normalize_ocr_line(str(item[1])) for item in ordered)
+        return blob, _ocr_bands_from_result(result, panel_rgb.shape[0])
+
+    def _init_layout(self) -> bool:
+        self._layout_ok = False
+        try:
+            full = self._grab()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("同花顺信息框截图失败：{}", exc)
+            return False
+        rect = _find_tooltip_rect(full)
+        if rect is None:
+            return False
+        x0, y0, x1, y1 = rect
+        panel = full[y0 + 2 : y1 - 1, x0 + 2 : x1 - 1]
+        blob, bands = self._ocr_panel(panel)
+        if not bands:
+            return False
+        self.rect = (x0 + 2, y0 + 2, x1 - 1, y1 - 1)
+        self.bands = bands
+        self._layout_ok = True
+        return True
+
+    def read_text(self, *, allow_redetect: bool = True) -> str:
+        engine = _get_ocr_engine()
+        if engine is None:
+            return ""
+        if not self._layout_ok and not self._init_layout():
+            return ""
+        if self.rect is None:
+            return ""
+        try:
+            shot = self._grab(self.rect)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("同花顺信息框小图截取失败：{}", exc)
+            self._layout_ok = False
+            return ""
+        if shot.size == 0:
+            self._layout_ok = False
+            return ""
+        crops = [shot[top:bottom, :, :][:, :, ::-1] for top, bottom in self.bands]
+        try:
+            recs, _ = engine.text_rec(crops)
+            blob = "\n".join(
+                _normalize_ocr_line(str(item[0]))
+                for item in (recs or [])
+                if isinstance(item, (list, tuple)) and item and str(item[0]).strip()
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("同花顺信息框逐行 OCR 失败：{}", exc)
+            blob = ""
+        if parse_ths_tooltip(blob) is not None:
+            return blob
+        full_blob, bands = self._ocr_panel(shot)
+        if bands:
+            self.bands = bands
+            self._layout_ok = True
+        if parse_ths_tooltip(full_blob) is not None:
+            return full_blob
+        if allow_redetect and self._init_layout():
+            retried = self.read_text(allow_redetect=False)
+            if parse_ths_tooltip(retried) is not None:
+                return retried
+        self._layout_ok = False
+        return blob or full_blob
+
+
+def _ocr_tooltip_text(hwnd: int) -> str:
+    if not hwnd:
+        return ""
+    reader = _OCR_READERS.get(int(hwnd))
+    if reader is None:
+        reader = _OcrTooltipReader(int(hwnd))
+        _OCR_READERS[int(hwnd)] = reader
+    try:
+        return reader.read_text()
+    except Exception as exc:  # noqa: BLE001
+        reader._layout_ok = False
+        logger.debug("同花顺信息框 OCR 兜底失败：{}", exc)
+        return ""
 
 
 def _node_blob(node: Any) -> str:
@@ -588,12 +1048,37 @@ def _same_pid_texts(hwnd: int) -> str:
     return "\n".join(found)
 
 
+def _find_named_node(root: Any, target: str, *, max_depth: int = 14, max_nodes: int = 900) -> Any:
+    """有界广度优先找第一个 Name 等于 target 的控件，避免 UIA 原生查找超时。"""
+    queue: list[tuple[Any, int]] = [(root, 0)]
+    seen = 0
+    while queue and seen < max_nodes:
+        node, depth = queue.pop(0)
+        seen += 1
+        try:
+            name = str(getattr(node, "Name", "") or "").strip()
+        except Exception:  # noqa: BLE001
+            name = ""
+        if name == target:
+            return node
+        if depth >= max_depth:
+            continue
+        try:
+            children = node.GetChildren()
+        except Exception:  # noqa: BLE001
+            children = []
+        for child in children[:60]:
+            queue.append((child, depth + 1))
+    return None
+
+
 def _info_panel_texts(hwnd: int) -> str:
     """
     定点找主图右侧/左侧的信息框。
 
     整棵树节点上千个，从根往下扫会超时、也容易被裁掉。
-    信息框里一定有「开盘」标签，先用 UIA 原生查找定位它，再收父容器。
+    信息框里一定有「开盘」标签，先用有界广度优先找到它，再收父容器。
+    新版同花顺的数值是自绘的，UIA 只能拿到标签；拿不到数值时由截图 OCR 兜底。
     """
     if not hwnd:
         return ""
@@ -605,33 +1090,44 @@ def _info_panel_texts(hwnd: int) -> str:
         root = auto.ControlFromHandle(int(hwnd))
         if root is None:
             return ""
-        node = auto.Control(searchFromControl=root, Name="开盘", searchDepth=14)
+        node = _find_named_node(root, "开盘")
+        if node is None:
+            return ""
+        parent = node.GetParentControl()
     except Exception:  # noqa: BLE001
         return ""
-    if not node:
-        return ""
-    parent = node.GetParentControl()
     if parent is None:
         return ""
     text = ""
-    for _ in range(3):
+    for _ in range(2):
         chunks: list[str] = []
-        _walk_uia(parent, chunks, depth=0, max_depth=4, max_chunks=80)
+        try:
+            _walk_uia(parent, chunks, depth=0, max_depth=4, max_chunks=80)
+        except Exception:  # noqa: BLE001
+            return text
         text = "\n".join(chunks)
         if parse_ths_tooltip(text) is not None:
             return text
         # 信息框正在换行/重绘时可能只拿到标签，等一拍再读。
-        time.sleep(0.12)
+        time.sleep(0.08)
     return text
 
 
 def collect_chart_texts(hwnd: int) -> str:
-    """主图 + 鼠标下 + 同进程弹层，三路拼在一起再解析。"""
+    """截图 OCR + 主图 UIA + 鼠标下 + 同进程弹层，多路拼在一起再解析。"""
+    ocr = _ocr_tooltip_text(hwnd)
+    if parse_ths_tooltip(ocr) is not None:
+        return ocr
     panel = _info_panel_texts(hwnd)
     if parse_ths_tooltip(panel) is not None:
         return panel
     parts = [panel, _cursor_texts(), _window_texts(hwnd), _same_pid_texts(hwnd)]
-    return "\n".join(p for p in parts if p)
+    uia = "\n".join(p for p in parts if p)
+    if parse_ths_tooltip(uia) is not None:
+        return uia
+    if ocr:
+        return "\n".join(p for p in (uia, ocr) if p)
+    return uia
 
 
 def _foreground_title() -> str:
@@ -781,6 +1277,8 @@ def scrape_ths_klines(
     limit: int = 200,
     end: Any = None,
     progress: Callable[[int, int, str], None] | None = None,
+    stop_before: Any = None,
+    planned: int | None = None,
 ) -> pd.DataFrame:
     """
     打开已有的期货通主图，用方向键把信息框一根根读下来。
@@ -791,14 +1289,18 @@ def scrape_ths_klines(
     - 填的是历史时点 → 光标由你手动停在那根K线上，程序只预读确认、向右多读几根做余量。
     progress(已读根数, 计划根数, 最新读到的时间) 每根回调一次，给界面刷进度条。
     """
+    _require_ths_period(period)
     import pyautogui
 
+    display_total = max(2, int(planned)) if planned else max(2, int(limit))
     ths_cfg = (cfg.get("data") or {}).get("ths_chart") or {}
     pause = float(ths_cfg.get("pause_sec", 0.45))
     ready = float(ths_cfg.get("ready_sec", 3))
     margin = max(0, int(ths_cfg.get("margin_bars", 3) or 0))
     manual = not _target_is_latest(end, period)
     begin_ths_scrape()
+    # OCR 模型首次加载较慢，放到 3 秒准备时间里预热，不额外卡住第一根。
+    threading.Thread(target=_get_ocr_engine, name="ThsOcrPrewarm", daemon=True).start()
     _wait_for_ready(ready, ths_stop_requested)
     if ths_stop_requested():
         raise ThsScrapeStopped("已取消，还没有开始读图")
@@ -811,6 +1313,8 @@ def scrape_ths_klines(
         if parse_ths_tooltip(collect_chart_texts(hwnd)) is not None:
             break
         time.sleep(0.25)
+    # 先核对主图合约，选错合约几秒内就提示，不白读几千根。
+    _check_chart_symbol(hwnd, symbol)
 
     if manual:
         start_at = _manual_start(hwnd, end=end, period=period, margin=margin)
@@ -822,10 +1326,15 @@ def scrape_ths_klines(
         raise ThsScrapeStopped("已取消，还没有开始读图")
 
     logged_miss: dict[str, Any] = {"done": False, "sample": ""}
+    # 读图参照时刻：历史批次从结束时间起步；之后每读到一根就把它当下一根的参照，
+    # 往回跨年（例如读到 2026-01-02 后下一根是 12-31）年份也能就近补对。
+    last_seen: dict[str, Any] = {"ts": end}
 
     def _read() -> dict[str, Any] | None:
         blob = collect_chart_texts(hwnd)
-        row = parse_ths_tooltip(blob)
+        row = parse_ths_tooltip(blob, ref=last_seen["ts"])
+        if row is not None:
+            last_seen["ts"] = row["datetime"]
         if row is None and not logged_miss["done"]:
             logged_miss["done"] = True
             logged_miss["sample"] = blob or ""
@@ -847,10 +1356,16 @@ def scrape_ths_klines(
             stamp = pd.Timestamp(row["datetime"]).strftime("%Y-%m-%d %H:%M")
         except (KeyError, TypeError, ValueError):
             stamp = ""
-        progress(read_n, limit, stamp)
+        progress(read_n, display_total, stamp)
 
     if progress is not None:
-        progress(0, limit, "")
+        progress(0, display_total, "")
+    # 先读几根核对周期：主图周期和选的不是同一个时马上报错，不等整批读完。
+    seed_rows = _preflight_period_rows(
+        _read, _press, period, pause_sec=pause, should_stop=ths_stop_requested
+    )
+    if ths_stop_requested():
+        raise ThsScrapeStopped("已停止，还没有开始读 K 线")
     logger.info("开始从同花顺图读取 {} {}，最多 {} 根。按 ESC 或点「停止读图」可停。", symbol, period, limit)
     old_pause = pyautogui.PAUSE
     pyautogui.PAUSE = 0.05
@@ -862,6 +1377,8 @@ def scrape_ths_klines(
             pause_sec=pause,
             should_stop=ths_stop_requested,
             on_read=_on_row,
+            stop_before=stop_before,
+            seed=seed_rows,
         )
     finally:
         pyautogui.PAUSE = old_pause
@@ -906,13 +1423,17 @@ def scrape_ths_klines_range(
     """
     from src.data.coverage import ensure_period, expected_bar_count
 
+    _require_ths_period(period)
     ths_cfg = (cfg.get("data") or {}).get("ths_chart") or {}
     cap = max(10, min(5000, int(max_bars or 5000)))
     configured = ths_cfg.get("max_bars")
     if configured:
         cap = max(10, min(cap, int(configured)))
+    walk_limit = cap
+    planned = cap
     if start is not None and end is not None:
-        want = expected_bar_count(start, end, period) + 10
+        # 按带上品种时段的预期根数估，夜盘跨零点的 00:00~02:30 也要算进去。
+        want = expected_bar_count(start, end, period, symbol=symbol) + 10
         if want > cap:
             logger.warning(
                 "这段时段约需 {} 根，超过单次读图上限 {} 根；这次只读最近 {} 根，"
@@ -921,12 +1442,22 @@ def scrape_ths_klines_range(
                 cap,
                 cap,
             )
-            want = cap
-    else:
-        want = cap
-    want = max(10, want)
-    logger.info("按时段读图 {} {}：预计 {} 根，单次上限 {} 根", symbol, period, want, cap)
-    frame = scrape_ths_klines(cfg, symbol, period, limit=want, end=end, progress=progress)
+            planned = cap
+        else:
+            planned = want
+    planned = max(10, planned)
+    logger.info("按时段读图 {} {}：预计 {} 根，单次上限 {} 根", symbol, period, planned, cap)
+    # 不再按预期根数截断：走到开始时间才停，单次上限只作硬上限。
+    frame = scrape_ths_klines(
+        cfg,
+        symbol,
+        period,
+        limit=walk_limit,
+        end=end,
+        progress=progress,
+        stop_before=start,
+        planned=planned,
+    )
     ensure_period(frame, period)
     return frame
 

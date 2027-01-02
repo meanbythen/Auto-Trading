@@ -129,6 +129,8 @@ for _pkg in (
     "akshare",
     "uiautomation",
     "comtypes",
+    "rapidocr_onnxruntime",  # 同花顺信息框截图 OCR 兜底，模型/字典随包收集
+    "onnxruntime",
     "curl_cffi",
     "openctp_ctp",
     "tqsdk",
@@ -186,6 +188,8 @@ hiddenimports += [
     "uiautomation",
     "comtypes",
     "comtypes.client",
+    "rapidocr_onnxruntime",
+    "onnxruntime",
     "curl_cffi",
     "tqsdk",
     "bs4",

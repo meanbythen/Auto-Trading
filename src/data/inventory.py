@@ -472,6 +472,42 @@ def _raw_where(
     return " AND ".join(clauses), tuple(params)
 
 
+def _ingest_where(
+    *,
+    source: str | None,
+    symbol: str | None,
+    period: str | None,
+    ts_from: str | None,
+    ts_to: str | None,
+) -> tuple[str, tuple[Any, ...]]:
+    """历史读取记录（ingest_log）的筛选：按来源/合约/周期，时间段按读到的范围是否重叠。"""
+    clauses: list[str] = ["1=1"]
+    params: list[Any] = []
+    if period:
+        clauses.append("period = ?")
+        params.append(canonical_period(period))
+    src = normalize_source(source) if source else ""
+    name = str(symbol or "").strip()
+    if src:
+        clauses.append("source = ?")
+        params.append(src)
+    if name and src:
+        clauses.append("symbol = ?")
+        params.append(storage_symbol(name, src))
+    elif name:
+        clauses.append("(symbol = ? OR symbol LIKE ?)")
+        params.extend([name, f"{name}@%"])
+    start = _stamp_bound(ts_from or "", end=False)
+    stop = _stamp_bound(ts_to or "", end=True)
+    if start:
+        clauses.append("COALESCE(NULLIF(read_to, ''), requested_to, '') >= ?")
+        params.append(start)
+    if stop:
+        clauses.append("COALESCE(NULLIF(read_from, ''), requested_from, '') <= ?")
+        params.append(stop)
+    return " AND ".join(clauses), tuple(params)
+
+
 def preview_purge(
     root: Path | str,
     *,
@@ -482,7 +518,7 @@ def preview_purge(
     ts_to: str | None = None,
     layers: str = "both",
 ) -> dict[str, Any]:
-    """先数会删多少根，还不真删。"""
+    """先数会删多少根，还不真删。读取记录会跟清洗库一起清理。"""
     if not str(source or "").strip() and not str(symbol or "").strip():
         raise ValueError("请至少选一个数据源，或填一个合约，避免把整个库清空。")
     base = Path(root)
@@ -496,11 +532,16 @@ def preview_purge(
     r_sql, r_params = _raw_where(
         source=source, symbol=symbol, period=period, ts_from=ts_from, ts_to=ts_to
     )
+    i_sql, i_params = _ingest_where(
+        source=source, symbol=symbol, period=period, ts_from=ts_from, ts_to=ts_to
+    )
     clean_n = clean_store.count_where(c_sql, c_params) if want_clean else 0
     raw_n = raw_store.count_where(r_sql, r_params) if want_raw else 0
+    ingest_n = clean_store.count_ingests_where(i_sql, i_params) if want_clean else 0
     return {
         "clean_n": clean_n,
         "raw_n": raw_n,
+        "ingest_n": ingest_n,
         "clean_keys": clean_store.keys_where(c_sql, c_params) if want_clean else [],
         "raw_keys": raw_store.keys_where(r_sql, r_params) if want_raw else [],
     }
@@ -663,6 +704,12 @@ def purge_klines(
     )
     clean_deleted = clean_store.delete_where(c_sql, c_params) if want_clean else 0
     raw_deleted = raw_store.delete_where(r_sql, r_params) if want_raw else 0
+    ingest_deleted = 0
+    if want_clean:
+        i_sql, i_params = _ingest_where(
+            source=source, symbol=symbol, period=period, ts_from=ts_from, ts_to=ts_to
+        )
+        ingest_deleted = clean_store.delete_ingests_where(i_sql, i_params)
     csv_n = 0
     csv_locked: list[str] = []
     if want_clean:
@@ -676,6 +723,7 @@ def purge_klines(
     return {
         "clean_deleted": clean_deleted,
         "raw_deleted": raw_deleted,
+        "ingest_deleted": ingest_deleted,
         "csv_touched": csv_n,
         "csv_locked": csv_locked,
         "clean_n": preview["clean_n"],

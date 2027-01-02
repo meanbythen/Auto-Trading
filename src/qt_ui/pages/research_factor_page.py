@@ -115,6 +115,32 @@ class FactorMiningPage(QWidget):
         self.light_labels: dict[str, QLabel] = {}
         self.pick_boxes: dict[str, QCheckBox] = {}
         self._build_ui()
+        self._setup_page_state()
+
+    def _setup_page_state(self) -> None:
+        """记住挖掘目标、条件、时间段和表达式；结束日期默认仍跟今天走。"""
+        from src.qt_ui.page_state import PageState
+
+        self._page_state = PageState(self.context, "research_factor")
+        for key, widget in (
+            ("goal", self.goal),
+            ("mode", self.mode),
+            ("require_oi", self.require_oi),
+            ("offhours", self.offhours),
+            ("source", self.source),
+            ("symbol", self.symbol),
+            ("scope", self.scope),
+            ("period", self.period),
+            ("range", self.range),
+            ("start", self.start),
+            ("night", self.night),
+            ("cross", self.cross),
+            ("expr", self.expr_edit),
+            ("include_alpha", self.include_alpha),
+        ):
+            self._page_state.bind(key, widget)
+        self._page_state.bind("end", self.end, rolling_today=True)
+        self._page_state.restore()
 
     # ------------------------------ 构建 ------------------------------
 

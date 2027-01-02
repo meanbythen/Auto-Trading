@@ -133,6 +133,21 @@ class WatchQuotePanel(QWidget):
                 result.append(text)
         return result
 
+    def set_symbols(self, symbols: list[str]) -> None:
+        """整表换成给定合约名单（恢复页面设置用），不改配置、不发 symbols_changed。"""
+        rows = [str(item).strip() for item in symbols][: self._rows]
+        self._suppress = True
+        try:
+            for row in range(self._rows):
+                want = rows[row] if row < len(rows) else ""
+                if self._row_symbol(row) != want:
+                    item = self.table.item(row, 0)
+                    if item is not None:
+                        item.setText(want)
+                self._clear_row(row)
+        finally:
+            self._suppress = False
+
     def _row_symbol(self, row: int) -> str:
         item = self.table.item(row, 0)
         return item.text().strip() if item is not None else ""

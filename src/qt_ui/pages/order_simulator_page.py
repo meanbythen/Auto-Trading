@@ -37,6 +37,18 @@ class OrderSimulatorPage(QWidget):
         self.context = context
         self._busy = False
         self._build_ui()
+        self._setup_page_state()
+
+    def _setup_page_state(self) -> None:
+        """记住上次填的品种、手数、价格和操作方向。"""
+        from src.qt_ui.page_state import PageState
+
+        self._page_state = PageState(self.context, "order_simulator")
+        self._page_state.bind("symbol", self.symbol_edit)
+        self._page_state.bind("volume", self.volume_edit)
+        self._page_state.bind("price", self.price_edit)
+        self._page_state.bind("side", self.side_combo)
+        self._page_state.restore()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
