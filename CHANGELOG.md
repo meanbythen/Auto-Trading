@@ -4,6 +4,37 @@
 
 规则写在 README 的「版本」一节。已经写在这里的旧版本不再改写，新的改动加在最上面。
 
+## 74.31.0 — 2027-01-02
+
+### 数据管理拆成四页，并新增多源 K 线校验（同口径 15 分钟复核 + EMA60/120 交叉）
+
+- 数据管理按职责拆成四个同级页面：
+  - [src/qt_ui/pages/data_source_page.py](src/qt_ui/pages/data_source_page.py)：数据源页，原「行情数据源」卡（天勤行情账号下拉、新增/修改/删除、保存行情源）集中到这一处；密码仍只写本机密钥。
+  - [src/qt_ui/pages/kline_manage_page.py](src/qt_ui/pages/kline_manage_page.py)：K线管理页，保留同花顺读图、停止读图/ESC、本地 K 线库存查看、删除/清除拼合/查看单根、持仓量覆盖审计、K 线解析缓存概况/上限/清空与目录刷新；右侧保留操作账本。
+  - [src/qt_ui/pages/tick_collect_page.py](src/qt_ui/pages/tick_collect_page.py)：TICK采集页，保留自动采集开关、启动/停止、合成 K 线、下载/补齐历史 tick、tick 库存查看/抽查/删除；2 秒刷新定时器改由本页 `showEvent`/`hideEvent` 启停，离开页面只停界面刷新，后台采集继续运行。
+  - [src/qt_ui/pages/kline_validate_page.py](src/qt_ui/pages/kline_validate_page.py)：新增 K线校验页，支持合约/周期选择、开始校验（后台线程）、结果分页（结论、来源与EMA、EMA交叉对照、15分钟复核、同刻明细）、明细筛选、导出 Excel，以及保留旧版「检查行情质量」并排报告入口。
+  - [src/qt_ui/pages/data_common.py](src/qt_ui/pages/data_common.py)：抽出可空时间段控件、活动账本写入与本地文件打开等共用小工具；删除原单页 `data_page.py`。
+  - [src/qt_ui/app.py](src/qt_ui/app.py)：左侧「数据」分组改为「数据源 / K线管理 / TICK采集 / K线校验」四个同级页面，并更新页面标题与说明。
+- [src/data/kline_validate.py](src/data/kline_validate.py)：新增只读多源校验后端，复用 `quality.inspect_quote_book` 的覆盖与同刻 OHLC 结果，补充：
+  - 时间口径核对：沿用整体错开一根提示；同刻根数、收盘一致率、差≥1跳/≥5跳、阴阳不一致、最大价差。
+  - 同口径 15 分钟复核：目标周期为 30/60/240 分钟时，读取本地各家 15 分钟并按连续交易分钟重拼目标周期，分别与本地目标周期、以及两家重拼结果互相对照，用于区分「15分钟底层数据不一致」与「周期聚合/时间口径差异」。
+  - EMA60/EMA120 与交叉：按各家全部历史算最新 EMA、多空状态与最近交叉；再截到两家共同时间范围、同参数同预热重新计算，区分「历史起点/EMA预热差异」与「同价格口径下仍不一致」。
+  - 结论分类（多源一致、价格数据不一致、周期聚合/时间口径差异、15分钟底层数据不一致、目标周期价格不一致（待15分钟复核）、EMA 历史起点/预热差异、EMA 交叉不一致、只有一家数据、没有可比库存）与 Excel 导出（总览/结论明细/来源与EMA/EMA交叉对照/15分钟复核/同刻明细/问题K线）。
+- [src/data/quality.py](src/data/quality.py)：仅新增 `bar_table_columns()`、`write_table_sheet()` 两个公开包装，供校验页与导出复用原有明细表列与样式，不改原检查逻辑与报告内容。
+- [src/data/datafeed.py](src/data/datafeed.py)：补上 74.30.1 新增 `KlineProvider.fetch(..., force_download=...)` 后 `BaseDatafeed.fetch` / `DatafeedRouter.fetch` 未同步该参数的契约缺口，`tests/test_datafeed_contract.py` 恢复通过。
+- [tests/test_kline_validate.py](tests/test_kline_validate.py)：新增 7 项测试，覆盖多源一致、15分钟一致但60分钟不同（判定周期聚合/时间口径差异）、15分钟底层不一致、缺同花顺15分钟时提示待复核、EMA 历史起点/预热差异、空库存/只有一家、校验页同步运行与明细筛选。新增测试 7 项通过；`tests/test_quality.py`、`tests/test_data_maintenance.py`、`tests/test_kline_lower_rebuild.py` 与新增测试合计 28 项通过；最终相关定向集合 40 项通过（另含 `tests/test_datafeed_contract.py` 10 项与主窗口/数据页 2 项冒烟）；修改模块 `ruff`、`mypy` 通过。全量 `pytest -q` 结果：6 项失败，其中 1 项为上述 `BaseDatafeed` 契约缺口（本版已修，复跑 `tests/test_datafeed_contract.py` 通过），其余 5 项为既有日期/交割月敏感失败（`test_crash_recovery.py::test_order_intent_context_clears_after_normal_exit` 硬编码 2026 年、`test_qt_smoke.py::test_run_page_notice_card`、`test_runner_guard.py` 3 条：2027-01-02 下 fu2701 已进入交割月，提前触发交割月拒开仓），与本次数据页拆分/校验无关，未改动。
+- 真实数据说明（诚实报告）：本次未在本机执行真实同花顺读图（需要打开期货通并抢占鼠标）。只读本地库存校验 AU2702 60 分钟时，本地只有天勤一家（清洗库 2294 根、同花顺图 0 根），同口径 15 分钟也只有天勤一家；校验结论为「只有一家数据」并提示先读取同花顺图/15分钟，没有伪造跨源一致性结论。
+
+## 74.30.1 — 2027-01-02
+
+### 修复天勤长周期 K 线大量缺槽、网络补全无效
+
+- 根因：天勤 60 分钟原生时间戳是墙上整点（如 03:00、11:00、12:00、14:00），程序图表槽位按连续交易分钟收右标签（如 02:30、10:00、11:15、14:15、15:00），导致大量 K 线落在槽外、图上显示缺槽；AU2702 等本地 1 分钟只覆盖最近一段时，旧重拼逻辑无法补齐更早的 60 分钟。此外，K 线页本地加载直接读库存，不重拼；「网络补全」调用 `KlineProvider.fetch` 时又因本地日期跨度已覆盖而直接短路，不会真正联网。
+- [src/data/periods.py](src/data/periods.py)：新增 `bars_from_lower_bars`，按连续交易分钟把已对齐的 15/5 分钟 K 线聚合成 30/60/240 分钟（含午休、夜盘尾桶），时间戳与图表槽位一致。
+- [src/data/kline.py](src/data/kline.py)：`_rebuild_from_local_minutes` 不再只用 1 分钟，改为在本地 1/5/15 分钟里选覆盖范围最大的一种重拼（AU2702 即用完整 15 分钟补 60 分钟）；新增 `local_history` 只读本地库存并重拼、不联网；`fetch`/`_fetch_impl` 新增 `force_download` 参数，强制补全时跳过本地覆盖短路与旧缓存。
+- [src/data/chart_backfill.py](src/data/chart_backfill.py)：K 线页本地来源改走 `local_history`，首次加载即可补齐；网络补全对天勤 30/60/240 分钟先拉同合约 15 分钟再拉目标周期，并强制 `force_download=True`，避免拿到墙上整点后再次填不进槽位。
+- [tests/test_kline_lower_rebuild.py](tests/test_kline_lower_rebuild.py)：新增 5 项测试：15 分钟拼 60 分钟日盘、夜盘尾桶、本地 60 分钟墙上整点重拼为右标签、网络补全强制跳过本地覆盖短路、天勤 60 分钟补全先拉 15 分钟。K 线与图表相关回归 106 项通过，`ruff`、`mypy`、`tools/check_doc_versions.py` 通过。
+
 ## 74.30.0 — 2027-01-01
 
 ### 回测新增结构化止损标签与事后止损评估模块

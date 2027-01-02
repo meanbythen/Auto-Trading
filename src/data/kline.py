@@ -32,6 +32,7 @@ from src.data.bar_store import (
 )
 from src.data.datafeed import BaseDatafeed, DatafeedRouter
 from src.data.periods import (
+    bars_from_lower_bars,
     bars_from_minutes,
     cache_tag,
     canonical_period,
@@ -378,8 +379,13 @@ class KlineProvider(BaseDatafeed):
         keep_history: bool = False,
         start: str | None = None,
         end: str | None = None,
+        force_download: bool = False,
     ) -> pd.DataFrame:
-        """获取 K 线，并记录来源、下载耗时、接收时间和最新 K 线年龄。"""
+        """获取 K 线，并记录来源、下载耗时、接收时间和最新 K 线年龄。
+
+        force_download=True 只给「网络补全」用：即使本地日期跨度已覆盖，也要
+        真的去网上拉一次，避免本地中间有缺槽时误以为已经齐了。
+        """
         canonical = canonical_period(period or self.period)
         key = self._market_health_key(symbol, canonical)
         started_at = datetime.now().astimezone()
@@ -387,9 +393,9 @@ class KlineProvider(BaseDatafeed):
         cache_key: tuple | None = None
         try:
             # 回测、优选会反复要同一段历史，整张表读完就留在内存里。
-            # 实盘扫描要的是最新一根，绝对不能吃旧表。
+            # 实盘扫描要的是最新一根，绝对不能吃旧表；强制补全也不吃旧表。
             bars: pd.DataFrame | None = None
-            if keep_history and self.source != "demo":
+            if keep_history and self.source != "demo" and not force_download:
                 cache_key = self._fetch_cache_key(symbol, canonical, start, end)
                 bars = _fetch_cache_get(cache_key)
             if bars is None:
@@ -400,6 +406,7 @@ class KlineProvider(BaseDatafeed):
                     keep_history=keep_history,
                     start=start,
                     end=end,
+                    force_download=force_download,
                 )
                 if cache_key is not None and bars is not None and len(bars) > 0:
                     # 读完再取一次钥匙：这次下载可能往库里补了新K线，时间戳已经变了。
@@ -543,6 +550,7 @@ class KlineProvider(BaseDatafeed):
         keep_history: bool = False,
         start: str | None = None,
         end: str | None = None,
+        force_download: bool = False,
     ) -> pd.DataFrame:
         """
         获取指定合约的分钟K线。
@@ -609,7 +617,12 @@ class KlineProvider(BaseDatafeed):
             )
         # 回测区间落在过去，而且本地从开始日到结束日都有K线：这段本地数据是齐的，优先用本地。
         # 仍要用 1 分钟把夜盘第一根等对不齐的 K 线补成同花顺时间戳。
-        if keep_history and self.source != "csv" and self._local_covers_requested(local, start, end):
+        if (
+            keep_history
+            and not force_download
+            and self.source != "csv"
+            and self._local_covers_requested(local, start, end)
+        ):
             logger.info(
                 "本地K线已覆盖 {} ~ {}，优先使用本地 {} 根（{} ~ {}）",
                 start or "起",
@@ -1028,16 +1041,33 @@ class KlineProvider(BaseDatafeed):
 
     def _local_minutes(self, symbol: str, *, limit: int | None = None) -> pd.DataFrame | None:
         """本地库存里的 1 分钟。实盘只读最近一段，回测才读全。"""
+        return self._local_period_bars(symbol, "1", limit=limit)
+
+    def _local_period_bars(
+        self, symbol: str, period: str, *, limit: int | None = None
+    ) -> pd.DataFrame | None:
+        """读本地这家来源的任意周期库存，数据库没有再退回本地 CSV。"""
         stored_name = self._stored_symbol(symbol)
-        stored = self.store.load(stored_name, "1", limit=limit)
+        stored = self.store.load(stored_name, period, limit=limit)
         if stored is not None and len(stored) > 0:
             return self._normalize_ohlc(stored)
         if limit is not None:
             return None
-        cached = self._load_cache(stored_name, "1")
+        cached = self._load_cache(stored_name, period)
         if cached is not None and len(cached) > 0:
             return self._normalize_ohlc(cached)
         return None
+
+    def local_history(self, symbol: str, period: str) -> pd.DataFrame | None:
+        """只读本地库存并做能做的短周期重拼，不联网。给 K 线页首次加载/本地补全用。"""
+        code = canonical_period(period)
+        local = self._prepare_local(symbol, code, limit=None)
+        if local is None or len(local) == 0:
+            return None
+        if self.source == "tq":
+            rebuilt = self._rebuild_from_local_minutes(symbol, code, local)
+            return rebuilt if rebuilt is not None and len(rebuilt) > 0 else local
+        return local
 
     def _minute_load_limit(self, frame: pd.DataFrame | None, period: str) -> int | None:
         """实盘窗口大约 200 根，按周期估要多少根 1 分钟；回测长历史不截。"""
@@ -1152,21 +1182,65 @@ class KlineProvider(BaseDatafeed):
         period: str,
         frame: pd.DataFrame | None,
     ) -> pd.DataFrame | None:
-        """只用本地这家来源的 1 分钟重拼，不混新浪。"""
+        """只用本地这家来源的短周期重拼，不混新浪，也不联网。
+
+        目标 30/60/240 分钟优先用覆盖范围最大的本地 1/5/15 分钟；例如天勤
+        60 分钟是墙上整点而本地 15 分钟完整时，用 15 分钟按连续交易分钟拼
+        出右标签 60 分钟，覆盖范围比只有最近一段的 1 分钟更完整。
+        """
         if frame is None or len(frame) == 0 or not _rebuildable_minute_period(period):
             return frame
-        minutes = self._clip_minutes_to_frame(
-            self._local_minutes(symbol, limit=self._minute_load_limit(frame, period)),
-            frame,
-            period,
-        )
-        if minutes is None or len(minutes) < 3:
+        try:
+            code = canonical_period(period)
+            step = int(code)
+        except (TypeError, ValueError):
+            return frame
+        sources: list[int] = [1]
+        if step >= 30 and step % 5 == 0:
+            sources.append(5)
+        if step >= 30 and step % 15 == 0:
+            sources.append(15)
+        best_built: pd.DataFrame | None = None
+        best_covered = 0
+        frame_start = pd.Timestamp(frame.index.min())
+        frame_end = pd.Timestamp(frame.index.max())
+        for src in sources:
+            lower = self._clip_minutes_to_frame(
+                self._local_period_bars(
+                    symbol,
+                    str(src),
+                    limit=self._minute_load_limit(frame, code),
+                ),
+                frame,
+                code,
+            )
+            if lower is None or len(lower) < (3 if src == 1 else 2):
+                continue
+            try:
+                if src == 1:
+                    built = bars_from_minutes(lower, code, symbol=symbol)
+                else:
+                    built = bars_from_lower_bars(lower, code, src, symbol=symbol)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("本地{}分钟没能拼成{}: {}", src, period_label(code), exc)
+                continue
+            if built is None or len(built) == 0:
+                continue
+            covered = int(
+                (
+                    (built.index >= frame_start)
+                    & (built.index <= frame_end)
+                ).sum()
+            )
+            if covered > best_covered:
+                best_built = built
+                best_covered = covered
+        if best_built is None:
             return frame
         try:
-            built = bars_from_minutes(minutes, period, symbol=symbol)
-            merged, _complete = overlay_minute_bars(frame, built, int(canonical_period(period)))
+            merged, _complete = overlay_minute_bars(frame, best_built, step)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("本地1分钟没能拼成{}，仍用原K线: {}", period_label(period), exc)
+            logger.warning("本地短周期没能拼成{}，仍用原K线: {}", period_label(code), exc)
             return frame
         return merged if merged is not None else frame
 

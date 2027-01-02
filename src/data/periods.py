@@ -610,8 +610,8 @@ def bars_from_session_clock(
     index = to_db_index(data.index).floor("min")
     hm = (index.hour * 60 + index.minute).to_numpy(dtype=np.int64)
     n = len(index)
-    close_hm = np.full(n, -1, dtype=np.int64)
-    extra_days = np.zeros(n, dtype=np.int64)
+    close_hm: np.ndarray = np.full(n, -1, dtype=np.int64)
+    extra_days: np.ndarray = np.zeros(n, dtype=np.int64)
 
     for start, end in segments:
         start_m = start.hour * 60 + start.minute
@@ -668,8 +668,8 @@ def _group_tags(
     base_days：0=当日，-1=前一日夜盘跨零点后的凌晨。
     """
     n = len(index)
-    kind = np.full(n, -1, dtype=np.int8)
-    base_days = np.zeros(n, dtype=np.int64)
+    kind: np.ndarray = np.full(n, -1, dtype=np.int8)
+    base_days: np.ndarray = np.zeros(n, dtype=np.int64)
     hm = np.asarray(index.hour * 60 + index.minute, dtype=np.int64)
     for start, end in segments:
         start_m = start.hour * 60 + start.minute
@@ -837,7 +837,7 @@ def _session_open_edge_mask(index: pd.DatetimeIndex, step: int) -> np.ndarray:
     """
     step = int(step)
     end_m = np.asarray(index.hour * 60 + index.minute, dtype=np.int64)
-    mask = np.zeros(len(end_m), dtype=bool)
+    mask: np.ndarray = np.zeros(len(end_m), dtype=bool)
     for open_m in _SESSION_OPEN_MINUTES:
         mask |= end_m == open_m + step
         # 开盘时刻本身整除周期时（如 21:00 的 60 分钟），也算开盘边
@@ -855,7 +855,7 @@ def _session_close_edge_mask(index: pd.DatetimeIndex, step: int) -> np.ndarray:
     """
     step = int(step)
     end_m = np.asarray(index.hour * 60 + index.minute, dtype=np.int64)
-    mask = np.zeros(len(end_m), dtype=bool)
+    mask: np.ndarray = np.zeros(len(end_m), dtype=bool)
     for close_m in _SESSION_CLOSE_MINUTES:
         mask |= end_m == close_m
         # 收盘时刻本身整除周期时（如 15:00 的 60 分钟），也算收盘边
@@ -929,6 +929,77 @@ def bars_from_minutes(
         kept = pd.concat([kept, out.loc[[last_ts]]]).sort_index()
         kept = kept[~kept.index.duplicated(keep="last")]
     return kept
+
+
+def bars_from_lower_bars(
+    lower_bars: pd.DataFrame | None,
+    period: str,
+    source_period: str | int,
+    *,
+    symbol: str = "",
+) -> pd.DataFrame | None:
+    """用已对齐的短周期 K（15/5/1 分钟）重拼 30 分钟及以上 K 线。
+
+    天勤 60 分钟常是墙上整点，和程序按连续交易分钟收出的右标签对不上；本地
+    15 分钟完整时，可以按同样的连续交易分钟桶聚合出 60 分钟，而不必等 1 分钟
+    覆盖全历史。只处理目标周期 >=30 且能被源周期整除的情况。
+    """
+    try:
+        step = int(canonical_period(period))
+        src = int(canonical_period(str(source_period)))
+    except (TypeError, ValueError):
+        return None
+    if step < 30 or src <= 0 or src >= step or step % src != 0:
+        return None
+    if lower_bars is None or len(lower_bars) == 0:
+        return None
+    columns = [
+        name
+        for name in ("open", "high", "low", "close", "volume", "oi")
+        if name in lower_bars.columns
+    ]
+    if "close" not in columns:
+        return None
+    data = lower_bars.sort_index()
+    index = to_db_index(data.index).floor("min")
+    if index.duplicated().any():
+        keep = ~index.duplicated(keep="last")
+        data = data.loc[keep]
+        index = index[keep]
+    kind, base_days = _group_tags(index, trading_segments_for_symbol(symbol))
+    fills = [
+        continuous_fill_minutes(stamp, step, symbol=symbol) for stamp in index
+    ]
+    valid: np.ndarray = np.asarray(
+        [
+            int(k) >= 0 and fill is not None and int(fill) > 0
+            for k, fill in zip(kind, fills, strict=True)
+        ],
+        dtype=bool,
+    )
+    if not valid.any():
+        return pd.DataFrame(columns=list(dict.fromkeys(columns + ["minute_count"])))
+    fill_arr: np.ndarray = np.asarray(
+        [int(fill) if fill is not None else -1 for fill in fills], dtype=np.int64
+    )
+    day_ord = (index.normalize() - pd.Timestamp("1970-01-01")).days + base_days
+    group = day_ord * 2 + kind.astype(np.int64)
+    frame = data.loc[valid, columns].copy()
+    frame.insert(0, "ts", index[valid])
+    frame.insert(0, "group", group[valid])
+    frame.insert(2, "bucket", (fill_arr[valid] - 1) // step)
+    frame = frame.sort_values(["group", "bucket", "ts"], kind="mergesort")
+    grouped = frame.groupby(["group", "bucket"], sort=False)
+    agg: dict[str, str] = {"open": "first", "high": "max", "low": "min", "close": "last"}
+    if "volume" in columns:
+        agg["volume"] = "sum"
+    if "oi" in columns:
+        agg["oi"] = "last"
+    out = grouped.agg(agg)
+    out["minute_count"] = grouped.size().to_numpy(dtype=np.int64) * int(src)
+    out.index = pd.DatetimeIndex(grouped["ts"].last().to_numpy(), name="datetime")
+    out = out.dropna(subset=["close"]).sort_index()
+    return out
 
 
 def _drop_conflicting_native(

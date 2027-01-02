@@ -46,6 +46,7 @@ class BaseDatafeed(ABC):
         keep_history: bool = False,
         start: str | None = None,
         end: str | None = None,
+        force_download: bool = False,
     ) -> pd.DataFrame:
         """取 OHLCV K 线表。
 
@@ -85,6 +86,7 @@ class DatafeedRouter:
         keep_history: bool = False,
         start: str | None = None,
         end: str | None = None,
+        force_download: bool = False,
         fallback_from: str = "",
         fallback_reason: str = "",
     ) -> pd.DataFrame | None:
@@ -106,6 +108,7 @@ class DatafeedRouter:
                     keep_history=keep_history,
                     start=start,
                     end=end,
+                    force_download=force_download,
                 )
             except Exception as exc:  # noqa: BLE001
                 last_error = str(exc)

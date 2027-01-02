@@ -93,7 +93,10 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
         "research_ai",
         "research_factor",
         "research_governance",
-        "data",
+        "data_source",
+        "kline_manage",
+        "tick_collect",
+        "kline_validate",
         "sim_counter",
         "test_go_live",
         "test_once",
@@ -119,7 +122,10 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
         "research_factor",
         "research_governance",
         "rule_editor",
-        "data",
+        "data_source",
+        "kline_manage",
+        "tick_collect",
+        "kline_validate",
         "test_go_live",
         "sim_counter",
         "test_once",
@@ -140,6 +146,23 @@ def test_main_window_shell_and_config_page(qapp, tmp_path, monkeypatch) -> None:
         "rule_editor",
     }
     assert "rule_editor" not in window.sidebar._groups["交易"].buttons
+
+    # 数据组拆成四个同级页面：数据源 / K线管理 / TICK采集 / K线校验。
+    assert [
+        type(window._pages[key]).__name__
+        for key in ("data_source", "kline_manage", "tick_collect", "kline_validate")
+    ] == [
+        "DataSourcePage",
+        "KlineManagePage",
+        "TickCollectPage",
+        "KlineValidatePage",
+    ]
+    assert list(window.sidebar._groups["数据"].buttons.keys()) == [
+        "data_source",
+        "kline_manage",
+        "tick_collect",
+        "kline_validate",
+    ]
 
     # 策略研究拆成六个独立页，不能退回占位页或混排页签。
     assert [
@@ -3604,80 +3627,111 @@ def test_rule_editor_backtest_uses_engine_override(qapp, tmp_path, monkeypatch) 
     assert "规则回测完成" in page.bt_result.toPlainText()
 
 
-def test_data_page_keeps_old_features(qapp, tmp_path) -> None:
-    """旧版数据管理页的读图、tick、库存与质检入口都要在新版保留。"""
+def test_data_pages_split_and_keep_old_features(qapp, tmp_path) -> None:
+    """数据管理拆成四页后，原有读图、tick、库存、质检入口仍全部保留。"""
     from PySide6.QtCore import QDate, QTime
+    from PySide6.QtWidgets import QPushButton
 
     from src.qt_ui.context import AppContext
-    from src.qt_ui.pages.data_page import DataPage
+    from src.qt_ui.pages.data_source_page import DataSourcePage
+    from src.qt_ui.pages.kline_manage_page import KlineManagePage
+    from src.qt_ui.pages.kline_validate_page import KlineValidatePage
+    from src.qt_ui.pages.tick_collect_page import TickCollectPage
 
     cfg = copy.deepcopy(MIN_CFG)
     cfg["data"] = {"source": "akshare", "tick": {}, "_project_root": str(tmp_path)}
     cfg["_project_root"] = str(tmp_path)
-    page = DataPage(AppContext(root=tmp_path, cfg=cfg))
-    page.on_show()
+    context = AppContext(root=tmp_path, cfg=cfg)
+
+    source = DataSourcePage(context)
+    kline = KlineManagePage(context)
+    tick = TickCollectPage(context)
+    validate = KlineValidatePage(context)
+    for page in (source, kline, tick, validate):
+        page.on_show()
     qapp.processEvents()
 
-    # 读图区：合约、周期、开始/结束、预计根数、读图/停止、进度。
-    assert page.symbol_combo.count() >= 1
-    assert page.symbol_combo.currentText() == "fu2701"
-    assert page.period_combo.currentText() != ""
-    assert page.estimate_label.text() != ""
-    assert page.stop_btn.isEnabled() is False
-    assert page.progress.value() == 0
+    def _labels(page: object) -> list[str]:
+        return [button.text() for button in page.findChildren(QPushButton)]
 
-    # tick 区：自动采集开关、启动/停止、合成、下载、补齐、库存摘要。
+    # 数据源页：行情账号只在这里配置。
+    for name in ("tq_user", "tq_password", "tq_account", "show_pwd", "source_status"):
+        assert hasattr(source, name), f"数据源页缺少控件 {name}"
+    assert source.tq_user is source.tq_account
+    for text in ("保存行情源", "新增账号", "修改账号", "删除账号"):
+        assert text in _labels(source), f"数据源页缺少按钮 {text}"
+
+    # K线管理页：读图、库存、缓存。
+    assert kline.symbol_combo.count() >= 1
+    assert kline.symbol_combo.currentText() == "fu2701"
+    assert kline.period_combo.currentText() != ""
+    assert kline.estimate_label.text() != ""
+    assert kline.stop_btn.isEnabled() is False
+    assert kline.progress.value() == 0
+    for text in (
+        "从同花顺读取K线",
+        "停止读图",
+        "查看本地K线库存",
+        "删除本地K线",
+        "清除拼合K线",
+        "查看这根K线",
+        "持仓量覆盖审计",
+        "刷新概况",
+        "应用上限",
+        "清空缓存",
+        "刷新数据目录",
+    ):
+        assert text in _labels(kline), f"K线管理页缺少按钮 {text}"
+
+    # TICK采集页：自动采集、启停、合成、下载、补齐、库存摘要。
     for name in (
         "tick_auto",
         "tick_status_label",
         "tick_toggle_btn",
         "tick_backfill_label",
         "tick_inventory_label",
-        "tq_user",
-        "tq_password",
     ):
-        assert hasattr(page, name), f"缺少旧版控件 {name}"
-    assert page.tick_auto.isChecked() is False
-
-    # 库存与质检按钮都挂上了。
-    labels: list[str] = []
-    from PySide6.QtWidgets import QPushButton
-
-    for button in page.findChildren(QPushButton):
-        labels.append(button.text())
+        assert hasattr(tick, name), f"TICK采集页缺少控件 {name}"
+    assert tick.tick_auto.isChecked() is False
     for text in (
-        "查看本地K线库存",
-        "删除本地K线",
-        "清除拼合K线",
-        "查看这根K线",
-        "检查行情质量",
-        "持仓量覆盖审计",
         "查看本地tick库存",
         "查看这段tick",
         "删除本地tick",
         "下载历史 tick",
         "补齐历史 tick",
-        "保存行情源",
-        "新增账号",
-        "修改账号",
-        "删除账号",
+        "合成K线",
     ):
-        assert text in labels, f"缺少旧版按钮 {text}"
+        assert text in _labels(tick), f"TICK采集页缺少按钮 {text}"
+
+    # K线校验页：校验入口、旧版行情质量报告、导出与明细筛选。
+    assert validate.symbol_combo.count() >= 1
+    assert validate.symbol_combo.currentText() == "fu2701"
+    for text in ("开始校验", "导出Excel", "检查行情质量"):
+        assert text in _labels(validate), f"K线校验页缺少按钮 {text}"
+    for name in (
+        "filter_combo",
+        "detail_table",
+        "source_table",
+        "ema_pair_table",
+        "same_view",
+        "conclusion_view",
+    ):
+        assert hasattr(validate, name), f"K线校验页缺少控件 {name}"
 
     # 时间段校验与旧版一致：开始必须早于结束。
-    page.start_date.setDate(QDate.currentDate())
-    page.end_date.setDate(QDate.currentDate().addDays(-1))
+    kline.start_date.setDate(QDate.currentDate())
+    kline.end_date.setDate(QDate.currentDate().addDays(-1))
     import pytest
 
     with pytest.raises(ValueError, match="开始时间必须早于结束时间"):
-        page._dm_range()
-    page.end_date.setDate(QDate.currentDate())
-    # 固定钟点，别用「当前时间 +1 小时」：23 点后跑会跨天，开始反而晚于结束。
-    page.start_time.setTime(QTime(10, 0))
-    page.end_time.setTime(QTime(11, 0))
-    start, end = page._dm_range()
+        kline._dm_range()
+    kline.end_date.setDate(QDate.currentDate())
+    kline.start_time.setTime(QTime(10, 0))
+    kline.end_time.setTime(QTime(11, 0))
+    start, end = kline._dm_range()
     assert start < end
-    page.shutdown()
+    for page in (source, kline, tick, validate):
+        page.shutdown()
 
 
 def test_filter_editor_groups_related_gates(qapp) -> None:

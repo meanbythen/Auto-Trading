@@ -941,6 +941,16 @@ def _write_table(ws: Any, columns: list[str], rows: list[dict[str, Any]]) -> Non
     _autosize(ws)
 
 
+def bar_table_columns() -> list[str]:
+    """同刻明细表头，供数据校验页和导出共用，避免两边列名漂移。"""
+    return _bar_columns()
+
+
+def write_table_sheet(ws: Any, columns: list[str], rows: list[dict[str, Any]]) -> None:
+    """把一张并排明细表写入工作表（表头、筛选、冻结、价差着色）。"""
+    _write_table(ws, columns, rows)
+
+
 def _write_kv(ws: Any, pairs: list[tuple[str, Any]]) -> None:
     from openpyxl.styles import Font, PatternFill, Alignment
 

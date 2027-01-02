@@ -80,7 +80,15 @@ NAV_GROUPS: NavGroups = [
             ("rule_editor", "策略编辑器"),
         ],
     ),
-    ("数据", [("data", "数据管理")]),
+    (
+        "数据",
+        [
+            ("data_source", "数据源"),
+            ("kline_manage", "K线管理"),
+            ("tick_collect", "TICK采集"),
+            ("kline_validate", "K线校验"),
+        ],
+    ),
     ("测试工具", [
         ("test_go_live", "上线检查"),
         ("sim_counter", "仿真柜台"),
@@ -112,7 +120,10 @@ PAGE_META: dict[str, tuple[str, str]] = {
     "research_ai": ("AI 分析", "挑一份历史回测，让大模型结合行情画像、分段绩效与过拟合检验给建议，可追问"),
     "research_factor": ("因子挖掘", "扫因子、识别市场状态并写入候选池"),
     "research_governance": ("研究治理", "假设登记、追踪链、决策变更与再认证体检"),
-    "data": ("数据管理", "K线、tick 与同花顺读图"),
+    "data_source": ("数据源", "天勤行情账号与当前使用的行情源"),
+    "kline_manage": ("K线管理", "同花顺读图、本地K线库存增删查与解析缓存"),
+    "tick_collect": ("TICK采集", "实时采集、历史下载/补录/合成与 tick 库存维护"),
+    "kline_validate": ("K线校验", "多源覆盖、时间口径、同刻OHLC、15分钟复核与EMA60/120交叉"),
     "sim_counter": ("仿真柜台", "本机柜台启停、报单场景、行情推送与柜台明细"),
     "test_go_live": ("上线检查", "四阶段进度、华泰必测与上线前提示；只提示，不拦截策略开仓"),
     "test_once": ("试跑一轮信号", "登录并只扫描一轮，跑完就停"),
@@ -315,8 +326,11 @@ class MainWindow(QMainWindow):
         from src.qt_ui.pages.chart_page import ChartPage
         from src.qt_ui.pages.config_page import ConfigPage
         from src.qt_ui.pages.credentials_page import CredentialsPage
-        from src.qt_ui.pages.data_page import DataPage
+        from src.qt_ui.pages.data_source_page import DataSourcePage
         from src.qt_ui.pages.full_self_test_page import FullSelfTestPage
+        from src.qt_ui.pages.kline_manage_page import KlineManagePage
+        from src.qt_ui.pages.kline_validate_page import KlineValidatePage
+        from src.qt_ui.pages.tick_collect_page import TickCollectPage
         from src.qt_ui.pages.go_live_page import GoLivePage
         from src.qt_ui.pages.market_overview_page import MarketOverviewPage
         from src.qt_ui.pages.order_simulator_page import OrderSimulatorPage
@@ -363,7 +377,10 @@ class MainWindow(QMainWindow):
         _add("research_ai", lambda: AiAnalysisPage(self.context), "AI 分析")
         _add("research_factor", lambda: FactorMiningPage(self.context), "因子挖掘")
         _add("research_governance", lambda: GovernancePage(self.context, self), "研究治理")
-        _add("data", lambda: DataPage(self.context), "数据管理")
+        _add("data_source", lambda: DataSourcePage(self.context), "数据源")
+        _add("kline_manage", lambda: KlineManagePage(self.context), "K线管理")
+        _add("tick_collect", lambda: TickCollectPage(self.context), "TICK采集")
+        _add("kline_validate", lambda: KlineValidatePage(self.context), "K线校验")
         _add("sim_counter", lambda: SimCounterPage(self.context), "仿真柜台")
         _add("test_once", lambda: RunOncePage(self.context), "试跑一轮信号")
         _add("test_order", lambda: OrderSimulatorPage(self.context), "点击下单自检")

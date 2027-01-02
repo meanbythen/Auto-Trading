@@ -121,10 +121,27 @@ def _local_loader(cfg: dict[str, Any]) -> HistoryLoader:
     source = normalize_source(data_cfg.get("source", DEFAULT_SOURCE))
     path = cache_dir / "market.sqlite"
 
+    holder: dict[str, Any] = {}
+
     def load(symbol: str, period: str, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame | None:
         if not path.is_file():
             return None
-        frame = BarStore(path).load(storage_symbol(symbol, source), canonical_period(period))
+        code = canonical_period(period)
+        # 优先走 KlineProvider 的本地读取：天勤 60 分钟墙上整点可以就地用本地
+        # 15/5/1 分钟重拼成右标签，不联网，避免首次加载就看到大量缺槽。
+        try:
+            provider = holder.get("provider")
+            if provider is None:
+                from src.data.kline import KlineProvider
+
+                provider = KlineProvider(cfg)
+                holder["provider"] = provider
+            frame = provider.local_history(symbol, code)
+            if frame is not None and len(frame) > 0:
+                return frame
+        except Exception as exc:  # noqa: BLE001 - 重拼失败就退回直接读库存
+            logger.debug("本地K线重拼失败 {} {}: {}", symbol, code, exc)
+        frame = BarStore(path).load(storage_symbol(symbol, source), code)
         if frame is None or len(frame) == 0:
             return None
         return frame
@@ -161,12 +178,31 @@ def _remote_loader(cfg: dict[str, Any]) -> HistoryLoader:
         # demo/ths/tick 不用于后台网络补全：ths 会抢窗口，demo 是伪造数据。
         if provider.source not in {"tq", "akshare"}:
             return None
+        code = canonical_period(period)
+        start_text = start.strftime("%Y-%m-%d %H:%M:%S")
+        end_text = end.strftime("%Y-%m-%d %H:%M:%S")
+        # 天勤 30/60/240 分钟是墙上整点，单拉 60 分钟会落在槽外。补全时顺手把
+        # 同一家的 15 分钟也拉到本地，KlineProvider 才能用短周期按连续交易时间重拼。
+        if provider.source == "tq":
+            try:
+                if int(code) >= 30:
+                    provider.fetch(
+                        symbol,
+                        "15",
+                        keep_history=True,
+                        start=start_text,
+                        end=end_text,
+                        force_download=True,
+                    )
+            except Exception as exc:  # noqa: BLE001 - 低周期拉不到仍尝试原周期
+                logger.debug("网络补全先拉 15 分钟失败 {} {}: {}", symbol, code, exc)
         return provider.fetch(
             symbol,
-            canonical_period(period),
+            code,
             keep_history=True,
-            start=start.strftime("%Y-%m-%d %H:%M:%S"),
-            end=end.strftime("%Y-%m-%d %H:%M:%S"),
+            start=start_text,
+            end=end_text,
+            force_download=True,
         )
 
     return load
